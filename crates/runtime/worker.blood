@@ -686,25 +686,40 @@ pub fn build_ping_pong_payload(rank: u32, incoming_payload: [u8], snap: SysSnaps
 }
 
 /// Fast little-endian BF16 `[u16]` -> contiguous `std.bytes.Bytes` conversion into a
-/// reusable lane buffer (`dst`), avoiding per-step heap allocations on steady-state
-/// Ethernet/USB4 raw BF16 decode hops (`writev` zero-copy envelope).
+/// reusable lane buffer (`dst`) via `write_spare` + `store_u64_le_slice` (4 elements/store,
+/// zero per-step heap allocations on steady-state Ethernet/USB4 raw BF16 decode hops).
 @overflow(wrap)
 priv fn wk_bf16_u16_to_le_bytes(src: [u16], mut dst: std.bytes.Bytes) {
     let n: u64 = src.len()
-    let need: u64 = n * 2u64
     dst.clear()
-    dst.reserve(need)
-    let i: u64 = 0u64
-    while n - i >= 4u64 {
-        dst.push_u16_le(src[i])
-        dst.push_u16_le(src[i + 1u64])
-        dst.push_u16_le(src[i + 2u64])
-        dst.push_u16_le(src[i + 3u64])
-        i += 4u64
+    if n == 0u64 {
+        return
     }
-    while i < n {
-        dst.push_u16_le(src[i])
-        i += 1u64
+    let _added: u64 = dst.write_spare(n * 2u64) { mut w =>
+        let tmp: [u8; 1024] = [0u8; 1024]
+        let i: u64 = 0u64
+        while i < n {
+            let rem: u64 = n - i
+            let chunk: u64 = if rem > 512u64 { 512u64 } else { rem }
+            let j: u64 = 0u64
+            let dst_off: u64 = 0u64
+            while chunk - j >= 4u64 && n - (i + j) >= 4u64 && 1024u64 - dst_off >= 8u64 {
+                let word: u64 = src[i + j].to_u64()
+                    | (src[i + j + 1u64].to_u64() << 16u64)
+                    | (src[i + j + 2u64].to_u64() << 32u64)
+                    | (src[i + j + 3u64].to_u64() << 48u64)
+                std.bytes.store_u64_le_slice(mut tmp, dst_off, word)
+                j += 4u64
+                dst_off += 8u64
+            }
+            while j < chunk && i + j < n && 1024u64 - dst_off >= 2u64 {
+                std.bytes.store_u16_le_slice(mut tmp, dst_off, src[i + j])
+                j += 1u64
+                dst_off += 2u64
+            }
+            w.push_bytes(tmp[0u64..dst_off])
+            i += chunk
+        }
     }
 }
 
@@ -1077,16 +1092,16 @@ priv fn wk_send_job_on_fd(
                     qwen4_wire.send_raw_envelope(fd, env, raw_scratch.view_of())?
                 },
                 _ => {
-                    let payload: Vec<u8> = if is_batch {
-                        qwen4_wire.pack_batch_payload_par(
-                            batch_items.view_of(), h_bf16.view_of(), shape, codec, meta.view_of(),
+                    if is_batch {
+                        qwen4_wire.pack_batch_payload_par_into(
+                            batch_items.view_of(), h_bf16.view_of(), shape, codec, meta.view_of(), mut raw_scratch,
                         )?
                     } else {
-                        qwen4_wire.pack_step_payload_par(
-                            h_bf16.view_of(), shape, codec, meta.view_of(),
+                        qwen4_wire.pack_step_payload_par_into(
+                            h_bf16.view_of(), shape, codec, meta.view_of(), mut raw_scratch,
                         )?
                     }
-                    qwen4_wire.send_frame(fd, header, payload.view_of())?
+                    qwen4_wire.send_frame(fd, header, raw_scratch.view_of())?
                 },
             }
         },
@@ -3243,17 +3258,17 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Ignoring unknown wire msg_type=$mtype req=$req_id")
 }
 
-/// Returns `true` if `item` is an L=1 non-verify decode `MSG_STEP_BATCH` eligible for
-/// zero-wait cross-batch joining (`B1 + B2 <= 4`, disjoint `req_id`s, Wi-Fi OR Ethernet/USB4 raw).
+/// Returns `true` if `item` is a decode or speculative verify `MSG_STEP_BATCH` (`L in 1..=4`)
+/// eligible for zero-wait cross-batch joining (`B1 + B2 <= 4`, `(B1 + B2) * L <= 16`, disjoint `req_id`s).
 priv fn wk_item_join_candidate(w: PipelineWorker, item: WorkItem) -> bool {
     let has_raw: bool = item.raw_h_len > 0u64
     let has_bf16: bool = item.h_in.is_some()
     if item.decode_error.is_some()
         || item.header.msg_type != qwen4_wire.MSG_STEP_BATCH
-        || item.seq_len != 1u32
+        || item.seq_len == 0u32
+        || item.seq_len > 4u32
         || item.batch == 0u32
         || item.batch >= 4u32
-        || (item.header.flags & qwen4_wire.FLAG_VERIFY) != 0u8
         || item.tokens.is_some()
         || item.pre_ple.is_some()
         || (!has_bf16 && !has_raw)
@@ -3262,7 +3277,7 @@ priv fn wk_item_join_candidate(w: PipelineWorker, item: WorkItem) -> bool {
         return false
     }
     let sw: u64 = w.model.weights.config.hc_count.to_u64() * w.model.weights.config.hidden_size.to_u64()
-    let exp_elems: u64 = item.batch.to_u64() * sw
+    let exp_elems: u64 = item.batch.to_u64() * item.seq_len.to_u64() * sw
     if has_raw {
         if item.raw_h_len != exp_elems * 2u64 || item.raw_h_off + item.raw_h_len > item.raw_payload.len() {
             return false
@@ -3286,13 +3301,14 @@ priv fn wk_item_join_candidate(w: PipelineWorker, item: WorkItem) -> bool {
     true
 }
 
-/// Returns `true` if two already-queued `L=1` decode batches can share ONE GPU forward pass
-/// (`B1 + B2 <= 4`, identical flags, disjoint `req_id`s, zero wait, 100% 0-ULP bit-exact).
+/// Returns `true` if two already-queued decode/verify batches can share ONE GPU forward pass
+/// (`B1 + B2 <= 4`, identical `seq_len` in `1..=4`, `(B1 + B2) * L <= 16`, identical flags, disjoint `req_id`s).
 priv fn wk_can_join_decode_batches(w: PipelineWorker, a: WorkItem, b: WorkItem) -> bool {
     if !wk_item_join_candidate(w, b) {
         return false
     }
-    if a.batch + b.batch > 4u32 || a.header.flags != b.header.flags {
+    let b_sum: u32 = a.batch + b.batch
+    if b_sum > 4u32 || a.seq_len != b.seq_len || a.header.flags != b.header.flags || (b_sum * a.seq_len) > 16u32 {
         return false
     }
     for ia in a.batch_items {
@@ -3305,22 +3321,37 @@ priv fn wk_can_join_decode_batches(w: PipelineWorker, a: WorkItem, b: WorkItem) 
     true
 }
 
+@overflow(wrap)
 priv fn wk_copy_item_h_into(item: WorkItem, mut dst: [u16]) {
     if item.raw_h_len > 0u64 {
         let raw = item.raw_payload.view_of()
         let base: u64 = item.raw_h_off
         let n: u64 = dst.len()
-        for i in 0u64..n {
-            dst[i] = std.bytes.load_u16_le(raw, base + i * 2u64)
+        let raw_len: u64 = raw.len()
+        let i: u64 = 0u64
+        let off: u64 = base
+        while n - i >= 4u64 && off <= raw_len && raw_len - off >= 8u64 {
+            let w: u64 = std.bytes.load_u64_le(raw, off)
+            dst[i] = (w & 0xFFFFu64).to_u16()
+            dst[i + 1u64] = ((w >> 16u64) & 0xFFFFu64).to_u16()
+            dst[i + 2u64] = ((w >> 32u64) & 0xFFFFu64).to_u16()
+            dst[i + 3u64] = ((w >> 48u64) & 0xFFFFu64).to_u16()
+            i += 4u64
+            off += 8u64
+        }
+        while i < n && off <= raw_len && raw_len - off >= 2u64 {
+            dst[i] = std.bytes.load_u16_le(raw, off)
+            i += 1u64
+            off += 2u64
         }
     } else if item.h_in is .Some(h) {
         let _ = std.slice.copy_from(mut dst, h.view_of())
     }
 }
 
-/// Runs TWO compatible already-queued `L=1` decode `MSG_STEP_BATCH` items (`B1 + B2 <= 4`)
-/// through ONE single Metal `forward_worker` pass (sharing 1 weight read across both batches!)
-/// and emits BOTH original outgoing TX frames with their exact original headers and metadata.
+/// Runs TWO compatible already-queued decode/verify `MSG_STEP_BATCH` items (`B1 + B2 <= 4`,
+/// identical `seq_len in 1..=4`, `(B1 + B2) * L <= 16`) through ONE single Metal `forward_worker`
+/// pass (sharing 1 weight read across both batches!) and emits BOTH original outgoing TX frames.
 priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkItem, move b: WorkItem)
     needs {
         std.Unsafe,
@@ -3339,9 +3370,11 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
     let b1: u64 = a.batch_items.len()
     let b2: u64 = b.batch_items.len()
     let b_tot: u64 = b1 + b2
+    let seq_len: u32 = a.seq_len
+    let is_verify: bool = ((a.header.flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
     let is_tail: bool = w.cfg.effective_is_tail_rank()
     let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
-    let sw: u64 = stream_w.to_u64()
+    let row_elems: u64 = seq_len.to_u64() * stream_w.to_u64()
 
     let batch_caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(b_tot)
     let batch_rids: Vec<u32> = Vec.with_capacity<u32>(b_tot)
@@ -3384,9 +3417,9 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
         return
     }
 
-    let h_joined: Vec<u16> = Vec.filled<u16>(b_tot * sw, 0u16)
-    wk_copy_item_h_into(a, mut h_joined[0u64..(b1 * sw)])
-    wk_copy_item_h_into(b, mut h_joined[(b1 * sw)..(b_tot * sw)])
+    let h_joined: Vec<u16> = Vec.filled<u16>(b_tot * row_elems, 0u16)
+    wk_copy_item_h_into(a, mut h_joined[0u64..(b1 * row_elems)])
+    wk_copy_item_h_into(b, mut h_joined[(b1 * row_elems)..(b_tot * row_elems)])
     if a_has_raw {
         wk_return_rx_buf(w.rx_pool, move a.raw_payload)
         w.stats.raw_fast_rx_hits += 1u64
@@ -3400,26 +3433,26 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
     let t_g0: u64 = std.perf.now_ns()
     let fwd_res = try wk_run_stage_forward(
         mut w.model, mut batch_caches.view_of_mut(), w.io_ring, .None, b"",
-        .None, .Some(move h_joined), .None, b_tot.to_u32(), 1u32, false,
+        .None, .Some(move h_joined), .None, b_tot.to_u32(), seq_len, is_verify,
     )
     let wall_gpu_ms: f64 = (std.perf.now_ns() - t_g0).to_f64() / 1_000_000.0f64
 
     match move fwd_res {
         .Ok(out) => {
             let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
-            let h_out_a: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[0u64..(b1 * sw)])
-            let h_out_b: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[(b1 * sw)..(b_tot * sw)])
+            let h_out_a: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[0u64..(b1 * row_elems)])
+            let h_out_b: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[(b1 * row_elems)..(b_tot * row_elems)])
 
             let meta_a: Vec<qwen4_wire.WireMeta> = a.meta
-            wk_attach_step_telemetry(mut w, mut meta_a, rep_gpu_ms, q_wait_a, a.header.step_id, 1u32, true)
+            wk_attach_step_telemetry(mut w, mut meta_a, rep_gpu_ms, q_wait_a, a.header.step_id, seq_len, true)
             wk_enqueue_activation_tx(
-                mut w, a.header, move a.batch_items, move h_out_a, [b1.to_u32(), 1u32, stream_w], codec, move meta_a, .None,
+                mut w, a.header, move a.batch_items, move h_out_a, [b1.to_u32(), seq_len, stream_w], codec, move meta_a, .None,
             )
 
             let meta_b: Vec<qwen4_wire.WireMeta> = b.meta
-            wk_attach_step_telemetry(mut w, mut meta_b, rep_gpu_ms, q_wait_b, b.header.step_id, 1u32, true)
+            wk_attach_step_telemetry(mut w, mut meta_b, rep_gpu_ms, q_wait_b, b.header.step_id, seq_len, true)
             wk_enqueue_activation_tx(
-                mut w, b.header, move b.batch_items, move h_out_b, [b2.to_u32(), 1u32, stream_w], codec, move meta_b, .None,
+                mut w, b.header, move b.batch_items, move h_out_b, [b2.to_u32(), seq_len, stream_w], codec, move meta_b, .None,
             )
 
             w.stats.steps_batch += 2u64
@@ -3433,7 +3466,7 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
             for bad_c in move batch_caches { bad_c.free_all() }
             for bi in all_items { wk_evict_req(mut w, bi.req_id) }
             w.stats.errors += 1u64
-            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Forward error (joined MSG_STEP_BATCH B=$b_tot): ${std.text.show(me)}")
+            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Forward error (joined MSG_STEP_BATCH B=$b_tot L=$seq_len): ${std.text.show(me)}")
         },
     }
 }

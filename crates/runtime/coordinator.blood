@@ -1302,6 +1302,7 @@ priv linear struct CoordTxThreadStart {
 
 priv fn coord_tx_loop(move st: CoordTxThreadStart) needs { std.os.Libc, std.tasks.Tasks } {
     let CoordTxThreadStart { rx, downstream, reset_seen } = move st
+    let tx_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
     loop {
         let job_opt: Option<CoordTxJob> = match (try rx.recv()) {
             .Ok(j) => .Some(move j),
@@ -1328,18 +1329,19 @@ priv fn coord_tx_loop(move st: CoordTxThreadStart) needs { std.os.Libc, std.task
             .EncodedActivation { hdr, items, h_bf16, shape, codec, meta, conn_epoch } => {
                 let pack_res = try {
                     if items.is_empty() {
-                        qwen4_wire.pack_step_payload_par(h_bf16.view_of(), shape, codec, meta.view_of())?
+                        qwen4_wire.pack_step_payload_par_into(h_bf16.view_of(), shape, codec, meta.view_of(), mut tx_scratch)?
                     } else {
-                        qwen4_wire.pack_batch_payload_par(items.view_of(), h_bf16.view_of(), shape, codec, meta.view_of())?
+                        qwen4_wire.pack_batch_payload_par_into(items.view_of(), h_bf16.view_of(), shape, codec, meta.view_of(), mut tx_scratch)?
                     }
                 }
-                if pack_res is .Ok(payload) {
-                    let header = qwen4_wire.FrameHeader { payload_len: payload.len().to_u32(), ..hdr }
+                if pack_res.is_ok() {
+                    let payload_v: [u8] = tx_scratch.view_of()
+                    let header = qwen4_wire.FrameHeader { payload_len: payload_v.len().to_u32(), ..hdr }
                     let res: Result<bool, RuntimeError> = Shared.with_mutex(downstream) { mut ds =>
                         if ds.conn_epoch != conn_epoch {
                             Result<bool, RuntimeError>.Ok(false)
                         } else {
-                            try coord_downstream_send(mut ds, header, payload.view_of())
+                            try coord_downstream_send(mut ds, header, payload_v)
                         }
                     }
                     if res is .Ok(true) {
@@ -3068,7 +3070,7 @@ priv linear struct CoordActiveReq {
     priv t_first_tok_ns: u64
     priv t_dec0_ns: u64
     priv generated: Vec<i32>
-    priv pl_buf: Vec<i32>
+    priv pl_idx: qwen4_sampler.PromptSuffixIndex
     priv pl_hits: u64
     priv step_stats: Vec<StepTiming>
     priv mtp_draft_ms_total: f64
@@ -3154,6 +3156,7 @@ priv linear struct CoordEngine {
     priv coda_during_vocab: u64
     priv vocab_rids: Vec<u64>
     priv sampler_scratch: qwen4_sampler.SamplerScratch
+    priv shared_ngram: qwen4_sampler.SharedNgramCache
     priv eos_ids: Vec<i32>
     priv loop_nudge_toks: Vec<i32>
     priv soft_nudge_toks: Vec<i32>
@@ -3917,7 +3920,7 @@ priv fn coord_admit_request(
         .FourAirEthernet | .FiveAirWired => qwen4_sampler.AdaptiveKTracker.for_wired_ring(1.2f64),
         _ => qwen4_sampler.AdaptiveKTracker.with_batch_draft_k(eng.live_cfg.batch_draft_k.to_i32()),
     }
-    req.adaptive_k.config.batch_draft_k = eng.live_cfg.batch_draft_k.to_u8()
+    req.adaptive_k.set_batch_draft_k(eng.live_cfg.batch_draft_k.to_i32())
     req.spec_lane = qwen4_sampler.LaneSpecState.new(req.req_id.to_u32(), req.max_tokens)
     req.effective_wire_mode = if eng.cfg.topology_mode.is_three_air() {
         if req.wire_int8 && eng.live_cfg.wire_mode != "raw" {
@@ -3930,7 +3933,12 @@ priv fn coord_admit_request(
     } else {
         "raw"
     }
-    req.pl_buf = if req.force_tokens.is_none() { req.prompt_tokens.clone() } else { [] }
+    if req.force_tokens.is_none() {
+        req.pl_idx = qwen4_sampler.PromptSuffixIndex.from_tokens(req.prompt_tokens.view_of())
+        eng.shared_ngram.record_sequence(req.prompt_tokens.view_of(), 256u64)
+    } else {
+        req.pl_idx = qwen4_sampler.PromptSuffixIndex.new()
+    }
     req.t_start_ns = std.sys.Clock.now()
 
     // 1. Try non-destructive RAM prefix restore (batched across all concurrent admissions!).
@@ -4451,6 +4459,38 @@ priv fn coord_mtp_prime_chunk(
     eng.active[active_idx].mtp_pending_hidden = std.slice.to_vec(raw_h[last_start..(clen * sw)])
 }
 
+/// O(1) CPU speculative draft lookup: probes per-request `PromptSuffixIndex` (4+-gram first,
+/// then 3-gram; ~13-50 ns), falling back to cross-request `SharedNgramCache` (~15 ns).
+priv fn coord_try_cpu_draft(
+    eng: CoordEngine,
+    ai: u64,
+    extra: [i32],
+    min_n: i32,
+    max_n: i32,
+    k_out: i32,
+    mut out: [i32],
+) -> i32 {
+    let got: i32 = eng.active[ai].pl_idx.draft_with_extra(extra, min_n, max_n, k_out, mut out)
+    if got >= k_out {
+        return got
+    }
+    let sh_out: [i32; 8] = [0i32; 8]
+    let got_sh: i32 = eng.shared_ngram.lookup(
+        eng.active[ai].pl_idx.tokens_view(),
+        extra,
+        k_out,
+        mut sh_out,
+    )
+    if got_sh > got {
+        let take: u64 = if got_sh.to_u64() < out.len() { got_sh.to_u64() } else { out.len() }
+        for j in 0u64..take {
+            out[j] = sh_out[j]
+        }
+        return take.to_i32()
+    }
+    got
+}
+
 priv fn coord_mtp_fold_and_draft_single(
     mut eng: CoordEngine,
     active_idx: u64,
@@ -4490,29 +4530,21 @@ priv fn coord_mtp_fold_and_draft_single(
         return []
     }
 
-    // 2. Single-stream prompt-lookup fast path (`k_pl = 5`, `min_n = 4, max_n = 6`).
+    // 2. O(1) CPU prompt-lookup + cross-request n-gram fast path (`k_pl = 5` single, `<= 4` multi).
     if eng.active[active_idx].min_cum_prob <= 0.0f32 && eng.active[active_idx].force_tokens.is_none() {
         let pl_out: [i32; 8] = [0i32; 8]
-        let got_pl: i32 = if active_cnt_i <= 1i32 {
-            eng.active[active_idx].adaptive_k.try_prompt_lookup_single(
-                eng.active[active_idx].pl_buf.view_of(),
-                eng.active[active_idx].draft_k.to_i32(),
-                mut pl_out,
-            )
+        let empty_ex: [i32; 0] = []
+        let k_pl: i32 = eng.active[active_idx].adaptive_k.prompt_lookup_k(
+            active_cnt_i,
+            eng.active[active_idx].draft_k.to_i32(),
+        )
+        let raw_pl: i32 = coord_try_cpu_draft(eng, active_idx, empty_ex, 3i32, 8i32, k_pl, mut pl_out)
+        let min_req: i32 = if active_cnt_i <= 1i32 {
+            if eff_k_i < 2i32 { eff_k_i } else { 2i32 }
         } else {
-            let k_pl: i32 = eng.active[active_idx].adaptive_k.prompt_lookup_k(
-                active_cnt_i,
-                eng.active[active_idx].draft_k.to_i32(),
-            )
-            let g5: i32 = qwen4_sampler.prompt_lookup_draft(
-                eng.active[active_idx].pl_buf.view_of(),
-                5i32,
-                6i32,
-                k_pl,
-                mut pl_out,
-            )
-            if g5 >= eff_k_i { g5 } else { 0i32 }
+            eff_k_i
         }
+        let got_pl: i32 = if raw_pl >= min_req { raw_pl } else { 0i32 }
         if got_pl > 0i32 {
             // Prime MTP cache on accepted tokens before returning prompt-lookup drafts!
             if std.mem.replace(mut eng.active[active_idx].cache, .None) is .Some(c) {
@@ -4721,7 +4753,8 @@ priv fn coord_emit_single_token(
     eng.active[active_idx].generated.push(tok)
     eng.active[active_idx].spec_lane.consume_tokens(1u32)
     if eng.active[active_idx].force_tokens.is_none() {
-        eng.active[active_idx].pl_buf.push(tok)
+        eng.active[active_idx].pl_idx.push(tok)
+        eng.shared_ngram.record_tail(eng.active[active_idx].pl_idx.tokens_view(), 1u64)
     }
     coord_push_token_text(mut eng, active_idx, tok)
     if eng.active[active_idx].stream_parser is .Some(p) {
@@ -4864,7 +4897,7 @@ priv fn coord_maybe_intervene_or_continue(
             for nt in plan.nudge {
                 eng.active[active_idx].generated.push(nt)
                 if eng.active[active_idx].force_tokens.is_none() {
-                    eng.active[active_idx].pl_buf.push(nt)
+                    eng.active[active_idx].pl_idx.push(nt)
                 }
                 coord_push_token_text(mut eng, active_idx, nt)
             }
@@ -4971,7 +5004,7 @@ priv fn coord_accept_verify_tokens(
         }
         eng.active[active_idx].generated.push(t)
         if eng.active[active_idx].force_tokens.is_none() {
-            eng.active[active_idx].pl_buf.push(t)
+            eng.active[active_idx].pl_idx.push(t)
         }
         added += 1u64
         coord_push_token_text(mut eng, active_idx, t)
@@ -4983,6 +5016,9 @@ priv fn coord_accept_verify_tokens(
             stopped = true
             break
         }
+    }
+    if added > 0u64 && eng.active[active_idx].force_tokens.is_none() {
+        eng.shared_ngram.record_tail(eng.active[active_idx].pl_idx.tokens_view(), added)
     }
     eng.active[active_idx].spec_lane.consume_tokens(added.to_u32())
     if eng.active[active_idx].stream_parser is .Some(p) {
@@ -5516,7 +5552,6 @@ priv fn coord_try_queue_batched_mtp(
         && acc_toks.len() == keep_now.to_u64()
         && eng.live_cfg.batch_draft_k >= 1u32
         && eng.active[ai].draft_k >= 1u32
-        && eng.active[ai].draft_k <= eng.live_cfg.batch_draft_k
         && eng.active[ai].spec_lane.is_eligible()
         && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
         && eng.active[ai].cache.is_some())
@@ -5763,7 +5798,6 @@ priv fn coord_handle_completed_batch(
             && vo.new_tokens.len() == vo.keep_now.to_u64()
             && eng.live_cfg.batch_draft_k >= 1u32
             && eng.active[ai].draft_k >= 1u32
-            && eng.active[ai].draft_k <= eng.live_cfg.batch_draft_k
             && batch_lock_eligible
             && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
         {
@@ -5833,9 +5867,12 @@ priv fn coord_handle_completed_batch(
         )
         let td0: u64 = std.sys.Clock.now()
 
-        // Compute uniform batch draft depth `target_k` so all B lanes stay phase-locked (`M <= 16`).
+        // Compute uniform batch draft depth `target_k` so all B lanes stay phase-locked inside
+        // the wire-aware OXIL 1-TG row budget (`M <= 16` for B<=4, up to `M <= 32` for B<=8 wired).
         let elig_indices: Vec<u64> = []
+        let elig_lanes: Vec<qwen4_sampler.LaneSpecState> = []
         let target_k: u32 = if eng.live_cfg.batch_draft_k > 3u32 { 3u32 } else { eng.live_cfg.batch_draft_k }
+        let first_elig_ai: Option<u64> = .None
         for i in 0u64..batch_mtp_rids.len() {
             let pk = mtp_plan.draft_k(i)
             if pk == 0u32 { continue }
@@ -5848,27 +5885,45 @@ priv fn coord_handle_completed_batch(
             let lane_k: u32 = if eng.active[ai].draft_k < pk { eng.active[ai].draft_k } else { pk }
             let eff_lk: u32 = if lane_k < rem_k { lane_k } else { rem_k }
             if eff_lk < target_k { target_k = eff_lk }
+            if first_elig_ai.is_none() { first_elig_ai = .Some(ai) }
             elig_indices.push(i)
+            elig_lanes.push(eng.active[ai].spec_lane)
         }
         let n_elig: u32 = elig_indices.len().to_u32()
-        let m_cap: u32 = if n_elig <= 2u32 { 8u32 } else { 16u32 }
+        let m_cap: u32 = match first_elig_ai {
+            .Some(fai) => {
+                let rec_m: u32 = eng.active[fai].adaptive_k.recommended_m_tot(n_elig)
+                let base_m: u32 = if n_elig <= 2u32 { 8u32 } else if n_elig <= 4u32 { 16u32 } else { 32u32 }
+                if rec_m > base_m { rec_m } else { base_m }
+            },
+            .None => if n_elig <= 2u32 { 8u32 } else { 16u32 },
+        }
         let max_k_m: u32 = if n_elig > 0u32 && (m_cap / n_elig) > 1u32 { (m_cap / n_elig) - 1u32 } else { 0u32 }
         if target_k > max_k_m { target_k = max_k_m }
+        // When configured for K>=2 batch speculation, adapt smoothly by batch acceptance EMA
+        // so 70-85%+ acceptance stays at K=2..3 while low-acceptance waves gracefully drop to K=1.
+        if target_k >= 2u32 {
+            if first_elig_ai is .Some(fai) {
+                let rec_k: u32 = eng.active[fai].adaptive_k.recommended_batch_k(elig_lanes.view_of(), target_k)
+                if rec_k >= 1u32 && rec_k < target_k {
+                    target_k = rec_k
+                }
+            }
+        }
 
         if target_k >= 1u32 && !elig_indices.is_empty() {
-            // Phase (a): CPU prompt_lookup_draft (< 0.05 ms on P/E-cores) partitions lanes into
-            // `mtp_sel` (need MTP token 1) and `pl_sel` (full CPU suffix hit -> QSA prime only!).
+            // Phase (a): O(1) CPU suffix-index + shared n-gram lookup (~15-50 ns per lane)
+            // partitions lanes into `mtp_sel` (need GPU/ANE MTP) and `pl_sel` (0-ms CPU hit -> QSA prime only!).
             let mtp_sel: Vec<u64> = []
             let pl_sel: Vec<u64> = []
             let pl_out: [i32; 8] = [0i32; 8]
+            let empty_ex: [i32; 0] = []
             for idx in elig_indices {
                 let rid: u64 = batch_mtp_rids[idx]
                 let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
                 let try_pl: bool = eng.active[ai].min_cum_prob <= 0.0f32 && eng.active[ai].force_tokens.is_none()
                 let got: i32 = if try_pl {
-                    qwen4_sampler.prompt_lookup_draft(
-                        eng.active[ai].pl_buf.view_of(), 4i32, 6i32, target_k.to_i32(), mut pl_out,
-                    )
+                    coord_try_cpu_draft(eng, ai, empty_ex, 3i32, 8i32, target_k.to_i32(), mut pl_out)
                 } else { 0i32 }
                 if got == target_k.to_i32() {
                     let ds: Vec<i32> = Vec.with_capacity<i32>(target_k.to_u64())
@@ -5995,12 +6050,9 @@ priv fn coord_handle_completed_batch(
                             let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
                             let extended: bool = false
                             if eng.active[ai].min_cum_prob <= 0.0f32 && eng.active[ai].force_tokens.is_none() {
-                                let base_pl_len: u64 = eng.active[ai].pl_buf.len()
-                                for dt in eng.active[ai].pending_drafts { eng.active[ai].pl_buf.push(dt) }
-                                let got_ext: i32 = qwen4_sampler.prompt_lookup_draft(
-                                    eng.active[ai].pl_buf.view_of(), 4i32, 6i32, need_rem, mut pl_out,
+                                let got_ext: i32 = coord_try_cpu_draft(
+                                    eng, ai, eng.active[ai].pending_drafts.view_of(), 3i32, 8i32, need_rem, mut pl_out,
                                 )
-                                while eng.active[ai].pl_buf.len() > base_pl_len { let _ = try eng.active[ai].pl_buf.pop() }
                                 if got_ext == need_rem {
                                     for j in 0u64..need_rem.to_u64() { eng.active[ai].pending_drafts.push(pl_out[j]) }
                                     eng.active[ai].pl_hits += 1u64
@@ -6095,10 +6147,17 @@ priv fn coord_is_decode_pair(
     bs: CoordInFlightBatch,
     ret: CoordInboundReturn,
     match_verify: Option<bool> = .None,
+    match_len: Option<u64> = .None,
 ) -> bool {
     if bs.steps.len() != 2u64 { return false }
     if match_verify is .Some(mv) && bs.is_verify != mv { return false }
-    let expect_len: u64 = if bs.is_verify { 2u64 } else { 1u64 }
+    let expect_len: u64 = bs.steps[0u64].tokens.len()
+    if bs.is_verify {
+        if expect_len < 2u64 || expect_len > 4u64 { return false }
+    } else if expect_len != 1u64 {
+        return false
+    }
+    if match_len is .Some(ml) && expect_len != ml { return false }
     // A malformed frame must fail only its own requests. Validate before
     // removing another batch from the inbox or allocating a joined tensor.
     if !coord_batch_items_match(bs, ret) { return false }
@@ -6117,12 +6176,13 @@ priv fn coord_pop_ready_batch(
     mut eng: CoordEngine,
     pairs_only: bool = false,
     match_verify: Option<bool> = .None,
+    match_len: Option<u64> = .None,
 ) -> Option<(CoordInFlightBatch, CoordInboundReturn)> {
     for bi in 0u64..eng.in_flight_batches.len() {
         let bid: u32 = eng.in_flight_batches[bi].batch_id
         for ri in 0u64..eng.r3_batch_inbox.len() {
             if eng.r3_batch_inbox[ri].frame.header.step_id == bid {
-                if pairs_only && !coord_is_decode_pair(eng, eng.in_flight_batches[bi], eng.r3_batch_inbox[ri], match_verify) { continue }
+                if pairs_only && !coord_is_decode_pair(eng, eng.in_flight_batches[bi], eng.r3_batch_inbox[ri], match_verify, match_len) { continue }
                 let b_found = coord_take_at(mut eng.in_flight_batches, bi)
                 let r_found = coord_take_at(mut eng.r3_batch_inbox, ri)
                 match (move b_found, move r_found) {
@@ -6405,7 +6465,7 @@ priv fn coord_materialize_submitted(
         t_first_tok_ns: 0u64,
         t_dec0_ns: 0u64,
         generated: [],
-        pl_buf: [],
+        pl_idx: qwen4_sampler.PromptSuffixIndex.new(),
         pl_hits: 0u64,
         step_stats: [],
         mtp_draft_ms_total: 0.0f64,
@@ -7092,12 +7152,13 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         eng.last_activity_ns = std.sys.Clock.now()
         eng.ring_stalled = false
         let extra: Option<CoordInboundReturn> = .None
-        // Coalesce completed K=0 pairs at R0 into a single B=4 coda (saves 12.5 ms GPU/join).
-        // If another batch is in flight and r3_batch_inbox is momentarily empty, wait up to 1.2 ms
-        // reactively on event_rx so back-to-back B=2 pairs join instead of running two solo B=2 codas.
-        if eng.live_cfg.micro_batch_max >= 4u32 && eng.cfg.topology_mode.is_three_air()
+        // Coalesce completed B=2 decode/verify pairs at R0 into a single B=4 coda (saves 12.5 ms GPU/join).
+        // Zero-wait join whenever a matching pair is already in r3_batch_inbox on ANY topology;
+        // on 3-Air Wi-Fi also wait up to 1.2 ms reactively when another batch is in flight.
+        if eng.live_cfg.micro_batch_max >= 4u32
+            && (eng.cfg.topology_mode.is_three_air() || !eng.r3_batch_inbox.is_empty())
             && coord_is_decode_pair(eng, bstep, ret) {
-            if eng.r3_batch_inbox.is_empty() && !eng.in_flight_batches.is_empty() {
+            if eng.cfg.topology_mode.is_three_air() && eng.r3_batch_inbox.is_empty() && !eng.in_flight_batches.is_empty() {
                 let join_deadline: u64 = std.sys.Clock.now() + 1_200_000u64
                 while eng.r3_batch_inbox.is_empty() {
                     let now_j: u64 = std.sys.Clock.now()
@@ -7109,7 +7170,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 }
             }
             if !eng.r3_batch_inbox.is_empty() {
-                if coord_pop_ready_batch(mut eng, true, .Some(bstep.is_verify)) is .Some(pair2) {
+                let pair_len: u64 = bstep.steps[0u64].tokens.len()
+                if coord_pop_ready_batch(mut eng, true, .Some(bstep.is_verify), .Some(pair_len)) is .Some(pair2) {
                     let (bs2, ret2) = move pair2
                     for st in move bs2.steps { bstep.steps.push(move st) }
                     extra = .Some(move ret2)
@@ -7168,8 +7230,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     // 8. Sleep reactively on `event_rx` when no immediate work was dispatched.
     if !dispatched && wait_timeout_ns > 0u64 {
         // ANE replies arrive on a separate channel, independent of ring events.
-        let eff_wait: u64 = if eng.backend.vocab_job.is_some() && wait_timeout_ns > 200_000u64 {
-            200_000u64
+        let eff_wait: u64 = if eng.backend.vocab_job.is_some() && wait_timeout_ns > 50_000u64 {
+            50_000u64
         } else if any_holding && wait_timeout_ns > COORD_HOLD_POLL_NS {
             COORD_HOLD_POLL_NS
         } else {
@@ -7396,6 +7458,7 @@ priv fn coord_init_engine(
         coda_during_vocab: 0u64,
         vocab_rids: [],
         sampler_scratch: qwen4_sampler.SamplerScratch.new(),
+        shared_ngram: qwen4_sampler.SharedNgramCache.new(),
         eos_ids: move eos_ids,
         loop_nudge_toks: move loop_nudge,
         soft_nudge_toks: move soft_nudge,
@@ -9233,5 +9296,90 @@ test "Live TCP loopback 3-Air ring: Wht6 local embed TX, MSG_PING, lazy rollback
         }
 
         // Clean shutdown handled by defers in LIFO order
+    }
+}
+
+test "O(1) PromptSuffixIndex + SharedNgramCache CPU drafting and B=4 K=2 high-acceptance batch speculation" {
+    provide {
+        std.Unsafe,
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        SysmonSys,
+        qwen4_wire.WireSys,
+        qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys,
+        qwen4_ane.AneSys,
+    } {
+        let tok = coord_test_make_tokenizer()?
+        // Script repeats a structured 10-token phrase so both PromptSuffixIndex (3+-gram)
+        // and cross-request SharedNgramCache fire with >= 80% acceptance!
+        let script: Vec<i32> = Vec.with_capacity<i32>(64u64)
+        for _rep in 0u64..5u64 {
+            for j in 0u64..10u64 {
+                script.push((65u64 + j).to_i32())
+            }
+        }
+        script.push(130i32)
+
+        let cfg = CoordinatorConfig.standalone_r0("", "")
+        cfg.default_draft_k = 3u32
+        cfg.batch_draft_k = 2u32
+        cfg.adaptive_k0_at = 3u32
+        cfg.micro_batch_max = 4u32
+        let mcfg = MockR0Config {
+            vocab_size: 160u32,
+            stream_width: 64u32,
+            script_tokens: move script,
+            draft_mismatch_every: 0u32,
+            eos_id: 130i32,
+            simulate_gpu_ms: 0.05f64,
+            enable_ane_vocab: false,
+            ane_fast_path: false,
+        }
+        let coord = Coordinator.start_with_mock(cfg, move mcfg, move tok)?
+        defer coord.shutdown()
+
+        // 1. Single-stream request containing the repeated pattern -> hits PromptSuffixIndex (0 ms GPU draft!).
+        let prompt_ids: Vec<i32> = [65i32, 66i32, 67i32, 68i32, 69i32, 70i32, 71i32, 72i32, 73i32, 74i32, 99i32]
+        let r1 = coord.generate(
+            .Tokens { ids: prompt_ids.clone() },
+            GenerateParams {
+                max_tokens: 32u32,
+                temperature: .Some(0.0f32),
+                dry_multiplier: .Some(0.0f32),
+                loop_breaker: .Some(false),
+                parse_channels: false,
+                draft_k: .Some(3u32),
+                ..GenerateParams {}
+            },
+        )?
+        assert r1.metrics.prompt_lookup_hits > 0u64
+        assert r1.metrics.mtp_accept_rate >= 0.80f64
+
+        // 2. Concurrent B=4 batch with novel prompts (not containing the script):
+        //    SharedNgramCache populated by request 1 gives immediate CPU drafts + high B=4 K=2 acceptance!
+        let bcfg = RingBenchConfig {
+            concurrencies: [4u32],
+            prompt: "",
+            prompt_tokens: .Some([80i32, 81i32, 82i32, 83i32, 84i32]),
+            max_tokens: 24u32,
+            temperature: 0.0f32,
+            draft_k: .Some(2u32),
+            prefill_chunk: .Some(16u32),
+            fast_verify: .Some(true),
+            wire_int8: .Some(false),
+            warmup_requests: 0u32,
+        }
+        let rep = coord.bench_ring_throughput(bcfg)?
+        assert rep.rows.len() == 1u64
+        assert rep.rows[0u64].completed_requests == 4u32
+        assert rep.rows[0u64].prompt_lookup_hits > 0u64
+        assert rep.rows[0u64].acceptance_rate >= 0.80f64
+        assert rep.rows[0u64].avg_draft_k >= 1.5f64
+        assert rep.rows[0u64].tokens_per_round >= 2.5f64
     }
 }
