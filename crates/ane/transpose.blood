@@ -32,13 +32,17 @@ pub fn f32_to_f16_bits(f: f32) -> u16 {
 
 @inline(always)
 @overflow(wrap)
-priv fn bf16x8_to_f16x8(b: [u16; 8]) -> [u16; 8] {
-    let f32s = std.simd.f32x8.from_array([
+priv fn bf16x8_to_f32x8(b: [u16; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
         bf16_to_f32(b[0u64]), bf16_to_f32(b[1u64]), bf16_to_f32(b[2u64]), bf16_to_f32(b[3u64]),
         bf16_to_f32(b[4u64]), bf16_to_f32(b[5u64]), bf16_to_f32(b[6u64]), bf16_to_f32(b[7u64]),
     ])
-    let h8 = std.simd.f32x8.to_f16(f32s)
-    let a = std.simd.f16x8.to_array(h8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bf16x8_to_f16x8(b: [u16; 8]) -> [u16; 8] {
+    let a = std.simd.f16x8.to_array(std.simd.f32x8.to_f16(bf16x8_to_f32x8(b)))
     [
         std.f16.to_bits(a[0u64]), std.f16.to_bits(a[1u64]), std.f16.to_bits(a[2u64]), std.f16.to_bits(a[3u64]),
         std.f16.to_bits(a[4u64]), std.f16.to_bits(a[5u64]), std.f16.to_bits(a[6u64]), std.f16.to_bits(a[7u64]),
@@ -101,14 +105,7 @@ priv fn store_u16x8_slice(mut dst: [u16], at: u64, v: [u16; 8])
     dst[at + 7u64] = v[7u64]
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn load_u16x8_ptr(p: std.ffi.Ptr<u16>, at: u64) -> [u16; 8] needs { std.Unsafe } {
-    [
-        p.read_at(at), p.read_at(at + 1u64), p.read_at(at + 2u64), p.read_at(at + 3u64),
-        p.read_at(at + 4u64), p.read_at(at + 5u64), p.read_at(at + 6u64), p.read_at(at + 7u64),
-    ]
-}
+
 
 @inline(always)
 @overflow(wrap)
@@ -158,21 +155,7 @@ priv fn store_tile_slice(mut dst: [u16], base: u64, stride: u64, col: u64, tile:
     store_u16x8_slice(mut dst, b + s7, tile[7u64])
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn load_tile_ptr(src: std.ffi.Ptr<u16>, base: u64, stride: u64, col: u64) -> [[u16; 8]; 8] needs { std.Unsafe } {
-    let b = base + col
-    [
-        load_u16x8_ptr(src, b),
-        load_u16x8_ptr(src, b + stride),
-        load_u16x8_ptr(src, b + stride * 2u64),
-        load_u16x8_ptr(src, b + stride * 3u64),
-        load_u16x8_ptr(src, b + stride * 4u64),
-        load_u16x8_ptr(src, b + stride * 5u64),
-        load_u16x8_ptr(src, b + stride * 6u64),
-        load_u16x8_ptr(src, b + stride * 7u64),
-    ]
-}
+
 
 @inline(always)
 @overflow(wrap)
@@ -279,40 +262,76 @@ pub fn bf16_to_fp16_transpose_8x8(in_bf16: [u16], t_len: u64, c_len: u64, seq: u
     )
 }
 
-/// Direct BF16 raw pointer `[T, C]` -> FP16 slice `[C, S]` (eliminates intermediate BF16 copy).
+/// Scale-invariant SIMD per-row max-abs normalized BF16 `[batch, cin]` -> FP16 `[cin, seq]`
+/// into a reusable worker-owned `[cin * seq]` slice (zero per-call heap alloc, active cols only).
 @overflow(wrap)
-pub fn bf16_ptr_to_fp16_slice_8x8(
-    in_ptr: std.ffi.Ptr<u16>,
-    t_len: u64,
-    c_len: u64,
-    seq: u64,
-    mut out_fp16: [u16],
-) needs { std.Unsafe } {
-    if t_len == 0u64 || c_len == 0u64 || seq == 0u64 {
-        return
+pub fn bf16_to_fp16_norm_transpose_slice(
+    in_bf16: [u16], batch: u64, cin: u64, seq: u64, prev_batch: u64, mut out_fp16: [u16],
+) {
+    if batch == 0u64 || cin == 0u64 || seq == 0u64 { return }
+    let b_eff = if batch > seq { seq } else { batch }
+    if in_bf16.len() < b_eff * cin || out_fp16.len() < cin * seq { return }
+
+    let inv: [f32; 32] = [1.0f32; 32]
+    for t in 0u64..b_eff {
+        let row_base = t * cin
+        let vmax = std.simd.f32x8.splat(0.0f32)
+        let c: u64 = 0u64
+        while cin - c >= 8u64 {
+            vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.abs(bf16x8_to_f32x8(load_u16x8_slice(in_bf16, row_base + c))))
+            c += 8u64
+        }
+        let arr = std.simd.f32x8.to_array(vmax)
+        let max_a = arr[0u64]
+        for k in 1u64..8u64 { if arr[k] > max_a { max_a = arr[k] } }
+        while c < cin {
+            let av = bf16_to_f32(in_bf16[row_base + c]).abs()
+            if av > max_a { max_a = av }
+            c += 1u64
+        }
+        if max_a > 1e-12f32 && max_a < 1e35f32 { inv[t] = 1.0f32 / max_a }
     }
-    let t_eff = if t_len > seq { seq } else { t_len }
-    if out_fp16.len() / seq < c_len {
-        return
-    }
-    transpose_bands(
-        t_eff, c_len, seq, mut out_fp16, 0u64, out_fp16.len(),
-        { d, t_base, c, c_base, t =>
-            let tile = load_tile_ptr(in_ptr, t_base, c_len, c)
-            store_tile_slice(mut d, c_base, seq, t, tile_bf16_to_f16_8x8(tile))
-        },
-        { d, row, col =>
-            let v = bf16x8_to_f16x8(load_u16x8_ptr(in_ptr, row))
-            for dc in 0u64..8u64 { d[col + dc * seq] = v[dc] }
-        },
-        { d, base => zero_row_tail_slice(mut d, base, t_eff, seq) },
-        { d, c, base =>
-            for t in 0u64..t_eff {
-                d[base + t] = bf16_to_f16_bits(in_ptr.read_at(t * c_len + c))
+
+    let clear_end = if prev_batch > seq { seq } else { prev_batch }
+    let c0: u64 = 0u64
+    while cin - c0 >= 8u64 {
+        let base = c0 * seq
+        for t in 0u64..b_eff {
+            let scaled = std.simd.f32x8.mul(bf16x8_to_f32x8(load_u16x8_slice(in_bf16, t * cin + c0)), std.simd.f32x8.splat(inv[t]))
+            let h8 = std.simd.f16x8.to_array(std.simd.f32x8.to_f16(scaled))
+            for dc in 0u64..8u64 { out_fp16[base + dc * seq + t] = std.f16.to_bits(h8[dc]) }
+        }
+        if clear_end > b_eff {
+            for dc in 0u64..8u64 {
+                let rbase = base + dc * seq
+                for t in b_eff..clear_end { out_fp16[rbase + t] = 0u16 }
             }
-            if t_eff < seq { zero_row_tail_slice(mut d, base, t_eff, seq) }
-        },
-    )
+        }
+        c0 += 8u64
+    }
+    while c0 < cin {
+        let rbase = c0 * seq
+        for t in 0u64..b_eff { out_fp16[rbase + t] = f32_to_f16_bits(bf16_to_f32(in_bf16[t * cin + c0]) * inv[t]) }
+        if clear_end > b_eff { for t in b_eff..clear_end { out_fp16[rbase + t] = 0u16 } }
+        c0 += 1u64
+    }
+}
+
+/// Safe slice FP16 vocab argmax merge (SIMD B=1..4 + scalar tail/B=5..32, lowest-index ties).
+@overflow(wrap)
+pub fn fp16_vocab_argmax_slice_merge(
+    src: [u16], rows: u64, seq: u64, batch: u64, row_base: i32, mut best_val: [f32], mut best_idx: [i32],
+) {
+    let n = argmax_batch(batch, best_val.len(), best_idx.len())
+    if rows == 0u64 || n == 0u64 || seq == 0u64 || src.len() / seq < rows { return }
+    let first = if n == 1u64 {
+        merge_decode_rows(rows, seq, n, 1u64, row_base, mut best_val, mut best_idx) { at => src[at] }
+    } else if n == 2u64 && seq >= 2u64 {
+        merge_decode_rows(rows, seq, n, 2u64, row_base, mut best_val, mut best_idx) { at => src[at] }
+    } else if n <= 4u64 && seq >= 4u64 {
+        merge_decode_rows(rows, seq, n, 4u64, row_base, mut best_val, mut best_idx) { at => src[at] }
+    } else { 0u64 }
+    merge_scalar_rows(first, rows, seq, n, row_base, mut best_val, mut best_idx) { at => src[at] }
 }
 
 // ---------------- 1D 16-Centroid K-Means LUT4 Quantizer & Cache ----------------
@@ -654,54 +673,11 @@ priv fn f32_to_f16_lower_thresh(cur: f32) -> f16 {
 }
 
 @inline(always)
-@overflow(wrap)
-priv fn load_f16x8_from_u16_ptr(p: std.ffi.Ptr<u16>, at: u64) -> simd<f16, 8> needs { std.Unsafe } {
-    // Load eight adjacent logits at once on aligned IOSurface rows.
-    // Odd strides can leave later rows only two-byte aligned.
-    let addr = p.raw() + at * 2u64
-    if (addr & 15u64) == 0u64 {
-        return std.ffi.Ptr.from_raw<simd<f16, 8>>(addr).read_at(0u64)
-    }
-    std.simd.f16x8.from_array([
-        std.f16.from_bits(p.read_at(at)),
-        std.f16.from_bits(p.read_at(at + 1u64)),
-        std.f16.from_bits(p.read_at(at + 2u64)),
-        std.f16.from_bits(p.read_at(at + 3u64)),
-        std.f16.from_bits(p.read_at(at + 4u64)),
-        std.f16.from_bits(p.read_at(at + 5u64)),
-        std.f16.from_bits(p.read_at(at + 6u64)),
-        std.f16.from_bits(p.read_at(at + 7u64)),
-    ])
-}
-
-@inline(always)
 priv fn argmax_batch(batch: u64, values: u64, indices: u64) -> u64 {
     let n = if batch > 32u64 { 32u64 } else { batch }
     if n > values { n = values }
     if n > indices { n = indices }
     n
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn merge_argmax_block(
-    start: u64,
-    n: u64,
-    values: simd<f16, 8>,
-    indices: simd<i32, 8>,
-    mut best_val: [f32],
-    mut best_idx: [i32],
-) {
-    if start >= n { return }
-    let v = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(values))
-    let i = std.simd.i32x8.to_array(indices)
-    let count = if n - start < 8u64 { n - start } else { 8u64 }
-    for k in 0u64..count {
-        if v[k] > best_val[start + k] {
-            best_val[start + k] = v[k]
-            best_idx[start + k] = i[k]
-        }
-    }
 }
 
 // Finish a partial pack, or scan a short stride that cannot use a SIMD load.
@@ -779,108 +755,4 @@ priv fn merge_decode_rows(
         r += count
     }
     r
-}
-
-/// Direct locked IOSurface FP16 pointer SIMD vocab argmax (merges into running best arrays).
-/// The locked surface must hold at least `rows * seq` aligned FP16 values.
-@overflow(wrap)
-pub fn fp16_vocab_argmax_ptr_merge(
-    src_ptr: std.ffi.Ptr<u16>,
-    rows: u64,
-    seq: u64,
-    batch: u64,
-    row_base: i32,
-    mut best_val: [f32],
-    mut best_idx: [i32],
-) needs { std.Unsafe } {
-    let n = argmax_batch(batch, best_val.len(), best_idx.len())
-    if rows == 0u64 || n == 0u64 || seq == 0u64 {
-        return
-    }
-
-    // The caller owns the locked surface. Reject null, misaligned or overflowing ranges.
-    if src_ptr.is_null() || (src_ptr.raw() & 1u64) != 0u64 || rows > (std.u64.MAX - src_ptr.raw()) / 2u64 / seq {
-        return
-    }
-    let first = 0u64
-    if n == 1u64 {
-        first = merge_decode_rows(rows, seq, n, 1u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
-    } else if n == 2u64 && seq >= 2u64 {
-        first = merge_decode_rows(rows, seq, n, 2u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
-    } else if n <= 4u64 && seq >= 4u64 {
-        first = merge_decode_rows(rows, seq, n, 4u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
-    }
-
-    // Vectorized B=5..32 pointer paths with rare-update branch skip
-    if n > 4u64 && seq >= 32u64 {
-        let neg_inf = std.f16.from_bits(0xFC00u16)
-        let bv0 = std.simd.f16x8.splat(neg_inf)
-        let bv1 = std.simd.f16x8.splat(neg_inf)
-        let bv2 = std.simd.f16x8.splat(neg_inf)
-        let bv3 = std.simd.f16x8.splat(neg_inf)
-        let bi0 = std.simd.i32x8.splat(row_base)
-        let bi1 = std.simd.i32x8.splat(row_base)
-        let bi2 = std.simd.i32x8.splat(row_base)
-        let bi3 = std.simd.i32x8.splat(row_base)
-
-        if n <= 8u64 {
-            for r in 0u64..rows {
-                let v0 = load_f16x8_from_u16_ptr(src_ptr, r * seq)
-                let m0 = v0 > bv0
-                if m0.bitmask() != 0u32 {
-                    let rid = std.simd.i32x8.splat(row_base + r.to_i32())
-                    bv0 = std.simd.f16x8.select(m0, v0, bv0)
-                    bi0 = std.simd.i32x8.select(m0, rid, bi0)
-                }
-            }
-        } else if n <= 16u64 {
-            for r in 0u64..rows {
-                let off = r * seq
-                let v0 = load_f16x8_from_u16_ptr(src_ptr, off)
-                let v1 = load_f16x8_from_u16_ptr(src_ptr, off + 8u64)
-                let m0 = v0 > bv0
-                let m1 = v1 > bv1
-                if (m0.bitmask() | m1.bitmask()) != 0u32 {
-                    let rid = std.simd.i32x8.splat(row_base + r.to_i32())
-                    bv0 = std.simd.f16x8.select(m0, v0, bv0)
-                    bi0 = std.simd.i32x8.select(m0, rid, bi0)
-                    bv1 = std.simd.f16x8.select(m1, v1, bv1)
-                    bi1 = std.simd.i32x8.select(m1, rid, bi1)
-                }
-            }
-        } else {
-            for r in 0u64..rows {
-                let off = r * seq
-                let v0 = load_f16x8_from_u16_ptr(src_ptr, off)
-                let v1 = load_f16x8_from_u16_ptr(src_ptr, off + 8u64)
-                let v2 = load_f16x8_from_u16_ptr(src_ptr, off + 16u64)
-                let v3 = load_f16x8_from_u16_ptr(src_ptr, off + 24u64)
-                let m0 = v0 > bv0
-                let m1 = v1 > bv1
-                let m2 = v2 > bv2
-                let m3 = v3 > bv3
-                if (m0.bitmask() | m1.bitmask() | m2.bitmask() | m3.bitmask()) != 0u32 {
-                    let rid = std.simd.i32x8.splat(row_base + r.to_i32())
-                    bv0 = std.simd.f16x8.select(m0, v0, bv0)
-                    bi0 = std.simd.i32x8.select(m0, rid, bi0)
-                    bv1 = std.simd.f16x8.select(m1, v1, bv1)
-                    bi1 = std.simd.i32x8.select(m1, rid, bi1)
-                    bv2 = std.simd.f16x8.select(m2, v2, bv2)
-                    bi2 = std.simd.i32x8.select(m2, rid, bi2)
-                    bv3 = std.simd.f16x8.select(m3, v3, bv3)
-                    bi3 = std.simd.i32x8.select(m3, rid, bi3)
-                }
-            }
-        }
-
-        merge_argmax_block(0u64, n, bv0, bi0, mut best_val, mut best_idx)
-        merge_argmax_block(8u64, n, bv1, bi1, mut best_val, mut best_idx)
-        merge_argmax_block(16u64, n, bv2, bi2, mut best_val, mut best_idx)
-        merge_argmax_block(24u64, n, bv3, bi3, mut best_val, mut best_idx)
-        return
-    }
-
-    merge_scalar_rows(first, rows, seq, n, row_base, mut best_val, mut best_idx) { at =>
-        src_ptr.read_at(at)
-    }
 }
