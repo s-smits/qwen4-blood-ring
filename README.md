@@ -14,9 +14,11 @@ The Blood v0.0.23 runtime in [crates/](crates/) uses Metal 3.1 and the ANE direc
 
 The target is **60 aggregate tokens/s across eight simultaneous requests**. The HTTP client starts one thread per request and times the entire wave, including prefill and the last stream to finish. A fixed-length wave requires eight explicit usage counts of 64 tokens, 512 in total, within 8.533 seconds.
 
-With one decode token per request, the Metal kernels now keep the same sum order when requests enter or leave a batch. On the [40 varied prompts](benchmarks/eight_prompts.txt), all 40 replies matched on the return pass with greedy decoding and natural stopping. The previous build repeated 12 of 40 replies. The varied test averaged **61.49 tok/s** with natural stopping and **65.04 tok/s** at fixed length. The standard prompts stopped earlier and averaged **57.63 tok/s** with natural stopping.
+With natural stopping on `4db55ec`, the [40 varied prompts](benchmarks/eight_prompts.txt) averaged **62.47 tok/s** across 30 waves of eight in two sessions. The standard prompts averaged **58.07 tok/s** across 20 waves. At a fixed length of 64 tokens per request, both sets cleared the target on average.
 
-Both builds used packed experts on the two 8 GB workers and ordinary R0 weights. The standard client ran on R0. The varied client ran on another Mac over an SSH tunnel. It sent five groups of eight prompts in order with natural stopping, ran both directions at fixed length and then repeated the natural run in reverse order. The embedding cache stayed enabled.
+For one decode token per request, the Metal kernels keep the same sum order as requests enter or leave a batch. All 40 varied replies matched on the return pass with greedy decoding and natural stopping. The previous build repeated 12 of 40 replies.
+
+Both builds used packed experts on the two 8 GB workers and ordinary R0 weights. The table below compares the first session on each build. The standard client ran on R0. The varied client ran on another Mac over an SSH tunnel. It sent five groups of eight prompts in order with natural stopping, ran both directions at fixed length and then repeated the natural run in reverse order. The embedding cache stayed enabled.
 
 | Prompts | Stopping rule | Waves at ≥60 tok/s | Generated tokens | Total wall seconds | Pooled tok/s | Previous `eff5281` tok/s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -27,9 +29,16 @@ Both builds used packed experts on the two 8 GB workers and ordinary R0 weights.
 
 The natural token counts changed. On the varied prompts, `eff5281` generated 4,706 tokens in 82.92 seconds. The revised build generated 266 more tokens and finished 2.06 seconds sooner. On the standard prompts it generated 490 fewer tokens and finished 0.83 seconds sooner. Each build ran in a separate session. The fixed-length runs give a closer comparison of throughput for the same amount of work.
 
-A second run using the published client in the same session generated 4,972 tokens in 77.2427 seconds with natural stopping. It reached 64.37 tok/s, with eight waves at or above 60. Together the two varied natural runs reached **62.89 tok/s across 160 requests**, with 15 of 20 waves at or above 60. The published client recorded 40/40 identical replies at both fixed length and natural stopping.
+A second run using the published client in the same session generated 4,972 tokens in 77.2427 seconds with natural stopping. It reached 64.37 tok/s, with eight waves at or above 60. The published client recorded 40/40 identical replies at both fixed length and natural stopping.
 
-To check which replies changed, we replayed the 40 varied prompts and eight standard prompts one at a time on `eff5281` in a fresh session. We compared completion counts and 64-bit prefixes of SHA-256 hashes of the concatenated streamed text against the revised eight-request runs. All 80 varied responses across the two passes and all eight standard responses matched their solo references, including the two shorter standard replies. These comparisons cover the three-rank ring with greedy sampling.
+After a restart, ten varied waves generated 4,972 tokens in 80.6677 seconds (61.64 tok/s). Ten standard waves generated 4,560 in 77.9240 seconds (58.52 tok/s). The two sessions together gave the following results with natural stopping.
+
+| Prompts | Waves at ≥60 tok/s | Generated tokens | Total wall seconds | Pooled tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 5/20 | 9,120 | 157.0549 | **58.07** |
+| Varied | 22/30 | 14,916 | 238.7746 | **62.47** |
+
+To check which replies changed, we replayed the 40 varied prompts and eight standard prompts one at a time on `eff5281` in a fresh session. We compared completion counts and 64-bit prefixes of SHA-256 hashes of the concatenated streamed text against the revised eight-request runs. All 80 varied responses across the two passes and all eight standard responses matched their solo references, including the two shorter standard replies. The same 88 comparisons passed after the restart. These comparisons cover the three-rank ring with greedy sampling.
 
 Separate ten-wave trials with natural stopping measured 55.35 tok/s with one connection per hop and 57.96 with two on the last two hops. Allowing an unpaired request to wait up to 45 ms for another pair measured 56.85 tok/s with one connection per hop. The token counts varied across these trials. We kept the original scheduler and one connection per hop.
 
@@ -71,7 +80,7 @@ A second client on another Mac sent 40 different English prompts (35–44 input 
 
 The fused build at `311ab3e` generated 4,682 tokens in 77.9542 seconds, with five of ten groups at 60 tok/s or higher. With the scan, the same number of tokens took 80.2109 seconds, with three of ten groups reaching 60. The slowest group took 9.835 seconds compared with 7.683 in forward order. Its mean reported `avg_wire_ms` rose from 21.74 to 47.90 ms, while R0 GPU time rose from 25.25 to 25.38 ms. The wire estimate includes all time outside the GPUs and measured queues. Greedy continuations can vary with scheduling even on the same binary.
 
-The published client repeated the test in a fresh session after warm-up and a cancellation check. Six of ten groups reached 60 tok/s, with a median of 60.63 and 4,599 tokens in 75.3551 seconds. The client records completion counts and elapsed time. Across both sessions the 160 varied requests averaged **59.66 tok/s**. The eight-request target is reproducible with the standard prompts and still marginal with varied prompts.
+The published client repeated the test in a fresh session after warm-up and a cancellation check. Six of ten groups reached 60 tok/s, with a median of 60.63 and 4,599 tokens in 75.3551 seconds. The client records completion counts and elapsed time. Across both sessions the 160 varied requests averaged **59.66 tok/s**.
 
 To repeat the varied test, use the [40 prompts](benchmarks/eight_prompts.txt) with the external HTTP client below. Set the coordinator to greedy decoding with no drafting first. Each command runs five groups of eight in both directions. The client checks every usage count and final `[DONE]` event.
 
@@ -97,6 +106,9 @@ Separate sweeps used natural stopping and one wave at each concurrency. These wa
 | Revised Q8 and Q6 projections, tok/s | 8.23 | 38.18 | 66.32 | 73.13 | **78.97** |
 | Shared Q6 kernel, tok/s | 8.39 | 37.07 | 69.06 | 59.22 | **81.98** |
 | Consistent decode, tok/s | 7.50 | 30.80 | 58.88 | 66.55 | **72.98** |
+| Consistent decode after restart, tok/s | 6.17 | 39.11 | 63.68 | 68.78 | **79.67** |
+
+The last sweep also tested 20 requests. They generated 1,135 tokens in 16.726 seconds (67.86 tok/s). Each entry in the sweep represents one wave.
 
 The historical 34.6 tok/s at eight requests had AWDL enabled. An earlier 62.5 tok/s result came from 16 requests. The `97bf182` build independently measured 62.50 tok/s across ten waves of eight. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
 
@@ -196,6 +208,8 @@ With the shared Q6 kernel, a separate K=1 wave generated 497 tokens at 52.55 tok
 
 With consistent decode, the separate K=1 wave generated 491 tokens at 52.51 tok/s. All 21 ANE vocabulary jobs completed, with 25 coda passes started during a pending job. The long request recorded 20 prefill calls with at least 36.02 ms of overlap.
 
+After the restart, seven streams finished when the eighth client disconnected. The coordinator reported zero active requests and zero KV tokens afterwards. The long prompt again used 20 ANE prefill calls, with at least 35.01 ms of overlap.
+
 The ANE vocabulary scan now shares its one- to four-row code between slices and IOSurface pointers. For wider batches it can load eight aligned FP16 values at once. In an isolated R0 test over 248,320 rows at stride 32 (three warm-ups and 20 alternating samples per implementation), the eight-lane pointer scan fell from 1.028 to 0.264 ms. The two-lane scan measured 0.317 and 0.315 ms. These timings exclude ANE inference and networking.
 
 #### Decode bandwidth
@@ -293,8 +307,12 @@ Both 8 GB workers completed 524,288 prefill tokens and 16 decode steps per slot 
 | R3, packed trial | 5.112 GiB | 19.82 / 25 MiB | 113.6 MiB | +49.6 MiB | 24.36 ms | **Fail** |
 | R2, packed `f7a69d3` | 4.803 GiB | 23.82 / 25 MiB | 0.0 MiB | −40.0 MiB | 24.79 ms | **Pass** |
 | R3, packed `f7a69d3` | 5.112 GiB | 19.82 / 25 MiB | 16.5 MiB | +16.5 MiB | 24.38 ms | **Pass** |
+| R2, packed `4db55ec` | 4.803 GiB | 23.82 / 25 MiB | 24.4 MiB | +0.4 MiB | 25.96 ms | **Pass** |
+| R3, packed `4db55ec` | 5.112 GiB | 19.82 / 25 MiB | 77.3 MiB | +69.3 MiB | 25.32 ms | **Pass** |
 
-**Both workers passed on `f7a69d3` with other jobs running.** The two packed runs used the same worker shards, cache formats, context lengths, 256-token prefill chunks and 16 decode steps per slot. The first run preceded the host router consolidation. R3 crossed the swap limit in slot eight that time. The repeat started at 843.3 MiB of system swap on R2 and 621.4 MiB on R3. The peak metric measures additional swap above each starting level. The change in peak swap between runs cannot be attributed to the router alone.
+**Both workers passed on `4db55ec` with other jobs running.** The latest run began at 750.8 MiB of system swap on R2 and 643.4 MiB on R3. R3 reached its peak additional swap in slot eight. R2 finished within 0.4 MiB of its initial reading. The gate uses the highest observed increase during the run, including other processes.
+
+All three packed trials used the same worker shards, cache formats, context lengths, 256-token prefill chunks and 16 decode steps per slot. The first preceded the host router consolidation. The `f7a69d3` run started at 843.3 MiB of system swap on R2 and 621.4 MiB on R3. The variation in system swap cannot be attributed to the runtime alone.
 
 Run each command on its corresponding 8 GB worker after converting that worker's shard.
 
