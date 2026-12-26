@@ -1432,7 +1432,6 @@ priv fn stage_finalize_layers(
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let publish_gdn = verify || (seq_len == 1u32 && stage_can_exchange_conv(caches))
     let compact_tail = seq_len > RING_TAIL_RAW_CAP
-    if !publish_gdn && !compact_tail { return }
     for cache in mut caches {
         for li in start..end {
             let slot = cache.layer_slot[li]
@@ -1441,6 +1440,7 @@ priv fn stage_finalize_layers(
                     if verify { cache.gdn_states[slot].exchange_candidate() }
                     else { cache.gdn_states[slot].exchange_conv() }
                 }
+                cache.gdn_states[slot].pending_replay_keep = 0u32
             } else if compact_tail {
                 try {
                     cache.qsa_caches[slot].compact_raw_tail(ctx)?
@@ -1848,29 +1848,41 @@ priv fn stage_run_layers(
                 }
             } else if seq_len == 1u32 && !is_verify {
                 gdn_views.clear()
+                let replay_keeps: Vec<u32> = Vec.with_capacity<u32>(batch.to_u64())
                 for b in 0u64..batch.to_u64() {
                     let s_b: u64 = caches[b].layer_slot[li]
                     gdn_views.push(GdnStateView.from_state(caches[b].gdn_states[s_b]))
+                    replay_keeps.push(caches[b].gdn_states[s_b].pending_replay_keep)
                 }
-                if (try gdn_decode_lanes(
-                    mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(), mixed_a, persistent_branch,
-                    stage_can_exchange_conv(caches),
+                if (try encode_gdn_decode_batch_with_replay(
+                    mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(), replay_keeps.view_of(),
+                    mixed_a, persistent_branch, stage_can_exchange_conv(caches),
                 )) is .Err(me) {
                     cmd.discard(); fail ModelError.Metal { err: me }
                 }
             } else if is_verify || (batch > 1u32 && seq_len <= GDN_MAX_VERIFY_STEPS) {
                 gdn_views.clear()
+                let replay_keeps: Vec<u32> = Vec.with_capacity<u32>(batch.to_u64())
                 for b in 0u64..batch.to_u64() {
                     let s_b: u64 = caches[b].layer_slot[li]
                     gdn_views.push(GdnStateView.from_state(caches[b].gdn_states[s_b]))
+                    replay_keeps.push(caches[b].gdn_states[s_b].pending_replay_keep)
                 }
-                if (try gdn_verify_lanes(
-                    mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(),
+                if (try encode_gdn_verify_batch_with_replay(
+                    mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(), replay_keeps.view_of(),
                     mixed_a, persistent_branch, seq_len, is_verify, is_verify,
                 )) is .Err(me) {
                     cmd.discard(); fail ModelError.Metal { err: me }
                 }
             } else if batch == 1u32 {
+                let k_rep0: u32 = caches[0u64].gdn_states[gdn_slot].pending_replay_keep
+                if k_rep0 > 0u32 {
+                    if (try encode_gdn_rollback_replay(
+                        mut cmd, m.ctx, gdn_w, mut caches[0u64].gdn_states[gdn_slot], k_rep0,
+                    )) is .Err(me) {
+                        cmd.discard(); fail ModelError.Metal { err: me }
+                    }
+                }
                 let st_view = GdnStateView.from_state(caches[0u64].gdn_states[gdn_slot])
                 if (try encode_gdn_prefill(
                     mut cmd, m.ctx, mut m.scratch, gdn_w, st_view,
@@ -1884,6 +1896,14 @@ priv fn stage_run_layers(
                 let has_inits: Vec<bool> = Vec.with_capacity<bool>(batch.to_u64())
                 for b in 0u64..batch.to_u64() {
                     let s_b: u64 = caches[b].layer_slot[li]
+                    let k_rep_b: u32 = caches[b].gdn_states[s_b].pending_replay_keep
+                    if k_rep_b > 0u32 {
+                        if (try encode_gdn_rollback_replay(
+                            mut cmd, m.ctx, gdn_w, mut caches[b].gdn_states[s_b], k_rep_b,
+                        )) is .Err(me) {
+                            cmd.discard(); fail ModelError.Metal { err: me }
+                        }
+                    }
                     gdn_views.push(GdnStateView.from_state(caches[b].gdn_states[s_b]))
                     has_inits.push(caches[b].offset > 0u32)
                 }
@@ -3288,8 +3308,9 @@ pub fn StageModel.launch_mtp_ragged(
     }
 }
 
-/// Batched speculative commit across `B` lanes: commits every lane's transaction and
-/// folds ALL partial-accept GDN rollback replays into ONE single `MTLCommandBuffer`.
+/// Batched speculative commit across `B` lanes: commits every lane's transaction on CPU
+/// with ZERO GPU wait; any partial-accept GDN rollback (`0 < keep < verify_len`) is fused
+/// directly into the register-resident prologue of the next forward step (`encode_gdn_verify_batch_with_replay`).
 pub fn StageModel.commit_speculative_batch(
     mut m: StageModel,
     mut caches: [SequenceCache],
@@ -3302,7 +3323,6 @@ pub fn StageModel.commit_speculative_batch(
             msg: "commit_speculative_batch length mismatch: caches=$n, keeps=${keeps.len()}, verify_lens=${verify_lens.len()}",
         }
     }
-    let any_replay: bool = false
     for b in 0u64..n {
         if keeps[b] > verify_lens[b] {
             fail ModelError.Cache {
@@ -3314,38 +3334,6 @@ pub fn StageModel.commit_speculative_batch(
         } catch {
             ce => fail ModelError.Cache { err: ce },
         }
-        if caches[b].has_pending_gdn_replay() {
-            any_replay = true
-        }
-    }
-    if any_replay {
-        let cmd = stage_begin_batch(m.ctx)?
-        let rep_res = try {
-            for b in 0u64..n {
-                if !caches[b].has_pending_gdn_replay() { continue }
-                for li in 0u64..caches[b].layer_ids.len() {
-                    if caches[b].layer_is_linear[li] && li < m.weights.layers.len() {
-                        let slot: u64 = caches[b].layer_slot[li]
-                        let k_rep: u32 = caches[b].gdn_states[slot].pending_replay_keep
-                        if k_rep > 0u32 {
-                            if m.weights.layers[li].gdn is .Some(lw) {
-                                encode_gdn_rollback_replay(
-                                    mut cmd, m.ctx, lw, mut caches[b].gdn_states[slot], k_rep,
-                                )?
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        match rep_res {
-            .Ok(_) => {},
-            .Err(me) => {
-                cmd.discard()
-                fail ModelError.Metal { err: me }
-            },
-        }
-        let _ = stage_commit_wait(move cmd)?
     }
 }
 
@@ -4127,6 +4115,9 @@ pub fn StageModel.snapshot_prefix_bytes(
     needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { ModelError }
 {
+    if cache.has_pending_gdn_replay() {
+        fail ModelError.InvalidInput { msg: "snapshot_prefix_bytes called with unflushed pending GDN rollback replay" }
+    }
     let raw = std.bytes.Bytes.with_capacity(cache.total_bytes())
     let layers_meta: Vec<qwen4_prefix_disk.LayerMeta> = Vec.with_capacity<qwen4_prefix_disk.LayerMeta>(cache.layer_ids.len())
 
