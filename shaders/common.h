@@ -574,6 +574,7 @@ static inline void q4_dequant_q8_x8(
 // Pre-scale 16 BF16 activations by exact powers of two (1, 1/16, 1/256, 1/4096) for
 // shift-free Q4 nibble masking; returns sum(x[0..15]) for the affine bias term.
 static inline float q4_q4_load16(const device bfloat* x, thread float* xt) {
+    #pragma clang fp reassociate(off)
     float s = 0.0f;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
@@ -939,7 +940,7 @@ static inline void q4_q8_decode4(
 }
 
 // Gate/up use two weight banks. Down uses two adjacent rows of one bank.
-// In both cases each lane reuses its 16 input values for both dot products.
+// In both cases each lane reuses its eight input values for both dot products.
 template<uint ROWS, bool GU>
 static inline void q4_shared_dual(
     const device bfloat* x,
@@ -947,22 +948,29 @@ static inline void q4_shared_dual(
     const device uint* wb, const device bfloat* sb, const device bfloat* bb,
     device bfloat* y, uint rows, uint K, uint N, uint lane, bool add
 ) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
     float a[ROWS] = {}, b[ROWS] = {};
-    for (uint k = lane * 16u; k < K; k += 512u) {
+    for (uint k = lane * 8u; k < K; k += 256u) {
         const uint i = k >> 2u, j = k >> 7u;
         #pragma unroll
         for (uint t = 0u; t < ROWS; ++t) {
             if (t >= rows) continue;
-            const device bfloat4* xv = reinterpret_cast<const device bfloat4*>(x + t * K + k);
-            const float4 x0 = float4(xv[0]), x1 = float4(xv[1]), x2 = float4(xv[2]), x3 = float4(xv[3]);
-            const float4 xs = (x0 + x1) + (x2 + x3);
-            const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-            const float da = dot(x0, float4(as_type<uchar4>(wa[i]))) + dot(x1, float4(as_type<uchar4>(wa[i+1])))
-                           + dot(x2, float4(as_type<uchar4>(wa[i+2]))) + dot(x3, float4(as_type<uchar4>(wa[i+3])));
-            const float db = dot(x0, float4(as_type<uchar4>(wb[i]))) + dot(x1, float4(as_type<uchar4>(wb[i+1])))
-                           + dot(x2, float4(as_type<uchar4>(wb[i+2]))) + dot(x3, float4(as_type<uchar4>(wb[i+3])));
-            a[t] = fma(float(sa[j]), da, fma(float(ba[j]), sx, a[t]));
-            b[t] = fma(float(sb[j]), db, fma(float(bb[j]), sx, b[t]));
+            float sx = 0.0f, da = 0.0f, db = 0.0f;
+            #pragma unroll
+            for (uint word = 0u; word < 2u; ++word) {
+                const uchar4 qa = as_type<uchar4>(wa[i + word]);
+                const uchar4 qb = as_type<uchar4>(wb[i + word]);
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    const float v = float(x[t * K + k + word * 4u + r]);
+                    sx += v;
+                    da = fma(v, float(qa[r]), da);
+                    db = fma(v, float(qb[r]), db);
+                }
+            }
+            a[t] += fma(float(sa[j]), da, sx * float(ba[j]));
+            b[t] += fma(float(sb[j]), db, sx * float(bb[j]));
         }
     }
     #pragma unroll

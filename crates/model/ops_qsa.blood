@@ -165,12 +165,25 @@ priv fn qsa_norm_flag(cfg: QsaConfig) -> u32 {
     if cfg.rmsnorm_ones_centered { QSA_FLAG_NORM_ONES_CENTERED } else { 0u32 }
 }
 
-priv fn qsa_select_direct_splits(seq_len: u32, total_len: u32) -> u32 {
-    if seq_len <= 2u32 {
-        if total_len >= 512u32 { 16u32 } else { 8u32 }
+priv fn qsa_select_direct_splits(seq_len: u32, total_len: u32, bf16: bool) -> u32 {
+    // BF16 vector attention stores 32 interleaved chains for the SIMD reduction.
+    if bf16 && seq_len <= 2u32 && total_len < 1024u32 {
+        32u32
+    } else if seq_len <= 2u32 {
+        if total_len > 512u32 { 16u32 } else { 8u32 }
     } else {
         4u32
     }
+}
+
+test "direct attention split counts at vector and quantised boundaries" {
+    for n in [1u32, 2u32] {
+        assert qsa_select_direct_splits(n, 512u32, false) == 8u32
+        assert qsa_select_direct_splits(n, 513u32, false) == 16u32
+        assert qsa_select_direct_splits(n, 1023u32, true) == 32u32
+        assert qsa_select_direct_splits(n, 1024u32, true) == 16u32
+    }
+    assert qsa_select_direct_splits(4u32, 16u32, true) == 4u32
 }
 
 priv fn qsa_select_sparse_splits(seq_len: u32) -> u32 {
@@ -682,7 +695,7 @@ priv fn qsa_encode_sdpa_dense(
     let total_len: u32 = q_past_len + q_seq_len
 
     if q_seq_len <= 8u32 {
-        let n_splits: u32 = qsa_select_direct_splits(q_seq_len, total_len)
+        let n_splits: u32 = qsa_select_direct_splits(q_seq_len, total_len, is_bf16)
         let lhq_sp: u64 = q_seq_len.to_u64() * cfg.hq.to_u64() * n_splits.to_u64()
         let o_part = qsa_alloc_scratch(mut scratch, lhq_sp * cfg.head_dim.to_u64() * 4u64)?
         let m_part = qsa_alloc_scratch(mut scratch, lhq_sp * 4u64)?
@@ -1174,7 +1187,20 @@ priv fn qsa_encode_seq_core(
 
         // 4. Attention dispatch: Dense (past_len + L <= 2051) vs Sparse (> 2051).
         let total_len: u32 = past_len + seq_len
-        if total_len <= cfg.max_sel() {
+        let bf16 = cache.kv_mode == KV_MODE_BF16
+        if seq_len == 2u32 && total_len <= cfg.max_sel()
+            && qsa_select_direct_splits(1u32, past_len + 1u32, bf16) != qsa_select_direct_splits(1u32, total_len, bf16) {
+            // Only pairs straddling a layout change need separate reductions.
+            // Both rows still share the cache append and command buffer.
+            let bytes = q_dim * 2u64
+            for i in 0u64..2u64 {
+                qsa_encode_sdpa_dense(
+                    mut cmd, ctx, mut scratch, cache, q_out.slice(i * bytes, bytes),
+                    q_proj_b.slice(i * bytes * 2u64, bytes * 2u64), attn_out_b.slice(i * bytes, bytes),
+                    1u32, past_len + i.to_u32(), cfg,
+                )?
+            }
+        } else if total_len <= cfg.max_sel() {
             qsa_encode_sdpa_dense(
                 mut cmd, ctx, mut scratch, cache,
                 q_out, q_proj_b, attn_out_b, seq_len, past_len, cfg,
@@ -2227,6 +2253,34 @@ test "live metal GPU: encode_qsa_layer all 4 KV modes (BF16/Q8/Q4/Q84) Dense + S
                 if vf != 0.0f32 { any_nz = true }
             }
             assert any_nz
+        }
+
+        // Verify pairs spanning a split-count change must match sequential decode.
+        for mode in modes {
+            let past = if mode == KV_MODE_BF16 { 1022u32 } else { 511u32 }
+            qsa_test_fill_pos(pos_buf, past.to_i32(), 2u64)
+            let pair = Vec.filled<u16>(2u64 * k_in, 0u16)
+            for n in [2u64, 1u64] {
+                let c = RingTailQsaCache.new(ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
+                defer c.free()
+                qsa_test_seed_sparse_cache(ctx, mut c, past)?
+                y_buf.zero_cpu()
+                for i in 0u64..(2u64 / n) {
+                    let cmd = ctx.begin_batch()?
+                    cmd.independent_rows = n == 2u64
+                    let bytes = n * k_in * 2u64
+                    encode_qsa_layer_single(
+                        mut cmd, ctx, mut scratch, fix.w, mut c,
+                        x_buf.slice(i * bytes, bytes), pos_buf.slice(i * n * 4u64, n * 4u64),
+                        y_buf.slice(i * bytes, bytes), n.to_u32(), cfg, .None,
+                    )?
+                    let _ = cmd.commit_and_wait()?
+                }
+                assert c.offset == past + 2u32 && scratch.offset == 0u64
+                let values = Vec.filled<u16>(2u64 * k_in, 0u16)
+                y_buf.read_u16_slice(0u64, mut values)?
+                if n == 2u64 { pair = move values } else { assert pair == values }
+            }
         }
 
         // 2. Sparse regime (past_len = 2060 > 2051) across all 4 KV modes:

@@ -30,12 +30,9 @@ namespace qwen4_runtime
 priv const COORD_ENGINE_POLL_NS: u64 = 10_000_000u64
 priv const COORD_HOLD_POLL_NS: u64 = 250_000u64
 /// Maximum coalescing hold window (`1.5 ms`) when `target_b >= 2` and `in_flight >= 1`
-/// so `4 x B=4` stays locked in phase instead of leaking solo `B=1` steps (Carbon e803ac99).
+/// so `4 x B=4` stays locked in phase instead of leaking solo `B=1` steps.
 pub const COORD_BATCH_HOLD_MAX_NS: u64 = 1_500_000u64
-/// Default zero-copy `IoActivationRing` slot count (`2 * pipeline_slots = 8`).
-pub const IO_ACTIVATION_RING_DEFAULT_SLOTS: u64 = 8u64
-/// Default decode micro-batch slot size (`B=4 * L=4 * 8192 * 2B = 262,144` bytes).
-pub const IO_ACTIVATION_RING_DECODE_SLOT_BYTES: u64 = 262_144u64
+priv const COORD_RX_SLAB_BYTES: u64 = 262_144u64
 priv const COORD_STALL_TIMEOUT_NS: u64 = 120_000_000_000u64
 priv const COORD_INBOX_PRUNE_INTERVAL_NS: u64 = 30_000_000_000u64
 priv const COORD_PING_TIMEOUT_NS: u64 = 15_000_000_000u64
@@ -180,9 +177,9 @@ pub fn CoordinatorConfig.from_profile(
     let down_host: str = if mode.is_standalone() { "" } else { "listen" }
     let use_usb4: bool = mode.uses_usb4() || (cfg.network.usb4_enabled && !mode.is_standalone() && !mode.is_five_air())
     let kv0: u32 = cfg.kv_bits_for_rank(0u32)
-    // Carbon e803ac99: lock `pipeline_slots = 4` (`max_concurrency=16, micro_batch_max=4`)
+    // Lock `pipeline_slots = 4` (`max_concurrency=16, micro_batch_max=4`)
     // for 4-Air wired (`S_min = 3.55-3.74 <= 4.0`, zero bubbles); use `pipeline_slots = 5`
-    // ONLY for `--5air` (and preserve Wi-Fi's `5` slots when explicitly on Wi-Fi).
+    // only for `--5air` (and preserve Wi-Fi's `5` slots when explicitly on Wi-Fi).
     let (eff_slots, eff_mb, eff_conc, eff_inflight): (u32, u32, u32, u32) = match mode {
         .FourAirEthernet => (4u32, 4u32, 16u32, 16u32),
         .FourAirUsb4Pairing1 => (4u32, 4u32, 16u32, 16u32),
@@ -366,7 +363,7 @@ pub fn CoordinatorConfig.validate(cfg: CoordinatorConfig) fails { RuntimeError }
 }
 
 // ============================================================================
-// 1b. Carbon e803ac99 Core Helpers + Zero-Copy `IoActivationRing`
+// 1b. Pipeline Scheduling & ANE Overlap Helpers
 // ============================================================================
 
 /// Returns `true` when ready decode requests (`1 <= ready < target_b`) should be held
@@ -437,7 +434,7 @@ pub fn three_air_r0_wire_codec(wire_mode: str) -> qwen4_wire.WireMode {
 }
 
 /// Plans per-lane verify widths `L_b in 1..=4` via `qwen4_sampler.RaggedBatchPlan`
-/// using the exact OXIL / Carbon 1-TG verify token budget (`M_tot = 8` for `B<=2`, `16` for `B<=4`).
+/// using the verify token budget (`M_tot = 8` for `B<=2`, `16` for `B<=4`).
 pub fn plan_decode_microbatch(
     lanes: [qwen4_sampler.LaneSpecState],
     micro_batch_max: u32,
@@ -451,226 +448,6 @@ pub fn plan_decode_microbatch(
         qwen4_sampler.BATCH_SPEC_MAX_ROWS
     }
     qwen4_sampler.RaggedBatchPlan.plan(lanes, m_tot, max_k_single)
-}
-
-/// Single pre-allocated zero-copy activation slot inside `IoActivationRing`:
-/// either a Metal `StorageModeShared` `GpuBuffer` or a pinned reusable host `[u8]` slab.
-/// Pre-allocated zero-copy `raw` BF16 activation ring buffer eliminating per-step
-/// XNU `mach_vm_allocate` and CPU bounce copies on 2.5 GbE and 40 Gb/s USB4 hops.
-/// - GPU mode (`IoActivationRing.new_gpu`): Metal `StorageModeShared` buffers paired
-///   with `qwen4_wire.recv_frame_into_gpu` and `RingConnPool.send_raw_bf16_gpu_fast`.
-/// - Host mode (`IoActivationRing.new_host`): pinned reusable `Vec<u8>` slabs paired
-///   with `qwen4_wire.recv_frame_into_slice` and `RingConnPool.send_raw_envelope`.
-pub linear struct IoActivationRing {
-    priv gpu_slots: Vec<qwen4_metal.GpuBuffer>
-    priv host_slots: Vec<Vec<u8>>
-    pub slot_bytes: u64
-    pub cursor: u64
-    pub is_gpu: bool
-}
-
-/// Allocates a Metal `StorageModeShared` zero-copy `IoActivationRing`.
-pub fn IoActivationRing.new_gpu(
-    ctx: qwen4_metal.MetalContext,
-    num_slots: u64,
-    slot_bytes: u64,
-) -> IoActivationRing needs { qwen4_metal.MetalSys } fails { RuntimeError } {
-    let n: u64 = if num_slots < 2u64 { 2u64 } else { num_slots }
-    let cap: u64 = if slot_bytes < 4096u64 { 4096u64 } else { slot_bytes }
-    let gpu_slots: Vec<qwen4_metal.GpuBuffer> = Vec.new_linear<qwen4_metal.GpuBuffer>()
-    for _i in 0u64..n {
-        match (try ctx.alloc_shared(cap)) {
-            .Ok(buf) => gpu_slots.push_linear(move buf),
-            .Err(me) => {
-                gpu_slots.drain_with { move old => old.free() }
-                fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } }
-            },
-        }
-    }
-    IoActivationRing {
-        gpu_slots: move gpu_slots,
-        host_slots: [],
-        slot_bytes: cap,
-        cursor: 0u64,
-        is_gpu: true,
-    }
-}
-
-/// Allocates a reusable host-slab `IoActivationRing` (no Metal device required).
-pub fn IoActivationRing.new_host(num_slots: u64, slot_bytes: u64) -> IoActivationRing {
-    let n: u64 = if num_slots < 2u64 { 2u64 } else { num_slots }
-    let cap: u64 = if slot_bytes < 4096u64 { 4096u64 } else { slot_bytes }
-    let host_slots: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
-    for _i in 0u64..n {
-        host_slots.push(Vec.filled<u8>(cap, 0u8))
-    }
-    IoActivationRing {
-        gpu_slots: Vec.new_linear<qwen4_metal.GpuBuffer>(),
-        host_slots: move host_slots,
-        slot_bytes: cap,
-        cursor: 0u64,
-        is_gpu: false,
-    }
-}
-
-pub fn IoActivationRing.len(ring: IoActivationRing) -> u64 {
-    if ring.is_gpu { ring.gpu_slots.len() } else { ring.host_slots.len() }
-}
-
-pub fn IoActivationRing.next_slot_idx(mut ring: IoActivationRing) -> u64 {
-    let n: u64 = ring.len()
-    let idx: u64 = ring.cursor % n
-    ring.cursor = (idx + 1u64) % n
-    idx
-}
-
-pub fn IoActivationRing.slot_gpu_ptr(ring: IoActivationRing, slot_idx: u64) -> Option<u64> {
-    if !ring.is_gpu || slot_idx >= ring.gpu_slots.len() {
-        return .None
-    }
-    .Some(ring.gpu_slots[slot_idx].ptr.raw())
-}
-
-/// Zero-copy split-read directly into the next pre-allocated ring slot (`recv_frame_into_gpu`
-/// for GPU slots, `recv_frame_into_slice` for host slots). Returns `(slot_idx, RawGpuFrame)`.
-pub fn IoActivationRing.recv_raw_next(
-    mut ring: IoActivationRing,
-    fd: std.os.BorrowedFd,
-) -> (u64, qwen4_wire.RawGpuFrame)
-    needs { std.Unsafe, qwen4_wire.WireSys }
-    fails { RuntimeError }
-{
-    let idx: u64 = ring.next_slot_idx()
-    let cap: u64 = ring.slot_bytes
-    let frame: qwen4_wire.RawGpuFrame = if ring.is_gpu {
-        let ptr_u64: u64 = ring.gpu_slots[idx].ptr.raw()
-        try {
-            qwen4_wire.recv_frame_into_gpu(fd, ptr_u64, cap)?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-    } else {
-        try {
-            qwen4_wire.recv_frame_into_slice(fd, mut ring.host_slots[idx][0u64..cap])?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-    }
-    (idx, move frame)
-}
-
-/// Zero-copy atomic `writev(2)` send of a raw BF16 `MSG_STEP` straight from `ring` slot `slot_idx`.
-pub fn IoActivationRing.send_raw_bf16_slot(
-    ring: IoActivationRing,
-    pool: qwen4_wire.RingConnPool,
-    slot_idx: u64,
-    flags: u8,
-    req_id: u32,
-    step_id: u32,
-    aux: u32,
-    shape: [u32],
-    byte_len: u64,
-) needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    if slot_idx >= ring.len() || byte_len > ring.slot_bytes {
-        fail RuntimeError.InvalidState { msg: "IoActivationRing slot out of bounds" }
-    }
-    if ring.is_gpu {
-        let ptr_u64: u64 = ring.gpu_slots[slot_idx].ptr.raw()
-        try {
-            pool.send_raw_bf16_gpu_fast(flags, req_id, step_id, aux, shape, ptr_u64, byte_len)?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-    } else {
-        let hdr = qwen4_wire.FrameHeader {
-            msg_type: qwen4_wire.MSG_STEP,
-            flags,
-            req_id,
-            step_id,
-            aux,
-            payload_len: 0u32,
-        }
-        let env = try {
-            qwen4_wire.pack_frame_parts(
-                qwen4_wire.MSG_STEP,
-                flags,
-                req_id,
-                step_id,
-                aux,
-                "h",
-                qwen4_wire.DTYPE_BF16,
-                shape,
-                byte_len,
-                [],
-                .None,
-            )?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-        try {
-            pool.send_raw_envelope(hdr, env, ring.host_slots[slot_idx][0u64..byte_len])?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-    }
-}
-
-/// Writes `bf16` values into `ring` slot `slot_idx` (GPU shared memory or host slab).
-pub fn IoActivationRing.write_bf16(
-    mut ring: IoActivationRing,
-    slot_idx: u64,
-    vals: [u16],
-) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
-    let n_bytes: u64 = vals.len() * 2u64
-    if slot_idx >= ring.len() || n_bytes > ring.slot_bytes {
-        fail RuntimeError.InvalidState { msg: "IoActivationRing.write_bf16 overflow" }
-    }
-    if ring.is_gpu {
-        try {
-            qwen4_metal.write_u16_slice(ring.gpu_slots[slot_idx], 0u64, vals)?
-        } catch {
-            me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-        }
-    } else {
-        for i in 0u64..vals.len() {
-            let u: u16 = vals[i]
-            ring.host_slots[slot_idx][i * 2u64] = (u & 0x00FFu16).to_u8()
-            ring.host_slots[slot_idx][i * 2u64 + 1u64] = ((u >> 8u16) & 0x00FFu16).to_u8()
-        }
-    }
-}
-
-/// Reads `n_u16` BF16 values from `ring` slot `slot_idx`.
-pub fn IoActivationRing.read_bf16(
-    ring: IoActivationRing,
-    slot_idx: u64,
-    n_u16: u64,
-) -> Vec<u16> needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
-    let n_bytes: u64 = n_u16 * 2u64
-    if slot_idx >= ring.len() || n_bytes > ring.slot_bytes {
-        fail RuntimeError.InvalidState { msg: "IoActivationRing.read_bf16 overflow" }
-    }
-    let out: Vec<u16> = Vec.filled<u16>(n_u16, 0u16)
-    if ring.is_gpu {
-        try {
-            qwen4_metal.read_u16_slice(ring.gpu_slots[slot_idx], 0u64, mut out)?
-        } catch {
-            me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-        }
-    } else {
-        for i in 0u64..n_u16 {
-            let lo: u16 = ring.host_slots[slot_idx][i * 2u64].to_u16()
-            let hi: u16 = ring.host_slots[slot_idx][i * 2u64 + 1u64].to_u16()
-            out[i] = lo | (hi << 8u16)
-        }
-    }
-    move out
-}
-
-/// Releases all Metal `StorageModeShared` buffers (or host slabs) owned by `ring`.
-pub fn IoActivationRing.release(move ring: IoActivationRing) needs { qwen4_metal.MetalSys } {
-    let IoActivationRing { gpu_slots, .. } = move ring
-    gpu_slots.drain_with { move b => b.free() }
 }
 
 // ============================================================================
@@ -1555,9 +1332,8 @@ priv linear struct CoordReaderStart {
 priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock } {
     let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx } = move st
     let raw_fd: i32 = conn.borrow().raw_fd()
-    // Pre-allocated reusable RX slab (`IoActivationRing` host zero-alloc fast path)
-    // eliminates per-step XNU `mach_vm_allocate` on 2.5 GbE / 40 Gb/s USB4 decode steps!
-    let rx_slab: Vec<u8> = Vec.filled<u8>(IO_ACTIVATION_RING_DECODE_SLOT_BYTES, 0u8)
+    // Pre-allocated reusable RX slab avoids per-step allocation on decode returns.
+    let rx_slab: Vec<u8> = Vec.filled<u8>(COORD_RX_SLAB_BYTES, 0u8)
     let hdr_buf: [u8; 18] = [0u8; 18]
     loop {
         let should_stop: bool = Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }
@@ -2458,7 +2234,6 @@ priv fn coord_live_forward_coda(
     is_verify: bool,
     skip_head: bool,
     greedy: bool,
-    joined_pairs: bool,
 ) -> (Vec<CoordReqCache>, Option<qwen4_model.CodaOutput>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
@@ -2489,7 +2264,6 @@ priv fn coord_live_forward_coda(
                 is_verify,
                 skip_head,
                 greedy,
-                joined_pairs,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2523,13 +2297,12 @@ priv fn coord_backend_forward_coda(
     skip_head: bool,
     greedy: bool,
     gen_offsets: [u64],
-    joined_pairs: bool = false,
 ) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
 {
     let (caches_after, live_out) = coord_live_forward_coda(
-        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy, joined_pairs,
+        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy,
     )?
     if live_out is .Some(out) {
         return (move caches_after, move out)
@@ -2929,7 +2702,6 @@ priv linear struct CoordEngine {
     priv soft_nudge_toks: Vec<i32>
     priv force_close_toks: Vec<i32>
     priv prefix_disk: Option<qwen4_prefix_disk.DiskPrefixStore>
-    priv io_ring: Option<IoActivationRing>
     priv downstream: Shared<Mutex<CoordDownstreamState>>
     priv event_rx: std.sync.Channel<CoordEngineEvent>
     priv pong_rx: std.sync.Channel<CoordPongEvent>
@@ -4974,6 +4746,36 @@ priv fn coord_batch_items_match(bs: CoordInFlightBatch, ret: CoordInboundReturn)
     true
 }
 
+priv fn coord_try_queue_batched_mtp(
+    mut eng: CoordEngine,
+    ai: u64,
+    rid: u64,
+    anchor: i32,
+    hidden_row: [u16],
+    keep_now: u32,
+    mut batch_mtp_rids: Vec<u64>,
+    mut batch_mtp_toks: Vec<i32>,
+    mut batch_mtp_h: Vec<u16>,
+    mut batch_mtp_lanes: Vec<qwen4_sampler.LaneSpecState>,
+) -> bool {
+    if !(eng.active[ai].use_mtp
+        && keep_now == 1u32
+        && eng.active[ai].draft_k == 1u32
+        && eng.active[ai].spec_lane.is_eligible()
+        && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
+        && eng.active[ai].cache.is_some())
+    {
+        return false
+    }
+    eng.active[ai].pending_anchor = .Some(anchor)
+    eng.active[ai].pending_drafts.clear()
+    batch_mtp_rids.push(rid)
+    batch_mtp_toks.push(anchor)
+    for u in hidden_row { batch_mtp_h.push(u) }
+    batch_mtp_lanes.push(eng.active[ai].spec_lane)
+    true
+}
+
 priv fn coord_handle_completed_batch(
     mut eng: CoordEngine,
     bstep: CoordInFlightBatch,
@@ -5069,7 +4871,6 @@ priv fn coord_handle_completed_batch(
         false,
         greedy,
         goffs.view_of(),
-        extra.is_some(),
     )?
 
     // Route the returned caches in their original lane order.
@@ -5133,19 +4934,10 @@ priv fn coord_handle_completed_batch(
             if !done {
                 let last_h = coda_out.raw_hidden_bf16.view_of()[(rh_base + (l_u64 - 1u64) * sw)..(rh_base + l_u64 * sw)]
                 let nxt_arr: [i32; 1] = [nxt]
-                let can_batched_mtp: bool = eng.active[ai].use_mtp
-                    && eng.active[ai].draft_k == 1u32
-                    && eng.active[ai].spec_lane.is_eligible()
-                    && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
-                    && eng.active[ai].cache.is_some()
-                if can_batched_mtp {
-                    eng.active[ai].pending_anchor = .Some(nxt)
-                    eng.active[ai].pending_drafts.clear()
-                    batch_mtp_rids.push(rid)
-                    batch_mtp_toks.push(nxt)
-                    for u in last_h { batch_mtp_h.push(u) }
-                    batch_mtp_lanes.push(eng.active[ai].spec_lane)
-                } else {
+                if !coord_try_queue_batched_mtp(
+                    mut eng, ai, rid, nxt, last_h, 1u32,
+                    mut batch_mtp_rids, mut batch_mtp_toks, mut batch_mtp_h, mut batch_mtp_lanes,
+                ) {
                     coord_maybe_intervene_or_continue(mut eng, ai, nxt, last_h, nxt_arr, has_other_q)
                 }
             }
@@ -5163,20 +4955,10 @@ priv fn coord_handle_completed_batch(
             continue
         }
         let acc_h = coda_out.raw_hidden_bf16.view_of()[rh_base..(rh_base + vo.keep_now.to_u64() * sw)]
-        let can_batched_mtp: bool = eng.active[ai].use_mtp
-            && vo.keep_now == 1u32
-            && eng.active[ai].draft_k == 1u32
-            && eng.active[ai].spec_lane.is_eligible()
-            && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
-            && eng.active[ai].cache.is_some()
-        if can_batched_mtp {
-            eng.active[ai].pending_anchor = .Some(vo.bonus_tok)
-            eng.active[ai].pending_drafts.clear()
-            batch_mtp_rids.push(rid)
-            batch_mtp_toks.push(vo.bonus_tok)
-            for u in acc_h { batch_mtp_h.push(u) }
-            batch_mtp_lanes.push(eng.active[ai].spec_lane)
-        } else {
+        if !coord_try_queue_batched_mtp(
+            mut eng, ai, rid, vo.bonus_tok, acc_h, vo.keep_now,
+            mut batch_mtp_rids, mut batch_mtp_toks, mut batch_mtp_h, mut batch_mtp_lanes,
+        ) {
             coord_maybe_intervene_or_continue(
                 mut eng, ai, vo.bonus_tok, acc_h, vo.new_tokens.view_of(), has_other_q,
             )
@@ -5905,7 +5687,7 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     }
 
     // 4. Pipeline-aware heterogeneous decode micro-batches (`B >= 2`) with
-    //    Carbon e803ac99 #2 solo `B=1` 1.5 ms phase-lock hold + #5 `RaggedBatchPlan`!
+    //    solo `B=1` 1.5 ms phase-lock hold and `RaggedBatchPlan`.
     let held_rids: Vec<u64> = []
     let any_holding: bool = false
     let now_sched_ns: u64 = std.sys.Clock.now()
@@ -5973,8 +5755,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                     let _ = eng.group_hold_since_ns.remove(gkey)
                     target_b
                 } else {
-                    // Carbon e803ac99 #2: hold `1 <= rem < target_b` for up to 1.5 ms when `in_flight >= 1`
-                    // so `4 x B=4` stays locked in phase instead of leaking solo `B=1` steps!
+                    // Hold `1 <= rem < target_b` for up to 1.5 ms when `in_flight >= 1`
+                    // so `4 x B=4` stays locked in phase instead of leaking solo `B=1` steps.
                     let since_ns: u64 = match eng.group_hold_since_ns.lookup(gkey) {
                         .Some(t0) => t0,
                         .None => {
@@ -6215,7 +5997,6 @@ priv fn coord_engine_teardown(move eng: CoordEngine)
 {
     let CoordEngine {
         backend,
-        io_ring,
         downstream,
         event_rx,
         pong_rx,
@@ -6235,11 +6016,6 @@ priv fn coord_engine_teardown(move eng: CoordEngine)
     }
 
     tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
-
-    match move io_ring {
-        .Some(r) => r.release(),
-        .None => {},
-    }
 
     event_rx.close_drain { move ev => coord_drop_engine_event(move ev) }
     pong_rx.close()
@@ -6278,7 +6054,7 @@ priv fn coord_init_engine(
     }
     fails { RuntimeError }
 {
-    let init_res: Result<(CoordBackend, Option<IoActivationRing>, qwen4_tokenizer.Tokenizer, Vec<i32>), RuntimeError> = match move init_mode {
+    let init_res: Result<(CoordBackend, qwen4_tokenizer.Tokenizer, Vec<i32>), RuntimeError> = match move init_mode {
         .Live => {
             let tok_dir: str = if cfg.tokenizer_dir.is_empty() { cfg.stage_dir.clone() } else { cfg.tokenizer_dir.clone() }
             let tok_r = try qwen4_tokenizer.Tokenizer.load_from_dir(tok_dir)
@@ -6304,15 +6080,7 @@ priv fn coord_init_engine(
                             for eid in model.weights.config.eos_token_id {
                                 coord_push_eos_unique(mut eos, eid)
                             }
-                            let ior: Option<IoActivationRing> = if cfg.wire_mode == "raw" {
-                                match (try IoActivationRing.new_gpu(model.ctx, IO_ACTIVATION_RING_DEFAULT_SLOTS, IO_ACTIVATION_RING_DECODE_SLOT_BYTES)) {
-                                    .Ok(r) => .Some(move r),
-                                    .Err(_) => .None,
-                                }
-                            } else {
-                                .None
-                            }
-                            .Ok((coord_backend_live(move model), move ior, move tok, move eos))
+                            .Ok((coord_backend_live(move model), move tok, move eos))
                         },
                     }
                 },
@@ -6324,13 +6092,12 @@ priv fn coord_init_engine(
             coord_push_eos_unique(mut eos, qwen4_tokenizer.ID_ENDOFTEXT)
             coord_push_eos_unique(mut eos, qwen4_tokenizer.ID_IM_END)
             coord_push_eos_unique(mut eos, tok.eos_id)
-            let ior: Option<IoActivationRing> = .Some(IoActivationRing.new_host(4u64, 65_536u64))
-            .Ok((coord_backend_mock(coord_mock_stage_new(move mcfg)), move ior, move tok, move eos))
+            .Ok((coord_backend_mock(coord_mock_stage_new(move mcfg)), move tok, move eos))
         },
     }
 
-    let quad_val = match move init_res {
-        .Ok(quad) => move quad,
+    let triple_val = match move init_res {
+        .Ok(triple) => move triple,
         .Err(err) => {
             event_rx.close_drain { move ev => coord_drop_engine_event(move ev) }
             pong_rx.close()
@@ -6341,7 +6108,7 @@ priv fn coord_init_engine(
             fail err
         },
     }
-    let (backend, io_ring_opt, tokenizer, eos_ids) = move quad_val
+    let (backend, tokenizer, eos_ids) = move triple_val
 
     let prefix_disk_opt: Option<qwen4_prefix_disk.DiskPrefixStore> = if !cfg.prefix_disk_dir.is_empty() {
         let pcfg = qwen4_prefix_disk.DiskPrefixConfig.with_gb(
@@ -6399,7 +6166,6 @@ priv fn coord_init_engine(
         soft_nudge_toks: move soft_nudge,
         force_close_toks: move force_close,
         prefix_disk: move prefix_disk_opt,
-        io_ring: move io_ring_opt,
         downstream: move downstream,
         event_rx: move event_rx,
         pong_rx: move pong_rx,
@@ -7727,7 +7493,7 @@ test "decode batches include imminent lanes and keep ready pairs while draining"
     assert coord_target_batch(8u64, 8u64, 4u64, 1u64) == 1u64
 }
 
-test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slots=4 wired, 5 only 5-Air, 1.5ms hold, ANE anti-oscillation, 3-Air Wht6, RaggedBatchPlan)" {
+test "CoordinatorConfig dual-topology presets and scheduling invariants" {
     let c3 = CoordinatorConfig.three_air_live("/tmp/w", "/tmp/s")
     assert (try c3.validate()).is_ok()
     assert c3.world_size() == 3u32
@@ -7757,7 +7523,7 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert cw.prefill_chunk == 128u32
     assert cw.ring_hops().len() == 4u64
 
-    // Carbon #1: 4-Air wired locked to pipeline_slots=4 (rejects 5)
+    // 4-Air wired locked to pipeline_slots=4 (rejects 5)
     let ce = CoordinatorConfig.four_air_ethernet("/tmp/w", "/tmp/s", false, false)
     assert (try ce.validate()).is_ok()
     assert ce.world_size() == 4u32
@@ -7792,7 +7558,7 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert cs.world_size() == 1u32
     assert cs.ring_hops().is_empty()
 
-    // Carbon #2: solo B=1 hold prevents phase break for up to 1.5 ms when in_flight >= 1
+    // Solo B=1 hold prevents phase break for up to 1.5 ms when in_flight >= 1
     assert should_hold_partial_batch(1u64, 4u64, 3u64, 4u64, 0u64)
     assert should_hold_partial_batch(3u64, 4u64, 1u64, 4u64, 1_499_999u64)
     assert !should_hold_partial_batch(1u64, 4u64, 3u64, 4u64, 1_500_000u64)
@@ -7800,7 +7566,7 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert !should_hold_partial_batch(1u64, 4u64, 0u64, 4u64, 0u64)
     assert !should_hold_partial_batch(4u64, 4u64, 3u64, 4u64, 0u64)
 
-    // Carbon #3: anti-oscillation ANE overlap stays ON without instantaneous r3_inbox
+    // Anti-oscillation ANE overlap stays on without instantaneous r3_inbox
     let ane_cfg = cu.profile.ane
     assert !should_overlap_ane_vocab("auto", true, true, false, 0u64, 4u64, 0.8f64, 0.0f64, ane_cfg)
     assert should_overlap_ane_vocab("auto", true, true, false, 1u64, 4u64, 0.8f64, 0.0f64, ane_cfg)
@@ -7809,7 +7575,7 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert should_overlap_ane_vocab("auto", true, false, true, 0u64, 4u64, 12.0f64, 0.0f64, ane_cfg)
     assert !should_overlap_ane_vocab("off", true, true, true, 4u64, 4u64, 0.5f64, 5.0f64, ane_cfg)
 
-    // Carbon #5: RaggedBatchPlan trims lowest accept_ema lane first under budget overflow
+    // RaggedBatchPlan trims lowest accept_ema lane first under budget overflow
     let l0 = qwen4_sampler.LaneSpecState.new(1u32, 32u32)
     l0.accept_ema = 2.8f64
     let l1 = qwen4_sampler.LaneSpecState.new(2u32, 32u32)
@@ -7822,42 +7588,6 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert plan.width(2u64) == 1u32
     assert plan.width(0u64) == 4u32
     assert plan.total_tokens <= qwen4_sampler.BATCH_SPEC_DEFAULT_M_TOT_B2
-}
-
-test "IoActivationRing zero-copy host raw BF16 round-trip over loopback TCP" {
-    provide {
-        std.Unsafe,
-        std.os.Libc,
-        qwen4_wire.WireSys,
-        qwen4_metal.MetalSys,
-    } {
-        let (lfd, port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 4i32)?
-        defer coord_close_fd_quiet(move lfd)
-        let pool = qwen4_wire.RingConnPool.connect("127.0.0.1", port, 1u64, 256u32, "vo")?
-        defer pool.close()
-        let sfd = qwen4_wire.accept_tcp(lfd, 256u32, "vo")?
-        defer coord_close_fd_quiet(move sfd)
-
-        let tx_ring = IoActivationRing.new_host(2u64, 4096u64)
-        defer tx_ring.release()
-        let rx_ring = IoActivationRing.new_host(2u64, 4096u64)
-        defer rx_ring.release()
-        let src_vals: Vec<u16> = Vec.with_capacity<u16>(64u64)
-        for i in 0u64..64u64 {
-            src_vals.push((0x3F80u64 + i).to_u16())
-        }
-        tx_ring.write_bf16(0u64, src_vals.view_of())?
-        let sh: [u32; 3] = [1u32, 1u32, 64u32]
-        tx_ring.send_raw_bf16_slot(pool, 0u64, 0u8, 7u32, 3u32, 0u32, sh, 128u64)?
-
-        let (rx_idx, got_frame) = rx_ring.recv_raw_next(sfd.borrow())?
-        assert got_frame.header.req_id == 7u32
-        assert got_frame.header.step_id == 3u32
-        assert got_frame.byte_len == 128u64
-        let got_vals = rx_ring.read_bf16(rx_idx, 64u64)?
-        assert got_vals[0u64] == src_vals[0u64]
-        assert got_vals[63u64] == src_vals[63u64]
-    }
 }
 
 test "Standalone R0 streaming with <think>, <tool_call>, WakeHook, /config hot-update, /health, and /tap" {

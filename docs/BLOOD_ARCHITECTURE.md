@@ -7,36 +7,33 @@
 
 ---
 
-## 1. Blood v0.0.23 First-Try Compilation Rules (MANDATORY FOR EVERY AGENT!)
+## 1. Blood v0.0.23 Language Conventions
 
 1. **No imports, no `::`:** Open every file with `namespace qwen4_<pkg>`. Always use dotted paths (`std.bytes.Bytes`, `std.u64.MAX`). `@prelude` bare names: `Vec`, `Box`, `Option`, `Result`, `Map`, `Set`, `Ordering`, `NotFound`, `Eq`, `Copy`, `Storable`, `Shared`, `Mutex`, `Atomic`.
-2. **Comments:** ONLY `//` and `///`. NEVER `/* */` (`syntax_error`).
-3. **Mutability:** `let x: u64 = 0` is ALREADY mutable. NEVER write `let mut` (`old_syntax`). Repeat `mut`/`move` at call sites (`f(mut x, move y)`). Dot-call receiver `mut` is automatic (`v.push(move x)`).
-4. **Casts & types:** NO `as`, NO `usize`. Use `.to_u8()`, `.to_u16()`, `.to_u32()`, `.to_u64()`, `.to_i32()`, `.to_i64()`, `.to_f16()`, `.to_f32()`, `.to_f64()`. Index slices with `u64` (or `u32`/`u16`/`u8`). Annotate literals when ambiguous (`0u64`, `1i32`, `0.0f32`).
-5. **Variants:** NEVER write bare `Some(x)`/`None`/`Ok(x)`/`Err(e)` in expressions — ALWAYS `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)` (or `Option<u64>.None`).
-6. **Signature order:** `pub fn name(a: T, mut b: U) -> R needs { ... } fails { ... } requires ... { ... }` — return type BEFORE `needs`/`fails`!
-7. **Visibility:** Always mark exported items/fields `pub`, internal helpers/fields `priv`. Use free `priv fn` (NOT `priv fn Type.method`) for intra-namespace helpers shared across files. No duplicate `ns.name` within a package.
-8. **Derives:** `@derive(Copy, Eq, Show)` etc. NEVER `@derive(Clone)` or `impl std.Clone` (`.clone()` is built-in). No `dyn`, no associated types, no generic trait methods.
-9. **Closures:** `xs.filter { x => x.ok }`, `v.sort_by { a, b => ... }`, 0-arg `f() { ... }` or `{ => ... }`. Parenthesize closures inside `if`/`while`/`for`/`match` headers: `if (xs.any { x => x > 0 }) { ... }`.
-10. **Loops & recursion:** `for i in 0u64..n`, `for x in xs`, `for x in mut xs`, `for x in move xs`. Stateful loop: `loop (i: u64 = 0u64) { if i >= n { break }; continue(i + 1u64) }`. No TCO.
-11. **Strings:** `"hi $x ${s.len()}"` (`$$` for literal `$`; NEVER `"$s.len"`). No `+` on `str` (use `s.push(t)` or `std.bytes.Bytes`). Always annotate `let sub: view str = s[a..b]` for zero-alloc slicing.
+2. **Comments:** ONLY `//` and `///`. Never `/* */`.
+3. **Mutability:** `let x: u64 = 0` is mutable by default. Repeat `mut`/`move` at call sites (`f(mut x, move y)`). Dot-call receiver `mut` is automatic (`v.push(move x)`).
+4. **Casts & types:** Use `.to_u8()`, `.to_u16()`, `.to_u32()`, `.to_u64()`, `.to_i32()`, `.to_i64()`, `.to_f16()`, `.to_f32()`, `.to_f64()`. Index slices with `u64` (or `u32`/`u16`/`u8`). Annotate literals when ambiguous (`0u64`, `1i32`, `0.0f32`).
+5. **Variants:** Use `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)` (or `Option<u64>.None`) in expressions.
+6. **Signature order:** `pub fn name(a: T, mut b: U) -> R needs { ... } fails { ... } requires ... { ... }` — return type before `needs`/`fails`.
+7. **Visibility:** Mark exported items/fields `pub`, internal helpers/fields `priv`. Use free `priv fn` for intra-namespace helpers shared across files. No duplicate `ns.name` within a package.
+8. **Derives:** `@derive(Copy, Eq, Show)` etc. (`.clone()` is built-in). No `dyn`, associated types, or generic trait methods.
+9. **Closures:** `xs.filter { x => x.ok }`, `v.sort_by { a, b => ... }`, 0-arg `f() { ... }` or `{ => ... }`. Parenthesize closures inside `if`/`while`/`for`/`match` headers.
+10. **Loops & recursion:** `for i in 0u64..n`, `for x in xs`, `for x in mut xs`, `for x in move xs`. Stateful loop: `loop (i: u64 = 0u64) { if i >= n { break }; continue(i + 1u64) }`.
+11. **Strings:** `"hi $x ${s.len()}"` (`$$` for literal `$`). Use `s.push(t)` or `std.bytes.Bytes` to build strings, and annotate `let sub: view str = s[a..b]` for zero-alloc slicing.
 12. **FFI (`extern service`):**
-    - Bare `str` CANNOT cross C/ObjC ABI! ALWAYS use `std.ffi.CStr` (`c"literal"` or `provide { std.mem.Arena } { let cs = std.ffi.CStr.from_str(s)?; ... }`) or `[u8]` / `@ptr [u8]`.
-    - Flat `@repr(C)` struct params: `s: S` -> `const S *`, `mut s: S` -> `S *`, **`move s: S` -> `S` by value** (MANDATORY for `MtlSize`, `NSRange`!).
+    - Use `std.ffi.CStr` or `[u8]` / `@ptr [u8]` across C/ObjC boundaries.
+    - Flat `@repr(C)` struct params: `s: S` -> `const S *`, `mut s: S` -> `S *`, `move s: S` -> `S` by value (`MtlSize`, `NSRange`).
     - `NSError **` out-params: `mut err: Option<ObjcHandle>` where `ObjcHandle` is a non-linear `@derive(Copy) @repr(transparent) pub struct ObjcHandle { priv raw: u64 }`.
-    - Every symbol / ObjC class / ObjC selector MUST be listed in `package.blood` `ffi.symbols`.
-    - Pin buffers passed to C/Metal if C retains the pointer past last Blood use: `defer keep(v)` where `priv fn keep<T>(_v: T) {}`.
-    - `std.sys.Stdio.write_out` fails `{ std.sys.IoError }` (handle with `try` or propagate `?`); `std.sys.Stdio.eprintln` is infallible.
+    - Declare every symbol, ObjC class, and ObjC selector in `package.blood` `ffi.symbols`.
+    - Pin buffers retained by C/Metal past last Blood use (`defer keep(v)`).
 13. **Hot-loop performance:**
-    - Put **`@overflow(wrap)`** on hot numeric/SIMD/codec/sampler/dequant functions (release builds keep overflow traps by default!).
-    - Use **integer literals** (NOT computed `const` exprs — `#4019`) in prover-checked SIMD loops: `while n - i >= 16u64 { ... }`.
-    - NEVER use `Vec.get`/`slice`/`find`/`filter` or `Map.get`/`lookup` in hot paths (they clone!) — use `v[i]`/`v.get_view(i)`, `v.view_of()[a..b]`, `m.get_view(k)`/`m.get_view_str(k)`.
-    - Keep `@budget(...)` ONLY on private test wrappers, NEVER on hot leaf functions.
-14. **Parallel testing:** ALWAYS pass **`--slot <your_crate_name>`** when running `blood test` or `blood check` so concurrent subagents never contend on the workspace cache lock:
+    - Put `@overflow(wrap)` on hot numeric/SIMD/codec/sampler/dequant functions (release builds keep overflow traps by default).
+    - Use integer literals in prover-checked SIMD loops: `while n - i >= 16u64 { ... }`.
+    - Avoid `Vec.get`/`slice`/`find`/`filter` and `Map.get`/`lookup` in hot paths (they clone); use `v[i]`/`v.get_view(i)`, `v.view_of()[a..b]`, `m.get_view(k)`/`m.get_view_str(k)`.
+14. **Parallel builds & tests:** Pass `--slot <name>` when running concurrent `blood test` or `blood check` invocations to avoid workspace cache lock contention:
     ```sh
     blood test --slot <crate> crates/<dir>/
     ```
-    (Note: `blood test` exits `2` if zero tests match — always include at least one `test "..." { ... }` with `assert`!)
 
 ---
 
@@ -96,7 +93,7 @@
   - `MSG_STEP=1, MSG_RESET=2, MSG_PING=3, MSG_PONG=4, MSG_RESTORE_PREFIX=5, MSG_STEP_BATCH=6, MSG_SPILL_PREFIX=7`
   - `DTYPE_BF16=1, DTYPE_FP32=2, DTYPE_INT32=3, DTYPE_INT8G64=4, DTYPE_WHT5G64=5, DTYPE_WHT6G64=6`
   - `encode_wht6_g64`, `decode_wht6_g64`, `encode_wht5_g64`, `decode_wht5_g64`, `encode_int8_g64`, `decode_int8_g64`
-  - `pack_frame_parts`, `unpack_frame`, `tune_socket(fd, buf_kb, qos)`, `send_frame_vectored`, `recv_frame_exact`, `RingSocketPool` (1..4 striped sockets)
+  - `pack_frame_parts`, `unpack_frame`, `tune_tcp_socket(fd, buf_kb, qos)`, `send_frame_vectored`, `recv_frame_exact`, `RingConnPool` (1..4 striped sockets)
 
 ### `qwen4_sampler` (`crates/sampler/`)
 - `pub struct SampleParams` (`temp, top_k, top_p, min_p, rep_pen, pres_pen, freq_pen, dry_mult, dry_base, dry_allowed_len, rng_seed`)
@@ -127,5 +124,4 @@
 
 ## 4. Metal Shader Buffer Binding Convention (`shaders/common.h`)
 
-Every `.metal` file `#include "common.h"` (or concatenates `common.h` header cleanly at runtime when compiling via `newLibraryWithSource:` — note: `newLibraryWithSource:` has NO filesystem `#include` path unless concatenated in Blood, so **`qwen4_metal` concatenates `shaders/common.h` + each `shaders/*.metal` file into one MSL compilation unit or per-file unit with `common.h` prepended, stripping any `#include "common.h"` line!**).
-**IMPORTANT FOR SHADER AUTHORS:** Put `#include "common.h"` at the top of each `.metal` file (and guard `common.h` with `#ifndef QWEN4_COMMON_H`), avoid duplicate helper names across `.metal` files (prefix file-local helpers with `static inline` + unique prefix like `ql_`, `zn_`, `hc_`, `gdn_`, `qsa_`, `epm_`), and keep EVERY kernel name globally unique!
+Each `.metal` file starts with `#include "common.h"` (guarded by `#ifndef QWEN4_COMMON_H`). At runtime `qwen4_metal` prepends `shaders/common.h` and strips the `#include` line before calling `newLibraryWithSource:`. Keep file-local helpers `static inline` with unique prefixes (`ql_`, `zn_`, `hc_`, `gdn_`, `qsa_`, `epm_`), and keep kernel names globally unique.

@@ -290,34 +290,10 @@ struct alignas(16) EpmMtpFuseParams {
 };
 static_assert(sizeof(EpmMtpFuseParams) == 16u, "EpmMtpFuseParams must be 16 bytes");
 
-struct alignas(16) EpmRowIndexParams {
-    uint32_t num_indices, total_rows, dim, batch_stride;
-};
-static_assert(sizeof(EpmRowIndexParams) == 16u, "EpmRowIndexParams must be 16 bytes");
-
 struct alignas(16) EpmArgmaxParams {
     uint32_t batch, vocab_size, num_blocks, write_vals;
 };
 static_assert(sizeof(EpmArgmaxParams) == 16u, "EpmArgmaxParams must be 16 bytes");
-
-struct alignas(16) EpmAddParams {
-    uint32_t count, _pad0, _pad1, _pad2;
-};
-static_assert(sizeof(EpmAddParams) == 16u, "EpmAddParams must be 16 bytes");
-
-struct alignas(16) EpmScaleAddParams {
-    uint32_t count;
-    float    alpha, beta;
-    uint32_t _pad0;
-};
-static_assert(sizeof(EpmScaleAddParams) == 16u, "EpmScaleAddParams must be 16 bytes");
-
-struct alignas(16) EpmCopyStridedParams {
-    uint32_t n0, n1, n2;
-    uint32_t src_offset, src_s0, src_s1, src_s2;
-    uint32_t dst_offset, dst_s0, dst_s1, dst_s2, _pad0;
-};
-static_assert(sizeof(EpmCopyStridedParams) == 48u, "EpmCopyStridedParams must be 48 bytes");
 
 // ============================================================================
 // 1. qwen4_embed_q8_g64_tile4
@@ -913,67 +889,7 @@ kernel void qwen4_mtp_fuse_add(
 }
 
 // ============================================================================
-// 6. qwen4_gather_rows_bf16 & qwen4_scatter_rows_bf16
-//    Grid: threads = (ceil(dim / 4), num_indices, 1), TG = (min(256, ceil(dim/4)), 1, 1)
-// ============================================================================
-
-kernel void qwen4_gather_rows_bf16(
-    const device bfloat*      src     [[buffer(0)]],
-    const device int32_t*     indices [[buffer(1)]],
-    device bfloat*            dst     [[buffer(2)]],
-    constant EpmRowIndexParams& p     [[buffer(3)]],
-    uint2 gid                         [[thread_position_in_grid]]
-) {
-    const uint d0 = gid.x << 2u;
-    const uint m  = gid.y;
-    const uint D  = p.dim;
-    if (m >= p.num_indices || d0 >= D) return;
-
-    const int32_t raw_idx = indices[m];
-    const long src_row = (p.batch_stride > 0u) ? (long(m) * long(p.batch_stride) + long(raw_idx)) : long(raw_idx);
-    const bool valid = (raw_idx >= 0 && src_row >= 0 && ulong(src_row) < ulong(p.total_rows));
-    const size_t dst_off = size_t(m) * size_t(D) + size_t(d0);
-
-    if ((D & 3u) == 0u) {
-        *reinterpret_cast<device ushort4*>(dst + dst_off) = valid
-            ? *reinterpret_cast<const device ushort4*>(src + size_t(src_row) * size_t(D) + size_t(d0))
-            : ushort4(0u);
-        return;
-    }
-    const uint rem = metal::min(4u, D - d0);
-    if (!valid) { for (uint k = 0u; k < rem; ++k) dst[dst_off + k] = bfloat(0.0f); return; }
-    const size_t src_off = size_t(src_row) * size_t(D) + size_t(d0);
-    for (uint k = 0u; k < rem; ++k) dst[dst_off + k] = src[src_off + k];
-}
-
-kernel void qwen4_scatter_rows_bf16(
-    const device bfloat*      src     [[buffer(0)]],
-    const device int32_t*     indices [[buffer(1)]],
-    device bfloat*            dst     [[buffer(2)]],
-    constant EpmRowIndexParams& p     [[buffer(3)]],
-    uint2 gid                         [[thread_position_in_grid]]
-) {
-    const uint d0 = gid.x << 2u;
-    const uint m  = gid.y;
-    const uint D  = p.dim;
-    if (m >= p.num_indices || d0 >= D) return;
-
-    const int32_t raw_idx = indices[m];
-    const long dst_row = (p.batch_stride > 0u) ? (long(m) * long(p.batch_stride) + long(raw_idx)) : long(raw_idx);
-    if (raw_idx < 0 || dst_row < 0 || ulong(dst_row) >= ulong(p.total_rows)) return;
-
-    const size_t src_off = size_t(m) * size_t(D) + size_t(d0);
-    const size_t dst_off = size_t(dst_row) * size_t(D) + size_t(d0);
-    if ((D & 3u) == 0u) {
-        *reinterpret_cast<device ushort4*>(dst + dst_off) = *reinterpret_cast<const device ushort4*>(src + src_off);
-        return;
-    }
-    const uint rem = metal::min(4u, D - d0);
-    for (uint k = 0u; k < rem; ++k) dst[dst_off + k] = src[src_off + k];
-}
-
-// ============================================================================
-// 7. qwen4_argmax_bf16_248k (two-stage + single-stage convenience)
+// 6. qwen4_argmax_bf16_248k (two-stage + single-stage convenience)
 //    Deterministic lowest-index tie-breaking, fast-math-safe NaN & -0.0 exact.
 // ============================================================================
 
@@ -1217,50 +1133,4 @@ kernel void qwen4_argmax_bf16_248k(
         out_idxs[b] = (best_i >= 0) ? best_i : 0;
         if (p.write_vals != 0u) out_vals[b] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_qnan();
     }
-}
-
-// ============================================================================
-// 8. Tiny residual / slice utility kernels
-// ============================================================================
-
-// Grid: threads = (count, 1, 1), TG = (min(256, count), 1, 1)
-kernel void qwen4_bf16_add_inplace(
-    device bfloat*          dst [[buffer(0)]],
-    const device bfloat*    src [[buffer(1)]],
-    constant EpmAddParams&  p   [[buffer(2)]],
-    uint gid                    [[thread_position_in_grid]]
-) {
-    if (gid >= p.count) return;
-    const float d = epm_bf16_bits_f32(reinterpret_cast<const device ushort*>(dst)[gid]);
-    const float s = epm_bf16_bits_f32(reinterpret_cast<const device ushort*>(src)[gid]);
-    dst[gid] = bfloat(d + s);
-}
-
-// Grid: threads = (count, 1, 1), TG = (min(256, count), 1, 1)
-// Safe in-place when out == a or out == b.
-kernel void qwen4_bf16_scale_add(
-    device bfloat*             out [[buffer(0)]],
-    const device bfloat*       a   [[buffer(1)]],
-    const device bfloat*       b   [[buffer(2)]],
-    constant EpmScaleAddParams& p  [[buffer(3)]],
-    uint gid                       [[thread_position_in_grid]]
-) {
-    if (gid >= p.count) return;
-    const float av = (p.alpha != 0.0f) ? (p.alpha * epm_bf16_bits_f32(reinterpret_cast<const device ushort*>(a)[gid])) : 0.0f;
-    const float bv = (p.beta  != 0.0f) ? (p.beta  * epm_bf16_bits_f32(reinterpret_cast<const device ushort*>(b)[gid])) : 0.0f;
-    out[gid] = bfloat(av + bv);
-}
-
-// Grid: threads = (n2, n1, n0), TG = (min(256, n2), 1, 1)
-kernel void qwen4_bf16_copy_strided(
-    const device bfloat*          src [[buffer(0)]],
-    device bfloat*                dst [[buffer(1)]],
-    constant EpmCopyStridedParams& p  [[buffer(2)]],
-    uint3 gid                         [[thread_position_in_grid]]
-) {
-    const uint x = gid.x, y = gid.y, z = gid.z;
-    if (x >= p.n2 || y >= p.n1 || z >= p.n0) return;
-    const size_t src_idx = size_t(p.src_offset) + size_t(z) * size_t(p.src_s0) + size_t(y) * size_t(p.src_s1) + size_t(x) * size_t(p.src_s2);
-    const size_t dst_idx = size_t(p.dst_offset) + size_t(z) * size_t(p.dst_s0) + size_t(y) * size_t(p.dst_s1) + size_t(x) * size_t(p.dst_s2);
-    reinterpret_cast<device ushort*>(dst)[dst_idx] = reinterpret_cast<const device ushort*>(src)[src_idx];
 }

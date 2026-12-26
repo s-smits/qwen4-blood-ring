@@ -38,6 +38,7 @@
 // ============================================================================
 
 #pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
 constant constexpr uint ZN_FLAG_NORM_TOPK       = 1u << 0u;
 constant constexpr uint ZN_FLAG_ADD_SHARED      = 1u << 1u;
 constant constexpr uint ZN_FLAG_SHGATE_Q8       = 1u << 2u;
@@ -70,7 +71,7 @@ static inline float zn_bf16_sigmoid(float tot) {
 static inline bfloat zn_bf16_swiglu(float g, float u) {
     const float gr = float(bfloat(g));
     const float ur = float(bfloat(u));
-    return bfloat((gr * (1.0f / (1.0f + precise::exp(-gr)))) * ur);
+    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
 }
 
 // Compiled prefill rounds sigmoid, SiLU and the product separately.
@@ -137,7 +138,7 @@ static inline void zn_exact_topk8(
         n = simd_sum(n);
         lane_sum = (lane == s) ? n : lane_sum;
     }
-    const float normalizer = 1.0f / simd_sum(lane_sum);
+    const float normalizer = precise::divide(1.0f, simd_sum(lane_sum));
 
     uint key[8];
     #pragma unroll
@@ -212,7 +213,7 @@ static inline void zn_rtr_expert_block(
 
 // Compile-time unrolled register accumulator block for shared_expert_gate row.
 // Reads W_shgate ONCE across up to MAX_T tokens with zero stack spill.
-template <uint MAX_T, bool PREFILL = false>
+template <uint MAX_T>
 static inline void zn_rtr_shgate_block(
     const device ushort4* X4,
     const device uint32_t* W_shgate,
@@ -233,7 +234,7 @@ static inline void zn_rtr_shgate_block(
     for (uint i = 0u; i < 16u; ++i) {
         const uint vi = lane + i * 32u;
         const float4 w_raw = zn_load_shgate_w4(W_shgate, W_shgate_s, W_shgate_b, vi, is_q8);
-        const float4 w = PREFILL ? float4(bfloat4(w_raw)) : w_raw;
+        const float4 w = float4(bfloat4(w_raw));
         #pragma unroll
         for (uint t = 0u; t < MAX_T; ++t) {
             if (t < n_tok) {
@@ -570,7 +571,7 @@ static inline void zn_topk_pair(
                 for (uint j = 0u; j < 8u; ++j) total += sel_p[j];
                 const float denom = float(bfloat(total));
                 #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) sel_p[j] = float(bfloat(sel_p[j] / denom));
+                for (uint j = 0u; j < 8u; ++j) sel_p[j] = float(bfloat(precise::divide(sel_p[j], denom)));
             }
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
@@ -923,8 +924,8 @@ kernel void qwen4_zinc_v3_down_pairs(
 
     if (slot < (has_pair ? 2u : 1u) && lane < RPS) {
         const uint tok = t0 + slot;
-        float tot = ((part[slot][0][lane] + part[slot][1][lane]) + (part[slot][2][lane] + part[slot][3][lane]))
-                  + ((part[slot][4][lane] + part[slot][5][lane]) + (part[slot][6][lane] + part[slot][7][lane]));
+        float tot = (part[slot][0][lane] + part[slot][1][lane]) + (part[slot][2][lane] + part[slot][3][lane])
+                  + (part[slot][4][lane] + part[slot][5][lane]) + (part[slot][6][lane] + part[slot][7][lane]);
         const ulong y_idx = ulong(tok) * N + row0 + lane;
         if ((params.flags & ZN_FLAG_ADD_SHARED) != 0u) {
             if ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u) {
@@ -978,7 +979,7 @@ kernel void qwen4_moe_prefill_router_bf16(
         }
         const uint n_tok = min(8u, T - tok0);
         const bool is_q8 = (params.flags & ZN_FLAG_SHGATE_Q8) != 0u;
-        zn_rtr_shgate_block<8u, true>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, tok0, n_tok, is_q8);
+        zn_rtr_shgate_block<8u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, tok0, n_tok, is_q8);
         return;
     }
 
@@ -1001,12 +1002,16 @@ kernel void qwen4_moe_prefill_router_bf16(
     threadgroup float As[BM][STRIDE];
     threadgroup float Bs[BN][STRIDE];
 
-    simdgroup_float8x8 C[2][2];
+    // Match the M1 split-K reduction without storing partial tiles in device memory.
+    // Rounding a single 2048-wide dot can change an expert's softmax weight.
+    const uint segment = T <= 32u ? 128u : T <= 96u ? 256u :
+                         T <= 160u ? 512u : T <= 1024u ? 1024u : 2048u;
+    simdgroup_float8x8 C[2][2], total[2][2];
     #pragma unroll
     for (uint mi = 0u; mi < 2u; ++mi) {
         #pragma unroll
         for (uint ni = 0u; ni < 2u; ++ni) {
-            C[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            total[mi][ni] = C[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
@@ -1045,6 +1050,16 @@ kernel void qwen4_moe_prefill_router_bf16(
             simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
             simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
         }
+        if (((kb + BK) & (segment - 1u)) == 0u) {
+            #pragma unroll
+            for (uint i = 0u; i < 2u; ++i) {
+                #pragma unroll
+                for (uint j = 0u; j < 2u; ++j) {
+                    total[i][j].thread_elements() += C[i][j].thread_elements();
+                    C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -1053,7 +1068,7 @@ kernel void qwen4_moe_prefill_router_bf16(
     for (uint mi = 0u; mi < 2u; ++mi) {
         #pragma unroll
         for (uint ni = 0u; ni < 2u; ++ni) {
-            simdgroup_store(C[mi][ni], &As[sg_m * 16u + mi * 8u][sg_n * 16u + ni * 8u], STRIDE);
+            simdgroup_store(total[mi][ni], &As[sg_m * 16u + mi * 8u][sg_n * 16u + ni * 8u], STRIDE);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

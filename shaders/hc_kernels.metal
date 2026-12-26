@@ -14,7 +14,7 @@
 // HcParams.flags bit layout (extends common.h HcParams):
 //   bit 0 (HC_FLAG_ZERO_CENTERED = 1u): 1 -> norm scale = 1.0f + w (Qwen4 default),
 //                                       0 -> norm scale = w (ones-centered checkpoint)
-//   bit 1 (HC_FLAG_PRECISE_RSQRT = 2u): 0 -> metal::rsqrt (decode, hc_v5 / _N_SOURCE),
+//   bit 1 (HC_FLAG_PRECISE_RSQRT = 2u): 0 -> decode (use sqrt then reciprocal for independent rows),
 //                                       1 -> metal::precise::rsqrt (prefill, _NP_SOURCE)
 //   bit 2 (HC_FLAG_INJ_RAW       = 4u): for qwen4_hc_prefill_tail_inject with has_inject=1:
 //                                       0 -> compute inject directly from Q8 block_inject_weight,
@@ -34,6 +34,13 @@ constant constexpr uint HC_NORM_PER = HC_H / 256u;      // 8
 // ============================================================================
 // Internal Helpers (all prefixed hc_)
 // ============================================================================
+
+static inline float hc_inv_rms(float tot, constant HcParams& params) {
+    const float denom = tot / float(HC_H) + params.eps;
+    if (params.flags & HC_FLAG_PRECISE_RSQRT) return precise::rsqrt(denom);
+    if (params.rows == 1u || (params.flags & Q4_INDEPENDENT_ROWS)) return 1.0f / precise::sqrt(denom);
+    return metal::rsqrt(denom);
+}
 
 // Force exact IEEE-754 RNE rounding to BF16 without fast-math fpext(fptrunc(x)) elision
 // or FMA contraction (preserves 0-ULP parity with eager BF16 multiply + add under any mathMode).
@@ -55,6 +62,7 @@ static inline float4 hc_ld_bf16x4(const device bfloat* p) {
 
 // Threadgroup Q8 vector load (exact port of hc_fused.py hc_load_vector_tg<bfloat, 4, 8>).
 static inline float hc_load_vector_tg_q8(const threadgroup bfloat* x, thread float* xt) {
+    #pragma clang fp reassociate(off)
     float sum = 0.0f;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
@@ -73,12 +81,13 @@ static inline float hc_qdot_q8(
     float                 bias,
     float                 sum
 ) {
+    #pragma clang fp reassociate(off)
     float accum = 0.0f;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
         accum += xt[i] * float(w[i]);
     }
-    return scale * accum + sum * bias;
+    return fma(scale, accum, sum * bias);
 }
 
 // ============================================================================
@@ -132,10 +141,7 @@ kernel void qwen4_hc_fused_norm(
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) tot += part[i];
 
-    const float denom = tot / float(HC_H) + params.eps;
-    const float inv = (params.flags & HC_FLAG_PRECISE_RSQRT)
-        ? metal::precise::rsqrt(denom)
-        : metal::rsqrt(denom);
+    const float inv = hc_inv_rms(tot, params);
     const bool zero_centered = (params.flags & HC_FLAG_ZERO_CENTERED) != 0u;
 
     #pragma unroll
@@ -209,11 +215,7 @@ kernel void qwen4_hc_fused_write_norm(
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) tot += part[i];
 
-    const float denom = tot / float(HC_H) + params.eps;
-    const float inv = (params.flags & HC_FLAG_PRECISE_RSQRT)
-        ? metal::precise::rsqrt(denom)
-        : (params.rows == 1u || (params.flags & Q4_INDEPENDENT_ROWS)
-            ? 1.0f / precise::sqrt(denom) : metal::rsqrt(denom));
+    const float inv = hc_inv_rms(tot, params);
     const bool zero_centered = (params.flags & HC_FLAG_ZERO_CENTERED) != 0u;
 
     device bfloat* op_h = h_out + base;
@@ -321,6 +323,7 @@ static inline void hc_down_v5_rps2(
     uint                   sg,
     uint                   lane
 ) {
+    #pragma clang fp reassociate(off)
     constexpr uint K           = HC_K;          // 8192
     constexpr uint R_LOW       = HC_LOWRANK;    // 256
     constexpr uint HC          = HC_S;          // 4
@@ -405,11 +408,11 @@ static inline void hc_down_v5_rps2(
         float v = (p0 + p1) + (p2 + p3);
         v *= 0.25f;
         if (is_down) {
-            act[m * R_LOW + tg * ROWS_PER_TG + r_loc] = bfloat(v / (1.0f + metal::exp(-v)));
+            act[m * R_LOW + tg * ROWS_PER_TG + r_loc] = bfloat(metal::precise::divide(v, 1.0f + metal::fast::exp(-v)));
         } else {
             const uint ir = (tg - N_DOWN_TGS) * ROWS_PER_TG + r_loc;
             if (ir < HC) {
-                inj[m * HC + ir] = bfloat(2.0f / (1.0f + metal::exp(-v)));
+                inj[m * HC + ir] = bfloat(metal::precise::divide(2.0f, 1.0f + metal::fast::exp(-v)));
             }
         }
     }
@@ -651,6 +654,7 @@ static inline void hc_up_v5_impl(
     uint                      sg,
     uint                      lane
 ) {
+    #pragma clang fp reassociate(off)
     constexpr uint H      = HC_H;            // 2048
     constexpr uint K      = HC_K;            // 8192
     constexpr uint ROW_U2 = HC_LOWRANK / 8u; // 32
@@ -694,7 +698,7 @@ static inline void hc_up_v5_impl(
             v += simd_shuffle_xor(v, ushort(4u));
             float gv = 0.0f;
             if (sub == 0u) {
-                gv = (1.0f / (1.0f + metal::exp(-v))) * float(xn[m * K + n]);
+                gv = (metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-v))) * float(xn[m * K + n]);
             }
             gv += simd_shuffle_down(gv, ushort(8u));
             gv += simd_shuffle_down(gv, ushort(16u));
@@ -928,6 +932,7 @@ kernel void qwen4_hc_prefill_tail_inject(
     uint  sg                        [[simdgroup_index_in_threadgroup]],
     uint  lane                      [[thread_index_in_simdgroup]]
 ) {
+    #pragma clang fp reassociate(off)
     const uint row = tg_pos.z;
     if (row >= params.rows) return;
 
@@ -956,7 +961,7 @@ kernel void qwen4_hc_prefill_tail_inject(
             const uint   n = s * HC_H + h;
             const bfloat x = xn_r[n];
             if (do_q8_inj) xs[h] = x;
-            const float g = hc_round_bf16(precise::divide(1.0f, 1.0f + precise::exp(-float(up_r[n]))));
+            const float g = hc_round_bf16(precise::divide(1.0f, 1.0f + fast::exp(-float(up_r[n]))));
             const float p = hc_round_bf16(g * float(x));
             acc[i] = (s == 0u) ? p : hc_round_bf16(acc[i] + p);
         }
@@ -1011,7 +1016,7 @@ kernel void qwen4_hc_prefill_tail_inject(
             for (uint i = 0u; i < 8u; ++i) v += part[t][i];
         }
         const float q    = hc_round_bf16(hc_round_bf16(v) * 0.25f);
-        const float gate = hc_round_bf16(precise::divide(1.0f, 1.0f + precise::exp(-q)));
+        const float gate = hc_round_bf16(precise::divide(1.0f, 1.0f + fast::exp(-q)));
         inj[(size_t)row * HC_S + t] = bfloat(2.0f * gate);
     }
 }

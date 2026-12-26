@@ -91,6 +91,7 @@ union GdnScanSmem {
 // Keep the BF16 intermediates of softplus, L2 normalisation and the output
 // gate. On Apple7, contraction across these casts changes the recurrent state.
 #pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
 static inline float gdn_log1p(float x) {
     const float xp1 = 1.0f + x;
     if (xp1 == metal::numeric_limits<float>::max()) {
@@ -99,21 +100,21 @@ static inline float gdn_log1p(float x) {
     if (xp1 == 1.0f) {
         return x;
     }
-    return x * (metal::precise::log(xp1) / (xp1 - 1.0f));
+    return x * (precise::divide(metal::fast::log(xp1), xp1 - 1.0f));
 }
 
 // nn.softplus(x) = logaddexp(x, 0) in bf16: rounds exp and log1p to bf16.
-static inline bfloat gdn_softplus_bf16(bfloat x) {
+static inline bfloat gdn_softplus_bf16(bfloat x, bool prefill) {
     const float xf = float(x);
     const bfloat neg_abs = bfloat(-metal::abs(xf));
     const bfloat positive = bfloat(metal::max(xf, 0.0f));
-    const bfloat exp_term = bfloat(metal::precise::exp(float(neg_abs)));
+    const bfloat exp_term = bfloat(prefill ? fast::exp(float(neg_abs)) : precise::exp(float(neg_abs)));
     const bfloat log_term = bfloat(gdn_log1p(float(exp_term)));
     return bfloat(float(positive) + float(log_term));
 }
 
 static inline float gdn_sigmoid_f32(float x) {
-    const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    const float sy = precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(x)));
     return (x < 0.0f) ? sy : (1.0f - sy);
 }
 
@@ -126,9 +127,9 @@ static inline float gdn_load_a_log(const device bfloat* A_log, uint hv, uint fla
 }
 
 // FP32 decay gate: exp(-exp(a_log_f32) * f32(softplus_bf16(a + dt_bias))).
-static inline float gdn_compute_g(bfloat a_val, bfloat dt_bias_val, float a_log_f32) {
+static inline float gdn_compute_g(bfloat a_val, bfloat dt_bias_val, float a_log_f32, bool prefill = false) {
     const bfloat apd = bfloat(float(a_val) + float(dt_bias_val));
-    const bfloat sp = gdn_softplus_bf16(apd);
+    const bfloat sp = gdn_softplus_bf16(apd, prefill);
     const float ea = metal::precise::exp(a_log_f32);
     return metal::precise::exp(-(ea * float(sp)));
 }
@@ -815,7 +816,7 @@ kernel void qwen4_gdn_prefill_prework(
             const size_t ba_off = size_t(row) * ba_stride + size_t(head);
             const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(head);
             beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]);
-            g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_bias[head], gdn_load_a_log(A_log, head, p.flags));
+            g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_bias[head], gdn_load_a_log(A_log, head, p.flags), true);
         }
     }
 

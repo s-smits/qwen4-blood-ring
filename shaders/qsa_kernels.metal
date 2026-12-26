@@ -1104,10 +1104,10 @@ kernel void qwen4_qsa_radix_keys(
 //   - Self-local bank-swizzled s_acc store into private sg_buf[sg] (512 B) eliminates
 //     separate s_sh[8][64] (2 KiB) with ZERO extra threadgroup_barriers (3 total / 64 keys)
 //     and ZERO bank conflicts in Phase 2 Softmax.
-//   - Padded p_sh[8][72] eliminates Phase 3 simdgroup_load(pf) bank conflicts; coalesced
+//   - Padded probability rows avoid bank conflicts during Phase 3. Coalesced
 //     64-bit K_s/K_b loads + ushort4 Q4 unpack cut quant ALU; 2-half epilogue aliases q_sh.
-//   - Static TG memory: 9,632 B (direct/dense) / 9,888 B (sparse) -> GUARANTEED
-//     3 TGs/core (768 threads/core = 3x occupancy!) on 32 KiB Apple7 GPUs, maxTG = 1024.
+//   - The dense prefill kernels reserve 520 half words per query head.
+//     Split-K and sparse kernels reserve just one 72-word tile per head.
 // ============================================================================
 
 template <bool IS_DIRECT, bool IS_P1, uint K_BITS, uint V_BITS>
@@ -1131,7 +1131,7 @@ static inline void qsa_sdpa_mma64_impl(
     constant QsaParams&  p,
     threadgroup half     (*q_sh)[256],
     threadgroup half     (*sg_buf)[8][32],
-    threadgroup half     (*p_sh)[72],
+    threadgroup half     (*p_sh)[(IS_DIRECT && !IS_P1) ? 520u : 72u],
     threadgroup float    (*a_diag)[8],
     threadgroup uint*    src_t_sh,
     threadgroup uint*    rescale_sh,
@@ -1145,7 +1145,7 @@ static inline void qsa_sdpa_mma64_impl(
     constexpr uint D        = Q4_QSA_D;   // 256
     constexpr uint GQA      = Q4_QSA_GQA; // 8
     constexpr uint TILE_T   = 64u;
-    constexpr uint P_STRIDE = 72u;
+    constexpr uint P_STRIDE = (IS_DIRECT && !IS_P1) ? 520u : 72u;
     constexpr uint KW_STR   = (K_BITS == 8u) ? 64u : 32u;
     constexpr uint VW_STR   = (V_BITS == 8u) ? 64u : 32u;
 
@@ -1166,11 +1166,11 @@ static inline void qsa_sdpa_mma64_impl(
     // MLX direct decode keeps the dequantized cache, scores and probabilities
     // in FP32. Reuse the MMA tiles as two 4 x 256 float buffers within
     // the dense window. Long BF16 contexts keep the 64-key matrix tiles.
-    if (IS_DIRECT && IS_P1 && p.seq_len == 1u && p.past_len < 2051u) {
+    if (IS_DIRECT && IS_P1 && p.seq_len <= 2u && p.past_len + p.seq_len <= 2051u) {
         threadgroup float* k_tile = reinterpret_cast<threadgroup float*>(&q_sh[0][0]);
         threadgroup float* v_tile = reinterpret_cast<threadgroup float*>(&sg_buf[0][0][0]);
-        const uint head = h_kv * GQA + sg;
-        const uint length = p.kv_capacity ? min(p.past_len + 1u, p.kv_capacity) : p.past_len + 1u;
+        const uint head = l * hq + h_kv * GQA + sg;
+        const uint length = min(p.past_len + l + 1u, p.kv_capacity);
         const uint chunk = (length + n_sp - 1u) / n_sp;
         const uint end = min((sp + 1u) * chunk, length);
         const uint out = head * n_sp + sp;
@@ -1418,39 +1418,60 @@ static inline void qsa_sdpa_mma64_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // ---- Phase 2: SIMD-parallel Online Softmax (bank-conflict-free reads -> p_sh) ----
-        const float sc0 = lane < cnt ? (DENSE ? float(bfloat(*s_rd0)) : *s_rd0) : -INFINITY;
-        const float sc1 = lane + 32u < cnt ? (DENSE ? float(bfloat(*s_rd1)) : *s_rd1) : -INFINITY;
-        const float m_blk = max(m_i, simd_max(max(sc0, sc1)));
-        const bool need_scale = (m_i != -INFINITY) && (m_blk != m_i);
-        const float alpha = (m_i == -INFINITY) ? 0.0f : (need_scale ? metal::fast::exp2((m_i - m_blk) * exp_scale) : 1.0f);
-        const float w0 = (lane < cnt)       ? metal::fast::exp2((sc0 - m_blk) * exp_scale) : 0.0f;
-        const float w1 = (lane + 32u < cnt) ? metal::fast::exp2((sc1 - m_blk) * exp_scale) : 0.0f;
-        l_i = l_i * alpha + simd_sum(w0 + w1);
-        m_i = m_blk;
-        if (DENSE && lim <= TILE_T) {
-            // A complete dense row fits in one tile. Match the BF16 softmax
-            // probabilities presented to the value projection in that case.
-            // MLX sums groups of four adjacent probabilities per lane.
-            float sum = 0.0f;
-            #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) {
-                const ushort at = ushort((lane & 7u) * 4u + j);
-                const float a = simd_shuffle(w0, at);
-                const float b = simd_shuffle(w1, at);
-                sum += lane < 8u ? a : b;
+        // Dense rows up to 512 keys fit in the padded probability buffer.
+        // Longer rows, sparse attention and split-K use online softmax.
+        const bool full = DENSE && lim <= 512u;
+        if (full) {
+            #pragma clang fp reassociate(off)
+            // Complete the score row before rounding softmax probabilities.
+            // Each SIMD group owns one query head across all 64-key tiles.
+            threadgroup bfloat* row = reinterpret_cast<threadgroup bfloat*>(p_sh[sg]);
+            row[pos + lane] = lane < cnt ? bfloat(*s_rd0) : bfloat(-INFINITY);
+            row[pos + lane + 32u] = lane + 32u < cnt ? bfloat(*s_rd1) : bfloat(-INFINITY);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (pos + TILE_T < lim) continue;
+            // Four adjacent scores per lane, then one partial sum per
+            // 128 keys. Round the probabilities before multiplying by V.
+            constexpr uint stride = 128u;
+            float top = -INFINITY;
+            for (uint j = 4u * lane; j < lim; j += stride) {
+                const float4 v = float4(*reinterpret_cast<threadgroup bfloat4*>(row + j));
+                top = max(top, max(max(v.x, v.y), max(v.z, v.w)));
             }
-            const float inv = 1.0f / simd_sum(lane < 16u ? sum : 0.0f);
-            reinterpret_cast<threadgroup bfloat*>(p_sh[sg])[lane] = bfloat(w0 * inv);
-            reinterpret_cast<threadgroup bfloat*>(p_sh[sg])[lane + 32u] = bfloat(w1 * inv);
+            top = simd_max(top);
+            float partial = 0.0f;
+            for (uint base = 0u; base < lim; base += stride) {
+                const uint j = base + lane * 4u;
+                const float4 v = j < lim ? float4(*reinterpret_cast<threadgroup bfloat4*>(row + j)) : float4(-INFINITY);
+                const float4 w = fast::exp(v - top);
+                const float block = simd_sum(((w.x + w.y) + w.z) + w.w);
+                if (lane == base / stride) partial = block;
+            }
+            const float inv = precise::divide(1.0f, simd_sum(partial));
+            // Clear the masked columns of the last 8-wide matrix tile too.
+            for (uint j = 4u * lane; j < ((lim + 7u) & ~7u); j += stride) {
+                threadgroup bfloat4* p4 = reinterpret_cast<threadgroup bfloat4*>(row + j);
+                *p4 = bfloat4(fast::exp(float4(*p4) - top) * inv);
+            }
             l_i = 1.0f;
+            if (lane == 0) rescale_sh[sg] = 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
+            const float sc0 = lane < cnt ? (DENSE ? float(bfloat(*s_rd0)) : *s_rd0) : -INFINITY;
+            const float sc1 = lane + 32u < cnt ? (DENSE ? float(bfloat(*s_rd1)) : *s_rd1) : -INFINITY;
+            const float m_blk = max(m_i, simd_max(max(sc0, sc1)));
+            const bool need_scale = (m_i != -INFINITY) && (m_blk != m_i);
+            const float alpha = (m_i == -INFINITY) ? 0.0f : (need_scale ? metal::fast::exp2((m_i - m_blk) * exp_scale) : 1.0f);
+            const float w0 = (lane < cnt)       ? metal::fast::exp2((sc0 - m_blk) * exp_scale) : 0.0f;
+            const float w1 = (lane + 32u < cnt) ? metal::fast::exp2((sc1 - m_blk) * exp_scale) : 0.0f;
+            l_i = l_i * alpha + simd_sum(w0 + w1);
+            m_i = m_blk;
             p_sh[sg][lane] = half(w0);
             p_sh[sg][lane + 32u] = half(w1);
+            if (lane < 8u)  a_diag[sg][lane] = (lane == sg) ? alpha : 0.0f;
+            if (lane == 0u) rescale_sh[sg]   = uint(need_scale);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (lane < 8u)  a_diag[sg][lane] = (lane == sg) ? alpha : 0.0f;
-        if (lane == 0u) rescale_sh[sg]   = uint(need_scale);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // ---- Phase 3: Simdgroup-local PV (ZERO threadgroup_barrier inside loop!) ----
         const uint any_rescale = simd_or((lane < 8u) ? rescale_sh[lane] : 0u);
@@ -1469,24 +1490,26 @@ static inline void qsa_sdpa_mma64_impl(
         const uint g_v   = sg >> 1u; // 0..3 (2 simdgroups per 64-dim group)
         const uint sub_v = sg & 1u;  // 0 or 1
 
-        for (uint t = 0u; t < cnt; t += 8u) {
-            const uint t_cnt = min(8u, cnt - t);
+        const uint pv_count = full ? lim : cnt;
+        const uint pv_base = full ? 0u : pos;
+        for (uint t = 0u; t < pv_count; t += 8u) {
+            const uint t_cnt = min(8u, pv_count - t);
             if (V_BITS == 16u) {
                 const uint u_base = lane >> 3u;
                 const uint c4     = (lane & 7u) << 2u;
                 if (u_base < t_cnt) {
-                    const uint st = IS_DIRECT ? (pos + t + u_base) : src_t_sh[t + u_base];
+                    const uint st = IS_DIRECT ? (pv_base + t + u_base) : src_t_sh[t + u_base];
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base][c4]) =
-                        DENSE && lim <= TILE_T
+                        full
                             ? *reinterpret_cast<const device half4*>(V_bf + bf_base + size_t(st) * D + d0 + c4)
                             : qsa_ld_bf16x4_h(V_bf + bf_base + size_t(st) * D + d0 + c4);
                 } else {
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base][c4]) = half4(0.0h);
                 }
                 if (u_base + 4u < t_cnt) {
-                    const uint st = IS_DIRECT ? (pos + t + u_base + 4u) : src_t_sh[t + u_base + 4u];
+                    const uint st = IS_DIRECT ? (pv_base + t + u_base + 4u) : src_t_sh[t + u_base + 4u];
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base + 4u][c4]) =
-                        DENSE && lim <= TILE_T
+                        full
                             ? *reinterpret_cast<const device half4*>(V_bf + bf_base + size_t(st) * D + d0 + c4)
                             : qsa_ld_bf16x4_h(V_bf + bf_base + size_t(st) * D + d0 + c4);
                 } else {
@@ -1497,7 +1520,7 @@ static inline void qsa_sdpa_mma64_impl(
                 const uint w_loc  = lane & 7u;
                 const uint w_idx  = g_v * 16u + sub_v * 8u + w_loc;
                 if (u_base < t_cnt) {
-                    const uint st   = IS_DIRECT ? (pos + t + u_base) : src_t_sh[t + u_base];
+                    const uint st   = IS_DIRECT ? (pv_base + t + u_base) : src_t_sh[t + u_base];
                     const uint word = V_w[vh_w_base + size_t(st) * 64ul + w_idx];
                     const size_t sbi = sb_base + size_t(st) * 4ul + g_v;
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base][w_loc * 4u]) =
@@ -1506,7 +1529,7 @@ static inline void qsa_sdpa_mma64_impl(
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base][w_loc * 4u]) = half4(0.0h);
                 }
                 if (u_base + 4u < t_cnt) {
-                    const uint st   = IS_DIRECT ? (pos + t + u_base + 4u) : src_t_sh[t + u_base + 4u];
+                    const uint st   = IS_DIRECT ? (pv_base + t + u_base + 4u) : src_t_sh[t + u_base + 4u];
                     const uint word = V_w[vh_w_base + size_t(st) * 64ul + w_idx];
                     const size_t sbi = sb_base + size_t(st) * 4ul + g_v;
                     *reinterpret_cast<threadgroup half4*>(&sg_buf[sg][u_base + 4u][w_loc * 4u]) =
@@ -1520,7 +1543,7 @@ static inline void qsa_sdpa_mma64_impl(
                 const uint w_loc = lane & 3u;
                 const uint w_idx = g_v * 8u + sub_v * 4u + w_loc;
                 if (u_loc < t_cnt) {
-                    const uint st   = IS_DIRECT ? (pos + t + u_loc) : src_t_sh[t + u_loc];
+                    const uint st   = IS_DIRECT ? (pv_base + t + u_loc) : src_t_sh[t + u_loc];
                     const uint word = V_w[vh_w_base + size_t(st) * 32ul + w_idx];
                     const size_t sbi = sb_base + size_t(st) * 4ul + g_v;
                     qsa_unpack_q4_h<DENSE>(word, float(V_s[sbi]), float(V_b[sbi]), &sg_buf[sg][u_loc][w_loc * 8u]);
@@ -1534,7 +1557,7 @@ static inline void qsa_sdpa_mma64_impl(
             simdgroup_half8x8 pf;
             simdgroup_load(pf, &p_sh[0][t], P_STRIDE);
             // Preserve small BF16 probabilities outside the FP16 range.
-            if (DENSE && lim <= TILE_T) {
+            if (full) {
                 simdgroup_float8x8 p32;
                 p32.thread_elements()[0] = as_type<float>(uint(as_type<ushort>(pf.thread_elements()[0])) << 16u);
                 p32.thread_elements()[1] = as_type<float>(uint(as_type<ushort>(pf.thread_elements()[1])) << 16u);
@@ -1782,6 +1805,48 @@ kernel void qwen4_qsa_direct_sdpa_p1_bf16(
     uint2                tg_pos [[threadgroup_position_in_grid]],
     uint2                tg_cnt [[threadgroups_per_grid]]
 ) {
+    // MLX vector attention below 1024 keys uses 32 interleaved chains.
+    // Each SIMD lane owns eight consecutive dimensions of a query head.
+    if (tg_cnt.x == 32u) {
+        #pragma clang fp reassociate(off)
+        constexpr uint D = Q4_QSA_D;
+        const uint sp = tg_pos.x;
+        const uint hkv = p.hkv ? p.hkv : Q4_QSA_HKV;
+        const uint kv = tg_pos.y % hkv;
+        const uint row = tg_pos.y / hkv;
+        const uint head = tg_pos.y * Q4_QSA_GQA + sg;
+        const uint base = head * D + lane * 8u;
+        const uint length = min(p.kv_capacity, p.past_len + row + 1u);
+        const float scale = p.attn_scale > 0.0f ? p.attn_scale : 0.0625f;
+        float q[8], o[8] = {};
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) q[j] = float(Q[base + j]) * scale;
+        float m = -FLT_MAX, sum = 0.0f;
+        for (uint i = sp; i < length; i += 32u) {
+            const size_t off = (size_t(kv) * p.kv_capacity + i) * D + lane * 8u;
+            float score = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) score += q[j] * float(K[off + j]);
+            score = simd_sum(score);
+            const float top = max(m, score);
+            const float factor = fast::exp(m - top);
+            const float weight = fast::exp(score - top);
+            m = top;
+            sum = sum * factor + weight;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                o[j] = o[j] * factor + weight * float(V[off + j]);
+            }
+        }
+        // Keep chains contiguous for the SIMD reduction in the second pass.
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) O_part[(base + j) * 32u + sp] = o[j];
+        if (lane == 0u) {
+            M_part[head * 32u + sp] = m;
+            L_part[head * 32u + sp] = sum;
+        }
+        return;
+    }
     threadgroup half  q_sh[8][256];
     threadgroup half  sg_buf[8][8][32];
     threadgroup half  p_sh[8][72];
@@ -1909,6 +1974,27 @@ kernel void qwen4_qsa_fused_sdpa_p2_gated(
     const uint n_sp = p.n_splits;
     if (lhq >= p.seq_len * hq || d >= D) return;
 
+    // The 32-chain BF16 path stores O_part as [head, dim, chain].
+    if (p.kv_mode == Q4_KV_MODE_BF16 && n_sp == 32u) {
+        const uint lane = d & 31u;
+        const uint sg = d >> 5u;
+        const uint ml = lhq * 32u + lane;
+        const float m = M_part[ml];
+        const float weight = fast::exp(m - simd_max(m));
+        const float sum = simd_sum(L_part[ml] * weight);
+        const uint gate_base = (p.flags & QSA_FLAG_Q_INTERLEAVED_GATE)
+            ? (2u * lhq + 1u) * D : lhq * D;
+        for (uint j = 0u; j < 32u; ++j) {
+            const uint col = sg * 32u + j;
+            const uint out = lhq * D + col;
+            const float value = precise::divide(simd_sum(O_part[out * 32u + lane] * weight), sum);
+            if (lane == 0u) {
+                Out[out] = bfloat(value) * q4_sigmoid_bf16(Gate[gate_base + col]);
+            }
+        }
+        return;
+    }
+
     const size_t ml_base = size_t(lhq) * n_sp;
     float m_max = -INFINITY;
     for (uint s = 0u; s < n_sp; ++s) {
@@ -1920,18 +2006,18 @@ kernel void qwen4_qsa_fused_sdpa_p2_gated(
         const float ls = L_part[ml_base + s];
         if (ls > 0.0f) {
             const float w = metal::fast::exp2(M_part[ml_base + s] - m_max);
-            l_tot += ls * w;
+            l_tot = fma(ls, w, l_tot);
             o_tot = fma(O_part[(ml_base + s) * D + d], w, o_tot);
         }
     }
-    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float inv_l = (l_tot > 0.0f) ? precise::divide(1.0f, l_tot) : 0.0f;
     const size_t out_idx = size_t(lhq) * D + d;
     const size_t gate_idx = (p.flags & QSA_FLAG_Q_INTERLEAVED_GATE)
         ? (size_t(lhq) * (2ul * D) + D + d)
         : out_idx;
-    // The single-row BF16 path rounds sigmoid before the product. The
-    // quantised path divides in FP32. Keep multi-row verification unchanged.
-    const float sig_g = p.seq_len != 1u ? q4_sigmoid_fast(float(Gate[gate_idx]))
+    // Decode and two-token verification share the same gate rounding.
+    // BF16 rounds each sigmoid operation, quantised attention divides in FP32.
+    const float sig_g = p.seq_len > 2u ? q4_sigmoid_fast(float(Gate[gate_idx]))
         : p.kv_mode == 0u ? float(q4_sigmoid_bf16(Gate[gate_idx]))
         : precise::divide(1.0f, 1.0f + fast::exp(-float(Gate[gate_idx])));
     Out[out_idx] = bfloat(o_tot * inv_l) * bfloat(sig_g);
@@ -1965,7 +2051,7 @@ kernel void qwen4_qsa_dense_prefill_sdpa(
 ) {
     threadgroup half  q_sh[8][256];
     threadgroup half  sg_buf[8][8][32];
-    threadgroup half  p_sh[8][72];
+    threadgroup half  p_sh[8][520];
     threadgroup float a_diag[8][8];
     threadgroup uint  src_t_sh[1];
     threadgroup uint  rescale_sh[8];
@@ -2002,7 +2088,7 @@ kernel void qwen4_qsa_dense_prefill_sdpa_bf16(
 ) {
     threadgroup half  q_sh[8][256];
     threadgroup half  sg_buf[8][8][32];
-    threadgroup half  p_sh[8][72];
+    threadgroup half  p_sh[8][520];
     threadgroup float a_diag[8][8];
     threadgroup uint  src_t_sh[1];
     threadgroup uint  rescale_sh[8];
