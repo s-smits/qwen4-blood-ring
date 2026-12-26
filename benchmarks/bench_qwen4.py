@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import statistics
 import sys
 import threading
@@ -128,7 +129,7 @@ def cmd_conc(url: str, n: int = 3, max_tokens: int = 96) -> int:
     return 0
 
 
-def cmd_eight(url: str, max_tokens: int = 64) -> int:
+def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_tps: float = 0.0) -> int:
     """Time five distinct waves and their reverse, including prefill and drain."""
     prompts = Path(__file__).with_name("eight_prompts.txt").read_text(encoding="utf-8").splitlines()
     if len(prompts) != 40 or len(set(prompts)) != 40 or not all(p.strip() for p in prompts):
@@ -136,10 +137,16 @@ def cmd_eight(url: str, max_tokens: int = 64) -> int:
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
 
+    if not math.isfinite(min_tps) or min_tps < 0:
+        raise ValueError("min_tps must be finite and non-negative")
+    print(f"concurrency=8 max_tokens={max_tokens} ignore_eos={ignore_eos}", flush=True)
+
     def complete(prompt: str) -> int:
         body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": prompt}],
                 "stream": True, "temperature": 0.0, "max_tokens": max_tokens,
                 "dry_multiplier": 0.0, "stream_options": {"include_usage": True}}
+        if ignore_eos:
+            body["ignore_eos"] = True
         req = urllib.request.Request(f"{url.rstrip('/')}/v1/chat/completions",
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         count = None
@@ -150,7 +157,7 @@ def cmd_eight(url: str, max_tokens: int = 64) -> int:
                     continue
                 payload = line[5:].strip()
                 if payload == b"[DONE]":
-                    if type(count) is int and 0 < count <= max_tokens:
+                    if type(count) is int and 0 < count <= max_tokens and (not ignore_eos or count == max_tokens):
                         return count
                     raise ValueError(f"invalid or missing completion_tokens: {count!r}")
                 packet = json.loads(payload)
@@ -174,9 +181,13 @@ def cmd_eight(url: str, max_tokens: int = 64) -> int:
         elapsed += wall
         rates.append(tokens / wall)
         print(f"group={group + 1} tokens={tokens} wall={wall:.4f}s tok/s={rates[-1]:.3f}", flush=True)
+    pooled = total / elapsed
     print(f"requests=80 tokens={total} wall={elapsed:.4f}s median={statistics.median(rates):.3f} "
-          f"pooled={total / elapsed:.3f} tok/s")
-    return 0
+          f"pooled={pooled:.3f} tok/s")
+    if min_tps:
+        hits = sum(rate >= min_tps for rate in rates)
+        print(f"target={min_tps:g} tok/s waves={hits}/{len(rates)} pooled_pass={pooled >= min_tps}")
+    return int(pooled < min_tps)
 
 
 def cmd_features(url: str) -> int:
@@ -319,7 +330,11 @@ def main() -> None:
     p.add_argument("cmd", choices=["health", "parity", "conc", "eight", "features", "all"])
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("-n", "--concurrency", type=int, default=3)
+    p.add_argument("--ignore-eos", action="store_true", help="eight only, require max_tokens from every stream")
+    p.add_argument("--min-tps", type=float, default=0.0, help="eight only, fail below this pooled token rate")
     args = p.parse_args()
+    if args.cmd != "eight" and (args.ignore_eos or args.min_tps):
+        p.error("--ignore-eos and --min-tps require the eight command")
 
     if args.cmd == "health":
         print(json.dumps(get_json(args.url, "/health?ping=true"), indent=2))
@@ -329,7 +344,7 @@ def main() -> None:
     if args.cmd == "conc":
         sys.exit(cmd_conc(args.url, args.concurrency, max(args.max_tokens, 96)))
     if args.cmd == "eight":
-        sys.exit(cmd_eight(args.url, args.max_tokens))
+        sys.exit(cmd_eight(args.url, args.max_tokens, ignore_eos=args.ignore_eos, min_tps=args.min_tps))
     if args.cmd == "features":
         sys.exit(cmd_features(args.url))
     if args.cmd == "all":

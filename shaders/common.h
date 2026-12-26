@@ -585,14 +585,41 @@ static inline float q4_q4_load16(const device bfloat* x, thread float* xt) {
     return s;
 }
 
+// Each routed projection can independently retain BF16 scales/biases or
+// use the lossless two-plane encoding from scripts/pack_affine24.py.
+constant constexpr uint Q4_GATE = 32u, Q4_UP = 64u, Q4_DOWN = 128u;
+
+static inline bool q4_packed(uint flags, uint projection) {
+#ifdef Q4_EXPERT_MASK
+    return (Q4_EXPERT_MASK & projection) != 0u;
+#else
+    return (flags & projection) != 0u;
+#endif
+}
+
+struct Q4Affine {
+    const device bfloat *s;
+    const device bfloat *b;
+    bool packed;
+
+    inline float2 load(ulong i) const thread {
+        if (!packed) return float2(float(s[i]), float(b[i]));
+        const uint code = reinterpret_cast<const device ushort*>(s)[i];
+        const uint lo = reinterpret_cast<const device uchar*>(b)[i];
+        const uint scale = (code & 0x8000u) | (0x3a80u + (code & 0x3ffu));
+        const uint bias = ((code & 0x4000u) << 1u) | (0x3400u + ((code >> 2u) & 0xf00u) + lo);
+        return as_type<float2>(uint2(scale, bias) << 16u);
+    }
+};
+
 // Single-token shift-free Q4 dot16: sc * dot(q, x) + bi * sx.
 static inline float q4_q4_dot16(
     uint2 p,
     const thread float* xt,
-    float sc,
-    float bi,
+    float2 sb,
     float sx
 ) {
+    const float sc = sb.x, bi = sb.y;
     const ushort4 w = as_type<ushort4>(p);
     float acc = 0.0f;
     acc = fma(float(w.x & 0x000Fu), xt[0],  acc);
@@ -619,9 +646,10 @@ static inline void q4_q4_dot16_x2(
     uint2 p,
     const thread float* xt0, float s0,
     const thread float* xt1, float s1,
-    float sc, float bi,
+    float2 sb,
     thread float& o0, thread float& o1
 ) {
+    const float sc = sb.x, bi = sb.y;
     const ushort4 w = as_type<ushort4>(p);
     const float w00 = float(w.x & 0x000Fu), w01 = float(w.x & 0x00F0u),
                 w02 = float(w.x & 0x0F00u), w03 = float(w.x & 0xF000u);
@@ -717,7 +745,7 @@ struct alignas(16) ZincParams {
     uint32_t top_k;       // [16] 8
     uint32_t group_size;  // [20] 64 (switch_mlp Q4 group size)
     uint32_t num_pairs;   // [24] (num_tokens + 1) / 2
-    uint32_t flags;       // [28] bit0: norm_topk_prob, bit1: fuse shared_y * shgate, bit2: Q8 shgate
+    uint32_t flags;       // [28] bits 0..4: routing/shared options, bits 5..7: packed gate/up/down
 };
 static_assert(sizeof(ZincParams) == 32u, "ZincParams must be 32 bytes");
 

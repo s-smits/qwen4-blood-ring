@@ -30,6 +30,8 @@ pub struct QLinearWeights {
     pub k: u32,
     pub bits: u32,
     pub gs: u32,
+    /// Only routed Q4 experts may use the planar 16+8 bit affine representation.
+    pub affine24: bool = false,
 }
 
 /// Hyper-connection residual mixer weights (4-stream `hc_norm`, low-rank `down`/`up`,
@@ -427,6 +429,30 @@ priv fn resolve_qlinear(
     }
 
     let opt_scales = sf.get_tensor(s_name)
+    if expected_outer > 0u32 && sf.get_tensor("$prefix.affine24") is .Some(meta) {
+        check_dtype(w_info, .U32)?
+        check_dtype(meta, .U8)?
+        let groups = expected_k.to_u64() / 64u64
+        if opt_scales.is_some() || sf.get_tensor(b_name).is_some() || expected_k == 0u32
+            || expected_k % 64u32 != 0u32 || w_info.shape[2] != groups * 8u64
+            || meta.ndim != 4u8 || meta.shape[0] != expected_outer.to_u64()
+            || meta.shape[1] != n_u64 || meta.shape[2] != groups || meta.shape[3] != 3u64
+            || w_info.data_offset % 8u64 != 0u64 || meta.data_offset % 4u64 != 0u64 || meta.byte_len % 6u64 != 0u64
+        {
+            fail .InvalidQuantFormat {
+                name: prefix.clone(), msg: "expected unambiguous aligned Q4 g64 affine24 expert bank",
+            }
+        }
+        // The parser already checked shape, extent and element count.
+        let bank = tensor_to_buf_ref(meta, chunks)?
+        let count = bank.len / 3u64
+        return QLinearWeights {
+            w: tensor_to_buf_ref(w_info, chunks)?,
+            s: bank.slice(0u64, 2u64 * count),
+            b: bank.slice(2u64 * count, count),
+            n: n_u64.to_u32(), k: expected_k, bits: 4u32, gs: 64u32, affine24: true,
+        }
+    }
     if opt_scales is .None {
         // Dense BF16 fallback (bits=16, gs=0)
         check_dtype(w_info, .BF16)?
@@ -1078,6 +1104,7 @@ priv fn test_append_qlinear(
     bits: u32,
     gs: u32,
     fill_byte: u8,
+    compact: bool = false,
 ) {
     let w_cols: u64 = (k.to_u64() * bits.to_u64()) / 32u64
     let g_cols: u64 = k.to_u64() / gs.to_u64()
@@ -1088,6 +1115,11 @@ priv fn test_append_qlinear(
     let sb_shape: str = if outer > 0u32 { "[$outer,$n,$g_cols]" } else { "[$n,$g_cols]" }
     test_append_tensor(mut hdr, mut payload, first, "$prefix.weight", "U32", w_shape, w_bytes, fill_byte)
     first = false
+    if compact {
+        test_append_tensor(mut hdr, mut payload, first, "$prefix.affine24", "U8",
+            "[$outer,$n,$g_cols,3]", sb_bytes / 2u64 * 3u64, fill_byte)
+        return
+    }
     test_append_tensor(mut hdr, mut payload, first, "$prefix.scales", "BF16", sb_shape, sb_bytes, fill_byte)
     test_append_tensor(mut hdr, mut payload, first, "$prefix.biases", "BF16", sb_shape, sb_bytes, fill_byte)
 }
@@ -1126,7 +1158,7 @@ priv fn test_append_moe(
     first = false
     test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.gate_proj", e, inter, h, 4u32, 64u32, 6u8)
     test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.up_proj", e, inter, h, 4u32, 64u32, 7u8)
-    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.down_proj", e, h, inter, 4u32, 64u32, 8u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.down_proj", e, h, inter, 4u32, 64u32, 8u8, !prefix.starts_with("mtp."))
     test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.gate_proj", 0u32, se_inter, h, 8u32, 128u32, 9u8)
     test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.up_proj", 0u32, se_inter, h, 8u32, 128u32, 10u8)
     test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.down_proj", 0u32, h, se_inter, 8u32, 128u32, 11u8)
@@ -1310,6 +1342,11 @@ test "load_stage_weights zero-copy maps GDN + PLE + QSA + MoE + embed + head + M
         assert sw.layers[0].is_linear
         assert sw.layers[0].gdn.is_some() && sw.layers[0].qsa.is_none() && sw.layers[0].ple.is_some()
         assert sw.layers[0].moe.sw_gate.bits == 4u32 && sw.layers[0].moe.sw_gate.gs == 64u32
+        let down = sw.layers[0].moe.sw_down
+        assert down.affine24 && !sw.layers[0].moe.sw_gate.affine24
+        assert down.s.len == 2048u64 && down.b.len == 1024u64
+        assert down.s.handle == down.b.handle && down.b.offset == down.s.offset + down.s.len
+        assert expert_preamble(sw).is_empty() // MTP retains regular down metadata.
         assert sw.layers[0].moe.se_gate.bits == 8u32 && sw.layers[0].moe.se_gate.gs == 128u32
         assert sw.layers[0].moe.se_router_gate.n == 1u32 && sw.layers[0].moe.se_router_gate.bits == 8u32
 

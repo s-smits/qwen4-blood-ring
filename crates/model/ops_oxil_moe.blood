@@ -9,7 +9,7 @@ namespace qwen4_model
 //   1. Optional GPU shared expert (`encode_shared_expert_gpu`) when `shared_y_opt` is `.None`.
 //   2. `qwen4_zinc_v3_rtr_multi`     : BF16 router [T, 256] (+ optional Q8/FP32 shgate [T]).
 //   3. `qwen4_oxil_route_pack_256`   : 1-TG exact BF16 softmax + top-8 + LPT-ordered CSR bucketing.
-//   4. `qwen4_oxil_gu_pack256_q4`    : 0 B SRAM, 0-barrier deduplicated Q4 g64 Gate+Up+SwiGLU.
+//   4. `qwen4_oxil_gu_pack256_affine`    : 0 B SRAM, 0-barrier deduplicated Q4 g64 Gate+Up+SwiGLU.
 //   5. `qwen4_oxil_down_pack256_q4`  : 0 B SRAM, 0-barrier deduplicated Q4 g64 Down -> D_part.
 //   6. `qwen4_oxil_reduce_bf16`      : Vectorized 8-expert tree sum + fused `shared_y * shgate`
 //                                      (or pre-gated ANE `shared_y`).
@@ -25,171 +25,11 @@ pub const OXIL_MOE_MAX_TOKENS: u32 = 32u32
 pub fn oxil_moe_kernel_names() -> Vec<str> {
     let out: Vec<str> = [
         "qwen4_oxil_route_pack_256",
-        "qwen4_oxil_gu_pack256_q4",
+        "qwen4_oxil_gu_pack256_affine",
         "qwen4_oxil_down_pack256_q4",
         "qwen4_oxil_reduce_bf16",
     ]
     out
-}
-
-@derive(Copy)
-priv enum OxilSharedMode {
-    /// Compute shared expert on GPU and fuse `fma(shgate[tok], shared_y, routed)` in `qwen4_oxil_reduce_bf16`.
-    GpuFused,
-    /// Use pre-gated ANE shared expert output and fuse `routed + shared_y` in `qwen4_oxil_reduce_bf16`.
-    AnePregated { shared_y: qwen4_metal.BufferRef },
-    /// Compute routed MoE ONLY (`ZN_FLAG_ADD_SHARED = 0`) for concurrent GPU || ANE overlap.
-    RoutedOnly,
-}
-
-priv fn oxil_encode_moe_impl(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    lw: MoeLayerWeights,
-    x: qwen4_metal.BufferRef,
-    out: qwen4_metal.BufferRef,
-    t_len: u32,
-    mode: OxilSharedMode,
-) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    if t_len == 0u32 {
-        return
-    }
-    if t_len > OXIL_MOE_MAX_TOKENS {
-        fail qwen4_metal.MetalError.InvalidArgument {
-            detail: "encode_oxil_moe_pack256 supports t_len in 1..=$OXIL_MOE_MAX_TOKENS, got $t_len",
-        }
-    }
-    if lw.sw_gate.bits != 4u32 || lw.sw_gate.gs != 64u32
-        || lw.sw_up.bits != 4u32 || lw.sw_up.gs != 64u32
-        || lw.sw_down.bits != 4u32 || lw.sw_down.gs != 64u32
-    {
-        fail qwen4_metal.MetalError.InvalidArgument {
-            detail: "OXIL MoE switch_mlp weights must be affine Q4 g64",
-        }
-    }
-
-    let saved_off: u64 = scratch.offset
-    errdefer { scratch.offset = saved_off }
-
-    let t_u64: u64 = t_len.to_u64()
-    let num_pairs: u32 = (t_len + 1u32) / 2u32
-    let is_shgate_q8: bool = lw.se_router_gate.is_quantized()
-    let need_shgate: bool = mode is .GpuFused
-
-    let flags: u32 = match mode {
-        .GpuFused => {
-            ZN_FLAG_NORM_TOPK
-                | ZN_FLAG_ADD_SHARED
-                | (if is_shgate_q8 { ZN_FLAG_SHGATE_Q8 } else { 0u32 })
-        }
-        .AnePregated { .. } => {
-            ZN_FLAG_NORM_TOPK
-                | ZN_FLAG_ADD_SHARED
-                | ZN_FLAG_SHARED_PREGATED
-                | ZN_FLAG_SKIP_SHGATE
-        }
-        .RoutedOnly => {
-            ZN_FLAG_NORM_TOPK | ZN_FLAG_SKIP_SHGATE
-        }
-    }
-
-    let zinc_params = pack_zinc_params(
-        t_len,
-        2048u32,
-        512u32,
-        256u32,
-        8u32,
-        64u32,
-        num_pairs,
-        flags,
-    )
-
-    // Optional GPU shared expert (reuses scratch internally before OXIL temporary buffers).
-    let shared_y: qwen4_metal.BufferRef = match mode {
-        .GpuFused => {
-            let sy = scratch.alloc(t_u64 * 2048u64 * 2u64)?
-            encode_shared_expert_gpu(mut cmd, ctx, mut scratch, lw, x, sy, t_len)?
-            sy
-        }
-        .AnePregated { shared_y } => shared_y,
-        .RoutedOnly => out,
-    }
-
-    // Router logits + 1 KiB OXIL route-pack tables + H_mid + D_part scratch allocations.
-    let logits = scratch.alloc(t_u64 * 256u64 * 2u64)?
-    let out_shgate: qwen4_metal.BufferRef = if need_shgate {
-        scratch.alloc(t_u64 * 4u64)?
-    } else {
-        logits
-    }
-    let active_experts = scratch.alloc(256u64 * 4u64)?
-    let exp_offsets = scratch.alloc(257u64 * 4u64)?
-    let sorted_slots = scratch.alloc(t_u64 * 8u64 * 4u64)?
-    let scores = scratch.alloc(t_u64 * 8u64 * 4u64)?
-    let num_active_experts = scratch.alloc(16u64)?
-    let indirect_args = scratch.alloc(6u64 * 4u64)?
-    let h_mid = scratch.alloc(t_u64 * 8u64 * 512u64 * 2u64)?
-    let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
-
-    // Safe non-null bindings for shgate weights/scales/biases even when FP32 or skipped.
-    let shgate_w = if !lw.se_router_gate.w.handle.is_null() {
-        lw.se_router_gate.w
-    } else {
-        lw.gate_bf16
-    }
-    let shgate_s = if !lw.se_router_gate.s.handle.is_null() {
-        lw.se_router_gate.s
-    } else {
-        lw.gate_bf16
-    }
-    let shgate_b = if !lw.se_router_gate.b.handle.is_null() {
-        lw.se_router_gate.b
-    } else {
-        lw.gate_bf16
-    }
-
-    // 1. BF16 Router [T, 256] + optional shared_expert_gate [T]: TG=(32, 8, 1), Grid=(1, 33 or 32, 1)
-    cmd.set_pso(ctx, "qwen4_zinc_v3_rtr_multi")?
-    cmd.set_bufs(0u64, [x, lw.gate_bf16, shgate_w, shgate_s, shgate_b, logits, out_shgate])?
-    cmd.set_bytes(7u64, zinc_params)?
-    let rtr_gy: u64 = if need_shgate { 33u64 } else { 32u64 }
-    cmd.dispatch_tg(1u64, rtr_gy, 1u64, 32u64, 8u64, 1u64)?
-
-    // 2. Single-TG Cross-Stream Route + LPT Expert-ID Bucketing: TG=(256, 1, 1), Grid=(1, 1, 1)
-    cmd.set_pso(ctx, "qwen4_oxil_route_pack_256")?
-    cmd.set_bufs(0u64, [
-        logits, active_experts, exp_offsets, sorted_slots, scores, num_active_experts, indirect_args,
-    ])?
-    cmd.set_bytes(7u64, zinc_params)?
-    cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-
-    // Both projections dispatch only the experts selected by the router.
-    cmd.set_pso(ctx, "qwen4_oxil_gu_pack256_q4")?
-    cmd.set_bufs(0u64, [
-        x, active_experts, exp_offsets, sorted_slots, num_active_experts, lw.sw_gate.w, lw.sw_gate.s,
-        lw.sw_gate.b, lw.sw_up.w, lw.sw_up.s, lw.sw_up.b, h_mid,
-    ])?
-    cmd.set_bytes(12u64, zinc_params)?
-    cmd.dispatch_indirect(indirect_args, 32u64, 2u64, 1u64)?
-
-    // Down projection uses the second uint3 in the same buffer.
-    cmd.set_pso(ctx, "qwen4_oxil_down_pack256_q4")?
-    cmd.set_bufs(0u64, [
-        h_mid, active_experts, exp_offsets, sorted_slots, num_active_experts, lw.sw_down.w,
-        lw.sw_down.s, lw.sw_down.b, d_part,
-    ])?
-    cmd.set_bytes(9u64, zinc_params)?
-    cmd.dispatch_indirect(indirect_args.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
-
-    // 5. Vectorized 8-Expert Weighted Sum + Optional Shared Expert Add: TG=(256, 1, 1), Grid=(2, T, 1)
-    cmd.set_pso(ctx, "qwen4_oxil_reduce_bf16")?
-    cmd.set_bufs(0u64, [d_part, scores, shared_y, out_shgate, out])?
-    cmd.set_bytes(5u64, zinc_params)?
-    cmd.dispatch_tg(2u64, t_u64, 1u64, 256u64, 1u64, 1u64)?
-
-    // Deterministic watermark rewind: all temporary OXIL buffers reclaimed, `out` stays live.
-    scratch.offset = saved_off
 }
 
 /// Encodes OXIL 1-TG cross-stream deduplicated MoE + Shared Expert for `t_len` in `1..=32`:
@@ -208,11 +48,11 @@ pub fn encode_oxil_moe_pack256(
     shared_y_opt: Option<qwen4_metal.BufferRef>,
     t_len: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let mode: OxilSharedMode = match shared_y_opt {
+    let mode: SharedExpertMode = match shared_y_opt {
         .Some(shared_y) => .AnePregated { shared_y },
         .None => .GpuFused,
     }
-    oxil_encode_moe_impl(mut cmd, ctx, mut scratch, lw, x, out, t_len, mode)?
+    encode_moe_impl(mut cmd, ctx, mut scratch, lw, x, out, t_len, mode, .Oxil)?
 }
 
 /// Encodes routed-only OXIL cross-stream MoE (`ZN_FLAG_ADD_SHARED = 0`, `ZN_FLAG_SKIP_SHGATE = 1`)
@@ -226,7 +66,7 @@ pub fn encode_oxil_moe_pack256_routed_only(
     out: qwen4_metal.BufferRef,
     t_len: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    oxil_encode_moe_impl(mut cmd, ctx, mut scratch, lw, x, out, t_len, .RoutedOnly)?
+    encode_moe_impl(mut cmd, ctx, mut scratch, lw, x, out, t_len, .RoutedOnly, .Oxil)?
 }
 
 // ============================================================================
@@ -545,10 +385,10 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
         let scratch = qwen4_metal.ScratchArena.new(ctx, 16u64 * 1024u64 * 1024u64)?
         defer scratch.free()
 
-        // Core Zinc v3_pairs parity sweep at T = 1, 2, 4, 8, 16 (both GPU-fused shgate & ANE pre-gated!)
-        let ts: [u32; 5] = [1u32, 2u32, 4u32, 8u32, 16u32]
-        for ti in 0u64..5u64 {
-            let t_len = ts[ti]
+        // Force paired Zinc as the independent reference through T=32.
+        // Automatic selection would use OXIL itself from T=8. Direct
+        // prefill uses different BF16 routing and has its own fixture.
+        for t_len in [1u32, 2u32, 4u32, 8u32, 16u32, 32u32] {
             let elems: u64 = t_len.to_u64() * 2048u64
 
             // Non-zero entry watermark verifies exact rewind back to caller's offset.
@@ -564,8 +404,8 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
                 mut cmd_a, ctx, mut scratch, lw, x_buf.as_ref(), ox_out.as_ref(), .None, t_len,
             )?
             assert scratch.offset == entry_mark
-            encode_moe_forward(
-                mut cmd_a, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .None,
+            encode_moe_impl(
+                mut cmd_a, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .GpuFused, .ZincPairs,
             )?
             assert scratch.offset == entry_mark
             let _ = cmd_a.commit_and_wait()?
@@ -582,8 +422,8 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
                 mut cmd_b, ctx, mut scratch, lw, x_buf.as_ref(), ox_out.as_ref(), .Some(ane_buf.as_ref()), t_len,
             )?
             assert scratch.offset == entry_mark
-            encode_moe_forward(
-                mut cmd_b, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .Some(ane_buf.as_ref()),
+            encode_moe_impl(
+                mut cmd_b, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .AnePregated { shared_y: ane_buf.as_ref() }, .ZincPairs,
             )?
             assert scratch.offset == entry_mark
             let _ = cmd_b.commit_and_wait()?
@@ -604,8 +444,8 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
             mut cmd_r, ctx, mut scratch, lw, x_buf.as_ref(), ox_out.as_ref(), 8u32,
         )?
         assert scratch.offset == 0u64
-        encode_moe_routed_only(
-            mut cmd_r, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), 8u32,
+        encode_moe_impl(
+            mut cmd_r, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), 8u32, .RoutedOnly, .ZincPairs,
         )?
         assert scratch.offset == 0u64
         let _ = cmd_r.commit_and_wait()?
@@ -613,26 +453,6 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
         assert max_ulp_r <= 1i32
         std.sys.Stdio.eprintln(
             "oxil_moe_pack256 vs zinc_v3 T=8 routed_only: max_ulp=$max_ulp_r 0ulp=$exact_r/${8u64 * 2048u64}",
-        )
-
-        // Upper boundary T = 32 parity vs `encode_moe_forward` (Prefill Direct at T = 32)
-        scratch.reset()
-        ox_out.zero_cpu()
-        zn_out.zero_cpu()
-        let cmd_32 = ctx.begin_batch()?
-        encode_oxil_moe_pack256(
-            mut cmd_32, ctx, mut scratch, lw, x_buf.as_ref(), ox_out.as_ref(), .None, 32u32,
-        )?
-        assert scratch.offset == 0u64
-        encode_moe_forward(
-            mut cmd_32, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), 32u32, .None,
-        )?
-        assert scratch.offset == 0u64
-        let _ = cmd_32.commit_and_wait()?
-        let (max_ulp_32, exact_32) = oxil_verify_bf16_parity(ox_out, zn_out, 32u64 * 2048u64, 1i32)?
-        assert max_ulp_32 <= 1i32
-        std.sys.Stdio.eprintln(
-            "oxil_moe_pack256 vs prefill_direct T=32 gpu_fused: max_ulp=$max_ulp_32 0ulp=$exact_32/${32u64 * 2048u64} peak_scratch=${scratch.peak_offset}B",
         )
 
         // Guardrails: t_len = 0 is a clean no-op; t_len = 33 fails closed with InvalidArgument.
