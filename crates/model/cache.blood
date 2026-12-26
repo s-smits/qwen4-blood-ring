@@ -158,13 +158,24 @@ priv fn grow_kv_slab(
 // 1. GdnState — Gated DeltaNet Recurrent Conv1d + FP32 SSM State + Lazy Rollback
 // ============================================================================
 
+/// Returns true when opt-in Scaled-INT16 GDN `ssm_state` storage is requested via
+/// `QWEN4_GDN_SSM_INT16=1` (keeps default FP32 `ssm_state` 100% compatible with `verify-golden`).
+pub fn gdn_ssm_int16_env_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("QWEN4_GDN_SSM_INT16") is .Some(v) {
+        v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "on"
+    } else {
+        false
+    }
+}
+
 /// Per-layer Gated DeltaNet recurrent state for one sequence.
 /// Default Qwen4 dimensions:
 /// - `conv_state`: `[3, 8192]` BF16 (`49,152` B)
-/// - `ssm_state`: `[32, 128, 128]` FP32 (`2,097,152` B)
+/// - `ssm_state`: `[32, 128, 128]` FP32 (`2,097,152` B), or when `ssm_int16 == true`
+///   (`QWEN4_GDN_SSM_INT16=1`): planar `[32, 128, 128]` INT16 + `[32, 128]` FP32 row scales (`1,064,960` B)
 /// - Lazy rollback buffers allocated on first `begin_spec_tx`:
-///   `snap_conv [3, 8192]` BF16, `snap_ssm [32, 128, 128]` FP32,
-///   `last_window [3 + 8, 8192]` BF16, `last_proj [8, 12352]` BF16.
+///   `snap_conv [3, 8192]` BF16, `snap_ssm` (matching `ssm_state.len`),
+///   `last_window [3 + 8, 8192]` BF16, `last_proj [8, 8256]` compact BF16 (`QKV + b + a`).
 pub struct GdnState {
     pub conv_state: qwen4_metal.GpuBuffer,
     pub ssm_state: qwen4_metal.GpuBuffer,
@@ -180,19 +191,22 @@ pub struct GdnState {
     pub proj_stride: u32,
     pub max_verify_steps: u32,
     pub pending_replay_keep: u32,
+    /// Opt-in per-row Scaled-INT16 `ssm_state` layout (`-49.2%` DRAM bandwidth & RAM).
+    pub ssm_int16: bool = false,
     /// GPU transactions allocate empty slots before encoding. Until a
     /// candidate completes, the live state is still the pre-verify state.
     priv awaiting_candidate: bool = false,
 }
 
-/// Allocates a zero-initialized `GdnState` (`conv_state` + `ssm_state`; rollback buffers stay lazy).
-pub fn GdnState.new(
+/// Allocates a zero-initialized `GdnState` with explicit `ssm_int16` mode selection.
+pub fn GdnState.new_with_ssm_int16(
     ctx: qwen4_metal.MetalContext,
     conv_keep: u32,
     conv_dim: u32,
     hv: u32,
     dv: u32,
     dk: u32,
+    ssm_int16: bool,
 ) -> GdnState needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
     if conv_keep == 0u32 || conv_dim == 0u32 || hv == 0u32 || dv == 0u32 || dk == 0u32 {
         fail .InvalidConfig {
@@ -200,7 +214,11 @@ pub fn GdnState.new(
         }
     }
     let conv_bytes: u64 = conv_keep.to_u64() * conv_dim.to_u64() * 2u64
-    let ssm_bytes: u64 = hv.to_u64() * dv.to_u64() * dk.to_u64() * 4u64
+    let ssm_bytes: u64 = if ssm_int16 {
+        hv.to_u64() * dv.to_u64() * (dk.to_u64() * 2u64 + 4u64)
+    } else {
+        hv.to_u64() * dv.to_u64() * dk.to_u64() * 4u64
+    }
     let proj_stride: u32 = conv_dim + hv * dv + 2u32 * hv
 
     let conv_state = alloc_zero_buf(ctx, conv_bytes)?
@@ -228,7 +246,55 @@ pub fn GdnState.new(
         proj_stride,
         max_verify_steps: MAX_SPEC_VERIFY_STEPS,
         pending_replay_keep: 0u32,
+        ssm_int16,
     }
+}
+
+/// Allocates a zero-initialized `GdnState` (`conv_state` + FP32 `ssm_state`; rollback buffers stay lazy).
+/// Keeps default FP32 `ssm_state` 100% compatible with `verify-golden`.
+pub fn GdnState.new(
+    ctx: qwen4_metal.MetalContext,
+    conv_keep: u32,
+    conv_dim: u32,
+    hv: u32,
+    dv: u32,
+    dk: u32,
+) -> GdnState needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    GdnState.new_with_ssm_int16(ctx, conv_keep, conv_dim, hv, dv, dk, false)?
+}
+
+/// Allocates a zero-initialized `GdnState`, opting into Scaled-INT16 when `QWEN4_GDN_SSM_INT16=1`.
+pub fn GdnState.new_from_env(
+    ctx: qwen4_metal.MetalContext,
+    conv_keep: u32,
+    conv_dim: u32,
+    hv: u32,
+    dv: u32,
+    dk: u32,
+) -> GdnState needs { std.Unsafe, qwen4_metal.MetalSys, std.sys.Env } fails { CacheError } {
+    GdnState.new_with_ssm_int16(ctx, conv_keep, conv_dim, hv, dv, dk, gdn_ssm_int16_env_enabled())?
+}
+
+/// Switches a zeroed/fresh `GdnState` to FP32 (`enabled == false`) or Scaled-INT16 (`enabled == true`),
+/// resizing `ssm_state` and releasing any stale `snap_ssm` buffer.
+pub fn GdnState.set_ssm_int16(
+    mut gdn: GdnState,
+    ctx: qwen4_metal.MetalContext,
+    enabled: bool,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    if gdn.ssm_int16 == enabled { return }
+    let ssm_bytes: u64 = if enabled {
+        gdn.hv.to_u64() * gdn.dv.to_u64() * (gdn.dk.to_u64() * 2u64 + 4u64)
+    } else {
+        gdn.hv.to_u64() * gdn.dv.to_u64() * gdn.dk.to_u64() * 4u64
+    }
+    let next_ssm = alloc_zero_buf(ctx, ssm_bytes)?
+    let prev_ssm = std.mem.replace(mut gdn.ssm_state, move next_ssm)
+    qwen4_metal.free_buffer(move prev_ssm)
+    let prev_snap = std.mem.replace(mut gdn.snap_ssm, .None)
+    free_opt_buf(move prev_snap)
+    gdn.ssm_int16 = enabled
+    gdn.pending_replay_keep = 0u32
 }
 
 /// A separate convolution destination avoids a blit encoder between layers.
@@ -275,7 +341,8 @@ pub fn GdnState.ensure_rollback_buffers(
         free_opt_buf(move prev)
     }
     if gdn.last_proj.is_none() {
-        let proj_bytes: u64 = gdn.max_verify_steps.to_u64() * gdn.proj_stride.to_u64() * 2u64
+        let compact_stride: u64 = gdn.conv_dim.to_u64() + 2u64 * gdn.hv.to_u64()
+        let proj_bytes: u64 = gdn.max_verify_steps.to_u64() * compact_stride * 2u64
         let b = alloc_shared_buf(ctx, proj_bytes)?
         let prev = std.mem.replace(mut gdn.last_proj, .Some(move b))
         free_opt_buf(move prev)
@@ -1717,6 +1784,17 @@ pub fn SequenceCache.new(
     }
 }
 
+/// Switches all GDN states in `seq` to FP32 or opt-in Scaled-INT16 `ssm_state` storage.
+pub fn SequenceCache.set_gdn_ssm_int16(
+    mut seq: SequenceCache,
+    ctx: qwen4_metal.MetalContext,
+    enabled: bool,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    for g in mut seq.gdn_states {
+        g.set_ssm_int16(ctx, enabled)?
+    }
+}
+
 /// Convenience constructor using `StageWeights`'s loaded manifest and config.
 pub fn SequenceCache.from_stage_weights(
     ctx: qwen4_metal.MetalContext,
@@ -2520,6 +2598,28 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         seq.gdn_states[0].exchange_candidate()
         seq.commit_spec_tx(1u32)?
         assert seq.gdn_states[0].pending_replay_keep == 1u32
+
+        // Verify opt-in Scaled-INT16 GdnState allocation & set_gdn_ssm_int16 toggle
+        let fp32_ssm_len = seq.gdn_states[0].ssm_state.len
+        seq.set_gdn_ssm_int16(ctx, true)?
+        assert seq.gdn_states[0].ssm_int16
+        assert seq.gdn_states[0].ssm_state.len < fp32_ssm_len
+        assert seq.gdn_states[0].snap_ssm.is_none()
+        seq.gdn_states[0].ensure_rollback_buffers(ctx)?
+        if seq.gdn_states[0].snap_ssm is .Some(ss_i16) {
+            assert ss_i16.len == seq.gdn_states[0].ssm_state.len
+        } else {
+            assert false
+        }
+        if seq.gdn_states[0].last_proj is .Some(lp_cmp) {
+            let exp_compact: u64 = seq.gdn_states[0].max_verify_steps.to_u64()
+                * (seq.gdn_states[0].conv_dim.to_u64() + 2u64 * seq.gdn_states[0].hv.to_u64()) * 2u64
+            assert lp_cmp.len == exp_compact
+        } else {
+            assert false
+        }
+        seq.set_gdn_ssm_int16(ctx, false)?
+        assert !seq.gdn_states[0].ssm_int16 && seq.gdn_states[0].ssm_state.len == fp32_ssm_len
 
         seq.free_all()
     }

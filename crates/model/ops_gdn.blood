@@ -12,6 +12,7 @@ pub const GDN_CONV_KERNEL: u64 = 4u64
 pub const GDN_QKV_DIM: u64 = 8192u64
 pub const GDN_Z_DIM: u64 = 4096u64
 pub const GDN_TOTAL_PROJ: u64 = 12_352u64
+pub const GDN_COMPACT_PROJ: u64 = 8256u64
 
 pub const GDN_CONV_KEEP: u32 = 3u32
 pub const GDN_B_DIM: u32 = 32u32
@@ -33,6 +34,9 @@ priv const GDN_DV_U32: u32 = 128u32
 priv const GDN_QKV_U32: u32 = 8192u32
 priv const GDN_Z_U32: u32 = 4096u32
 priv const GDN_PROJ_U32: u32 = 12352u32
+priv const GDN_COMPACT_PROJ_U32: u32 = 8256u32
+priv const GDN_FLAG_SKIP_SAVED_PROJ: u32 = 32u32
+priv const GDN_WY_FLAG_SSM_INT16: u32 = 2u32
 
 pub const GDN_Q_SCALE: f32 = 0.0883883476f32
 pub const GDN_NORM_EPS: f32 = 1e-6f32
@@ -40,16 +44,23 @@ pub const GDN_L2_EPS: f32 = 1e-6f32
 
 pub const GDN_CONV_STATE_BYTES: u64 = 3u64 * 8192u64 * 2u64
 pub const GDN_SSM_STATE_BYTES: u64 = 32u64 * 128u64 * 128u64 * 4u64
+pub const GDN_SSM_INT16_BYTES: u64 = 32u64 * 128u64 * (128u64 * 2u64 + 4u64)
 
 /// Canonical GDN kernel names in `shaders/gdn_kernels.metal`.
 pub fn gdn_kernel_names() -> Vec<str> {
     let out: Vec<str> = [
         "qwen4_gdn_batch_decode_step",
+        "qwen4_gdn_batch_decode_step_i16",
         "qwen4_gdn_batch_decode_step_multi",
+        "qwen4_gdn_batch_decode_step_multi_i16",
         "qwen4_gdn_batch_verify_step",
+        "qwen4_gdn_batch_verify_step_i16",
         "qwen4_gdn_batch_verify_step_multi_s2",
+        "qwen4_gdn_batch_verify_step_multi_s2_i16",
         "qwen4_gdn_batch_verify_step_multi",
+        "qwen4_gdn_batch_verify_step_multi_i16",
         "qwen4_gdn_verify_replay_single",
+        "qwen4_gdn_verify_replay_single_i16",
         "qwen4_gdn_prefill_prework",
         "qwen4_gdn_compute_g_beta",
         "qwen4_gdn_wy_solve16",
@@ -67,6 +78,7 @@ pub struct GdnStateView {
     pub snap_ssm: Option<qwen4_metal.BufferRef>,
     pub last_window: Option<qwen4_metal.BufferRef>,
     pub last_proj: Option<qwen4_metal.BufferRef>,
+    pub ssm_int16: bool = false,
 }
 
 priv fn gdn_opt_ref(opt: Option<qwen4_metal.GpuBuffer>) -> Option<qwen4_metal.BufferRef> {
@@ -81,6 +93,7 @@ pub fn GdnStateView.from_state(gdn: GdnState) -> GdnStateView {
         snap_ssm: gdn_opt_ref(gdn.snap_ssm),
         last_window: gdn_opt_ref(gdn.last_window),
         last_proj: gdn_opt_ref(gdn.last_proj),
+        ssm_int16: gdn.ssm_int16,
     }
 }
 
@@ -116,6 +129,21 @@ priv fn gdn_check_buf_len(r: qwen4_metal.BufferRef, need: u64, label: str) fails
     }
 }
 
+priv fn gdn_ssm_bytes(ssm_int16: bool) -> u64 {
+    if ssm_int16 { GDN_SSM_INT16_BYTES } else { GDN_SSM_STATE_BYTES }
+}
+
+priv fn gdn_batch_ssm_int16(states: [GdnStateView], label: str) -> bool fails { qwen4_metal.MetalError } {
+    if states.is_empty() { return false }
+    let mode = states[0u64].ssm_int16
+    for i in 1u64..states.len() {
+        if states[i].ssm_int16 != mode {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "$label: mixed FP32 and INT16 GDN states in batch" }
+        }
+    }
+    mode
+}
+
 priv fn gdn_check_io_and_states(
     x: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef, states: [GdnStateView], rows: u64, label: str,
 ) fails { qwen4_metal.MetalError } {
@@ -123,7 +151,7 @@ priv fn gdn_check_io_and_states(
     gdn_check_buf_len(out, rows * 2048u64 * 2u64, "$label out")?
     for i in 0u64..states.len() {
         gdn_check_buf_len(states[i].conv_state, GDN_CONV_STATE_BYTES, "$label conv_state")?
-        gdn_check_buf_len(states[i].ssm_state, GDN_SSM_STATE_BYTES, "$label ssm_state")?
+        gdn_check_buf_len(states[i].ssm_state, gdn_ssm_bytes(states[i].ssm_int16), "$label ssm_state")?
     }
 }
 
@@ -144,10 +172,11 @@ priv fn gdn_require_rollback_view(
     let .Some(lp) = st.last_proj else {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN spec_tx active requires GdnState.last_proj (call ensure_rollback_buffers)" }
     }
+    let save_steps: u64 = if steps > 1u32 { (steps - 1u32).to_u64() } else { 0u64 }
     gdn_check_buf_len(sc, GDN_CONV_STATE_BYTES, "snap_conv")?
-    gdn_check_buf_len(ss, GDN_SSM_STATE_BYTES, "snap_ssm")?
+    gdn_check_buf_len(ss, gdn_ssm_bytes(st.ssm_int16), "snap_ssm")?
     gdn_check_buf_len(lw, (GDN_CONV_KEEP.to_u64() + steps.to_u64()) * GDN_QKV_DIM * 2u64, "last_window")?
-    gdn_check_buf_len(lp, steps.to_u64() * GDN_TOTAL_PROJ * 2u64, "last_proj")?
+    gdn_check_buf_len(lp, save_steps * GDN_COMPACT_PROJ * 2u64, "last_proj")?
     (sc, ss, lw, lp)
 }
 
@@ -155,12 +184,12 @@ priv fn gdn_dispatch_batch_decode_step(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, lw: GdnLayerWeights,
     proj: qwen4_metal.BufferRef, conv_in: qwen4_metal.BufferRef, ssm_in: qwen4_metal.BufferRef,
     conv_out: qwen4_metal.BufferRef, ssm_out: qwen4_metal.BufferRef, y_norm: qwen4_metal.BufferRef,
-    batch: u32,
+    batch: u32, ssm_int16: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if gdn_buf_aliases(conv_in, conv_out) {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "qwen4_gdn_batch_decode_step: conv_out must not alias conv_in" }
     }
-    cmd.set_pso(ctx, "qwen4_gdn_batch_decode_step")?
+    cmd.set_pso(ctx, if ssm_int16 { "qwen4_gdn_batch_decode_step_i16" } else { "qwen4_gdn_batch_decode_step" })?
     cmd.set_bufs(0u64, [proj, conv_in, lw.conv1d_w, lw.a_log, lw.dt_bias, ssm_in, lw.norm_w, conv_out, ssm_out, y_norm])?
     cmd.set_bytes(10u64, gdn_pack_verify(lw, batch, 1u32, GDN_PROJ_U32, 0u32))?
     cmd.dispatch_tg(1u64, 1u64, GDN_HV * batch.to_u64(), 32u64, 16u64, 1u64)?
@@ -171,15 +200,24 @@ priv fn gdn_dispatch_batch_verify_step(
     proj: qwen4_metal.BufferRef, conv_in: qwen4_metal.BufferRef, ssm_in: qwen4_metal.BufferRef,
     conv_out: qwen4_metal.BufferRef, window: qwen4_metal.BufferRef,
     ssm_out: qwen4_metal.BufferRef, y_norm: qwen4_metal.BufferRef,
-    batch: u32, steps: u32,
+    batch: u32, steps: u32, write_window: bool, ssm_int16: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    if gdn_buf_aliases(conv_in, conv_out) || gdn_buf_aliases(conv_in, window) {
+    if gdn_buf_aliases(conv_in, conv_out) || (write_window && gdn_buf_aliases(conv_in, window)) {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "qwen4_gdn_batch_verify_step: conv_out and window must not alias conv_in" }
     }
-    cmd.set_pso(ctx, "qwen4_gdn_batch_verify_step")?
+    let flags: u32 = if write_window { GDN_FLAG_WRITE_CONV_WINDOW } else { 0u32 }
+    cmd.set_pso(ctx, if ssm_int16 { "qwen4_gdn_batch_verify_step_i16" } else { "qwen4_gdn_batch_verify_step" })?
     cmd.set_bufs(0u64, [proj, conv_in, lw.conv1d_w, lw.a_log, lw.dt_bias, ssm_in, lw.norm_w, conv_out, window, ssm_out, y_norm])?
-    cmd.set_bytes(11u64, gdn_pack_verify(lw, batch, steps, GDN_PROJ_U32, GDN_FLAG_WRITE_CONV_WINDOW))?
+    cmd.set_bytes(11u64, gdn_pack_verify(lw, batch, steps, GDN_PROJ_U32, flags))?
     cmd.dispatch_tg(1u64, 1u64, GDN_HV * batch.to_u64(), 32u64, 16u64, 1u64)?
+}
+
+priv fn gdn_verify_multi_pso(steps: u32, ssm_int16: bool) -> str {
+    if steps <= 2u32 {
+        if ssm_int16 { "qwen4_gdn_batch_verify_step_multi_s2_i16" } else { "qwen4_gdn_batch_verify_step_multi_s2" }
+    } else {
+        if ssm_int16 { "qwen4_gdn_batch_verify_step_multi_i16" } else { "qwen4_gdn_batch_verify_step_multi" }
+    }
 }
 
 // ============================================================================
@@ -214,6 +252,7 @@ priv fn gdn_decode_lanes(
     if b_u64 == 0u64 { return }
     let b_u32: u32 = b_u64.to_u32()
     gdn_check_io_and_states(x, out, states, b_u64, "decode_batch")?
+    let ssm_i16 = gdn_batch_ssm_int16(states, "decode_batch")?
 
     let temp_mark: u64 = scratch.offset
     defer { scratch.offset = temp_mark }
@@ -236,7 +275,7 @@ priv fn gdn_decode_lanes(
             c_out[i] = target
             ssm[i] = st.ssm_state
         }
-        cmd.set_pso(ctx, "qwen4_gdn_batch_decode_step_multi")?
+        cmd.set_pso(ctx, if ssm_i16 { "qwen4_gdn_batch_decode_step_multi_i16" } else { "qwen4_gdn_batch_decode_step_multi" })?
         cmd.set_bufs(0u64, [
             proj, lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_norm,
             c_in[0u64], c_in[1u64], c_in[2u64], c_in[3u64],
@@ -252,7 +291,7 @@ priv fn gdn_decode_lanes(
                 mut cmd, ctx, lw,
                 proj.try_slice(i * GDN_TOTAL_PROJ * 2u64, GDN_TOTAL_PROJ * 2u64)?,
                 st.conv_state, st.ssm_state, gdn_decode_target(conv_next, st, i)?,
-                st.ssm_state, y_norm.try_slice(i * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64)?, 1u32,
+                st.ssm_state, y_norm.try_slice(i * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64)?, 1u32, st.ssm_int16,
             )?
         }
     }
@@ -300,49 +339,71 @@ priv fn gdn_verify_lanes(
     let m_u32: u32 = m_u64.to_u32()
 
     gdn_check_io_and_states(x, out, states, m_u64, "verify_batch")?
+    let ssm_i16 = gdn_batch_ssm_int16(states, "verify_batch")?
+    let ssm_bytes = gdn_ssm_bytes(ssm_i16)
     if spec_tx_active {
         for i in 0u64..b_u64 { let _ = gdn_require_rollback_view(states[i], steps)? }
     }
 
     let proj_seq_bytes: u64 = s_u64 * GDN_TOTAL_PROJ * 2u64
-    let win_seq_bytes: u64 = (GDN_CONV_KEEP.to_u64() + s_u64) * GDN_QKV_DIM * 2u64
+    let save_steps_u64: u64 = if steps > 1u32 { s_u64 - 1u64 } else { 0u64 }
+    let save_proj_bytes: u64 = save_steps_u64 * GDN_COMPACT_PROJ * 2u64
     let y_bytes: u64 = s_u64 * GDN_Z_DIM * 2u64
 
     let temp_mark: u64 = scratch.offset
     defer { scratch.offset = temp_mark }
     let y_norm = scratch.alloc(m_u64 * GDN_Z_DIM * 2u64)?
-    let direct_proj: bool = spec_tx_active && b_u64 == 1u64
-    let proj = if direct_proj {
-        let (_, _, _, saved) = gdn_require_rollback_view(states[0u64], steps)?
-        saved.try_slice(0u64, proj_seq_bytes)?
-    } else {
-        scratch.alloc(b_u64 * proj_seq_bytes)?
-    }
+    let proj = scratch.alloc(b_u64 * proj_seq_bytes)?
     encode_qlinear_fused4(mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32)?
 
-    if spec_tx_active && exchange && b_u64 >= 2u64 && b_u64 <= 4u64 {
+    let multi_pso = gdn_verify_multi_pso(steps, ssm_i16)
+    let skip_save_flag: u32 = if !spec_tx_active || steps <= 1u32 { GDN_FLAG_SKIP_SAVED_PROJ } else { 0u32 }
+
+    if b_u64 <= 4u64 {
         let cin_b: [qwen4_metal.BufferRef; 4] = [states[0u64].conv_state; 4]
         let sin_b: [qwen4_metal.BufferRef; 4] = [states[0u64].ssm_state; 4]
         let cout_b: [qwen4_metal.BufferRef; 4] = [states[0u64].conv_state; 4]
         let win_b: [qwen4_metal.BufferRef; 4] = [states[0u64].conv_state; 4]
         let sout_b: [qwen4_metal.BufferRef; 4] = [states[0u64].ssm_state; 4]
         let sv_b: [qwen4_metal.BufferRef; 4] = [states[0u64].conv_state; 4]
+        let conv_tmp: Option<qwen4_metal.BufferRef> = if !spec_tx_active {
+            .Some(scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?)
+        } else {
+            .None
+        }
         let alias_err = false
         for i in 0u64..b_u64 {
             let st = states[i]
-            let (sc, ss, win, saved) = gdn_require_rollback_view(st, steps)?
-            if gdn_buf_aliases(st.conv_state, sc) || gdn_buf_aliases(st.ssm_state, ss) {
-                fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN snapshot aliases current state" }
+            if spec_tx_active {
+                let (sc, ss, win, saved) = gdn_require_rollback_view(st, steps)?
+                if gdn_buf_aliases(st.conv_state, sc) || gdn_buf_aliases(st.ssm_state, ss) {
+                    fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN snapshot aliases current state" }
+                }
+                if !exchange {
+                    cmd.blit_copy(st.conv_state, sc, GDN_CONV_STATE_BYTES)?
+                    cmd.blit_copy(st.ssm_state, ss, ssm_bytes)?
+                }
+                cin_b[i] = if exchange { st.conv_state } else { sc }
+                sin_b[i] = st.ssm_state
+                cout_b[i] = if exchange { sc } else { st.conv_state }
+                win_b[i] = win
+                sout_b[i] = if exchange { ss } else { st.ssm_state }
+                sv_b[i] = if save_proj_bytes > 0u64 { saved.try_slice(0u64, save_proj_bytes)? } else { saved }
+            } else {
+                let .Some(ct) = conv_tmp else {
+                    fail qwen4_metal.MetalError.InvalidArgument { detail: "missing conv_tmp scratch" }
+                }
+                let lane_ct = ct.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
+                cin_b[i] = st.conv_state
+                sin_b[i] = st.ssm_state
+                cout_b[i] = lane_ct
+                win_b[i] = lane_ct
+                sout_b[i] = st.ssm_state
+                sv_b[i] = lane_ct
             }
-            cin_b[i] = st.conv_state
-            sin_b[i] = st.ssm_state
-            cout_b[i] = sc
-            win_b[i] = win
-            sout_b[i] = ss
-            sv_b[i] = saved.try_slice(0u64, proj_seq_bytes)?
             for j in 0u64..i {
                 if gdn_buf_aliases(cout_b[i], cout_b[j]) || gdn_buf_aliases(sout_b[i], sout_b[j])
-                    || gdn_buf_aliases(win_b[i], win_b[j]) || gdn_buf_aliases(sv_b[i], sv_b[j])
+                    || (skip_save_flag == 0u32 && gdn_buf_aliases(sv_b[i], sv_b[j]))
                 {
                     alias_err = true
                 }
@@ -357,7 +418,7 @@ priv fn gdn_verify_lanes(
                 sout_b[i] = sout_b[0u64]
                 sv_b[i] = sv_b[0u64]
             }
-            cmd.set_pso(ctx, if steps <= 2u32 { "qwen4_gdn_batch_verify_step_multi_s2" } else { "qwen4_gdn_batch_verify_step_multi" })?
+            cmd.set_pso(ctx, multi_pso)?
             cmd.set_bufs(0u64, [
                 proj, lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_norm,
                 cin_b[0u64], cin_b[1u64], cin_b[2u64], cin_b[3u64],
@@ -367,9 +428,14 @@ priv fn gdn_verify_lanes(
                 sout_b[0u64], sout_b[1u64], sout_b[2u64], sout_b[3u64],
                 sv_b[0u64], sv_b[1u64], sv_b[2u64], sv_b[3u64],
             ])?
-            cmd.set_bytes(30u64, gdn_pack_verify(lw, b_u64.to_u32(), steps, GDN_PROJ_U32, 0u32))?
+            cmd.set_bytes(30u64, gdn_pack_verify(lw, b_u64.to_u32(), steps, GDN_PROJ_U32, skip_save_flag))?
             cmd.dispatch_tg(1u64, 1u64, GDN_HV * b_u64, 32u64, 16u64, 1u64)?
             encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
+            if conv_tmp is .Some(ct) {
+                for i in 0u64..b_u64 {
+                    cmd.blit_copy(ct.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?, states[i].conv_state, GDN_CONV_STATE_BYTES)?
+                }
+            }
             return
         }
     }
@@ -380,37 +446,40 @@ priv fn gdn_verify_lanes(
         let lane_proj = proj.try_slice(i * proj_seq_bytes, proj_seq_bytes)?
         let lane_y = y_norm.try_slice(i * y_bytes, y_bytes)?
         if spec_tx_active {
-            let (sc, ss, win, _) = gdn_require_rollback_view(st, steps)?
+            let (sc, ss, win, saved) = gdn_require_rollback_view(st, steps)?
             if gdn_buf_aliases(st.conv_state, sc) || gdn_buf_aliases(st.ssm_state, ss) {
                 fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN snapshot aliases current state" }
             }
             if !exchange {
                 cmd.blit_copy(st.conv_state, sc, GDN_CONV_STATE_BYTES)?
-                cmd.blit_copy(st.ssm_state, ss, GDN_SSM_STATE_BYTES)?
+                cmd.blit_copy(st.ssm_state, ss, ssm_bytes)?
             }
-            gdn_dispatch_batch_verify_step(
-                mut cmd, ctx, lw, lane_proj,
-                if exchange { st.conv_state } else { sc }, st.ssm_state,
-                if exchange { sc } else { st.conv_state }, win,
-                if exchange { ss } else { st.ssm_state }, lane_y, 1u32, steps,
-            )?
+            let c_in = if exchange { st.conv_state } else { sc }
+            let c_out = if exchange { sc } else { st.conv_state }
+            let s_out = if exchange { ss } else { st.ssm_state }
+            let sv = if save_proj_bytes > 0u64 { saved.try_slice(0u64, save_proj_bytes)? } else { saved }
+            cmd.set_pso(ctx, multi_pso)?
+            cmd.set_bufs(0u64, [
+                lane_proj, lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, lane_y,
+                c_in, c_in, c_in, c_in,
+                st.ssm_state, st.ssm_state, st.ssm_state, st.ssm_state,
+                c_out, c_out, c_out, c_out,
+                win, win, win, win,
+                s_out, s_out, s_out, s_out,
+                sv, sv, sv, sv,
+            ])?
+            cmd.set_bytes(30u64, gdn_pack_verify(lw, 1u32, steps, GDN_PROJ_U32, skip_save_flag))?
+            cmd.dispatch_tg(1u64, 1u64, GDN_HV, 32u64, 16u64, 1u64)?
         } else {
             let conv = scratch.alloc(GDN_CONV_STATE_BYTES)?
-            let win = scratch.alloc(win_seq_bytes)?
             gdn_dispatch_batch_verify_step(
-                mut cmd, ctx, lw, lane_proj, st.conv_state, st.ssm_state, conv, win, st.ssm_state, lane_y, 1u32, steps,
+                mut cmd, ctx, lw, lane_proj, st.conv_state, st.ssm_state, conv, conv, st.ssm_state, lane_y, 1u32, steps, false, ssm_i16,
             )?
             cmd.blit_copy(conv, st.conv_state, GDN_CONV_STATE_BYTES)?
             scratch.offset = mark
         }
     }
     encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
-    if spec_tx_active && !direct_proj {
-        for i in 0u64..b_u64 {
-            let (_, _, _, saved) = gdn_require_rollback_view(states[i], steps)?
-            cmd.blit_copy(proj.try_slice(i * proj_seq_bytes, proj_seq_bytes)?, saved, proj_seq_bytes)?
-        }
-    }
 }
 
 pub fn encode_gdn_verify(
@@ -448,14 +517,15 @@ pub fn encode_gdn_rollback_replay_view(
     let .Some(snap_ssm) = state.snap_ssm else {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_gdn_rollback_replay requires GdnState.snap_ssm" }
     }
+    let ssm_bytes = gdn_ssm_bytes(state.ssm_int16)
     gdn_check_buf_len(state.conv_state, GDN_CONV_STATE_BYTES, "replay conv_state")?
-    gdn_check_buf_len(state.ssm_state, GDN_SSM_STATE_BYTES, "replay ssm_state")?
+    gdn_check_buf_len(state.ssm_state, ssm_bytes, "replay ssm_state")?
     gdn_check_buf_len(snap_conv, GDN_CONV_STATE_BYTES, "replay snap_conv")?
-    gdn_check_buf_len(snap_ssm, GDN_SSM_STATE_BYTES, "replay snap_ssm")?
+    gdn_check_buf_len(snap_ssm, ssm_bytes, "replay snap_ssm")?
 
     if keep == 0u32 {
         cmd.blit_copy(snap_conv, state.conv_state, GDN_CONV_STATE_BYTES)?
-        cmd.blit_copy(snap_ssm, state.ssm_state, GDN_SSM_STATE_BYTES)?
+        cmd.blit_copy(snap_ssm, state.ssm_state, ssm_bytes)?
         return
     }
     if gdn_buf_aliases(snap_conv, state.conv_state) {
@@ -464,10 +534,10 @@ pub fn encode_gdn_rollback_replay_view(
     let .Some(last_proj) = state.last_proj else {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_gdn_rollback_replay requires GdnState.last_proj for keep=$keep" }
     }
-    let proj_slice = last_proj.try_slice(0u64, keep.to_u64() * GDN_TOTAL_PROJ * 2u64)?
-    cmd.set_pso(ctx, "qwen4_gdn_verify_replay_single")?
+    let proj_slice = last_proj.try_slice(0u64, keep.to_u64() * GDN_COMPACT_PROJ * 2u64)?
+    cmd.set_pso(ctx, if state.ssm_int16 { "qwen4_gdn_verify_replay_single_i16" } else { "qwen4_gdn_verify_replay_single" })?
     cmd.set_bufs(0u64, [proj_slice, snap_conv, lw.conv1d_w, lw.a_log, lw.dt_bias, snap_ssm, state.conv_state, state.ssm_state])?
-    cmd.set_bytes(8u64, gdn_pack_verify(lw, 1u32, keep, GDN_PROJ_U32, 0u32))?
+    cmd.set_bytes(8u64, gdn_pack_verify(lw, 1u32, keep, GDN_COMPACT_PROJ_U32, 0u32))?
     cmd.dispatch_tg(1u64, 1u64, GDN_HV, 32u64, 16u64, 1u64)?
 }
 
@@ -539,7 +609,7 @@ pub fn encode_gdn_prefill_zba_only(
 priv fn gdn_prefill_short_into_y(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, lw: GdnLayerWeights,
     st: GdnStateView, proj_bi: qwen4_metal.BufferRef, y_bi: qwen4_metal.BufferRef,
-    conv_tmp: qwen4_metal.BufferRef, win_tmp: qwen4_metal.BufferRef, seq_len: u32,
+    conv_tmp: qwen4_metal.BufferRef, seq_len: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let pos: u32 = 0u32
     let conv_in_cur = st.conv_state
@@ -548,15 +618,14 @@ priv fn gdn_prefill_short_into_y(
     while pos < seq_len {
         let rem = seq_len - pos
         let chunk = if rem > GDN_MAX_VERIFY_STEPS { GDN_MAX_VERIFY_STEPS } else { rem }
-        let win_len = (GDN_CONV_KEEP.to_u64() + chunk.to_u64()) * GDN_QKV_DIM * 2u64
         gdn_dispatch_batch_verify_step(
             mut cmd, ctx, lw,
             proj_bi.try_slice(pos.to_u64() * GDN_TOTAL_PROJ * 2u64, chunk.to_u64() * GDN_TOTAL_PROJ * 2u64)?,
             conv_in_cur, st.ssm_state, conv_out_cur,
-            win_tmp.try_slice(0u64, win_len)?,
+            conv_out_cur,
             st.ssm_state,
             y_bi.try_slice(pos.to_u64() * GDN_Z_DIM * 2u64, chunk.to_u64() * GDN_Z_DIM * 2u64)?,
-            1u32, chunk,
+            1u32, chunk, false, st.ssm_int16,
         )?
         last_wrote_tmp = (conv_out_cur == conv_tmp)
         let next_in = conv_out_cur
@@ -599,7 +668,8 @@ priv fn gdn_prefill_wy_into_y(
     cmd.set_bytes(5u64, pack_gdn_wy_params(1u32, seq_len, GDN_HK_U32, GDN_HV_U32, GDN_DK_U32, n_blks_u32, GDN_SOL_FLOATS, 0u32))?
     cmd.dispatch_tg(GDN_HK, n_blks_u64, 1u64, 128u64, 1u64, 1u64)?
 
-    let scan_flags: u32 = if has_init_state { GDN_WY_FLAG_HAS_INIT_STATE } else { 0u32 }
+    let scan_flags: u32 = (if has_init_state { GDN_WY_FLAG_HAS_INIT_STATE } else { 0u32 })
+        | (if state.ssm_int16 { GDN_WY_FLAG_SSM_INT16 } else { 0u32 })
     cmd.set_pso(ctx, "qwen4_gdn_wy_scan16")?
     cmd.set_bufs(0u64, [q_out, k_out, v_out, sol_out, state.ssm_state, y_raw, state.ssm_state])?
     cmd.set_bytes(7u64, pack_gdn_wy_params(1u32, seq_len, GDN_HK_U32, GDN_HV_U32, GDN_DK_U32, n_blks_u32, GDN_SOL_FLOATS, scan_flags))?
@@ -623,7 +693,7 @@ pub fn encode_gdn_prefill_body(
     if seq_len == 0u32 { return }
     let l_u64 = seq_len.to_u64()
     gdn_check_buf_len(state.conv_state, GDN_CONV_STATE_BYTES, "prefill conv_state")?
-    gdn_check_buf_len(state.ssm_state, GDN_SSM_STATE_BYTES, "prefill ssm_state")?
+    gdn_check_buf_len(state.ssm_state, gdn_ssm_bytes(state.ssm_int16), "prefill ssm_state")?
     gdn_check_buf_len(out, l_u64 * 2048u64 * 2u64, "prefill out")?
 
     let temp_mark = scratch.offset
@@ -662,15 +732,13 @@ pub fn encode_gdn_prefill_batch(
 
     let per_seq_mark = scratch.offset
     if seq_len < GDN_WY_MIN_PREFILL_LEN {
-        let max_chunk = if seq_len < GDN_MAX_VERIFY_STEPS { seq_len } else { GDN_MAX_VERIFY_STEPS }
         let conv_tmp = scratch.alloc(GDN_CONV_STATE_BYTES)?
-        let win_tmp = scratch.alloc((GDN_CONV_KEEP.to_u64() + max_chunk.to_u64()) * GDN_QKV_DIM * 2u64)?
         for bi in 0u64..b_u64 {
             gdn_prefill_short_into_y(
                 mut cmd, ctx, lw, states[bi],
                 proj.try_slice(bi * proj_seq_bytes, proj_seq_bytes)?,
                 y_norm.try_slice(bi * y_seq_bytes, y_seq_bytes)?,
-                conv_tmp, win_tmp, seq_len,
+                conv_tmp, seq_len,
             )?
         }
     } else {
@@ -1135,5 +1203,348 @@ test "live metal GPU: GDN prefill short (<16), OXIL WY Block-16 (>=16), chunked 
         assert should_use_ane_gdn_qkv(256u32, true)
         assert !should_use_ane_gdn_qkv(255u32, true)
         assert !should_use_ane_gdn_qkv(512u32, false)
+    }
+}
+
+priv fn gdn_new_test_state_i16(ctx: qwen4_metal.MetalContext) -> GdnState
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError, qwen4_metal.MetalError }
+{
+    GdnState.new_with_ssm_int16(ctx, 3u32, GDN_QKV_U32, GDN_HV_U32, GDN_DV_U32, GDN_DK_U32, true)?
+}
+
+priv fn gdn_bf16_cos_and_max(a: qwen4_metal.GpuBuffer, b: qwen4_metal.GpuBuffer, elems: u64) -> (f64, f64)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
+{
+    let ha = Vec.filled<u16>(elems, 0u16)
+    let hb = Vec.filled<u16>(elems, 0u16)
+    a.read_u16_slice(0u64, mut ha)?
+    b.read_u16_slice(0u64, mut hb)?
+    let dot: f64 = 0.0f64
+    let na2: f64 = 0.0f64
+    let nb2: f64 = 0.0f64
+    let max_abs: f64 = 0.0f64
+    for i in 0u64..elems {
+        let va: f64 = bf16_to_f32_bits(ha[i]).to_f64()
+        let vb: f64 = bf16_to_f32_bits(hb[i]).to_f64()
+        dot += va * vb
+        na2 += va * va
+        nb2 += vb * vb
+        let d: f64 = if va >= vb { va - vb } else { vb - va }
+        if d > max_abs { max_abs = d }
+    }
+    let cos: f64 = if na2 > 0.0f64 && nb2 > 0.0f64 { dot / ((na2 * nb2).sqrt()) } else { 1.0f64 }
+    (cos, max_abs)
+}
+
+priv fn gdn_ssm_i16_cos_and_max(fp32_buf: qwen4_metal.GpuBuffer, i16_buf: qwen4_metal.GpuBuffer) -> (f64, f64)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
+{
+    let q_elems: u64 = GDN_HV * GDN_DV * GDN_DK
+    let rows: u64 = GDN_HV * GDN_DV
+    let fp = Vec.filled<f32>(q_elems, 0.0f32)
+    let q_raw = Vec.filled<u16>(q_elems, 0u16)
+    let scales = Vec.filled<f32>(rows, 0.0f32)
+    fp32_buf.read_f32_slice(0u64, mut fp)?
+    i16_buf.read_u16_slice(0u64, mut q_raw)?
+    i16_buf.read_f32_slice(q_elems * 2u64, mut scales)?
+
+    let dot: f64 = 0.0f64
+    let na2: f64 = 0.0f64
+    let nb2: f64 = 0.0f64
+    let max_abs: f64 = 0.0f64
+    for r in 0u64..rows {
+        let sc: f64 = scales[r].to_f64()
+        let base: u64 = r * GDN_DK
+        for c in 0u64..GDN_DK {
+            let idx = base + c
+            let va: f64 = fp[idx].to_f64()
+            let u = q_raw[idx].to_i32()
+            let qi: i32 = if u >= 32768i32 { u - 65536i32 } else { u }
+            let vb: f64 = qi.to_f64() * sc
+            dot += va * vb
+            na2 += va * va
+            nb2 += vb * vb
+            let d: f64 = if va >= vb { va - vb } else { vb - va }
+            if d > max_abs { max_abs = d }
+        }
+    }
+    let cos: f64 = if na2 > 0.0f64 && nb2 > 0.0f64 { dot / ((na2 * nb2).sqrt()) } else { 1.0f64 }
+    (cos, max_abs)
+}
+
+test "live metal GPU: GDN Scaled-INT16 ssm_state parity (256 steps + verify/rollback/prefill) & B=4x7L timing" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir(model_test_shader_dir("gdn_kernels.metal"), ["qlinear.metal", "gdn_kernels.metal"], [qlinear_kernel_names(), gdn_kernel_names()])?
+
+        let tw = gdn_make_test_weights(ctx)?
+        defer gdn_free_test_weights(move tw)
+        let lw = tw.lw
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 32u64 * 1024u64 * 1024u64)?
+        defer scratch.free()
+
+        // 1) Verify memory footprint savings
+        let st_fp32 = gdn_new_test_state(ctx)?
+        let st_i16 = gdn_new_test_state_i16(ctx)?
+        defer st_fp32.free()
+        defer st_i16.free()
+        assert !st_fp32.ssm_int16 && st_fp32.ssm_state.len == GDN_SSM_STATE_BYTES
+        assert st_i16.ssm_int16 && st_i16.ssm_state.len == GDN_SSM_INT16_BYTES
+        assert GDN_SSM_INT16_BYTES == 1_064_960u64
+
+        // 2) 256 sequential decode steps: FP32 vs Scaled-INT16 accuracy (check at 64 and 256 steps)
+        let steps_n: u64 = 256u64
+        let x_seq = ctx.alloc_shared(steps_n * 4096u64)?
+        let out_fp32 = ctx.alloc_shared(steps_n * 4096u64)?
+        let out_i16 = ctx.alloc_shared(steps_n * 4096u64)?
+        defer x_seq.free()
+        defer out_fp32.free()
+        defer out_i16.free()
+        gdn_fill_test_tokens(x_seq, steps_n, 137u32)
+
+        let cmd64 = ctx.begin_batch()?
+        gdn_run_decode_seq(mut cmd64, ctx, mut scratch, lw, st_fp32, x_seq, out_fp32, 64u64)?
+        gdn_run_decode_seq(mut cmd64, ctx, mut scratch, lw, st_i16, x_seq, out_i16, 64u64)?
+        let _ = cmd64.commit_and_wait()?
+        let (out_cos64, out_max64) = gdn_bf16_cos_and_max(out_fp32, out_i16, 64u64 * 2048u64)?
+        let (ssm_cos64, ssm_max64) = gdn_ssm_i16_cos_and_max(st_fp32.ssm_state, st_i16.ssm_state)?
+
+        let cmd256 = ctx.begin_batch()?
+        for t in 64u64..steps_n {
+            encode_gdn_decode(mut cmd256, ctx, mut scratch, lw, st_fp32, x_seq.slice(t * 4096u64, 4096u64), out_fp32.slice(t * 4096u64, 4096u64))?
+            encode_gdn_decode(mut cmd256, ctx, mut scratch, lw, st_i16, x_seq.slice(t * 4096u64, 4096u64), out_i16.slice(t * 4096u64, 4096u64))?
+        }
+        let _ = cmd256.commit_and_wait()?
+        assert scratch.offset == 0u64
+
+        let (out_cos, out_max) = gdn_bf16_cos_and_max(out_fp32, out_i16, steps_n * 2048u64)?
+        let (ssm_cos, ssm_max) = gdn_ssm_i16_cos_and_max(st_fp32.ssm_state, st_i16.ssm_state)?
+        std.sys.Stdio.eprintln("[gdn-i16] 64-step  parity: out_cos=$out_cos64 out_max_abs=$out_max64 ssm_cos=$ssm_cos64 ssm_max_abs=$ssm_max64")
+        std.sys.Stdio.eprintln("[gdn-i16] 256-step parity: out_cos=$out_cos out_max_abs=$out_max ssm_cos=$ssm_cos ssm_max_abs=$ssm_max")
+        assert out_cos64 > 0.9999f64 && ssm_cos64 > 0.9999f64
+        assert out_cos > 0.9999f64 && ssm_cos > 0.9999f64
+
+        // 3) Scaled-INT16 B=2 verify (S=2) + exchange_candidate + partial rollback (keep=1) & full reject (keep=0)
+        let v_i16_0 = gdn_new_test_state_i16(ctx)?
+        let v_i16_1 = gdn_new_test_state_i16(ctx)?
+        let ref_i16_1 = gdn_new_test_state_i16(ctx)?
+        defer v_i16_0.free()
+        defer v_i16_1.free()
+        defer ref_i16_1.free()
+        v_i16_0.ensure_rollback_buffers(ctx)?
+        v_i16_1.ensure_rollback_buffers(ctx)?
+
+        let x_b2s2 = ctx.alloc_shared(4u64 * 4096u64)?
+        let out_b2s2 = ctx.alloc_shared(4u64 * 4096u64)?
+        let out_ref1 = ctx.alloc_shared(4096u64)?
+        defer x_b2s2.free()
+        defer out_b2s2.free()
+        defer out_ref1.free()
+        gdn_fill_test_tokens(x_b2s2, 4u64, 59u32)
+
+        let views2: [GdnStateView; 2] = [GdnStateView.from_state(v_i16_0), GdnStateView.from_state(v_i16_1)]
+        let cmd_v2 = ctx.begin_batch()?
+        gdn_verify_lanes(mut cmd_v2, ctx, mut scratch, lw, views2, x_b2s2.as_ref(), out_b2s2.as_ref(), 2u32, true, true)?
+        encode_gdn_decode(mut cmd_v2, ctx, mut scratch, lw, ref_i16_1, x_b2s2.slice(0u64, 4096u64), out_ref1.as_ref())?
+        let _ = cmd_v2.commit_and_wait()?
+        v_i16_0.exchange_candidate()
+        v_i16_1.exchange_candidate()
+
+        // Partial rollback keep=1 on lane 0 via compact saved_proj + qwen4_gdn_verify_replay_single_i16
+        v_i16_0.commit_spec(1u32, 2u32)?
+        assert v_i16_0.pending_replay_keep == 1u32
+        let cmd_rb1 = ctx.begin_batch()?
+        encode_gdn_rollback_replay(mut cmd_rb1, ctx, lw, mut v_i16_0, 1u32)?
+        let _ = cmd_rb1.commit_and_wait()?
+        assert v_i16_0.pending_replay_keep == 0u32
+        gdn_assert_u16_eq(v_i16_0.conv_state, ref_i16_1.conv_state, 3u64 * 8192u64)?
+        let (rb_cos, rb_max) = gdn_bf16_cos_and_max(out_b2s2, out_ref1, 2048u64)?
+        assert rb_cos > 0.9999f64 && rb_max <= 0.02f64
+        // Full reject keep=0 on lane 1 restores initial zero INT16 state verbatim
+        v_i16_1.commit_spec(0u32, 2u32)?
+        let zero_check = Vec.filled<u8>(GDN_SSM_INT16_BYTES, 1u8)
+        v_i16_1.ssm_state.read_u8_slice(0u64, mut zero_check)?
+        for b in zero_check { assert b == 0u8 }
+
+        // 4) Scaled-INT16 OXIL WY Block-16 prefill (L=20) & chunked continuation (16+16)
+        let x_32 = ctx.alloc_shared(32u64 * 4096u64)?
+        let out_wy_fp = ctx.alloc_shared(32u64 * 4096u64)?
+        let out_wy_i16 = ctx.alloc_shared(32u64 * 4096u64)?
+        let out_wy_chk = ctx.alloc_shared(32u64 * 4096u64)?
+        let st_wy_fp = gdn_new_test_state(ctx)?
+        let st_wy_i16 = gdn_new_test_state_i16(ctx)?
+        let st_wy_chk = gdn_new_test_state_i16(ctx)?
+        defer x_32.free()
+        defer out_wy_fp.free()
+        defer out_wy_i16.free()
+        defer out_wy_chk.free()
+        defer st_wy_fp.free()
+        defer st_wy_i16.free()
+        defer st_wy_chk.free()
+        gdn_fill_test_tokens(x_32, 32u64, 211u32)
+
+        let cmd_wy = ctx.begin_batch()?
+        encode_gdn_prefill_state(mut cmd_wy, ctx, mut scratch, lw, st_wy_fp, x_32.as_ref(), out_wy_fp.as_ref(), 32u32, false, .None)?
+        encode_gdn_prefill_state(mut cmd_wy, ctx, mut scratch, lw, st_wy_i16, x_32.as_ref(), out_wy_i16.as_ref(), 32u32, false, .None)?
+        encode_gdn_prefill_state(mut cmd_wy, ctx, mut scratch, lw, st_wy_chk, x_32.slice(0u64, 16u64 * 4096u64), out_wy_chk.slice(0u64, 16u64 * 4096u64), 16u32, false, .None)?
+        encode_gdn_prefill_state(mut cmd_wy, ctx, mut scratch, lw, st_wy_chk, x_32.slice(16u64 * 4096u64, 16u64 * 4096u64), out_wy_chk.slice(16u64 * 4096u64, 16u64 * 4096u64), 16u32, true, .None)?
+        let _ = cmd_wy.commit_and_wait()?
+        let (wy_cos, _) = gdn_bf16_cos_and_max(out_wy_fp, out_wy_i16, 32u64 * 2048u64)?
+        let (chk_cos, _) = gdn_bf16_cos_and_max(out_wy_fp, out_wy_chk, 32u64 * 2048u64)?
+        let (wy_ssm_cos, wy_ssm_max) = gdn_ssm_i16_cos_and_max(st_wy_fp.ssm_state, st_wy_chk.ssm_state)?
+        std.sys.Stdio.eprintln("[gdn-i16] WY prefill32/chunk16+16: wy_cos=$wy_cos chk_cos=$chk_cos ssm_cos=$wy_ssm_cos ssm_max=$wy_ssm_max")
+        assert wy_cos > 0.99999f64
+        assert chk_cos > 0.9999f64
+        assert wy_ssm_cos > 0.9999f64
+
+        // 5) Real M1 GPU timing benchmark: 7 distinct GDN layers x B=4 (cold DRAM across layers!)
+        let n_layers: u64 = 7u64
+        let n_batch: u64 = 4u64
+        let fp_states: Vec<GdnState> = Vec.with_capacity<GdnState>(n_layers * n_batch)
+        let i16_states: Vec<GdnState> = Vec.with_capacity<GdnState>(n_layers * n_batch)
+        for _ in 0u64..(n_layers * n_batch) {
+            let sf = gdn_new_test_state(ctx)?
+            sf.ensure_rollback_buffers(ctx)?
+            fp_states.push(move sf)
+            let si = gdn_new_test_state_i16(ctx)?
+            si.ensure_rollback_buffers(ctx)?
+            i16_states.push(move si)
+        }
+        defer { for s in move fp_states { s.free() } }
+        defer { for s in move i16_states { s.free() } }
+
+        let proj_s2 = ctx.alloc_shared(n_batch * 2u64 * GDN_TOTAL_PROJ * 2u64)?
+        let y_s2 = ctx.alloc_shared(n_batch * 2u64 * GDN_Z_DIM * 2u64)?
+        defer proj_s2.free()
+        defer y_s2.free()
+        // Populate non-zero projections & seed non-zero states so Apple GPU memory compression cannot skew timing!
+        let p_ptr = std.ffi.MutPtr.from_raw<u16>(proj_s2.ptr.raw())
+        let p_elems = n_batch * 2u64 * GDN_TOTAL_PROJ
+        for i in 0u64..p_elems {
+            let v: i32 = ((i.to_u32() * 17u32 + 3u32) % 31u32).to_i32() - 15i32
+            p_ptr.write_at(i, f32_to_bf16_rne(v.to_f32() * 0.05f32))
+        }
+        // Copy non-zero converged FP32 & INT16 states into all 28 layer*batch slots
+        for idx in 0u64..(n_layers * n_batch) {
+            qwen4_metal.copy_shared_bytes(st_fp32.conv_state, 0u64, fp_states[idx].conv_state, 0u64, GDN_CONV_STATE_BYTES)
+            qwen4_metal.copy_shared_bytes(st_fp32.ssm_state, 0u64, fp_states[idx].ssm_state, 0u64, GDN_SSM_STATE_BYTES)
+            qwen4_metal.copy_shared_bytes(st_i16.conv_state, 0u64, i16_states[idx].conv_state, 0u64, GDN_CONV_STATE_BYTES)
+            qwen4_metal.copy_shared_bytes(st_i16.ssm_state, 0u64, i16_states[idx].ssm_state, 0u64, GDN_SSM_INT16_BYTES)
+        }
+
+        // Warmup + 10 timed iterations of 7-layer B=4 S=2 verify kernel (FP32 vs INT16)
+        let fp_ver_ms: f64 = 0.0f64
+        let i16_ver_ms: f64 = 0.0f64
+        let fp_dec_ms: f64 = 0.0f64
+        let i16_dec_ms: f64 = 0.0f64
+        let iters: u64 = 10u64
+        for it in 0u64..(iters + 2u64) {
+            let cf = ctx.begin_batch()?
+            for l in 0u64..n_layers {
+                let b0 = l * n_batch
+                let s0 = fp_states[b0]
+                let s1 = fp_states[b0 + 1u64]
+                let s2 = fp_states[b0 + 2u64]
+                let s3 = fp_states[b0 + 3u64]
+                let (sc0, ss0, w0, sv0) = gdn_require_rollback_view(GdnStateView.from_state(s0), 2u32)?
+                let (sc1, ss1, w1, sv1) = gdn_require_rollback_view(GdnStateView.from_state(s1), 2u32)?
+                let (sc2, ss2, w2, sv2) = gdn_require_rollback_view(GdnStateView.from_state(s2), 2u32)?
+                let (sc3, ss3, w3, sv3) = gdn_require_rollback_view(GdnStateView.from_state(s3), 2u32)?
+                cf.set_pso(ctx, "qwen4_gdn_batch_verify_step_multi_s2")?
+                cf.set_bufs(0u64, [
+                    proj_s2.as_ref(), lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_s2.as_ref(),
+                    s0.conv_state.as_ref(), s1.conv_state.as_ref(), s2.conv_state.as_ref(), s3.conv_state.as_ref(),
+                    s0.ssm_state.as_ref(), s1.ssm_state.as_ref(), s2.ssm_state.as_ref(), s3.ssm_state.as_ref(),
+                    sc0, sc1, sc2, sc3, w0, w1, w2, w3, ss0, ss1, ss2, ss3, sv0, sv1, sv2, sv3,
+                ])?
+                cf.set_bytes(30u64, gdn_pack_verify(lw, 4u32, 2u32, GDN_PROJ_U32, 0u32))?
+                cf.dispatch_tg(1u64, 1u64, GDN_HV * 4u64, 32u64, 16u64, 1u64)?
+            }
+            let ms_f = cf.commit_and_wait()?
+
+            let ci = ctx.begin_batch()?
+            for l in 0u64..n_layers {
+                let b0 = l * n_batch
+                let s0 = i16_states[b0]
+                let s1 = i16_states[b0 + 1u64]
+                let s2 = i16_states[b0 + 2u64]
+                let s3 = i16_states[b0 + 3u64]
+                let (sc0, ss0, w0, sv0) = gdn_require_rollback_view(GdnStateView.from_state(s0), 2u32)?
+                let (sc1, ss1, w1, sv1) = gdn_require_rollback_view(GdnStateView.from_state(s1), 2u32)?
+                let (sc2, ss2, w2, sv2) = gdn_require_rollback_view(GdnStateView.from_state(s2), 2u32)?
+                let (sc3, ss3, w3, sv3) = gdn_require_rollback_view(GdnStateView.from_state(s3), 2u32)?
+                ci.set_pso(ctx, "qwen4_gdn_batch_verify_step_multi_s2_i16")?
+                ci.set_bufs(0u64, [
+                    proj_s2.as_ref(), lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_s2.as_ref(),
+                    s0.conv_state.as_ref(), s1.conv_state.as_ref(), s2.conv_state.as_ref(), s3.conv_state.as_ref(),
+                    s0.ssm_state.as_ref(), s1.ssm_state.as_ref(), s2.ssm_state.as_ref(), s3.ssm_state.as_ref(),
+                    sc0, sc1, sc2, sc3, w0, w1, w2, w3, ss0, ss1, ss2, ss3, sv0, sv1, sv2, sv3,
+                ])?
+                ci.set_bytes(30u64, gdn_pack_verify(lw, 4u32, 2u32, GDN_PROJ_U32, 0u32))?
+                ci.dispatch_tg(1u64, 1u64, GDN_HV * 4u64, 32u64, 16u64, 1u64)?
+            }
+            let ms_i = ci.commit_and_wait()?
+
+            let df = ctx.begin_batch()?
+            for l in 0u64..n_layers {
+                let b0 = l * n_batch
+                let s0 = fp_states[b0]
+                let s1 = fp_states[b0 + 1u64]
+                let s2 = fp_states[b0 + 2u64]
+                let s3 = fp_states[b0 + 3u64]
+                let (sc0, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s0), 1u32)?
+                let (sc1, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s1), 1u32)?
+                let (sc2, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s2), 1u32)?
+                let (sc3, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s3), 1u32)?
+                df.set_pso(ctx, "qwen4_gdn_batch_decode_step_multi")?
+                df.set_bufs(0u64, [
+                    proj_s2.as_ref(), lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_s2.as_ref(),
+                    s0.conv_state.as_ref(), s1.conv_state.as_ref(), s2.conv_state.as_ref(), s3.conv_state.as_ref(),
+                    sc0, sc1, sc2, sc3,
+                    s0.ssm_state.as_ref(), s1.ssm_state.as_ref(), s2.ssm_state.as_ref(), s3.ssm_state.as_ref(),
+                ])?
+                df.set_bytes(18u64, gdn_pack_verify(lw, 4u32, 1u32, GDN_PROJ_U32, 0u32))?
+                df.dispatch_tg(1u64, 1u64, GDN_HV * 4u64, 32u64, 16u64, 1u64)?
+            }
+            let ms_df = df.commit_and_wait()?
+
+            let di = ctx.begin_batch()?
+            for l in 0u64..n_layers {
+                let b0 = l * n_batch
+                let s0 = i16_states[b0]
+                let s1 = i16_states[b0 + 1u64]
+                let s2 = i16_states[b0 + 2u64]
+                let s3 = i16_states[b0 + 3u64]
+                let (sc0, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s0), 1u32)?
+                let (sc1, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s1), 1u32)?
+                let (sc2, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s2), 1u32)?
+                let (sc3, _, _, _) = gdn_require_rollback_view(GdnStateView.from_state(s3), 1u32)?
+                di.set_pso(ctx, "qwen4_gdn_batch_decode_step_multi_i16")?
+                di.set_bufs(0u64, [
+                    proj_s2.as_ref(), lw.conv1d_w, lw.a_log, lw.dt_bias, lw.norm_w, y_s2.as_ref(),
+                    s0.conv_state.as_ref(), s1.conv_state.as_ref(), s2.conv_state.as_ref(), s3.conv_state.as_ref(),
+                    sc0, sc1, sc2, sc3,
+                    s0.ssm_state.as_ref(), s1.ssm_state.as_ref(), s2.ssm_state.as_ref(), s3.ssm_state.as_ref(),
+                ])?
+                di.set_bytes(18u64, gdn_pack_verify(lw, 4u32, 1u32, GDN_PROJ_U32, 0u32))?
+                di.dispatch_tg(1u64, 1u64, GDN_HV * 4u64, 32u64, 16u64, 1u64)?
+            }
+            let ms_di = di.commit_and_wait()?
+
+            if it >= 2u64 {
+                fp_ver_ms += ms_f
+                i16_ver_ms += ms_i
+                fp_dec_ms += ms_df
+                i16_dec_ms += ms_di
+            }
+        }
+        let n_f = iters.to_f64()
+        let v_fp = fp_ver_ms / n_f
+        let v_i16 = i16_ver_ms / n_f
+        let d_fp = fp_dec_ms / n_f
+        let d_i16 = i16_dec_ms / n_f
+        std.sys.Stdio.eprintln("[gdn-bench B=4 x 7L] verify_s2 FP32=${v_fp}ms INT16=${v_i16}ms speedup=${v_fp / v_i16}x | decode_s1 FP32=${d_fp}ms INT16=${d_i16}ms speedup=${d_fp / d_i16}x")
+        assert v_i16 > 0.0f64 && v_fp > 0.0f64
     }
 }
