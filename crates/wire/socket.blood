@@ -14,9 +14,10 @@ pub const NET_SERVICE_TYPE_VI: i32 = 3i32
 pub const NET_SERVICE_TYPE_VO: i32 = 4i32
 pub const NET_SERVICE_TYPE_RD: i32 = 8i32
 
-pub const DEFAULT_TCP_BUF_KB: u32 = 2048u32
+pub const DEFAULT_TCP_BUF_KB: u32 = 4096u32
 pub const USB4_TCP_BUF_KB: u32 = 4096u32
 pub const FALLBACK_TCP_BUF_BYTES: i32 = 262144i32
+priv const SMALL_COALESCE_MAX_BYTES: u64 = 4096u64
 
 @derive(Copy, Eq, Show)
 pub enum QosClass { Vo, Vi, Rd, Be }
@@ -80,11 +81,14 @@ pub fn tune_tcp_socket(fd: std.os.BorrowedFd, buf_kb: u32, qos: str) needs { std
     let _ = try_set_sockopt(fd, IPPROTO_IP, IP_TOS, q.ip_tos())
     let _ = try_set_sockopt(fd, std.os.SOL_SOCKET, SO_NET_SERVICE_TYPE, q.net_service_type())
     let req_bytes: i32 = ((if buf_kb > 0u32 { buf_kb } else { DEFAULT_TCP_BUF_KB }).to_u64() * 1024u64).to_i32()
-    if !try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, req_bytes)
-        || !try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, req_bytes)
-    {
-        let _ = try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, FALLBACK_TCP_BUF_BYTES)
-        let _ = try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, FALLBACK_TCP_BUF_BYTES)
+    let tiers: [i32; 4] = [req_bytes, 2097152i32, 1048576i32, FALLBACK_TCP_BUF_BYTES]
+    for sz in tiers {
+        if sz > req_bytes { continue }
+        if try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sz)
+            && try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz)
+        {
+            break
+        }
     }
 }
 
@@ -177,7 +181,21 @@ priv fn pack_frame_hdr_checked(hdr: FrameHeader, plen: u64) -> [u8; 18] fails { 
 }
 
 pub fn send_frame(fd: std.os.BorrowedFd, hdr: FrameHeader, payload: [u8]) needs { std.os.Libc } fails { WireError } {
-    let hdr_bytes: [u8; 18] = pack_frame_hdr_checked(hdr, payload.len())?
+    let plen: u64 = payload.len()
+    let hdr_bytes: [u8; 18] = pack_frame_hdr_checked(hdr, plen)?
+    if plen == 0u64 {
+        let iov: [[u8]; 1] = [hdr_bytes]
+        send_vectored_all(fd, iov)?
+        return
+    }
+    if plen <= SMALL_COALESCE_MAX_BYTES {
+        let buf: [u8; 4114] = [0u8; 4114]
+        let _ = std.slice.copy_from<u8>(mut buf[0u64..18u64], hdr_bytes)
+        let _ = std.slice.copy_from<u8>(mut buf[18u64..18u64 + plen], payload)
+        let iov: [[u8]; 1] = [buf[0u64..18u64 + plen]]
+        send_vectored_all(fd, iov)?
+        return
+    }
     let iov: [[u8]; 2] = [hdr_bytes, payload]
     send_vectored_all(fd, iov)?
 }
@@ -191,9 +209,18 @@ pub fn send_frame_vectored(fd: std.os.BorrowedFd, hdr: FrameHeader, parts: [[u8]
     let hdr_bytes: [u8; 18] = pack_frame_hdr_checked(hdr, plen)?
     let n: u64 = parts.len()
     if n == 0u64 { let iov: [[u8]; 1] = [hdr_bytes]; send_vectored_all(fd, iov)? }
-    else if n == 1u64 { let iov: [[u8]; 2] = [hdr_bytes, parts[0u64]]; send_vectored_all(fd, iov)? }
-    else if n == 2u64 { let iov: [[u8]; 3] = [hdr_bytes, parts[0u64], parts[1u64]]; send_vectored_all(fd, iov)? }
-    else {
+    else if n == 1u64 { send_frame(fd, hdr, parts[0u64])? }
+    else if n == 2u64 && parts[0u64].len() <= SMALL_COALESCE_MAX_BYTES {
+        let p0_len: u64 = parts[0u64].len()
+        let merged: [u8; 4114] = [0u8; 4114]
+        let _ = std.slice.copy_from<u8>(mut merged[0u64..18u64], hdr_bytes)
+        let _ = std.slice.copy_from<u8>(mut merged[18u64..18u64 + p0_len], parts[0u64])
+        let iov: [[u8]; 2] = [merged[0u64..18u64 + p0_len], parts[1u64]]
+        send_vectored_all(fd, iov)?
+    } else if n == 2u64 {
+        let iov: [[u8]; 3] = [hdr_bytes, parts[0u64], parts[1u64]]
+        send_vectored_all(fd, iov)?
+    } else {
         let iov: [[u8]; 4] = [hdr_bytes, parts[0u64], parts[1u64], parts[2u64]]
         send_vectored_all(fd, iov)?
         if n > 3u64 { send_vectored_all(fd, parts[3u64..n])? }
@@ -260,14 +287,27 @@ priv fn recv_raw_prefix_meta(
         let b4: [u8; 4] = [0u8; 4]
         recv_exact(fd, mut b4)?
         let b_cnt: u64 = std.bytes.load_u32_be(b4, 0u64).to_u64()
-        let item_buf: [u8; 12] = [0u8; 12]
-        for _i in 0u64..b_cnt {
-            recv_exact(fd, mut item_buf)?
-            batch_items.push(BatchItem {
-                req_id: std.bytes.load_u32_be(item_buf, 0u64),
-                step_id: std.bytes.load_u32_be(item_buf, 4u64),
-                aux: std.bytes.load_u32_be(item_buf, 8u64),
-            })
+        if b_cnt <= 16u64 && b_cnt > 0u64 {
+            let items_buf: [u8; 192] = [0u8; 192]
+            recv_exact(fd, mut items_buf[0u64..b_cnt * 12u64])?
+            for i in 0u64..b_cnt {
+                let off: u64 = i * 12u64
+                batch_items.push(BatchItem {
+                    req_id: std.bytes.load_u32_be(items_buf, off),
+                    step_id: std.bytes.load_u32_be(items_buf, off + 4u64),
+                    aux: std.bytes.load_u32_be(items_buf, off + 8u64),
+                })
+            }
+        } else {
+            let item_buf: [u8; 12] = [0u8; 12]
+            for _i in 0u64..b_cnt {
+                recv_exact(fd, mut item_buf)?
+                batch_items.push(BatchItem {
+                    req_id: std.bytes.load_u32_be(item_buf, 0u64),
+                    step_id: std.bytes.load_u32_be(item_buf, 4u64),
+                    aux: std.bytes.load_u32_be(item_buf, 8u64),
+                })
+            }
         }
     }
     let p9: [u8; 9] = [0u8; 9]
