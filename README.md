@@ -228,10 +228,19 @@ Both 8 GB workers completed 524,288 prefill tokens and 16 decode steps per slot 
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | R2, 4 × 131,072, Q4 | 4.908 GiB | 23.82 / 25 MiB | 105.2 MiB | +12.4 MiB | 27.49 ms | **Fail** |
 | R3, 8 × 65,536, K8/V4 | 5.217 GiB | 19.82 / 25 MiB | 172.5 MiB | +39.4 MiB | 24.32 ms | **Fail** |
-| R2, packed Q4 experts | 4.803 GiB | 23.82 / 25 MiB | 4.1 MiB | +4.1 MiB | 24.88 ms | **Pass** |
-| R3, packed Q4 experts | 5.112 GiB | 19.82 / 25 MiB | 113.6 MiB | +49.6 MiB | 24.36 ms | **Fail** |
+| R2, packed trial | 4.803 GiB | 23.82 / 25 MiB | 4.1 MiB | +4.1 MiB | 24.88 ms | **Pass** |
+| R3, packed trial | 5.112 GiB | 19.82 / 25 MiB | 113.6 MiB | +49.6 MiB | 24.36 ms | **Fail** |
+| R2, packed `f7a69d3` | 4.803 GiB | 23.82 / 25 MiB | 0.0 MiB | −40.0 MiB | 24.79 ms | **Pass** |
+| R3, packed `f7a69d3` | 5.112 GiB | 19.82 / 25 MiB | 16.5 MiB | +16.5 MiB | 24.38 ms | **Pass** |
 
-The packed trial used the same cache formats, context lengths, 256-token prefill chunks and 16 decode steps. This measurement preceded the host router consolidation. R3 crossed the swap limit in slot eight. Its smaller final swap change does not erase the earlier peak.
+**Both workers passed on `f7a69d3` with other jobs running.** The two packed runs used the same worker shards, cache formats, context lengths, 256-token prefill chunks and 16 decode steps per slot. The first run preceded the host router consolidation. R3 crossed the swap limit in slot eight that time. The repeat started at 843.3 MiB of system swap on R2 and 621.4 MiB on R3. The peak metric measures additional swap above each starting level. The change in peak swap between runs cannot be attributed to the router alone.
+
+Run each command on its corresponding 8 GB worker after converting that worker's shard.
+
+```sh
+bin/qwen4-blood soak-8gb --3air --rank 2 --stage-dir compact --shaders-dir shaders --ane off --preset 4x128k --prefill-chunk 256 --decode-steps 16
+bin/qwen4-blood soak-8gb --3air --rank 3 --stage-dir compact --shaders-dir shaders --ane off --preset 8x64k --prefill-chunk 256 --decode-steps 16
+```
 
 Both workers on `a9f081a` passed the Metal memory limit and failed the peak swap limit. R2 crossed the limit near the end of the last slot and R3 crossed it while filling slot eight. Host swap includes all other processes. On `311ab3e`, R2 passed with 16.2 MiB peak extra swap and R3 failed with 114.3 MiB. An earlier run with the same arena size peaked at 0.0 MiB on R2 and 59.6 MiB on R3.
 
