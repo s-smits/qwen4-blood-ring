@@ -247,6 +247,117 @@ priv fn prefill_caches_to_ctx(
     }
 }
 
+// Benchmark coalesced reads of the stage's mapped expert bank, using the
+// existing arena for checksums. No new weight buffers or serving-path PSOs.
+priv fn stream_read_ms(
+    mut ctx: qwen4_metal.MetalContext, src: qwen4_metal.BufferRef, sums: qwen4_metal.BufferRef,
+) -> f64 needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let groups = src.len / 32768u64
+    if groups == 0u64 || src.len % 32768u64 != 0u64 || sums.len < groups * 32u64 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid stream probe buffer size" }
+    }
+    let kernel = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void read_bank(device const uint4 *src [[buffer(0)]], device uint *sums [[buffer(1)]],
+                      uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint4 a = 0;
+    for (uint i = 0; i < 8; ++i) a += src[group * 2048 + i * 256 + tid];
+    const uint s = simd_sum((a.x + a.y) + (a.z + a.w));
+    if ((tid & 31) == 0) sums[group * 8 + tid / 32] = s;
+}
+"""
+    ctx.compile_msl(kernel, ["read_bank"])?
+    let times: Vec<f64> = []
+    for i in 0u64..24u64 {
+        let cmd = ctx.begin_batch()?
+        try {
+            cmd.set_pso(ctx, "read_bank")?
+            cmd.set_buf(0u64, src)?
+            cmd.set_buf(1u64, sums)?
+            cmd.dispatch_tg(groups, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        } catch {
+            e => { cmd.discard(); fail e },
+        }
+        let ms = cmd.commit_and_wait()?
+        if i >= 3u64 { times.push(ms) }
+    }
+    summarize_ms(times.view_of(), [], 1u64).wall_median_ms
+}
+
+test "stream probe covers every vector and checks the output extent" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        let input = ctx.alloc_shared(65536u64)?
+        defer input.free()
+        let sums = ctx.alloc_shared(64u64)?
+        defer sums.free()
+        let words: Vec<i32> = []
+        for i in 0u64..16384u64 { words.push(i.to_i32()) }
+        input.write_i32_slice(0u64, words.view_of())?
+        assert (try stream_read_ms(mut ctx, input.as_ref(), sums.slice(0u64, 32u64))).is_err()
+        let _ = stream_read_ms(mut ctx, input.as_ref(), sums.as_ref())?
+        let got = Vec.filled<i32>(16u64, -1i32)
+        sums.read_i32_slice(0u64, mut got)?
+        // Each SIMD group reads eight 128-word ranges spaced 1024 words apart.
+        for j in 0u64..16u64 {
+            let first = ((j / 8u64) * 8192u64 + (j % 8u64) * 128u64).to_i32()
+            assert got[j] == first * 1024i32 + 3_735_040i32
+        }
+    }
+}
+
+priv fn matrix_bytes(w: qwen4_model.QLinearWeights) -> u64 { w.w.len + w.s.len + w.b.len }
+
+priv fn hc_bytes(h: qwen4_model.HcWeights) -> u64 {
+    let inject = match h.inject { .Some(w) => matrix_bytes(w), .None => 0u64 }
+    matrix_bytes(h.down) + matrix_bytes(h.up) + inject
+}
+
+// One copy of each active matrix at B1 L1. Includes affine metadata and
+// routed experts only. Excludes state, KV, activations, norm vectors and MTP.
+priv fn decode_matrix_bytes(w: qwen4_model.StageWeights) -> u64 {
+    let total = 0u64
+    for layer in w.layers {
+        total += hc_bytes(layer.attn_hc) + hc_bytes(layer.mlp_hc)
+        if layer.gdn is .Some(g) {
+            total += matrix_bytes(g.in_proj_qkv) + matrix_bytes(g.in_proj_z) + matrix_bytes(g.in_proj_b)
+                + matrix_bytes(g.in_proj_a) + matrix_bytes(g.out_proj)
+        }
+        if layer.qsa is .Some(q) {
+            total += matrix_bytes(q.q_proj) + matrix_bytes(q.k_proj) + matrix_bytes(q.v_proj)
+                + matrix_bytes(q.index_qk_proj) + matrix_bytes(q.o_proj)
+        }
+        let m = layer.moe
+        let experts = matrix_bytes(m.sw_gate) + matrix_bytes(m.sw_up) + matrix_bytes(m.sw_down)
+        total += experts / w.config.num_experts.to_u64() * w.config.num_experts_per_tok.to_u64()
+            + m.gate_bf16.len + matrix_bytes(m.se_router_gate)
+            + matrix_bytes(m.se_gate) + matrix_bytes(m.se_up) + matrix_bytes(m.se_down)
+    }
+    if w.final_mixer is .Some(h) { total += hc_bytes(h) }
+    if w.lm_head is .Some(h) { total += matrix_bytes(h) }
+    total
+}
+
+priv fn profile_bandwidth(mut m: qwen4_model.StageModel, gpu_ms: f64)
+    needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { CliError }
+{
+    if m.weights.layers.is_empty() || m.weights.manifest.has_ple || gpu_ms <= 0.0 { return }
+    let bank = m.weights.layers[0u64].moe.sw_gate.w
+    let size = 128u64 * 1_048_576u64
+    if bank.len < size || m.weights.config.num_experts == 0u32 { return }
+    let ms = try {
+        stream_read_ms(mut m.ctx, bank.slice(0u64, size), m.scratch.buf.as_ref())?
+    } catch { e => fail CliError.RuntimeFailed { detail: "stream read failed: $e" } }
+    if !(ms > 0.0) { fail CliError.RuntimeFailed { detail: "missing stream GPU time" } }
+    let stream = size.to_f64() / ms / 1e6
+    let bytes = decode_matrix_bytes(m.weights)
+    let effective = bytes.to_f64() / gpu_ms / 1e6
+    out_line("  stream read : 128 MiB / ${fmt_f64(ms, 4u32)} ms = ${fmt_f64(stream, 2u32)} GB/s (median of 21)")
+    out_line("  B1 matrices : $bytes bytes / ${fmt_f64(gpu_ms, 4u32)} ms = ${fmt_f64(effective, 2u32)} GB/s (${fmt_f64(100.0 * effective / stream, 2u32)}% of stream, excludes KV and state)")
+}
+
 priv fn print_op_timings(ops: [qwen4_metal.OpTiming]) needs { std.sys.Stdio } {
     let names: Vec<str> = []
     let totals: Vec<f64> = []
@@ -567,7 +678,7 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
     let stream_w: u64 = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
 
     out_line("  manifest    : rank=${model.weights.manifest.rank} topo=${model.topology} prelude=${model.weights.manifest.prelude.len()}L coda=${model.weights.manifest.coda.len()}L embed=${model.weights.manifest.has_embed} head=${model.weights.manifest.has_head} mtp=${model.weights.manifest.has_mtp} ple=${model.weights.manifest.has_ple}")
-    out_line("  metal_dev   : ${model.ctx.device_name()} | weights=${fmt_f64(wt_gib, 2u32)} GiB | scratch=${model.scratch_bytes / 1_048_576u64} MiB | 8gb_host=${model.is_8gb_host}")
+    out_line("  metal_dev   : ${model.ctx.device_name()} | weights=${fmt_f64(wt_gib, 2u32)} GiB | scratch=${model.scratch.buf.len / 1_048_576u64} MiB | 8gb_host=${model.is_8gb_host}")
     out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(load_swap_delta, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
 
     // 2. Decode & speculative verify matrix
@@ -589,6 +700,7 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         let st: BenchStats = bench_one_decode_case(mut model, dc, opts.warmup, opts.iters, stream_w)?
         print_bench_row(dc.label, st)
         if opts.profile_ops {
+            if opts.live_decode && opts.batch == 1u32 { profile_bandwidth(mut model, st.gpu_median_ms)? }
             model.trace_ops = true
             let _ = bench_one_decode_case(mut model, dc, 0u32, 1u32, stream_w)?
             model.trace_ops = false
@@ -635,6 +747,9 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         }
     }
 
+    if model.ane is .Some(a) && a.prefill_calls > 0u64 {
+        out_line("  prefill     : ${a.prefill_calls} ANE calls, >= ${fmt_f64(a.prefill_overlap_ms, 2u32)} ms of GPU and ANE call overlap (including warm-up)")
+    }
     let snap2: qwen4_runtime.SysSnapshot = qwen4_runtime.read_sys_snapshot_fast()
     let bench_swap_delta: f64 = snap2.swap.used_mb - snap1.swap.used_mb
     let metal_gib: f64 = model.ctx.current_allocated_size().to_f64() / 1073741824.0

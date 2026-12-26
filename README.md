@@ -14,27 +14,37 @@ The Blood v0.0.23 runtime in [crates/](crates/) uses Metal 3.1 and the ANE direc
 
 The target is **60 aggregate tokens/s across eight simultaneous requests**. The HTTP client starts one thread per request and times the entire wave, including prefill and the last stream to finish. A fixed-length wave requires eight explicit usage counts of 64 tokens, 512 in total, within 8.533 seconds.
 
-| Workload | Whole-wave throughput | Interpretation |
-| --- | ---: | --- |
-| Earlier three-Mac run, natural stopping | 34.6 tok/s | Historical reference with AWDL enabled |
-| Fixed length, four tuning runs | 60.47, 60.96, 60.70, 60.39 tok/s | Median 60.58, 512 tokens each |
-| Fixed length, `e5d6f1f` | 61.68, 58.91, 60.81 tok/s | Median 60.81, 512 tokens each |
-| Natural stopping, `e5d6f1f` | 55.69, 56.57, 55.75 tok/s | Median 55.75, 443 tokens per wave. Three streams ended early |
-| Fixed length, before final rounding changes | 62.99, 57.43, 60.13 tok/s | Median 60.13, 512 tokens each |
-| Natural stopping, before final rounding changes | 61.68, 60.07, 60.31, 54.48, 59.20 tok/s | Median 60.07, 512 tokens each |
-| Fixed length, corrected rounding, five slots | 61.88, 61.59, 56.31, 53.78, 54.93 tok/s | Median 56.31, 512 tokens each |
-| Natural stopping, corrected rounding, five slots | 60.03, 57.42, 57.88, 58.15, 55.82 tok/s | Median 57.88, 505 tokens each |
-| Fixed length, interleaved trial, five slots | 61.02, 58.56, 55.81, 60.93, 60.76 tok/s | Median **60.76**, 512 tokens each |
-| Fixed length, interleaved trial, seven slots | 50.29, 54.81, 61.63, 60.50, 59.26 tok/s | Median 59.26, 512 tokens each |
-| Natural stopping, follow-up, seven slots | 59.59, 52.91, 57.40, 54.62, 60.44 tok/s | Median 57.40, 505 tokens each |
+Each trial used five pipeline slots, eight requests, greedy sampling and no drafting. We restarted the ring between the first cached trial, an uncached control and the second cached trial. Each trial began with a warm-up, an interrupted request and a recovery check. Rates are tokens/s across all eight requests. The previous build is `911fb6e`.
 
-With corrected rounding, **five of ten fixed-length waves at five slots cleared 60 tok/s**. Their median was 59.66 tok/s. Dividing 5,120 tokens by total wall time gives 58.41 tok/s. In the first five waves GPU time ranged from 22.70 to 23.07 ms and network time from 50.62 to 65.21 ms. In the interleaved trial five slots sustained 59.34 tok/s in aggregate versus 56.98 for seven.
+| Trial | Tokens per wave | Whole-wave rates | Median | Tokens / total time |
+| --- | ---: | --- | ---: | ---: |
+| Previous build, fixed length | 512 | 61.88, 61.59, 56.31, 53.78, 54.93 | 56.31 | 57.50 |
+| Previous build, natural stopping | 505 | 60.03, 57.42, 57.88, 58.15, 55.82 | 57.88 | 57.83 |
+| Cached embeddings, fixed length | 512 | 58.05, 62.18, 60.39, 62.35, 63.13 | **62.18** | **61.16** |
+| Cached embeddings, natural stopping | 505 | 62.54, 55.21, 59.94, 58.40, 60.61 | 59.94 | 59.24 |
+| Uncached control, fixed length | 512 | 55.02, 60.78, 59.10 | 59.10 | 58.20 |
+| Uncached control, natural stopping | 505 | 61.75, 58.23, 57.55 | 58.23 | 59.12 |
+| Cached after restart, fixed length | 512 | 58.11, 64.41, 61.74, 58.14, 61.85 | **61.74** | **60.76** |
+| Cached after restart, natural stopping | 505 | 58.86, 55.49, 59.52, 59.97, 61.77 | 59.52 | 59.05 |
 
-With natural stopping, one stream ended at 57 tokens in each wave. The five-slot runs averaged 57.83 tok/s over total wall time, the seven-slot runs 56.85. The earlier 60.07 median came from an intermediate build that still failed two R0 checks.
+Across the two cached trials, **seven of ten fixed-length waves cleared 60 tok/s**. The median was **61.80 tok/s** and the pooled rate was **60.96 tok/s** for 5,120 tokens. With natural stopping, seven streams generated 64 tokens and one generated 57. Three of ten waves cleared 60. The median was 59.73 and the pooled rate was 59.14.
 
-A separate sweep with corrected rounding and natural stopping measured 6.46, 30.89, **60.56**, 62.03 and 73.15 tok/s at 1, 4, **8**, 12 and 16 concurrent requests respectively. The earlier 62.5 tok/s figure came from **16** requests. The change from 34.6 includes differences in scheduling, sampling and Wi-Fi settings. These measurements do not establish a speedup over full-model MLX.
+The benchmark repeats the same eight numbered prompts. In each cached trial, the first fixed-length wave reused 757 of 824 input rows after the warm-up and cancellation checks. Across the next four, only three new rows crossed the first hop. Results on new prompts can differ. The second cached build also includes prefill scratch reuse and additional input validation.
 
-Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-conns 1 --tcp-qos vo` on all ranks and suppress AWDL during the run. R0 used `--compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
+In an earlier interleaved trial with `911fb6e`, five slots gave a fixed-length median of 60.76 and seven slots gave 59.26. Across both five-slot trials on that build, five of ten waves cleared 60 with a median of 59.66 and a pooled rate of 58.41.
+
+Separate sweeps used natural stopping and one wave at each concurrency. These waves are excluded from the ten-wave results above.
+
+| Concurrent requests | 1 | 4 | 8 | 12 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First cached trial, tok/s | 7.25 | 38.34 | 57.18 | 68.34 | 75.95 |
+| Cached after restart, tok/s | 7.19 | 35.83 | 62.08 | 68.54 | 73.49 |
+
+The historical 34.6 tok/s at eight requests had AWDL enabled. The earlier 62.5 tok/s figure came from 16 requests. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
+
+Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-conns 1 --tcp-qos vo` on all ranks and suppress AWDL during the run. R0 used `--ane auto --ane-decode on --cache-embed --compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
+
+With `--cache-embed`, R0 and R2 track the last 512 newly sent rows by connection-local ID. This requires a single socket and a matching R2. R2 holds up to 2 MiB of decoded BF16 rows. A two-token frame with both rows present takes 119 bytes instead of 3,295. Session resets and reconnects clear the table. The `/health` fields `embed_hits` and `embed_misses` count rows on the current connection.
 
 For this first hop, the coordinator reads Q8 embedding rows from shared memory on the CPU and rounds them to BF16. This removes a separate Metal submission and wait before each frame. On the fixture with 32 real tokens, all 65,536 values matched the GPU lookup. Prelude, MTP and greedy sampling still run on the accelerators. Short requests start with a 256-token KV allocation and grow in 2,048-token steps after that.
 
@@ -47,7 +57,7 @@ bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --conc 8 --max-tokens 64
 
 ### Stage timings and memory
 
-Medians in milliseconds on the same M1 Airs with real weights, synthetic activations, six warm-ups and 25 timed steps. The baseline is the Blood runtime at `87a489d`. The two pinned cases roll the cache back to 256 tokens after each step. `--single --live-decode` advances the context. The new greedy path returns token IDs from the GPU. The baseline copied the logits to the host.
+Medians in milliseconds on the same M1 Airs with real weights, synthetic activations, six warm-ups and 25 timed steps. The baseline is the Blood runtime at `87a489d` and the comparison build is `911fb6e`. The two pinned cases roll the cache back to 256 tokens after each step. `--single --live-decode` advances the context. The new greedy path returns token IDs from the GPU. The baseline copied the logits to the host.
 
 | Rank | Pinned B1 L1 wall, before → after | Pinned B4 L2 wall, before → after | B4 L2 GPU, before → after | Advancing B1 L1 wall |
 | --- | ---: | ---: | ---: | ---: |
@@ -59,22 +69,51 @@ R0's B4 L2 wall time above GPU time fell from 6.965 to 1.573 ms. No rank added s
 
 A separate test of the two-row Q8 kernel used advancing B2 L1 with four warm-ups and 41 timed steps per run. In candidate, previous, candidate order, R0 wall medians were 24.665, 24.991 and 24.646 ms. R2 measured 15.440, 15.893 and 15.492 ms, R3 measured 15.224, 15.933 and 15.413 ms.
 
-On R0 with `--ane auto`, prefill took 223.499 ms for 64 tokens, 546.869 ms for 256 and 846.544 ms for 512 (two warm-ups and five timed steps). The 512-token measurement included 738.219 ms of GPU work. Its 108.325 ms gap includes ANE work and host synchronisation. The previous build took 807.819 ms for the same 512-token case. The new prefill arithmetic improves agreement with MLX at a cost in latency.
+The revised Zinc router uses SIMD lanes to match expert slots and preserves summation order. In three interleaved runs per build on R0 (six warm-ups and 57 timed steps), the median of B2 L1 wall medians fell from 24.713 to 24.512 ms. B1 L1 was effectively flat at 20.548 and 20.582 ms. Smaller down-projection tiles were slower on M1 and were discarded.
 
-The eight-request throughput runs had drafting disabled. A separate eight-request K=1 run reached 44.31 tok/s for 442 tokens. The ANE completed 20 vocabulary jobs with zero failures. R0 started 23 coda passes while a job was pending. These counters measure scheduling overlap. Hardware utilisation, the 95% bandwidth target and the wired Ethernet/USB4 configuration still need direct measurements.
+#### R0 prefill with Metal and ANE
 
-Both 8 GB workers completed 524,288 tokens of stage prefill plus 16 decode steps with other jobs left running. These measurements used the new exact per-slot reservation before the final attention and rounding changes. The limits are 5.75 GiB for memory and 100 MiB for peak system swap above the pre-load reading.
+Metal now converts BF16 activations to the ANE's FP16 channel layout before each graph and unpacks its output on the next command buffer. The GPU projects Z, B and A or K, V and index values while the ANE handles the larger QKV or Q projection. At the MoE stage, the GPU evaluates routed experts while the ANE evaluates the shared expert.
 
-| Worker and cache | Peak Metal | Peak extra swap | Final swap change | Full-context decode | Result |
-| --- | ---: | ---: | ---: | ---: | --- |
-| R2, 4 × 131,072, Q4 | 4.947 GiB | 0.0 MiB | −81.2 MiB | 25.80 ms | Pass |
-| R3, 8 × 65,536, K8/V4 | 5.257 GiB | 344.6 MiB | +62.3 MiB | 25.03 ms | Fail |
+| Tokens | Wall before → after | GPU before → after | Wall minus GPU before → after |
+| ---: | ---: | ---: | ---: |
+| 256 | 547.804 → 472.062 ms | 460.966 → 455.544 ms | 86.838 → 16.518 ms |
+| 512 | 849.926 → 777.001 ms | 738.363 → 739.167 ms | 111.563 → 37.834 ms |
 
-An earlier repeat peaked at 375.3 and 239.3 MiB of extra swap respectively. Swap covers all processes on the host. A low final reading can conceal an earlier spike.
+These are medians with `--ane auto`, two warm-ups and five timed steps. Hidden states and last-row logits matched the prior CPU conversion byte for byte at 256, 264 and 512 tokens, including the partially filled second block at 264. This comparison checks the change in layout against the previous ANE path. The MLX comparisons below use the GPU path.
+
+After adding scratch reuse and input validation, a repeat on the release build measured 483.330 ms wall and 456.099 ms GPU at 256 tokens, then 776.059 ms wall and 739.731 ms GPU at 512 tokens. Neither run added swap.
+
+The overlap counter adds the positive part of GPU execution time plus time inside ANE evaluation calls minus elapsed wall time for each pair. The 512-token run recorded at least 382.44 ms of overlap across seven passes including warm-ups. This is a lower bound on concurrent calls. It excludes IOSurface copies from ANE evaluation time.
+
+The throughput trials used K=0. Separate K=1 trials at eight requests reached 47.99 and 47.51 tok/s for 497 and 512 tokens. The ANE completed 27 and 30 vocabulary jobs with zero failures. R0 started 34 and 35 coda passes while a job was pending. A long HTTP request in each trial recorded 20 prefill calls with at least 36.73 and 33.09 ms of overlap respectively. The `/health` fields `ane_prefill_calls` and `ane_prefill_overlap_ms` are cumulative. The wired Ethernet/USB4 configuration still needs measurements.
+
+#### Decode bandwidth
+
+Run `bench-stage --single --live-decode --profile-ops --ane off --warmup 6 --iters 41` with the rank and stage paths. A Metal probe reads 128 MiB of the mapped expert bank, three warm-ups and 21 timed reads. The table counts one copy of each active matrix, including affine scales and biases and eight experts per layer, divided by median GPU time over 41 decode steps after six warm-ups. It excludes activations, KV, recurrent state and draft work. The ratio measures useful matrix throughput relative to the read probe. Hardware counters would be needed to establish total DRAM utilisation.
+
+| Rank | Active matrix bytes | Read probe | Decode matrices | Share of probe | B1 L1 wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| R0 | 1,033,606,400 | 62.24 GB/s | 52.71 GB/s | 84.69% | 20.450 ms |
+| R2 | 558,152,832 | 63.58 GB/s | 50.54 GB/s | 79.49% | 11.606 ms |
+| R3 | 558,152,832 | 63.96 GB/s | 50.09 GB/s | 78.31% | 11.711 ms |
+
+At the measured read rate, streaming the active matrices once would take about 16.6 ms on R0 and 8.8 ms on R2 and R3. Reaching the rank targets will likely require reducing the bytes read per token or reusing them across tokens.
+
+#### Long-context memory
+
+Both 8 GB workers completed 524,288 tokens of stage prefill and 16 decode steps per slot with other jobs running. The benchmark checked every sequence and QSA cache offset, including all 4 × 131,088 and 8 × 65,552 positions after decode. This run used the smaller scratch arena with the `911fb6e` shaders, before the router and ANE changes. The limits are 5.75 GiB for memory and 100 MiB for peak system swap above the pre-load reading.
+
+| Worker and cache | Peak Metal | Scratch used / reserved | Peak extra swap | Final swap change | Full-context decode | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| R2, 4 × 131,072, Q4 | 4.916 GiB | 23.82 / 32 MiB | 178.1 MiB | +158.3 MiB | 25.80 ms | Fail |
+| R3, 8 × 65,536, K8/V4 | 5.226 GiB | 19.82 / 32 MiB | 263.7 MiB | +35.4 MiB | 25.21 ms | Fail |
+
+The previous run with a 64 MiB arena peaked at 4.947 and 5.257 GiB of Metal memory, with 0.0 and 344.6 MiB of extra swap respectively. The smaller allocation saves 32 MiB per worker for the standard 256-token prefill. Larger prefills can grow the arena to 64 MiB. Attention scratch is reused once its result has been stored, and the shared expert can replace each packed input block in place. Both workers also completed a separate 800-token prefill with shared-expert offload and no increase in swap. Swap covers all processes on each host and can fall again before the final reading.
 
 ### Verification
 
-The release suite passed **180/180** tests. The R0 real-weight suite with synthetic inputs passed **37/37**, including a byte-for-byte comparison of the wire embedding with Metal. Both embedded-prompt suites passed **3/3** with the correct predicted tokens. The lowest of 29 measured cosines was 0.996592, for the two-token verification hidden state. These checks cover R0. The complete model and rank latency targets of 15/9/9 ms remain open.
+The release suite passed **184/184** tests. The R0 real-weight suite with synthetic inputs passed **37/37**, including a byte-for-byte comparison of the wire embedding with Metal. Both embedded-prompt suites passed **3/3** with the correct predicted tokens. All 29 cosine scores matched `911fb6e` exactly. The lowest of 29 measured cosines was 0.996592, for the two-token verification hidden state. These checks cover R0. The complete model and rank latency targets of 15/9/9 ms remain open.
 
 | R0 cosine against MLX | `e5d6f1f` | Revised Metal arithmetic |
 | --- | ---: | ---: |

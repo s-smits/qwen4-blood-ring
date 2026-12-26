@@ -149,39 +149,19 @@ static inline void zn_exact_topk8(
         }
     }
 
-    uint head[3] = {0u, 0u, 0u};
-    #pragma unroll
-    for (uint k = 0u; k < 8u; ++k) {
-        const uint v = key[k];
-        const bool ga = v > head[0], gb = v > head[1], gc = v > head[2];
-        head[2] = gb ? head[1] : (gc ? v : head[2]);
-        head[1] = ga ? head[0] : (gb ? v : head[1]);
-        head[0] = ga ? v : head[0];
-    }
-
-    int left = 3;
+    // The low bits of every nonzero key contain the expert ID, so the
+    // winner is unique even when BF16 probabilities tie.
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
-        const uint sel = simd_max(head[0]);
-        if (sel != 0u && head[0] == sel) {
-            head[0] = head[1];
-            head[1] = head[2];
-            head[2] = 0u;
-            if (--left == 0) {
-                uint a = 0u, b = 0u, c = 0u;
-                #pragma unroll
-                for (uint k = 0u; k < 8u; ++k) {
-                    const uint v = (key[k] < sel) ? key[k] : 0u;
-                    const bool ga = v > a, gb = v > b, gc = v > c;
-                    c = gb ? b : (gc ? v : c);
-                    b = ga ? a : (gb ? v : b);
-                    a = ga ? v : a;
-                }
-                head[0] = a;
-                head[1] = b;
-                head[2] = c;
-                left = 3;
-            }
+        uint best = 0u;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            best = max(best, key[k]);
+        }
+        const uint sel = simd_max(best);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            key[k] = (key[k] == sel) ? 0u : key[k];
         }
         sel_p[j] = (sel == 0u) ? -INFINITY : as_type<float>(((sel >> 16u) - 1u) << 16u);
         sel_i[j] = (sel == 0u) ? Q4_MOE_EXPERTS : (sel & 0xffffu);
@@ -616,42 +596,38 @@ kernel void qwen4_zinc_v3_topk_pairs(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u && lane == 0u) {
-        const bool has_pair = (t0 + 1u) < T;
-        uint pmask = 0u;
-        if (has_pair) {
-            for (uint s0 = 0u; s0 < 8u; ++s0) {
-                const uint e0 = tg_i[0][s0];
-                for (uint s1 = 0u; s1 < 8u; ++s1) {
-                    if (tg_i[1][s1] == e0) {
-                        if (s1 != s0) {
-                            const uint ti = tg_i[1][s0];
-                            tg_i[1][s0] = tg_i[1][s1];
-                            tg_i[1][s1] = ti;
-                            const float ts = tg_s[1][s0];
-                            tg_s[1][s0] = tg_s[1][s1];
-                            tg_s[1][s1] = ts;
-                        }
-                        pmask |= (1u << s0);
-                        break;
-                    }
-                }
+    if (sg != 0u) return;
+    // Each group of eight lanes holds a copy of the slots. Only the first writes.
+    const uint j = lane & 7u;
+    const uint first = tg_i[0][j];
+    if (lane < 8u) {
+        out_inds[t0 * 8u + j] = first;
+        out_scores[t0 * 8u + j] = tg_s[0][j];
+    }
+    uint pmask = 0u;
+    if (t0 + 1u < T) {
+        // Keep the original swap order so the down projection sees exactly the
+        // same reduction tree, including for experts without a matching slot.
+        uint second = tg_i[1][j];
+        float score = tg_s[1][j];
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            const uint e = simd_shuffle(first, ushort(s));
+            const uint match = simd_min(second == e ? j : 8u);
+            if (match < 8u) {
+                const ushort src = ushort(j == s ? match : j == match ? s : j);
+                second = simd_shuffle(second, src);
+                score = simd_shuffle(score, src);
+                pmask |= 1u << s;
             }
         }
-        pair_masks[pair] = pmask;
-        for (uint j = 0u; j < 8u; ++j) {
-            out_inds[t0 * 8u + j] = tg_i[0][j];
-            out_scores[t0 * 8u + j] = tg_s[0][j];
-        }
-        if (has_pair) {
-            for (uint j = 0u; j < 8u; ++j) {
-                out_inds[(t0 + 1u) * 8u + j] = tg_i[1][j];
-                out_scores[(t0 + 1u) * 8u + j] = tg_s[1][j];
-            }
+        if (lane < 8u) {
+            out_inds[(t0 + 1u) * 8u + j] = second;
+            out_scores[(t0 + 1u) * 8u + j] = score;
         }
     }
+    if (lane == 0u) pair_masks[pair] = pmask;
 }
-
 // 3. Zero-SRAM Paired Q4 g64 Gate + Up + SwiGLU
 // Dispatch: threadgroups = (1, 128, T * 8), threadsPerThreadgroup = (32, 2, 1)
 kernel void qwen4_zinc_v3_gu_pairs(

@@ -54,78 +54,49 @@ pub fn evaluate_soak_gate(
     max_peak_gib < limit_peak_gib && peak_swap_delta_mib < limit_swap_delta_mib
 }
 
-/// Build the list of `SoakSpec` runs from CLI options (`--preset both|8x64k|4x128k` or explicit flags).
+priv fn soak_spec(o: Soak8gbOpts, name: str, conc: u32, length: u32, kv_bits: u32) -> SoakSpec {
+    SoakSpec {
+        name: name.clone(), rank: o.rank, conc, conc_n: length, kv_bits,
+        prefill_chunk: o.prefill_chunk, decode_steps: o.decode_steps,
+        max_peak_gib: o.max_peak_gib, max_swap_delta_mib: o.max_swap_delta_mib,
+    }
+}
+
 pub fn resolve_soak_specs(opts: Soak8gbOpts, default_kv_bits: u32) -> Vec<SoakSpec> {
-    if opts.preset == "both" {
-        return [
-            SoakSpec {
-                name: "8x64k_kv84",
-                rank: opts.rank,
-                conc: 8u32,
-                conc_n: 65536u32,
-                kv_bits: 84u32,
-                prefill_chunk: opts.prefill_chunk,
-                decode_steps: opts.decode_steps,
-                max_peak_gib: opts.max_peak_gib,
-                max_swap_delta_mib: opts.max_swap_delta_mib,
-            },
-            SoakSpec {
-                name: "4x128k_kv4",
-                rank: opts.rank,
-                conc: 4u32,
-                conc_n: 131072u32,
-                kv_bits: 4u32,
-                prefill_chunk: opts.prefill_chunk,
-                decode_steps: opts.decode_steps,
-                max_peak_gib: opts.max_peak_gib,
-                max_swap_delta_mib: opts.max_swap_delta_mib,
-            },
-        ]
+    let specs: Vec<SoakSpec> = []
+    if opts.preset == "both" || opts.preset == "8x64k" {
+        specs.push(soak_spec(opts, "8x64k_kv84", 8u32, 65536u32, 84u32))
     }
-    if opts.preset == "8x64k" {
-        return [
-            SoakSpec {
-                name: "8x64k_kv84",
-                rank: opts.rank,
-                conc: 8u32,
-                conc_n: 65536u32,
-                kv_bits: 84u32,
-                prefill_chunk: opts.prefill_chunk,
-                decode_steps: opts.decode_steps,
-                max_peak_gib: opts.max_peak_gib,
-                max_swap_delta_mib: opts.max_swap_delta_mib,
-            },
-        ]
+    if opts.preset == "both" || opts.preset == "4x128k" {
+        specs.push(soak_spec(opts, "4x128k_kv4", 4u32, 131072u32, 4u32))
     }
-    if opts.preset == "4x128k" {
-        return [
-            SoakSpec {
-                name: "4x128k_kv4",
-                rank: opts.rank,
-                conc: 4u32,
-                conc_n: 131072u32,
-                kv_bits: 4u32,
-                prefill_chunk: opts.prefill_chunk,
-                decode_steps: opts.decode_steps,
-                max_peak_gib: opts.max_peak_gib,
-                max_swap_delta_mib: opts.max_swap_delta_mib,
-            },
-        ]
+    if specs.is_empty() {
+        let kv = if opts.common.kv_bits >= 0i32 { opts.common.kv_bits.to_u32() } else { default_kv_bits }
+        specs.push(soak_spec(opts, "${opts.conc}x${opts.conc_n}_kv$kv", opts.conc, opts.conc_n, kv))
     }
-    let kv: u32 = if opts.common.kv_bits >= 0i32 { opts.common.kv_bits.to_u32() } else { default_kv_bits }
-    [
-        SoakSpec {
-            name: "${opts.conc}x${opts.conc_n}_kv$kv",
-            rank: opts.rank,
-            conc: opts.conc,
-            conc_n: opts.conc_n,
-            kv_bits: kv,
-            prefill_chunk: opts.prefill_chunk,
-            decode_steps: opts.decode_steps,
-            max_peak_gib: opts.max_peak_gib,
-            max_swap_delta_mib: opts.max_swap_delta_mib,
-        },
-    ]
+    move specs
+}
+
+priv struct SoakPeaks {
+    metal: f64 = 0.0,
+    rss: f64 = 0.0,
+    swap: f64,
+    valid: bool,
+}
+
+// Sample load, every prefill chunk and each decode micro-batch identically.
+// Keep the highest reading even if the host later reclaims swap.
+priv fn SoakPeaks.sample(mut p: SoakPeaks, ctx: qwen4_metal.MetalContext) -> (f64, f64)
+    needs { qwen4_metal.MetalSys, qwen4_runtime.SysmonSys }
+{
+    let metal = ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
+    let rss = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
+    let sw = qwen4_runtime.read_swap_usage()
+    if metal > p.metal { p.metal = metal }
+    if rss > p.rss { p.rss = rss }
+    if !sw.valid { p.valid = false }
+    if sw.valid && sw.used_mb > p.swap { p.swap = sw.used_mb }
+    (metal, sw.used_mb)
 }
 
 priv fn print_soak_report(spec: SoakSpec, res: SoakResult) needs { std.sys.Stdio } {
@@ -169,15 +140,10 @@ priv fn execute_one_soak(
     }
     defer model.close()
 
-    let sw1: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
-    let swap_telemetry_ok: bool = sw0.valid && sw1.valid
-    let swap_post_load: f64 = if sw1.valid { sw1.used_mb } else { swap_init }
-    let peak_swap_mib: f64 = if swap_post_load > swap_init { swap_post_load } else { swap_init }
-    let load_swap_delta: f64 = swap_post_load - swap_init
-    let stream_w: u64 = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
-
-    let metal_peak_gib: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
-    let rss_peak_gib: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
+    let peak = SoakPeaks { swap: swap_init, valid: sw0.valid }
+    let (_, swap_post_load) = peak.sample(model.ctx)
+    let load_swap_delta = swap_post_load - swap_init
+    let stream_w = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
 
     let caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(sp.conc.to_u64())
     for _s in 0u64..sp.conc.to_u64() {
@@ -237,18 +203,10 @@ priv fn execute_one_soak(
             }
             filled += step
 
-            let cur_metal: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
-            let cur_rss: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
-            if cur_metal > metal_peak_gib { metal_peak_gib = cur_metal }
-            if cur_rss > rss_peak_gib { rss_peak_gib = cur_rss }
-            let sw_step: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
-            if sw_step.valid {
-                if sw_step.used_mb > peak_swap_mib { peak_swap_mib = sw_step.used_mb }
-            } else {
-                swap_telemetry_ok = false
-            }
+            let (cur_metal, cur_swap) = peak.sample(model.ctx)
             if (filled % 16384u32) == 0u32 || filled == sp.conc_n {
-                let d_sw: f64 = if sw_step.valid { sw_step.used_mb - swap_init } else { -1.0 }
+                let d_sw = cur_swap - swap_init
+                let cur_rss = peak.rss
                 out_line("  [${sp.name}] slot ${slot_i + 1u64}/${sp.conc} filled=${filled}/${sp.conc_n} | metal=${fmt_f64(cur_metal, 3u32)} GiB | peak_rss=${fmt_f64(cur_rss, 3u32)} GiB | total_swap=${fmt_signed_f64(d_sw, 1u32)} MiB")
             }
         }
@@ -286,29 +244,31 @@ priv fn execute_one_soak(
                 }
             }
             dec_ms.push((t1 - t0).to_f64() / 1_000_000.0)
-            let cur_metal: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
-            let cur_rss: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
-            if cur_metal > metal_peak_gib { metal_peak_gib = cur_metal }
-            if cur_rss > rss_peak_gib { rss_peak_gib = cur_rss }
-            let sw_dec: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
-            if sw_dec.valid {
-                if sw_dec.used_mb > peak_swap_mib { peak_swap_mib = sw_dec.used_mb }
-            } else {
-                swap_telemetry_ok = false
-            }
+            let _ = peak.sample(model.ctx)
             off += b_cnt
         }
     }
 
-    let sw2: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
-    if !sw2.valid { swap_telemetry_ok = false }
-    let swap_post_soak: f64 = if sw2.valid { sw2.used_mb } else { swap_post_load }
-    if sw2.valid && swap_post_soak > peak_swap_mib { peak_swap_mib = swap_post_soak }
+    let (_, swap_post_soak) = peak.sample(model.ctx)
+    let metal_peak_gib = peak.metal
+    let rss_peak_gib = peak.rss
+    let peak_swap_mib = peak.swap
+    let complete = 0u64
+    for cache in caches {
+        let ok = cache.offset.to_u64() == target
+        for q in cache.qsa_caches {
+            if q.offset.to_u64() != target || q.kv_capacity < q.offset { ok = false }
+        }
+        if ok { complete += 1u64 }
+    }
+    let scratch_mib = model.scratch.peak_offset.to_f64() / 1_048_576.0
+    out_line("  cache slots=$complete/${sp.conc} at $target tokens | scratch peak=${fmt_f64(scratch_mib, 2u32)} / ${model.scratch.buf.len / 1_048_576u64} MiB")
+    if !peak.valid { out_line("  Swap telemetry incomplete") }
     let soak_swap_delta: f64 = swap_post_soak - swap_post_load
     let total_swap_delta: f64 = peak_swap_mib - swap_init
     let max_peak_gib: f64 = if metal_peak_gib > rss_peak_gib { metal_peak_gib } else { rss_peak_gib }
     let dec_stats: BenchStats = summarize_ms(dec_ms.view_of(), Vec.new<f64>().view_of(), mb_max)
-    let passed: bool = swap_telemetry_ok
+    let passed: bool = peak.valid && complete == sp.conc.to_u64()
         && evaluate_soak_gate(max_peak_gib, total_swap_delta, sp.max_peak_gib, sp.max_swap_delta_mib)
 
     free_cache_vec(move caches)

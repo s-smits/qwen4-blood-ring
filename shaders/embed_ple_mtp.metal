@@ -29,6 +29,31 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Transpose between Metal BF16 [T,C] and the ANE's FP16 [chunks,C,256].
+// A final short block is padded on entry and clipped on return.
+kernel void qwen4_ane_layout(
+    const device ushort *src [[buffer(0)]], device ushort *dst [[buffer(1)]],
+    constant uint4 &p [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
+    uint2 l [[thread_position_in_threadgroup]])
+{
+    threadgroup ushort tile[16][17];
+    const uint t = g.y * 16;
+    const uint c = g.x * 16;
+    const uint base = ((t >> 8) * p.y + c) * 256 + (t & 255);
+    if (p.z == 0) {
+        const float v = t + l.y < p.x ? as_type<float>(uint(src[(t + l.y) * p.y + c + l.x]) << 16) : 0.0f;
+        tile[l.y][l.x] = as_type<ushort>(half(v));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dst[base + l.y * 256 + l.x] = tile[l.x][l.y];
+    } else {
+        const float v = float(as_type<half>(src[base + l.y * 256 + l.x]));
+        const uint bits = as_type<uint>(v);
+        tile[l.y][l.x] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t + l.y < p.x) dst[(t + l.y) * p.y + c + l.x] = tile[l.x][l.y];
+    }
+}
+
 // ============================================================================
 // Internal helpers (epm_*)
 // ============================================================================

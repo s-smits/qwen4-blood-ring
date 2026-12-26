@@ -30,6 +30,8 @@ pub linear struct AneStageOffload {
     pub linear_count: u32,
     pub se_count: u32,
     pub calls: u64,
+    pub prefill_calls: u64 = 0u64,
+    pub prefill_overlap_ms: f64 = 0.0,
     pub mode_label: str,
 }
 
@@ -108,6 +110,8 @@ pub fn AneStageOffload.close(move ane: AneStageOffload) needs { qwen4_ane.AneSys
         linear_count: _,
         se_count: _,
         calls: _,
+        prefill_calls: _,
+        prefill_overlap_ms: _,
         mode_label: _,
     } = move ane
 
@@ -205,44 +209,134 @@ priv fn stage_close_opt_ane(move opt: Option<AneStageOffload>) needs { qwen4_ane
     }
 }
 
-/// Submit the independent GPU projections and the ANE graph together.
-/// Drain both before reusing shared scratch, including on failure.
-priv fn stage_join_prefill(
-    move cmd: qwen4_metal.CmdBatch, mut opt: Option<AneStageOffload>, li: u64, shared: bool,
-    input: std.ffi.Ptr<u16>, output: std.ffi.MutPtr<u16>, count: u64,
-) -> f64 needs { std.Unsafe, qwen4_ane.AneSys, qwen4_metal.MetalSys } fails { ModelError } {
-    let gpu = cmd.commit_async()
-    let result: Result<qwen4_ane.AnePtrWaitHandle, qwen4_ane.AneError> = match move opt {
-        .Some(a) => {
-            let res = try {
-                if shared {
-                    let .Some(se) = a.layer_se[li] else {
-                        fail qwen4_ane.AneError.InvalidArgs { detail: "missing shared expert" }
-                    }
-                    qwen4_ane.AneSharedExpert.eval_chunks_ptr_async(a.ctx, se, input, output, count)?
-                } else {
-                    let .Some(lin) = a.layer_linear[li] else {
-                        fail qwen4_ane.AneError.InvalidArgs { detail: "missing projection" }
-                    }
-                    qwen4_ane.AneLinear.eval_chunks_ptr_async(a.ctx, lin, input, output, count)?
-                }
+priv fn encode_ane_layout(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, src: qwen4_metal.BufferRef, dst: qwen4_metal.BufferRef,
+    tokens: u32, cols: u32, unpack: bool,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let chunks = (tokens.to_u64() + 255u64) / 256u64
+    let flat = tokens.to_u64() * cols.to_u64() * 2u64
+    let blocked = chunks * 256u64 * cols.to_u64() * 2u64
+    if cols == 0u32 || cols % 16u32 != 0u32 || chunks == 0u64
+        || src.len < (if unpack { blocked } else { flat }) || dst.len < (if unpack { flat } else { blocked }) {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid ANE transpose geometry" }
+    }
+    let p = [0u8; 16]
+    put_u32_le(mut p, 0u64, tokens)
+    put_u32_le(mut p, 4u64, cols)
+    put_u32_le(mut p, 8u64, if unpack { 1u32 } else { 0u32 })
+    cmd.set_pso(ctx, "qwen4_ane_layout")?
+    cmd.set_buf(0u64, src)?
+    cmd.set_buf(1u64, dst)?
+    cmd.set_bytes(2u64, p)?
+    cmd.dispatch_tg(cols.to_u64() / 16u64, chunks * 16u64, 1u64, 16u64, 16u64, 1u64)?
+}
+
+test "Metal ANE layout matches the 256-row CPU transforms including the padded tail" {
+    provide { std.Unsafe, std.sys.Host, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [["qwen4_ane_layout"]])?
+        let cols = 32u64
+        let rows = 264u64
+        let x = Vec.filled<u16>(rows * cols, 0u16)
+        for i in 0u64..x.len() {
+            x[i] = qwen4_ane.f32_to_bf16_rne(((i * 13u64 % 1973u64).to_f32() - 980.0f32) / 17.0f32)
+        }
+        let bytes = 2u64 * x.len()
+        let input = ctx.alloc_shared(bytes)?
+        defer input.free()
+        let packed = ctx.alloc_shared(512u64 * cols * 2u64)?
+        defer packed.free()
+        let output = ctx.alloc_shared(bytes)?
+        defer output.free()
+        input.write_u16_slice(0u64, x.view_of())?
+        let cmd = ctx.begin_batch()?
+        encode_ane_layout(mut cmd, ctx, input.as_ref(), packed.as_ref(), 264u32, 32u32, false)?
+        encode_ane_layout(mut cmd, ctx, packed.as_ref(), output.as_ref(), 264u32, 32u32, true)?
+        let _ = cmd.commit_and_wait()?
+        let chunk = 256u64 * cols
+        let expected = Vec.filled<u16>(2u64 * chunk, 0xffffu16)
+        qwen4_ane.bf16_to_fp16_transpose_8x8(x.view_of(), 256u64, cols, 256u64, mut expected.slice_mut(0u64, chunk))
+        qwen4_ane.bf16_to_fp16_transpose_8x8(x.view_of()[chunk..x.len()], 8u64, cols, 256u64, mut expected.slice_mut(chunk, chunk * 2u64))
+        let actual = Vec.filled<u16>(2u64 * chunk, 0xffffu16)
+        packed.read_u16_slice(0u64, mut actual)?
+        assert actual == expected
+        let got = Vec.filled<u16>(x.len(), 0u16)
+        output.read_u16_slice(0u64, mut got)?
+        assert got == x
+    }
+}
+
+// Append the layout conversion to the command producing the mixed hidden states.
+priv fn stage_pack_linear(
+    move cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    source: qwen4_metal.BufferRef, tokens: u32, cols: u64,
+) -> (f64, qwen4_metal.BufferRef, qwen4_metal.BufferRef)
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    let padded = ((tokens.to_u64() + 255u64) / 256u64) * 256u64
+    let pair = try {
+        let input = scratch.alloc(padded * HIDDEN_SIZE * 2u64)?
+        // Equal-width graphs consume one packed block before producing its
+        // replacement, so the shared expert can reuse its input in place.
+        let output = if cols == HIDDEN_SIZE { input } else { scratch.alloc(padded * cols * 2u64)? }
+        encode_ane_layout(mut cmd, ctx, source, input, tokens, HIDDEN_SIZE.to_u32(), false)?
+        (input, output)
+    }
+    let (a, b) = match pair {
+        .Ok(v) => v,
+        .Err(err) => { cmd.discard(); fail ModelError.Metal { err } },
+    }
+    (stage_commit_wait(move cmd)?, a, b)
+}
+
+// Submit ZBA, KVI or the routed experts while the ANE reads a separate
+// scratch range. Drain both engines before the next command can reuse it.
+priv fn stage_join_linear(
+    move independent: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, scratch: qwen4_metal.ScratchArena,
+    mut opt: Option<AneStageOffload>, li: u64, tokens: u32, cols: u64, shared: bool,
+    src: qwen4_metal.BufferRef, dst: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+) -> (qwen4_metal.CmdBatch, f64) needs { std.Unsafe, qwen4_ane.AneSys, qwen4_metal.MetalSys } fails { ModelError } {
+    let start = std.perf.now_ns()
+    let gpu = independent.commit_async()
+    let x = std.ffi.Ptr.from_raw<u8>(scratch.buf.ptr.raw() + src.offset)
+    let y = scratch.buf.ptr.byte_add(dst.offset)
+    let .Some(a) = move opt else {
+        opt = .None
+        let _ = stage_wait_cmd(gpu)?
+        fail ModelError.MissingComponent { what: "ANE context" }
+    }
+    let blocks = (tokens.to_u64() + 255u64) / 256u64
+    let eval = try {
+        if shared {
+            let .Some(se) = a.layer_se[li] else {
+                fail qwen4_ane.AneError.InvalidArgs { detail: "missing shared expert" }
             }
-            if res.is_ok() { a.calls += 1u64 }
-            opt = .Some(move a)
-            res
-        },
-        .None => {
-            opt = .None
-            .Err(qwen4_ane.AneError.InvalidArgs { detail: "missing ANE context" })
-        },
+            qwen4_ane.AneSharedExpert.eval_packed(mut a.ctx, se, x, y, blocks, src.len, dst.len)?
+        } else {
+            let .Some(lin) = a.layer_linear[li] else {
+                fail qwen4_ane.AneError.InvalidArgs { detail: "missing projection" }
+            }
+            qwen4_ane.AneLinear.eval_packed(mut a.ctx, lin, x, y, blocks, src.len, dst.len)?
+        }
     }
-    let completed = match move result {
-        .Ok(h) => try h.wait(),
-        .Err(err) => Result<(), qwen4_ane.AneError>.Err(err),
+    let completed = try stage_wait_cmd(gpu)
+    // The part of the two measured intervals that cannot fit sequentially
+    // inside the wall interval. ANE calls exclude packing and IOSurface copies.
+    let wall_ms = (std.perf.now_ns() - start).to_f64() / 1e6
+    if eval is .Ok(ns) && completed is .Ok(gpu_ms) {
+        let overlap = gpu_ms + ns.to_f64() / 1e6 - wall_ms
+        if overlap > 0.0 { a.prefill_overlap_ms += overlap }
+        a.prefill_calls += 1u64
+        a.calls += 1u64
     }
-    let ms = stage_wait_cmd(gpu)?
-    if completed is .Err(err) { fail ModelError.Ane { err } }
-    ms
+    opt = .Some(move a)
+    let ms = match completed { .Ok(t) => t, .Err(e) => fail e }
+    if eval is .Err(err) { fail ModelError.Ane { err } }
+    let cmd = stage_begin_batch(ctx)?
+    let encoded = try encode_ane_layout(mut cmd, ctx, dst, out, tokens, cols.to_u32(), true)
+    if encoded is .Err(err) { cmd.discard(); fail ModelError.Metal { err } }
+    (move cmd, ms)
 }
 
 /// The ANE queue owns a transposed copy before this returns. The coordinator
@@ -688,11 +782,11 @@ priv fn stage_init_ple(
 
 /// Loads a pipeline stage completely in pure Blood:
 ///   1. Initializes Metal device & command queue
-///   2. Compiles ALL 6 `shaders/*.metal` libraries via `MetalContext.load_shader_dir`
+///   2. Compiles the Metal libraries via `MetalContext.load_shader_dir`
 ///   3. Maps `rank<rank>_weights.safetensors` 100% zero-copy (`PROT_READ` `mmap` +
 ///      `newBufferWithBytesNoCopy:`)
-///   4. Allocates deterministic unified-memory `ScratchArena` (`64 MiB` default on 8 GB Airs,
-///      `128 MiB` default on 16 GB Airs when `scratch_mb == 0`)
+///   4. Allocates the scratch arena. On 8 GB workers the default starts at
+///      32 MiB and grows to 64 MiB for large prefills. Explicit sizes stay fixed.
 ///   5. Initializes optional SSD `PleStore` (if `has_ple`) and optional `AneStageOffload`
 ///      (honoring the 8 GB wired-RAM policy under `ane_mode == "auto"`)
 pub fn StageModel.load(
@@ -754,7 +848,11 @@ pub fn StageModel.load(
     }
     let scratch_bytes: u64 = eff_scratch_mb * 1024u64 * 1024u64
 
-    let scratch = match (try qwen4_metal.ScratchArena.new(ctx, scratch_bytes)) {
+    let initial_bytes = if is_8gb_host && scratch_mb == 0u64 && !weights.manifest.has_embed
+        && !weights.manifest.has_head && !weights.manifest.has_ple && !weights.manifest.has_mtp {
+        scratch_bytes / 2u64
+    } else { scratch_bytes }
+    let scratch = match (try qwen4_metal.ScratchArena.new(ctx, initial_bytes)) {
         .Ok(sa) => sa,
         .Err(me) => {
             weights.free(mut ctx)
@@ -781,6 +879,25 @@ pub fn StageModel.load(
         is_8gb_host,
         scratch_bytes,
     }
+}
+
+// The arena is temporary. Grow only at a stage boundary, before any encoder
+// or view exists. A failed allocation leaves the old arena usable.
+priv fn ensure_worker_scratch(mut m: StageModel, batch: u32, length: u32, past: u32)
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    if m.scratch.buf.len >= m.scratch_bytes { return }
+    let decode = batch <= 8u32 && length <= GDN_MAX_VERIFY_STEPS
+    let prefill = batch == 1u32 && length <= 256u32
+    if (decode || prefill) && past <= 131_072u32 + KV_GROW_STEP { return }
+    let larger = try {
+        qwen4_metal.ScratchArena.new(m.ctx, m.scratch_bytes)?
+    } catch {
+        err => fail ModelError.Metal { err },
+    }
+    larger.peak_offset = m.scratch.peak_offset
+    let old = std.mem.replace(mut m.scratch, move larger)
+    old.free()
 }
 
 /// Allocates a fresh per-sequence `SequenceCache` sized for this stage's layers, PLE, and MTP.
@@ -1242,6 +1359,7 @@ priv fn stage_run_layers(
         pending_branch = .None
         pending_inj = .None
 
+        let after_attn_hc = m.scratch.offset
         // 2. Attention / GDN block (with optional GPU || ANE prefill overlap on 16 GB / full mode).
         let has_ane_lin: bool = if ane_prefill_active {
             match m.ane {
@@ -1264,15 +1382,13 @@ priv fn stage_run_layers(
             if has_ane_lin {
                 // GPU || ANE concurrent prefill for GDN:
                 //   ANE computes in_proj_qkv [L, 8192] while GPU computes z[4096]+b[32]+a[32]!
-                acc_gpu_ms += stage_commit_wait(move cmd)?
+                let (prior, packed_in, packed_out) = stage_pack_linear(move cmd, m.ctx, mut m.scratch, mixed_a, seq_len, GDN_QKV_DIM)?
+                acc_gpu_ms += prior
                 let l_u64: u64 = seq_len.to_u64()
                 let ane_qkv = stage_alloc_scratch(mut m.scratch, l_u64 * GDN_QKV_DIM * 2u64)?
                 let z_buf = stage_alloc_scratch(mut m.scratch, l_u64 * GDN_Z_DIM * 2u64)?
                 let b_buf = stage_alloc_scratch(mut m.scratch, l_u64 * GDN_B_DIM.to_u64() * 2u64)?
                 let a_buf = stage_alloc_scratch(mut m.scratch, l_u64 * GDN_A_DIM.to_u64() * 2u64)?
-
-                let in_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mixed_a.offset)
-                let out_ptr = std.ffi.MutPtr.from_raw<u16>(m.scratch.buf.ptr.raw() + ane_qkv.offset)
 
                 // Launch GPU z+b+a projection asynchronously while ANE runs in_proj_qkv!
                 let cmd_zba = stage_begin_batch(m.ctx)?
@@ -1283,9 +1399,9 @@ priv fn stage_run_layers(
                     cmd_zba.discard()
                     fail ModelError.Metal { err }
                 }
-                acc_gpu_ms += stage_join_prefill(move cmd_zba, mut m.ane, li, false, in_ptr, out_ptr, l_u64)?
-
-                cmd = stage_begin_batch(m.ctx)?
+                let (next_cmd, gpu_ms) = stage_join_linear(move cmd_zba, m.ctx, m.scratch, mut m.ane, li, seq_len, GDN_QKV_DIM, false, packed_in, packed_out, ane_qkv)?
+                acc_gpu_ms += gpu_ms
+                cmd = move next_cmd
                 let st_view = GdnStateView.from_state(caches[0u64].gdn_states[gdn_slot])
                 let body_res = try encode_gdn_prefill_body(
                     mut cmd, m.ctx, mut m.scratch, gdn_w, st_view,
@@ -1376,11 +1492,10 @@ priv fn stage_run_layers(
 
             if has_ane_lin {
                 // ANE offloads QSA q_proj [L, 8192] (83% of QKVI projection FLOPs) while GPU runs k+v+idx!
-                acc_gpu_ms += stage_commit_wait(move cmd)?
-                let l_u64: u64 = seq_len.to_u64()
-                let ane_q = stage_alloc_scratch(mut m.scratch, l_u64 * qsa_w.q_proj.n.to_u64() * 2u64)?
-                let in_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mixed_a.offset)
-                let out_ptr = std.ffi.MutPtr.from_raw<u16>(m.scratch.buf.ptr.raw() + ane_q.offset)
+                let cols = qsa_w.q_proj.n.to_u64()
+                let (prior, packed_in, packed_out) = stage_pack_linear(move cmd, m.ctx, mut m.scratch, mixed_a, seq_len, cols)?
+                acc_gpu_ms += prior
+                let ane_q = stage_alloc_scratch(mut m.scratch, seq_len.to_u64() * cols * 2u64)?
 
                 qsa_validate_config(qsa_cfg, qsa_w)?
                 let kvi = stage_begin_batch(m.ctx)?
@@ -1394,8 +1509,9 @@ priv fn stage_run_layers(
                         fail e
                     },
                 }
-                acc_gpu_ms += stage_join_prefill(move kvi, mut m.ane, li, false, in_ptr, out_ptr, l_u64)?
-                cmd = stage_begin_batch(m.ctx)?
+                let (next_cmd, gpu_ms) = stage_join_linear(move kvi, m.ctx, m.scratch, mut m.ane, li, seq_len, cols, false, packed_in, packed_out, ane_q)?
+                acc_gpu_ms += gpu_ms
+                cmd = move next_cmd
                 let q_res = try qsa_encode_projected_single(
                     mut cmd, m.ctx, mut m.scratch, qsa_w, mut caches[0u64].qsa_caches[qsa_slot],
                     q, k, v, idx, pos_ids_buf, persistent_branch, seq_len, qsa_cfg,
@@ -1434,6 +1550,13 @@ priv fn stage_run_layers(
             }
         }
 
+        // All attention results now live in persistent_branch. With equal HC
+        // layouts, the first MLP kernel consumes inj_a before the later kernels
+        // overwrite that slot. Keep it separate when the layouts differ.
+        if ane_prefill_active {
+            m.scratch.offset = if lw.mlp_hc.inject.is_some() { loop_mark } else { after_attn_hc }
+        }
+
         // 3. MLP Hyper-Connection (fuses attention/GDN branch residual write into h_buf).
         cmd.phase("hc.moe")
         let hc_m_res = try encode_hc_forward_ex(
@@ -1460,12 +1583,11 @@ priv fn stage_run_layers(
 
         cmd.phase("moe")
         if has_ane_se {
-            acc_gpu_ms += stage_commit_wait(move cmd)?
-            let l_u64: u64 = seq_len.to_u64()
-            let ane_se_out = stage_alloc_scratch(mut m.scratch, l_u64 * h_dim * 2u64)?
-            let in_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mixed_m.offset)
-            let out_ptr = std.ffi.MutPtr.from_raw<u16>(m.scratch.buf.ptr.raw() + ane_se_out.offset)
-
+            let (prior, packed_in, packed_out) = stage_pack_linear(move cmd, m.ctx, mut m.scratch, mixed_m, seq_len, h_dim)?
+            acc_gpu_ms += prior
+            // The unpack runs after both the routed experts and ANE have
+            // finished reading mixed_m, inside the next command buffer.
+            let ane_se_out = mixed_m
             // Concurrently run GPU 256-expert routed-only MoE while ANE executes fused SharedExpert!
             let cmd_moe = stage_begin_batch(m.ctx)?
             let moe_enc = try encode_moe_routed_only(
@@ -1475,10 +1597,9 @@ priv fn stage_run_layers(
                 cmd_moe.discard()
                 fail ModelError.Metal { err }
             }
-            acc_gpu_ms += stage_join_prefill(move cmd_moe, mut m.ane, li, true, in_ptr, out_ptr, l_u64)?
-
-            // Resume single command buffer and add pre-gated ANE shared expert output in-place.
-            cmd = stage_begin_batch(m.ctx)?
+            let (next_cmd, gpu_ms) = stage_join_linear(move cmd_moe, m.ctx, m.scratch, mut m.ane, li, seq_len, h_dim, true, packed_in, packed_out, ane_se_out)?
+            acc_gpu_ms += gpu_ms
+            cmd = move next_cmd
             let add_res = try encode_moe_add_shared(
                 mut cmd, m.ctx, persistent_branch, ane_se_out, .None, persistent_branch, seq_len,
             )
@@ -1614,6 +1735,11 @@ pub fn StageModel.forward_worker(
     if slot is .Some(buf) {
         if raw.is_empty() || buf.len < raw.len() {
             fail ModelError.InvalidInput { msg: "invalid shared activation slot" }
+        }
+    }
+    if m.scratch.buf.len < m.scratch_bytes {
+        for cache in caches {
+            ensure_worker_scratch(mut m, batch, seq_len, cache.offset)?
         }
     }
     stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify)?
@@ -2484,6 +2610,7 @@ pub fn StageModel.run_single_layer_with_cache(
         }
     }
 
+    ensure_worker_scratch(mut m, 1u32, seq_len, cache.offset)?
     let past_len: u32 = if !lw.is_linear {
         let qslot: u64 = cache.layer_slot[li]
         try {
@@ -3502,6 +3629,16 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + commit_speculative + 
         let m = StageModel.load(td.path(), stage_test_shader_dir(), 0u32, KV_MODE_Q8, "off", 32u64)?
         errdefer { StageModel.close(move m) }
         assert m.rank == 0u32 && m.kv_bits == KV_MODE_Q8 && m.weights.layers.len() == 2u64
+
+        // Simulate the automatic worker ceiling on a larger development host.
+        m.scratch_bytes = 64u64 * 1_048_576u64
+        ensure_worker_scratch(mut m, 1u32, 256u32, 130816u32)?
+        ensure_worker_scratch(mut m, 4u32, 1u32, 131087u32)?
+        assert m.scratch.buf.len == 32u64 * 1_048_576u64
+        let _ = m.scratch.alloc(1024u64)?
+        ensure_worker_scratch(mut m, 1u32, 512u32, 130560u32)?
+        assert m.scratch.buf.len == m.scratch_bytes
+        assert m.scratch.offset == 0u64 && m.scratch.peak_offset == 1024u64
 
         // 1. Single-layer tests (GDN layer 0 and QSA layer 1)
         let h_seed: Vec<u16> = Vec.filled<u16>(2u64 * 8192u64, stage_test_f32_to_bf16(0.5f32))

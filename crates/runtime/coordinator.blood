@@ -108,6 +108,7 @@ pub fn RingTopologyMode.uses_usb4(m: RingTopologyMode) -> bool {
 @derive(Show)
 pub struct CoordinatorConfig {
     pub compact_embed: bool = false
+    pub cache_embed: bool = false
     pub profile: qwen4_config.ClusterProfile
     pub topology_mode: RingTopologyMode
     pub stage_dir: str
@@ -345,6 +346,9 @@ pub fn CoordinatorConfig.validate(cfg: CoordinatorConfig) fails { RuntimeError }
     }
     if cfg.max_active_tokens < 64u64 {
         fail RuntimeError.InvalidConfig { msg: "max_active_tokens must be >= 64" }
+    }
+    if cfg.cache_embed && (!cfg.topology_mode.is_three_air() || !cfg.compact_embed || cfg.tcp_conns != 1u32) {
+        fail RuntimeError.InvalidConfig { msg: "--cache-embed requires --3air --compact-embed --tcp-conns 1" }
     }
     if cfg.topology_mode.is_three_air() && cfg.swap_r0_r1 {
         fail RuntimeError.InvalidConfig { msg: "swap_r0_r1 is incompatible with 3-Air mode" }
@@ -1056,6 +1060,10 @@ pub fn LiveConfig.apply_patch(mut cfg: LiveConfig, patch: LiveConfigPatch) {
 /// Live coordinator `/health` telemetry snapshot.
 @derive(Show)
 pub struct CoordinatorHealth {
+    pub ane_prefill_calls: u64 = 0u64
+    pub ane_prefill_overlap_ms: f64 = 0.0
+    pub embed_hits: u64 = 0u64
+    pub embed_misses: u64 = 0u64
     pub ane_vocab_completed: u64 = 0u64
     pub ane_vocab_failed: u64 = 0u64
     pub coda_during_vocab: u64 = 0u64
@@ -1295,7 +1303,51 @@ priv fn coord_poll_readable(raw_fd: i32, timeout_ms: i32) -> i32 needs { std.os.
 
 // ---- Downstream Ring Sender State (Reverse-Dial OR Active-Dial, Striped 1..4) ----
 
+// Opaque IDs are local to one TCP connection. Each frame looks up rows
+// against the preceding frame's state and assigns consecutive IDs to misses.
+// Commit the misses only after the entire frame has been written.
+priv const EMBED_CACHE_ROWS: u64 = 512u64
+priv const EMBED_CACHE_MARKER: f64 = -4.0f64
+
+priv struct EmbedIds {
+    priv rows: Vec<(i32, u64)>
+    priv hits: u64 = 0u64
+    priv next: u64
+}
+
+priv fn embed_ids_new() -> EmbedIds {
+    EmbedIds { rows: [], next: 1u64 }
+}
+
+priv fn embed_ids_plan(ids: EmbedIds, tokens: [i32], mut meta: Vec<qwen4_wire.WireMeta>) -> Vec<i32> {
+    let misses: Vec<i32> = []
+    meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: EMBED_CACHE_MARKER })
+    for i in 0u64..tokens.len() {
+        let id = 0u64
+        for row in ids.rows {
+            let (token, known_id) = row
+            if token == tokens[i] { id = known_id; break }
+        }
+        if id == 0u64 {
+            id = ids.next + misses.len()
+            misses.push(tokens[i])
+        }
+        meta.push(qwen4_wire.WireMeta { key: "e${i}", value: id.to_f64() })
+    }
+    move misses
+}
+
+priv fn embed_ids_commit(mut ids: EmbedIds, misses: [i32]) {
+    for token in misses {
+        let slot = (ids.next - 1u64) % EMBED_CACHE_ROWS
+        if slot == ids.rows.len() { ids.rows.push((token, ids.next)) }
+        else { ids.rows[slot] = (token, ids.next) }
+        ids.next += 1u64
+    }
+}
+
 priv linear struct CoordDownstreamState {
+    priv embed_ids: EmbedIds
     priv pool: Option<qwen4_wire.RingConnPool>
     priv needs_session_reset: bool
     priv host: str
@@ -1319,6 +1371,7 @@ priv fn coord_downstream_set_pool(
 ) needs { std.os.Libc } {
     let old: Option<qwen4_wire.RingConnPool> = Shared.with_mutex(shared) { mut st =>
         st.needs_session_reset = true
+        st.embed_ids = embed_ids_new()
         std.mem.replace(mut st.pool, .Some(move new_pool))
     }
     match move old {
@@ -1338,69 +1391,69 @@ priv fn coord_downstream_is_connected(shared: view Shared<Mutex<CoordDownstreamS
 /// emits a session-wide `MSG_RESET(req_id = 0)` on first non-PING frame after connect,
 /// and returns `(sent_reset_session)`.
 priv fn coord_downstream_send(
-    shared: view Shared<Mutex<CoordDownstreamState>>,
+    mut st: CoordDownstreamState,
     hdr: qwen4_wire.FrameHeader,
     payload: [u8],
 ) -> bool needs { std.os.Libc } fails { RuntimeError } {
-    Shared.with_mutex(shared) { mut st =>
-        if st.pool.is_none() {
-            if st.host == "listen" || st.host.is_empty() {
-                fail RuntimeError.PeerDisconnected {
-                    msg: "downstream peer not yet connected (reverse-dial on port ${st.port})",
+    if hdr.msg_type == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 { st.embed_ids = embed_ids_new() }
+    if st.pool.is_none() {
+        if st.host == "listen" || st.host.is_empty() {
+            fail RuntimeError.PeerDisconnected {
+                msg: "downstream peer not yet connected (reverse-dial on port ${st.port})",
+            }
+        }
+        let p = try {
+            qwen4_wire.RingConnPool.connect(st.host, st.port, st.tcp_conns, st.tcp_buf_kb, st.tcp_qos)?
+        } catch {
+            we => fail RuntimeError.Wire { err: we },
+        }
+        let old_p = std.mem.replace(mut st.pool, .Some(move p))
+        match move old_p {
+            .Some(op) => op.close(),
+            .None => {},
+        }
+        st.needs_session_reset = true
+    }
+    let sent_reset: bool = false
+    let reset_needed: bool = st.needs_session_reset && hdr.msg_type != qwen4_wire.MSG_PING
+    let send_res: Result<(), qwen4_wire.WireError> = match st.pool {
+        .Some(pool) => {
+            if reset_needed {
+                let rhdr = qwen4_wire.FrameHeader {
+                    msg_type: qwen4_wire.MSG_RESET,
+                    flags: 0u8,
+                    req_id: 0u32,
+                    step_id: 0u32,
+                    aux: 0u32,
+                    payload_len: 0u32,
                 }
+                let r0 = try pool.send_frame(rhdr, b"")
+                match r0 {
+                    .Ok(()) => {
+                        st.needs_session_reset = false
+                        sent_reset = true
+                        try pool.send_frame(hdr, payload)
+                    },
+                    .Err(e) => .Err(e),
+                }
+            } else {
+                try pool.send_frame(hdr, payload)
             }
-            let p = try {
-                qwen4_wire.RingConnPool.connect(st.host, st.port, st.tcp_conns, st.tcp_buf_kb, st.tcp_qos)?
-            } catch {
-                we => fail RuntimeError.Wire { err: we },
-            }
-            let old_p = std.mem.replace(mut st.pool, .Some(move p))
-            match move old_p {
-                .Some(op) => op.close(),
+        },
+        .None => .Err(qwen4_wire.WireError.EmptyPool),
+    }
+    match send_res {
+        .Ok(()) => sent_reset,
+        .Err(we) => {
+            let broken = std.mem.replace(mut st.pool, .None)
+            match move broken {
+                .Some(p) => p.close(),
                 .None => {},
             }
             st.needs_session_reset = true
-        }
-        let sent_reset: bool = false
-        let reset_needed: bool = st.needs_session_reset && hdr.msg_type != qwen4_wire.MSG_PING
-        let send_res: Result<(), qwen4_wire.WireError> = match st.pool {
-            .Some(pool) => {
-                if reset_needed {
-                    let rhdr = qwen4_wire.FrameHeader {
-                        msg_type: qwen4_wire.MSG_RESET,
-                        flags: 0u8,
-                        req_id: 0u32,
-                        step_id: 0u32,
-                        aux: 0u32,
-                        payload_len: 0u32,
-                    }
-                    let r0 = try pool.send_frame(rhdr, b"")
-                    match r0 {
-                        .Ok(()) => {
-                            st.needs_session_reset = false
-                            sent_reset = true
-                            try pool.send_frame(hdr, payload)
-                        },
-                        .Err(e) => .Err(e),
-                    }
-                } else {
-                    try pool.send_frame(hdr, payload)
-                }
-            },
-            .None => .Err(qwen4_wire.WireError.EmptyPool),
-        }
-        match send_res {
-            .Ok(()) => sent_reset,
-            .Err(we) => {
-                let broken = std.mem.replace(mut st.pool, .None)
-                match move broken {
-                    .Some(p) => p.close(),
-                    .None => {},
-                }
-                st.needs_session_reset = true
-                fail RuntimeError.Wire { err: we }
-            },
-        }
+            st.embed_ids = embed_ids_new()
+            fail RuntimeError.Wire { err: we }
+        },
     }
 }
 
@@ -1922,6 +1975,20 @@ priv fn coord_backend_stream_width(b: CoordBackend) -> u64 {
     b.stream_width
 }
 
+priv fn coord_prefill_stats(mut opt: Option<qwen4_model.StageModel>) -> (u64, f64) {
+    match move opt {
+        .Some(m) => {
+            let stats: (u64, f64) = match m.ane {
+                .Some(a) => (a.prefill_calls, a.prefill_overlap_ms),
+                .None => (0u64, 0.0f64),
+            }
+            opt = .Some(move m)
+            stats
+        },
+        .None => { opt = .None; (0u64, 0.0f64) },
+    }
+}
+
 priv fn coord_backend_topology(b: CoordBackend) -> str {
     b.topology.clone()
 }
@@ -2338,28 +2405,46 @@ priv fn coord_backend_embed(
 /// In the three-node topology R0 has no prelude before transmission.
 /// WHT operates on independent 64-value groups. Sending one embedding per
 /// token preserves each group and the first worker restores the HC streams.
-priv fn coord_pack_embeddings(
-    mut b: CoordBackend, tokens: [i32], batch: u32, len: u32, items: [qwen4_wire.BatchItem],
-    mode: str, flags: u8, compact: bool,
-) -> (Vec<u8>, u8) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+priv fn coord_send_embeddings(
+    shared: view Shared<Mutex<CoordDownstreamState>>, b: CoordBackend,
+    tokens: [i32], batch: u32, len: u32, items: [qwen4_wire.BatchItem],
+    mode: str, compact: bool, cache: bool, hdr: qwen4_wire.FrameHeader,
+) -> bool needs { std.Unsafe, std.os.Libc, qwen4_metal.MetalSys } fails { RuntimeError } {
     let width = coord_backend_stream_width(b)
     let codec = three_air_r0_wire_codec(mode)
     let single = compact && width == 8192u64 && b.live.is_some() && codec == qwen4_wire.WireMode.Wht6
-    let h = coord_backend_embed(b, tokens, !single, qwen4_sampler.f32_to_bf16_rne(0.25f32))?
-    let shape: [u32; 3] = [batch, len, if single { 2048u32 } else { width.to_u32() }]
-    let meta: Vec<qwen4_wire.WireMeta> = []
-
-    if single { meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 }) }
-    let payload = try {
-        if items.is_empty() {
-            qwen4_wire.pack_step_payload(h.view_of(), shape, codec, meta.view_of())?
-        } else {
-            qwen4_wire.pack_batch_payload(items, h.view_of(), shape, codec, meta.view_of())?
+    // Keep planning, writing and commit on the same connection, even if a
+    // reverse-dial worker reconnects while this frame is being prepared.
+    Shared.with_mutex(shared) { mut st =>
+        let reuse = cache && single && st.tcp_conns == 1u64 && tokens.len() <= EMBED_CACHE_ROWS
+        let meta: Vec<qwen4_wire.WireMeta> = []
+        let misses: Vec<i32> = []
+        let shape: [u32; 3] = [batch, len, if single { 2048u32 } else { width.to_u32() }]
+        if reuse {
+            misses = embed_ids_plan(st.embed_ids, tokens, mut meta)
+            shape = [1u32, misses.len().to_u32(), 2048u32]
+        } else if single {
+            meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 })
         }
-    } catch { e => fail RuntimeError.Wire { err: e } }
-    // Preserve the tail hop's codec flag.
-    let bits = if (flags & qwen4_wire.FLAG_WIRE_ANY) == 0u8 { flags | codec.to_flag_bits() } else { flags }
-    (move payload, bits)
+        let rows: [i32] = if reuse { misses.view_of() } else { tokens }
+        let h = coord_backend_embed(b, rows, !single, qwen4_sampler.f32_to_bf16_rne(0.25f32))?
+        let payload = try {
+            if items.is_empty() {
+                qwen4_wire.pack_step_payload(h.view_of(), shape, codec, meta.view_of())?
+            } else {
+                qwen4_wire.pack_batch_payload(items, h.view_of(), shape, codec, meta.view_of())?
+            }
+        } catch { e => fail RuntimeError.Wire { err: e } }
+        // Preserve the tail hop's codec flag.
+        let flags = if (hdr.flags & qwen4_wire.FLAG_WIRE_ANY) == 0u8 { hdr.flags | codec.to_flag_bits() } else { hdr.flags }
+        let header = qwen4_wire.FrameHeader { flags, payload_len: payload.len().to_u32(), ..hdr }
+        let reset = coord_downstream_send(mut st, header, payload.view_of())?
+        if reuse {
+            st.embed_ids.hits += tokens.len() - misses.len()
+            embed_ids_commit(mut st.embed_ids, misses.view_of())
+        }
+        reset
+    }
 }
 
 priv fn coord_live_forward_coda(
@@ -2995,7 +3080,9 @@ priv fn coord_send_ring_frame(
     if eng.cfg.topology_mode.is_standalone() {
         return
     }
-    let did_reset: bool = coord_downstream_send(eng.downstream, hdr, payload)?
+    let did_reset = Shared.with_mutex(eng.downstream) { mut st =>
+        coord_downstream_send(mut st, hdr, payload)?
+    }
     if did_reset {
         coord_clear_all_prefixes(mut eng)
     }
@@ -3660,18 +3747,18 @@ priv fn coord_dispatch_single_step(
         }
         eng.r3_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {
-        let (payload, eff_flags) = coord_pack_embeddings(
-            mut eng.backend, token_ids.view_of(), 1u32, token_ids.len().to_u32(), [], wmode, flags, eng.cfg.compact_embed,
-        )?
         let hdr = qwen4_wire.FrameHeader {
             msg_type: qwen4_wire.MSG_STEP,
-            flags: eff_flags,
+            flags,
             req_id: req_id.to_u32(),
             step_id: sid,
             aux,
-            payload_len: payload.len().to_u32(),
+            payload_len: 0u32,
         }
-        coord_send_ring_frame(mut eng, hdr, payload.view_of())?
+        if coord_send_embeddings(
+            eng.downstream, eng.backend, token_ids.view_of(), 1u32, token_ids.len().to_u32(), [], wmode,
+            eng.cfg.compact_embed, eng.cfg.cache_embed, hdr,
+        )? { coord_clear_all_prefixes(mut eng) }
     } else {
         let payload: Vec<u8> = match next_toks {
             .Some(nt) => try {
@@ -3794,18 +3881,18 @@ priv fn coord_dispatch_batch_step(
         }
         eng.r3_batch_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {
-        let (payload, eff_flags) = coord_pack_embeddings(
-            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, items.view_of(), wire_mode, flags, eng.cfg.compact_embed,
-        )?
         let hdr = qwen4_wire.FrameHeader {
             msg_type: qwen4_wire.MSG_STEP_BATCH,
-            flags: eff_flags,
+            flags,
             req_id: 0u32,
             step_id: bid,
             aux: b_cnt.to_u32(),
-            payload_len: payload.len().to_u32(),
+            payload_len: 0u32,
         }
-        coord_send_ring_frame(mut eng, hdr, payload.view_of())?
+        if coord_send_embeddings(
+            eng.downstream, eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, items.view_of(), wire_mode,
+            eng.cfg.compact_embed, eng.cfg.cache_embed, hdr,
+        )? { coord_clear_all_prefixes(mut eng) }
     } else {
         let payload = try {
             qwen4_wire.pack_tokens_batch_payload(items.view_of(), flat_toks.view_of(), b_cnt.to_u32(), seq_len)?
@@ -5327,6 +5414,10 @@ priv fn coord_build_health(mut eng: CoordEngine, do_ping: bool) -> CoordinatorHe
     let uptime_s: f64 = coord_elapsed_ms(eng.started_ns, now_ns) / 1000.0f64
     let act_toks: u64 = coord_active_tokens_sum(eng)
     let kv_toks: u64 = act_toks + coord_ram_prefix_tokens_sum(eng)
+    let (ane_prefill_calls, ane_prefill_overlap_ms) = coord_prefill_stats(mut eng.backend.live)
+    let (embed_hits, embed_misses) = Shared.with_mutex(eng.downstream) { mut st =>
+        (st.embed_ids.hits, st.embed_ids.next - 1u64)
+    }
 
     CoordinatorHealth {
         status: if eng.ring_stalled { "degraded" } else { "ok" },
@@ -5359,6 +5450,10 @@ priv fn coord_build_health(mut eng: CoordEngine, do_ping: bool) -> CoordinatorHe
         kv_tokens: kv_toks,
         cached_prefixes: eng.ram_prefixes.len(),
         disk_prefixes: eng.disk_prefixes.len(),
+        ane_prefill_calls,
+        ane_prefill_overlap_ms,
+        embed_hits,
+        embed_misses,
         ane_vocab_completed: eng.vocab_completed,
         ane_vocab_failed: eng.vocab_failed,
         coda_during_vocab: eng.coda_during_vocab,
@@ -6619,6 +6714,7 @@ priv fn coord_start_impl(
     let downstream_accept_thread: Option<std.sys.Thread<()>> = .None
 
     let downstream_shared: Shared<Mutex<CoordDownstreamState>> = Shared.new_mutex(CoordDownstreamState {
+        embed_ids: embed_ids_new(),
         pool: .None,
         needs_session_reset: true,
         host: cfg.downstream_host.clone(),
@@ -7572,6 +7668,13 @@ test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slot
     assert c3.wire_mode == "wht665"
     assert three_air_r0_wire_codec("wht665") == qwen4_wire.WireMode.Wht6
     assert three_air_r0_wire_codec("raw") == qwen4_wire.WireMode.Wht6
+    c3.cache_embed = true
+    assert (try c3.validate()).is_err()
+    c3.compact_embed = true
+    c3.tcp_conns = 2u32
+    assert (try c3.validate()).is_err()
+    c3.tcp_conns = 1u32
+    assert (try c3.validate()).is_ok()
     let h3 = c3.ring_hops()
     assert h3.len() == 3u64
     assert h3[0u64].from_rank == 0u32 && h3[0u64].to_rank == 2u32

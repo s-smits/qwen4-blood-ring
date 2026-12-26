@@ -1503,17 +1503,83 @@ priv fn wk_extract_step_tensors(
     (move toks_opt, move h_opt, batch, seq_len)
 }
 
-/// Expand only explicitly marked first-hop WHT6 embeddings. Consume the
-/// marker so it cannot be propagated with later layers' full-width outputs.
-priv fn wk_expand_embeddings(mut d: qwen4_wire.DecodedPayload, hidden: u64) fails { qwen4_wire.WireError } {
-    let tiled = false
-    for m in d.meta {
-        if m.key == "embed_tile" {
-            if tiled || m.value != 4.0f64 { fail .InvalidShape { reason: "invalid embedding marker" } }
-            tiled = true
+// Keep a single decoded WHT6 row per ID, at most 512 * 2048 * 2 bytes.
+// The RX thread owns this table and resolves references in TCP order before
+// handing work to the GPU queue. A new connection always starts empty.
+priv struct EmbedRows {
+    priv rows: Vec<Vec<u16>>
+    priv next: u64
+}
+
+priv fn EmbedRows.new() -> EmbedRows {
+    EmbedRows { rows: [], next: 1u64 }
+}
+
+priv fn wk_tile_embed_row(mut out: [u16], src: [u16]) {
+    for stream in 0u64..4u64 {
+        let start = stream * 2048u64
+        let _ = std.slice.copy_from(mut out[start..start + 2048u64], src)
+    }
+}
+
+priv fn EmbedRows.expand(
+    mut cache: EmbedRows, meta: [qwen4_wire.WireMeta], values: [u16],
+) -> Vec<u16> fails { qwen4_wire.WireError } {
+    let count = meta.len() - 1u64
+    let out = Vec.filled<u16>(count * 8192u64, 0u16)
+    let seeds = 0u64
+    for i in 0u64..count {
+        let m = meta[i + 1u64]
+        if m.key != "e${i}" || !(m.value >= 1.0f64 && m.value <= (cache.next + seeds).to_f64()) {
+            fail .InvalidShape { reason: "invalid embedding row ID" }
+        }
+        let id = m.value.to_u64()
+        if id.to_f64() != m.value || id + EMBED_CACHE_ROWS < cache.next {
+            fail .InvalidShape { reason: "stale or fractional embedding row ID" }
+        }
+        let at = i * 8192u64
+        if id < cache.next {
+            let slot = (id - 1u64) % EMBED_CACHE_ROWS
+            wk_tile_embed_row(mut out[at..at + 8192u64], cache.rows[slot].view_of())
+        } else {
+            if id != cache.next + seeds || (seeds + 1u64) * 2048u64 > values.len() {
+                fail .InvalidShape { reason: "missing embedding seed" }
+            }
+            wk_tile_embed_row(mut out[at..at + 8192u64], values[seeds * 2048u64..(seeds + 1u64) * 2048u64])
+            seeds += 1u64
         }
     }
-    if !tiled { return }
+    if seeds * 2048u64 != values.len() {
+        fail .InvalidShape { reason: "unused embedding seed" }
+    }
+    // A reference can still address a slot replaced by another row of this
+    // frame. Commit only after every row has been validated and expanded.
+    for i in 0u64..seeds {
+        let row = std.slice.to_vec(values[i * 2048u64..(i + 1u64) * 2048u64])
+        let slot = (cache.next - 1u64) % EMBED_CACHE_ROWS
+        if slot == cache.rows.len() { cache.rows.push(move row) }
+        else { cache.rows[slot] = move row }
+        cache.next += 1u64
+    }
+    move out
+}
+
+/// Expand only explicitly marked first-hop WHT6 embeddings. Consume the
+/// marker so it cannot be propagated with later layers' full-width outputs.
+priv fn wk_expand_embeddings(
+    mut d: qwen4_wire.DecodedPayload, hidden: u64, mut cache: EmbedRows, is_batch: bool,
+) fails { qwen4_wire.WireError } {
+    let cached = !d.meta.is_empty() && d.meta[0u64].key == "embed_tile" && d.meta[0u64].value == EMBED_CACHE_MARKER
+    if !cached {
+        let tiled = false
+        for m in d.meta {
+            if m.key == "embed_tile" {
+                if tiled || m.value != 4.0f64 { fail .InvalidShape { reason: "invalid embedding marker" } }
+                tiled = true
+            }
+        }
+        if !tiled { return }
+    }
     if hidden != 2048u64 || d.tensors.len() != 1u64 || d.tensors[0u64].name != "h"
         || d.tensors[0u64].shape.len() != 3u64 || d.tensors[0u64].shape[2u64] != 2048u32
         || d.tensors[0u64].wire_dtype != qwen4_wire.DTYPE_WHT6G64 {
@@ -1523,15 +1589,25 @@ priv fn wk_expand_embeddings(mut d: qwen4_wire.DecodedPayload, hidden: u64) fail
     let .Bf16 { values } = d.tensors[0u64].data else {
         fail .InvalidShape { reason: "expected decoded BF16 embedding" }
     }
+    if cached {
+        let count = d.meta.len() - 1u64
+        let batch = if is_batch { d.batch_items.len() } else { 1u64 }
+        if count == 0u64 || count > EMBED_CACHE_ROWS || batch == 0u64 || count % batch != 0u64
+            || d.tensors[0u64].shape[0u64] != 1u32 || rows > count || values.len() != rows * hidden {
+            fail .InvalidShape { reason: "invalid cached embedding shape" }
+        }
+        let out = cache.expand(d.meta.view_of(), values.view_of())?
+        d.tensors[0u64].shape = [batch.to_u32(), (count / batch).to_u32(), 8192u32]
+        d.tensors[0u64].data = .Bf16 { values: move out }
+        d.meta.clear()
+        return
+    }
     if rows == 0u64 || rows > 8192u64 || values.len() != rows * hidden {
         fail .InvalidShape { reason: "invalid compact embedding length" }
     }
     let out = Vec.filled<u16>(rows * hidden * 4u64, 0u16)
     for r in 0u64..rows {
-        for stream in 0u64..4u64 {
-            let at = (4u64 * r + stream) * hidden
-            let _ = std.slice.copy_from(mut out[at..at + hidden], values.view_of()[r * hidden..(r + 1u64) * hidden])
-        }
+        wk_tile_embed_row(mut out[r * 8192u64..(r + 1u64) * 8192u64], values.view_of()[r * hidden..(r + 1u64) * hidden])
     }
     d.tensors[0u64].shape[2u64] = 8192u32
     d.tensors[0u64].data = .Bf16 { values: move out }
@@ -1544,6 +1620,7 @@ priv fn wk_expand_embeddings(mut d: qwen4_wire.DecodedPayload, hidden: u64) fail
 /// Keeps the TCP stream 100% synchronized even when a payload is corrupt.
 /// On Ethernet/USB4 raw BF16 `"h"` frames, skips `Vec<u16>` decode/copy completely!
 priv fn wk_decode_work_item(
+    mut embed_rows: EmbedRows,
     recv_ns: u64,
     hdr: qwen4_wire.FrameHeader,
     move raw_payload: std.bytes.Bytes,
@@ -1554,6 +1631,7 @@ priv fn wk_decode_work_item(
     ple_store_opt: Option<Shared<qwen4_ple.PleStore>>,
 ) -> WorkItem needs { std.sys.Fs, std.tasks.Tasks } {
     let mtype: u8 = hdr.msg_type
+    if mtype == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 { embed_rows = EmbedRows.new() }
 
     // Update shadow PLE history on lifecycle control messages immediately in arrival order.
     if has_ple {
@@ -1608,7 +1686,7 @@ priv fn wk_decode_work_item(
     // Standard off-GPU decode (tokens on R1, or WHT6/WHT5/INT8 SIMD on Wi-Fi / 3-Air).
     let dec_res = try {
         let d = qwen4_wire.unpack_payload(mtype, raw_payload.view_of())?
-        wk_expand_embeddings(mut d, ple_hidden_size)?
+        wk_expand_embeddings(mut d, ple_hidden_size, mut embed_rows, mtype == qwen4_wire.MSG_STEP_BATCH)?
         move d
     }
     wk_pool_return_buf(rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
@@ -1738,6 +1816,7 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
     needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let RxConnStart { label, fd, work_tx, rx_pool, stop, has_ple, ple_hidden_size, ple_shadow, ple_store } = move start
+    let embed_rows = EmbedRows.new()
 
     loop {
         if wk_stop_requested(stop) {
@@ -1765,6 +1844,7 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
         }
         let recv_ns: u64 = std.perf.now_ns()
         let item: WorkItem = wk_decode_work_item(
+            mut embed_rows,
             recv_ns, hdr, move raw_pl, rx_pool, has_ple, ple_hidden_size, ple_shadow, ple_store,
         )
         match work_tx.send(move item) {
@@ -3389,6 +3469,96 @@ test "build_ping_pong_payload attaches telemetry and preserves opaque legacy pin
     assert std.bytes.cmp(legacy.view_of(), b"ping") == .Equal
 }
 
+priv fn wk_test_embed_packet(
+    mut ids: EmbedIds, mut cache: EmbedRows, tokens: [i32], items: [qwen4_wire.BatchItem],
+) -> u64 fails { qwen4_wire.WireError } {
+    let meta: Vec<qwen4_wire.WireMeta> = []
+    let misses = embed_ids_plan(ids, tokens, mut meta)
+    let seeds: Vec<u16> = []
+    let full: Vec<u16> = []
+    for t in misses {
+        for i in 0u64..2048u64 {
+            seeds.push(qwen4_wire.f32_to_bf16_rne(((i + t.to_u64()) % 79u64).to_f32() - 34.0f32))
+        }
+    }
+    for t in tokens {
+        for i in 0u64..8192u64 {
+            full.push(qwen4_wire.f32_to_bf16_rne(((i % 2048u64 + t.to_u64()) % 79u64).to_f32() - 34.0f32))
+        }
+    }
+    let shape = [1u32, misses.len().to_u32(), 2048u32]
+    let batch = !items.is_empty()
+    let body = if batch {
+        qwen4_wire.pack_batch_payload(items, seeds.view_of(), shape, .Wht6, meta.view_of())?
+    } else {
+        qwen4_wire.pack_step_payload(seeds.view_of(), shape, .Wht6, meta.view_of())?
+    }
+    let kind = if batch { qwen4_wire.MSG_STEP_BATCH } else { qwen4_wire.MSG_STEP }
+    let d = qwen4_wire.unpack_payload(kind, body.view_of())?
+    wk_expand_embeddings(mut d, 2048u64, mut cache, batch)?
+    embed_ids_commit(mut ids, misses.view_of())
+    let b = if batch { items.len() } else { 1u64 }
+    let expected = [b.to_u32(), (tokens.len() / b).to_u32(), 8192u32]
+    let plain = qwen4_wire.pack_step_payload(full.view_of(), expected, .Wht6, [])?
+    let reference = qwen4_wire.unpack_payload(qwen4_wire.MSG_STEP, plain.view_of())?
+    assert d.meta.is_empty() && d.batch_items.len() == items.len()
+    assert d.tensors[0u64].shape == reference.tensors[0u64].shape
+    assert d.tensors[0u64].data == reference.tensors[0u64].data
+    body.len()
+}
+
+test "cached WHT6 embeddings round-trip mixed and all-hit batches in original order" {
+    let ids = embed_ids_new()
+    let cache = EmbedRows.new()
+    let items = [
+        qwen4_wire.BatchItem { req_id: 1u32, step_id: 1u32, aux: 0u32 },
+        qwen4_wire.BatchItem { req_id: 2u32, step_id: 1u32, aux: 0u32 },
+    ]
+    let first = wk_test_embed_packet(mut ids, mut cache, [31i32, 19i32, 27i32], [])?
+    let mixed = wk_test_embed_packet(mut ids, mut cache, [27i32, 43i32], items)?
+    let hits = wk_test_embed_packet(mut ids, mut cache, [43i32, 31i32], items)?
+    let single = wk_test_embed_packet(mut ids, mut cache, [19i32], [])?
+    assert first > 4800u64 && mixed == hits + 1600u64 && hits < 128u64 && single < 96u64
+    assert cache.next == 5u64 && ids.next == 5u64
+    // A reconnected receiver cannot use a stale reference.
+    cache = EmbedRows.new()
+    assert (try wk_test_embed_packet(mut ids, mut cache, [31i32], [])).is_err()
+    ids = embed_ids_new()
+    assert wk_test_embed_packet(mut ids, mut cache, [31i32], [])? == single + 1600u64
+}
+
+test "cached WHT6 embeddings reject bad IDs, wrap at capacity and commit frames atomically" {
+    let ids = embed_ids_new()
+    let cache = EmbedRows.new()
+    let tokens: Vec<i32> = []
+    for i in 0u64..EMBED_CACHE_ROWS { tokens.push(i.to_i32()) }
+    let meta: Vec<qwen4_wire.WireMeta> = []
+    let misses = embed_ids_plan(ids, tokens.view_of(), mut meta)
+    let seeds = Vec.filled<u16>(2048u64 * EMBED_CACHE_ROWS, 0u16)
+    let _ = cache.expand(meta.view_of(), seeds.view_of())?
+    embed_ids_commit(mut ids, misses.view_of())
+    meta.clear()
+    let more = embed_ids_plan(ids, [777i32, 0i32], mut meta)
+    let one = Vec.filled<u16>(2048u64, 42u16)
+    let out = cache.expand(meta.view_of(), one.view_of())?
+    embed_ids_commit(mut ids, more.view_of())
+    assert out[0u64] == 42u16 && out[8192u64] == 0u16
+    assert cache.rows.len() == EMBED_CACHE_ROWS && ids.rows.len() == EMBED_CACHE_ROWS
+    meta.clear()
+    let evicted = embed_ids_plan(ids, [0i32, 777i32], mut meta)
+    assert evicted.len() == 1u64 && evicted[0u64] == 0i32
+    let prior = cache.next
+    for bad in [0.0f64, 1.0f64, 2.5f64, 1234567.0f64] {
+        meta[2u64].value = bad
+        assert (try cache.expand(meta.view_of(), one.view_of())).is_err()
+        assert cache.next == prior
+    }
+    meta[2u64].value = 2.0f64
+    meta[2u64].key = "e0"
+    assert (try cache.expand(meta.view_of(), one.view_of())).is_err()
+    assert cache.next == prior
+}
+
 test "one WHT6 embedding per token reconstructs identical HC streams for single and batch frames" {
     let rows = Vec.with_capacity<u16>(4096u64)
     let full = Vec.with_capacity<u16>(16384u64)
@@ -3416,12 +3586,13 @@ test "one WHT6 embedding per token reconstructs identical HC streams for single 
         let kind = if batch { qwen4_wire.MSG_STEP_BATCH } else { qwen4_wire.MSG_STEP }
         let d = qwen4_wire.unpack_payload(kind, body.view_of())?
         assert body.len() * 3u64 < plain.len()
-        wk_expand_embeddings(mut d, 2048u64)?
+        let cache = EmbedRows.new()
+        wk_expand_embeddings(mut d, 2048u64, mut cache, batch)?
         assert d.meta.is_empty() && d.tensors[0u64].shape[2u64] == 8192u32
         assert d.tensors[0u64].data == reference.tensors[0u64].data
         if batch { assert d.batch_items.len() == 2u64 }
         d.meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 })
-        assert (try wk_expand_embeddings(mut d, 2048u64)).is_err()
+        assert (try wk_expand_embeddings(mut d, 2048u64, mut cache, batch)).is_err()
     }
 }
 
