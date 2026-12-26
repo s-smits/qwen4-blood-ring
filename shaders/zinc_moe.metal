@@ -782,19 +782,20 @@ kernel void qwen4_zinc_gu_pairs_affine(
         const device bfloat* x1p = X + ulong(tok + 1u) * K + lane * 16u;
         #pragma unroll
         for (uint kb = 0u; kb < 4u; ++kb) {
-            float xt0[16], xt1[16];
-            const float s0 = q4_q4_load16(x0p + kb * 512u, xt0);
-            const float s1 = q4_q4_load16(x1p + kb * 512u, xt1);
+            float4 xt0[4], xt1[4];
+            const float s0 = q4_q4_load16_swar(x0p + kb * 512u, xt0);
+            const float s1 = q4_q4_load16_swar(x1p + kb * 512u, xt1);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
             const ulong wo0 = base_r0 * 128ul + w_off;
             const ulong so0 = base_r0 * GROUPS + s_off;
             const ulong wo1 = base_r1 * 128ul + w_off;
             const ulong so1 = base_r1 * GROUPS + s_off;
-            q4_q4_dot16_x2(Wg2[wo0], xt0, s0, xt1, s1, gate_meta.load(so0), g0_0, g0_1);
-            q4_q4_dot16_x2(Wu2[wo0], xt0, s0, xt1, s1, up_meta.load(so0), u0_0, u0_1);
-            q4_q4_dot16_x2(Wg2[wo1], xt0, s0, xt1, s1, gate_meta.load(so1), g1_0, g1_1);
-            q4_q4_dot16_x2(Wu2[wo1], xt0, s0, xt1, s1, up_meta.load(so1), u1_0, u1_1);
+            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
+            q4_q4_dot16_x2_swar(wg0, xt0, s0, xt1, s1, gate_meta.load(so0), g0_0, g0_1);
+            q4_q4_dot16_x2_swar(wu0, xt0, s0, xt1, s1, up_meta.load(so0),   u0_0, u0_1);
+            q4_q4_dot16_x2_swar(wg1, xt0, s0, xt1, s1, gate_meta.load(so1), g1_0, g1_1);
+            q4_q4_dot16_x2_swar(wu1, xt0, s0, xt1, s1, up_meta.load(so1),   u1_0, u1_1);
         }
         g0_0 = simd_sum(g0_0); u0_0 = simd_sum(u0_0); g1_0 = simd_sum(g1_0); u1_0 = simd_sum(u1_0);
         g0_1 = simd_sum(g0_1); u0_1 = simd_sum(u0_1); g1_1 = simd_sum(g1_1); u1_1 = simd_sum(u1_1);
@@ -811,18 +812,19 @@ kernel void qwen4_zinc_gu_pairs_affine(
         const device bfloat* xp = X + ulong(tok) * K + lane * 16u;
         #pragma unroll
         for (uint kb = 0u; kb < 4u; ++kb) {
-            float xt[16];
-            const float sx = q4_q4_load16(xp + kb * 512u, xt);
+            float4 xt[4];
+            const float sx = q4_q4_load16_swar(xp + kb * 512u, xt);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
             const ulong wo0 = base_r0 * 128ul + w_off;
             const ulong so0 = base_r0 * GROUPS + s_off;
             const ulong wo1 = base_r1 * 128ul + w_off;
             const ulong so1 = base_r1 * GROUPS + s_off;
-            g0 += q4_q4_dot16(Wg2[wo0], xt, gate_meta.load(so0), sx);
-            u0 += q4_q4_dot16(Wu2[wo0], xt, up_meta.load(so0), sx);
-            g1 += q4_q4_dot16(Wg2[wo1], xt, gate_meta.load(so1), sx);
-            u1 += q4_q4_dot16(Wu2[wo1], xt, up_meta.load(so1), sx);
+            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
+            g0 += q4_q4_dot16_swar(wg0, xt, gate_meta.load(so0), sx);
+            u0 += q4_q4_dot16_swar(wu0, xt, up_meta.load(so0),   sx);
+            g1 += q4_q4_dot16_swar(wg1, xt, gate_meta.load(so1), sx);
+            u1 += q4_q4_dot16_swar(wu1, xt, up_meta.load(so1),   sx);
         }
         g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
         if (lane == 0u) {
@@ -869,53 +871,75 @@ kernel void qwen4_zinc_v3_down_pairs(
     const uint g = lane >> 2u;
     const device uint2* Wd2 = reinterpret_cast<const device uint2*>(Wd);
 
-    threadgroup float part[2][8][RPS];
+    threadgroup float part[2][8][RPS + 1u];
 
-    float xt0[16];
-    const float sx0 = q4_q4_load16(H + ulong(t0 * 8u + slot) * K + lane * 16u, xt0);
+    float4 xt0[4];
+    const float sx0 = q4_q4_load16_swar(H + ulong(t0 * 8u + slot) * K + lane * 16u, xt0);
     const uint e0 = inds[t0 * 8u + slot];
     const float sc0 = scores[t0 * 8u + slot];
 
     if (!has_pair) {
-        for (uint r = 0u; r < RPS; ++r) {
-            const ulong ri = ulong(e0) * N + (row0 + r);
-            const ulong so = ri * GROUPS + g;
-            const float d = simd_sum(q4_q4_dot16(Wd2[ri * 32ul + lane], xt0, down_meta.load(so), sx0));
+        const ulong base0 = ulong(e0) * N + row0;
+        for (uint r = 0u; r < RPS; r += 4u) {
+            const uint2 w0 = Wd2[(base0 + r + 0u) * 32ul + lane];
+            const uint2 w1 = Wd2[(base0 + r + 1u) * 32ul + lane];
+            const uint2 w2 = Wd2[(base0 + r + 2u) * 32ul + lane];
+            const uint2 w3 = Wd2[(base0 + r + 3u) * 32ul + lane];
+            const float d0 = simd_sum(q4_q4_dot16_swar(w0, xt0, down_meta.load((base0 + r + 0u) * GROUPS + g), sx0));
+            const float d1 = simd_sum(q4_q4_dot16_swar(w1, xt0, down_meta.load((base0 + r + 1u) * GROUPS + g), sx0));
+            const float d2 = simd_sum(q4_q4_dot16_swar(w2, xt0, down_meta.load((base0 + r + 2u) * GROUPS + g), sx0));
+            const float d3 = simd_sum(q4_q4_dot16_swar(w3, xt0, down_meta.load((base0 + r + 3u) * GROUPS + g), sx0));
             if (lane == 0u) {
-                part[0][slot][r] = float(bfloat(d)) * sc0;
+                part[0][slot][r + 0u] = float(bfloat(d0)) * sc0;
+                part[0][slot][r + 1u] = float(bfloat(d1)) * sc0;
+                part[0][slot][r + 2u] = float(bfloat(d2)) * sc0;
+                part[0][slot][r + 3u] = float(bfloat(d3)) * sc0;
             }
         }
     } else {
-        float xt1[16];
-        const float sx1 = q4_q4_load16(H + ulong((t0 + 1u) * 8u + slot) * K + lane * 16u, xt1);
+        float4 xt1[4];
+        const float sx1 = q4_q4_load16_swar(H + ulong((t0 + 1u) * 8u + slot) * K + lane * 16u, xt1);
         const uint e1 = inds[(t0 + 1u) * 8u + slot];
         const float sc1 = scores[(t0 + 1u) * 8u + slot];
         const uint mask = pair_masks[pair];
         const uint dst = (params.flags & Q4_INDEPENDENT_ROWS) ? (mask >> (8u + 3u * slot)) & 7u : slot;
+        const ulong base0 = ulong(e0) * N + row0;
         if ((mask >> slot) & 1u) {
-            for (uint r = 0u; r < RPS; ++r) {
-                const ulong ri = ulong(e0) * N + (row0 + r);
-                const ulong so = ri * GROUPS + g;
-                float a0 = 0.0f, a1 = 0.0f;
-                q4_q4_dot16_x2(Wd2[ri * 32ul + lane], xt0, sx0, xt1, sx1, down_meta.load(so), a0, a1);
-                a0 = simd_sum(a0);
-                a1 = simd_sum(a1);
+            for (uint r = 0u; r < RPS; r += 4u) {
+                const uint2 w0 = Wd2[(base0 + r + 0u) * 32ul + lane];
+                const uint2 w1 = Wd2[(base0 + r + 1u) * 32ul + lane];
+                const uint2 w2 = Wd2[(base0 + r + 2u) * 32ul + lane];
+                const uint2 w3 = Wd2[(base0 + r + 3u) * 32ul + lane];
+                float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f, a2 = 0.0f, b2 = 0.0f, a3 = 0.0f, b3 = 0.0f;
+                q4_q4_dot16_x2_swar(w0, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 0u) * GROUPS + g), a0, b0);
+                q4_q4_dot16_x2_swar(w1, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 1u) * GROUPS + g), a1, b1);
+                q4_q4_dot16_x2_swar(w2, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 2u) * GROUPS + g), a2, b2);
+                q4_q4_dot16_x2_swar(w3, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 3u) * GROUPS + g), a3, b3);
+                a0 = simd_sum(a0); b0 = simd_sum(b0); a1 = simd_sum(a1); b1 = simd_sum(b1);
+                a2 = simd_sum(a2); b2 = simd_sum(b2); a3 = simd_sum(a3); b3 = simd_sum(b3);
                 if (lane == 0u) {
-                    part[0][slot][r] = float(bfloat(a0)) * sc0;
-                    part[1][dst][r] = float(bfloat(a1)) * sc1;
+                    part[0][slot][r + 0u] = float(bfloat(a0)) * sc0; part[1][dst][r + 0u] = float(bfloat(b0)) * sc1;
+                    part[0][slot][r + 1u] = float(bfloat(a1)) * sc0; part[1][dst][r + 1u] = float(bfloat(b1)) * sc1;
+                    part[0][slot][r + 2u] = float(bfloat(a2)) * sc0; part[1][dst][r + 2u] = float(bfloat(b2)) * sc1;
+                    part[0][slot][r + 3u] = float(bfloat(a3)) * sc0; part[1][dst][r + 3u] = float(bfloat(b3)) * sc1;
                 }
             }
         } else {
-            for (uint r = 0u; r < RPS; ++r) {
-                const ulong ri0 = ulong(e0) * N + (row0 + r);
-                const ulong so0 = ri0 * GROUPS + g;
-                const float d0 = simd_sum(q4_q4_dot16(Wd2[ri0 * 32ul + lane], xt0, down_meta.load(so0), sx0));
-                const ulong ri1 = ulong(e1) * N + (row0 + r);
-                const ulong so1 = ri1 * GROUPS + g;
-                const float d1 = simd_sum(q4_q4_dot16(Wd2[ri1 * 32ul + lane], xt1, down_meta.load(so1), sx1));
+            const ulong base1 = ulong(e1) * N + row0;
+            for (uint r = 0u; r < RPS; r += 2u) {
+                const uint2 w00 = Wd2[(base0 + r + 0u) * 32ul + lane];
+                const uint2 w01 = Wd2[(base0 + r + 1u) * 32ul + lane];
+                const uint2 w10 = Wd2[(base1 + r + 0u) * 32ul + lane];
+                const uint2 w11 = Wd2[(base1 + r + 1u) * 32ul + lane];
+                const float d00 = simd_sum(q4_q4_dot16_swar(w00, xt0, down_meta.load((base0 + r + 0u) * GROUPS + g), sx0));
+                const float d01 = simd_sum(q4_q4_dot16_swar(w01, xt0, down_meta.load((base0 + r + 1u) * GROUPS + g), sx0));
+                const float d10 = simd_sum(q4_q4_dot16_swar(w10, xt1, down_meta.load((base1 + r + 0u) * GROUPS + g), sx1));
+                const float d11 = simd_sum(q4_q4_dot16_swar(w11, xt1, down_meta.load((base1 + r + 1u) * GROUPS + g), sx1));
                 if (lane == 0u) {
-                    part[0][slot][r] = float(bfloat(d0)) * sc0;
-                    part[1][dst][r] = float(bfloat(d1)) * sc1;
+                    part[0][slot][r + 0u] = float(bfloat(d00)) * sc0;
+                    part[0][slot][r + 1u] = float(bfloat(d01)) * sc0;
+                    part[1][dst][r + 0u] = float(bfloat(d10)) * sc1;
+                    part[1][dst][r + 1u] = float(bfloat(d11)) * sc1;
                 }
             }
         }
@@ -1385,67 +1409,6 @@ kernel void qwen4_moe_prefill_gu_grouped_q4(
     if (start >= end) {
         return;
     }
-    // Sorted MLX gather_qmm uses QMV until the average reaches four
-    // routes per expert. Process this expert in groups of at most three.
-    if (params.num_tokens < 128u) {
-        for (uint first = start; first < end; first += 3u) {
-            const uint cnt = min(3u, end - first);
-            const uint row = tgpig.x * 8u + sg;
-            if (row >= M) {
-                continue;
-            }
-            const device uint2* Wg2 = reinterpret_cast<const device uint2*>(Wg);
-            const device uint2* Wu2 = reinterpret_cast<const device uint2*>(Wu);
-            const ulong base_r = ulong(exp_id) * M + row;
-
-            const uint ts0 = sorted_ts[first];
-            const uint ts1 = (cnt > 1u) ? sorted_ts[first + 1u] : ts0;
-            const uint ts2 = (cnt > 2u) ? sorted_ts[first + 2u] : ts0;
-            const device bfloat* xp0 = X + ulong(ts0 >> 3u) * K + lane * 16u;
-            const device bfloat* xp1 = X + ulong(ts1 >> 3u) * K + lane * 16u;
-            const device bfloat* xp2 = X + ulong(ts2 >> 3u) * K + lane * 16u;
-
-            float g0 = 0.0f, u0 = 0.0f;
-            float g1 = 0.0f, u1 = 0.0f;
-            float g2 = 0.0f, u2 = 0.0f;
-            #pragma unroll
-            for (uint kb = 0u; kb < 4u; ++kb) {
-                const ulong wo = base_r * 128ul + (kb * 32u + lane);
-                const ulong so = base_r * GROUPS + (kb * 8u + (lane >> 2u));
-                const uint2 wgv = Wg2[wo];
-                const uint2 wuv = Wu2[wo];
-                const float2 gate_sb = gate_meta.load(so);
-                const float2 up_sb = up_meta.load(so);
-
-                float xt[16];
-                const float s0 = q4_q4_load16(xp0 + kb * 512u, xt);
-                g0 += zn_prefill_dot16(wgv, xt, gate_sb, s0);
-                u0 += zn_prefill_dot16(wuv, xt, up_sb, s0);
-                if (cnt > 1u) {
-                    const float s1 = q4_q4_load16(xp1 + kb * 512u, xt);
-                    g1 += zn_prefill_dot16(wgv, xt, gate_sb, s1);
-                    u1 += zn_prefill_dot16(wuv, xt, up_sb, s1);
-                }
-                if (cnt > 2u) {
-                    const float s2 = q4_q4_load16(xp2 + kb * 512u, xt);
-                    g2 += zn_prefill_dot16(wgv, xt, gate_sb, s2);
-                    u2 += zn_prefill_dot16(wuv, xt, up_sb, s2);
-                }
-            }
-            g0 = simd_sum(g0); u0 = simd_sum(u0);
-            if (lane == 0u) H[ulong(ts0) * M + row] = zn_prefill_swiglu(g0, u0);
-            if (cnt > 1u) {
-                g1 = simd_sum(g1); u1 = simd_sum(u1);
-                if (lane == 0u) H[ulong(ts1) * M + row] = zn_prefill_swiglu(g1, u1);
-            }
-            if (cnt > 2u) {
-                g2 = simd_sum(g2); u2 = simd_sum(u2);
-                if (lane == 0u) H[ulong(ts2) * M + row] = zn_prefill_swiglu(g2, u2);
-            }
-        }
-        return;
-    }
-
     // 8 super-TGs per expert (tgpig.x in 0..7), each owning
     // 64 rows Wg + 64 rows Wu = 128 weight rows. Total TG mem = 12.5 KiB -> 2 TGs/core on Apple7!
     if (tgpig.x >= 8u) {
@@ -1514,34 +1477,6 @@ kernel void qwen4_moe_prefill_down_grouped_q4(
     if (start >= end) {
         return;
     }
-    // Sorted MLX gather_qmm uses QMV until the average reaches four
-    // routes per expert. Reuse each weight row across every routed token.
-    if (params.num_tokens < 128u) {
-        const uint row = tgpig.x * 32u + sg * RPS_SG;
-        if (row >= N) return;
-        uint2 w[4];
-        float2 sb[4];
-        #pragma unroll
-        for (uint r = 0u; r < RPS_SG; ++r) {
-            const ulong ri = ulong(exp_id) * N + row + r;
-            const ulong so = ri * GROUPS + (lane >> 2u);
-            w[r] = reinterpret_cast<const device uint2*>(Wd)[ri * 32ul + lane];
-            sb[r] = down_meta.load(so);
-        }
-        for (uint pos = start; pos < end; ++pos) {
-            const uint ts = sorted_ts[pos];
-            float xt[16];
-            const float sx = q4_q4_load16(H + ulong(ts) * K + lane * 16u, xt);
-            float4 result;
-            #pragma unroll
-            for (uint r = 0u; r < RPS_SG; ++r) {
-                result[r] = simd_sum(zn_prefill_dot16(w[r], xt, sb[r], sx));
-            }
-            if (lane == 0u) q4_st_bf16x4(D_part + ulong(ts) * N + row, result);
-        }
-        return;
-    }
-
     // 16 super-TGs per expert (tgpig.x in 0..15), each owning
     // 128 output rows! Total TG mem = 12.5 KiB -> 2 TGs/core on Apple7, zero Split-K!
     if (tgpig.x >= 16u) {
@@ -1613,4 +1548,354 @@ kernel void qwen4_moe_prefill_reduce_bf16(
         }
     }
     q4_st_bf16x4(Y + y_off, tot);
+}
+
+// ============================================================================
+// PART 4: Zero-SRAM 3-Tier LPT Active-Expert Indirect-Dispatch MoE QMV (33 <= T < 128)
+//   Exact zn_prefill_dot16 / q4_q4_load16 arithmetic (0-ULP to MLX prefill),
+//   single-pass cnt<=8 GU, 1 indirect GU dispatch, 2-token unrolled Down.
+// ============================================================================
+
+#pragma clang fp contract(off)
+
+// 14. Single-TG 256-Expert Histogram + Prefix Sum + Scatter + 3-Tier LPT Active Compaction
+// Dispatch: threadgroups = (1, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+kernel void qwen4_moe_prefill_group_active(
+    const device uint32_t* inds           [[buffer(0)]],
+    device uint32_t*       exp_offsets    [[buffer(1)]],
+    device uint32_t*       sorted_ts      [[buffer(2)]],
+    device uint32_t*       active_experts [[buffer(3)]],
+    device uint32_t*       indirect_args  [[buffer(4)]],
+    constant ZincParams&   params         [[buffer(5)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint counts[Q4_MOE_EXPERTS];
+    threadgroup atomic_uint cursors[Q4_MOE_EXPERTS];
+    threadgroup uint sg_totals[8], sg_offsets[8];
+    threadgroup uint sg_h_tot[8], sg_h_off[8];
+    threadgroup uint sg_m_tot[8], sg_m_off[8];
+    threadgroup uint sg_l_tot[8], sg_l_off[8];
+    threadgroup uint tot_h, tot_hm;
+
+    atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint total_ts = params.num_tokens * Q4_MOE_TOPK;
+    for (uint ts = tid; ts < total_ts; ts += 256u) {
+        const uint e = inds[ts];
+        if (e < Q4_MOE_EXPERTS) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+    const uint intra_excl = simd_prefix_exclusive_sum(c);
+    const uint is_h = (c >= 4u) ? 1u : 0u;
+    const uint is_m = (c == 2u || c == 3u) ? 1u : 0u;
+    const uint is_l = (c == 1u) ? 1u : 0u;
+    const uint h_excl = simd_prefix_exclusive_sum(is_h);
+    const uint m_excl = simd_prefix_exclusive_sum(is_m);
+    const uint l_excl = simd_prefix_exclusive_sum(is_l);
+    if (lane == 31u) {
+        sg_totals[sg] = intra_excl + c;
+        sg_h_tot[sg] = h_excl + is_h;
+        sg_m_tot[sg] = m_excl + is_m;
+        sg_l_tot[sg] = l_excl + is_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        const uint st = (lane < 8u) ? sg_totals[lane] : 0u;
+        const uint sp = simd_prefix_exclusive_sum(st);
+        const uint ht = (lane < 8u) ? sg_h_tot[lane] : 0u;
+        const uint hp = simd_prefix_exclusive_sum(ht);
+        const uint mt = (lane < 8u) ? sg_m_tot[lane] : 0u;
+        const uint mp = simd_prefix_exclusive_sum(mt);
+        const uint lt = (lane < 8u) ? sg_l_tot[lane] : 0u;
+        const uint lp = simd_prefix_exclusive_sum(lt);
+        if (lane < 8u) {
+            sg_offsets[lane] = sp;
+            sg_h_off[lane] = hp;
+            sg_m_off[lane] = mp;
+            sg_l_off[lane] = lp;
+        }
+        if (lane == 7u) {
+            exp_offsets[Q4_MOE_EXPERTS] = sp + st;
+            const uint nh = hp + ht;
+            const uint nm = mp + mt;
+            const uint nl = lp + lt;
+            const uint n_act = nh + nm + nl;
+            tot_h = nh;
+            tot_hm = nh + nm;
+            indirect_args[0] = (n_act > 0u) ? 128u : 0u;
+            indirect_args[1] = n_act;
+            indirect_args[2] = 1u;
+            indirect_args[3] = (n_act > 0u) ? 64u : 0u;
+            indirect_args[4] = n_act;
+            indirect_args[5] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_off = sg_offsets[sg] + intra_excl;
+    exp_offsets[tid] = base_off;
+    atomic_store_explicit(&cursors[tid], base_off, memory_order_relaxed);
+    if (is_h != 0u) {
+        active_experts[sg_h_off[sg] + h_excl] = tid;
+    } else if (is_m != 0u) {
+        active_experts[tot_h + sg_m_off[sg] + m_excl] = tid;
+    } else if (is_l != 0u) {
+        active_experts[tot_hm + sg_l_off[sg] + l_excl] = tid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ts = tid; ts < total_ts; ts += 256u) {
+        const uint e = inds[ts];
+        if (e < Q4_MOE_EXPERTS) {
+            const uint pos = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+            sorted_ts[pos] = ts;
+        }
+    }
+}
+
+// 15. Single-Dispatch 3-Tier LPT Active-Expert Q4 g64 Gate+Up+SwiGLU QMV
+// Exact zn_prefill_dot16 arithmetic; single-pass cnt<=8 via 1-row chunking.
+kernel void qwen4_moe_prefill_gu_qmv_q4(
+    const device bfloat*   X              [[buffer(0)]],
+    const device uint32_t* exp_offsets    [[buffer(1)]],
+    const device uint32_t* sorted_ts      [[buffer(2)]],
+    const device uint32_t* active_experts [[buffer(3)]],
+    const device uint32_t* Wg             [[buffer(4)]],
+    const device bfloat*   Sg             [[buffer(5)]],
+    const device bfloat*   Bg             [[buffer(6)]],
+    const device uint32_t* Wu             [[buffer(7)]],
+    const device bfloat*   Su             [[buffer(8)]],
+    const device bfloat*   Bu             [[buffer(9)]],
+    device bfloat*         H              [[buffer(10)]],
+    constant ZincParams&   params         [[buffer(11)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
+) {
+    const Q4Affine gate_meta{Sg, Bg, q4_packed(params.flags, Q4_GATE)};
+    const Q4Affine up_meta{Su, Bu, q4_packed(params.flags, Q4_UP)};
+    constexpr uint K = Q4_HIDDEN_SIZE;
+    constexpr uint M = Q4_MOE_INTER;
+    constexpr uint GROUPS = 32u;
+
+    const uint exp_id = active_experts[tgpig.y];
+    const uint row0 = tgpig.x * 4u + sg * 2u;
+    if (row0 >= M) return;
+
+    const uint start = exp_offsets[exp_id];
+    const uint end = exp_offsets[exp_id + 1u];
+    const uint cnt_tot = end - start;
+    if (cnt_tot == 0u) return;
+
+    const device uint2* Wg2 = reinterpret_cast<const device uint2*>(Wg);
+    const device uint2* Wu2 = reinterpret_cast<const device uint2*>(Wu);
+    const ulong base_r0 = ulong(exp_id) * M + row0;
+    const ulong base_r1 = base_r0 + 1ul;
+
+    if (cnt_tot == 1u) {
+        const uint ts0 = sorted_ts[start];
+        const device bfloat* xp0 = X + ulong(ts0 >> 3u) * K + lane * 16u;
+        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+        #pragma unroll
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            float xt[16];
+            const float s0 = q4_q4_load16(xp0 + kb * 512u, xt);
+            const uint w_off = kb * 32u + lane;
+            const uint s_off = kb * 8u + (lane >> 2u);
+            const ulong wo0 = base_r0 * 128ul + w_off, so0 = base_r0 * GROUPS + s_off;
+            const ulong wo1 = base_r1 * 128ul + w_off, so1 = base_r1 * GROUPS + s_off;
+            g0 += zn_prefill_dot16(Wg2[wo0], xt, gate_meta.load(so0), s0);
+            u0 += zn_prefill_dot16(Wu2[wo0], xt, up_meta.load(so0), s0);
+            g1 += zn_prefill_dot16(Wg2[wo1], xt, gate_meta.load(so1), s0);
+            u1 += zn_prefill_dot16(Wu2[wo1], xt, up_meta.load(so1), s0);
+        }
+        g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
+        if (lane == 0u) {
+            const ulong ob = ulong(ts0) * M + row0;
+            H[ob]      = zn_prefill_swiglu(g0, u0);
+            H[ob + 1u] = zn_prefill_swiglu(g1, u1);
+        }
+        return;
+    }
+
+    if (cnt_tot == 2u) {
+        const uint ts0 = sorted_ts[start], ts1 = sorted_ts[start + 1u];
+        const device bfloat* xp0 = X + ulong(ts0 >> 3u) * K + lane * 16u;
+        const device bfloat* xp1 = X + ulong(ts1 >> 3u) * K + lane * 16u;
+        float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
+        float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
+        #pragma unroll
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            float xt0[16], xt1[16];
+            const float s0 = q4_q4_load16(xp0 + kb * 512u, xt0);
+            const float s1 = q4_q4_load16(xp1 + kb * 512u, xt1);
+            const uint w_off = kb * 32u + lane;
+            const uint s_off = kb * 8u + (lane >> 2u);
+            const ulong wo0 = base_r0 * 128ul + w_off, so0 = base_r0 * GROUPS + s_off;
+            const ulong wo1 = base_r1 * 128ul + w_off, so1 = base_r1 * GROUPS + s_off;
+            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
+            const float2 sbg0 = gate_meta.load(so0), sbu0 = up_meta.load(so0);
+            const float2 sbg1 = gate_meta.load(so1), sbu1 = up_meta.load(so1);
+            g0_0 += zn_prefill_dot16(wg0, xt0, sbg0, s0);
+            g0_1 += zn_prefill_dot16(wg0, xt1, sbg0, s1);
+            u0_0 += zn_prefill_dot16(wu0, xt0, sbu0, s0);
+            u0_1 += zn_prefill_dot16(wu0, xt1, sbu0, s1);
+            g1_0 += zn_prefill_dot16(wg1, xt0, sbg1, s0);
+            g1_1 += zn_prefill_dot16(wg1, xt1, sbg1, s1);
+            u1_0 += zn_prefill_dot16(wu1, xt0, sbu1, s0);
+            u1_1 += zn_prefill_dot16(wu1, xt1, sbu1, s1);
+        }
+        g0_0 = simd_sum(g0_0); u0_0 = simd_sum(u0_0); g1_0 = simd_sum(g1_0); u1_0 = simd_sum(u1_0);
+        g0_1 = simd_sum(g0_1); u0_1 = simd_sum(u0_1); g1_1 = simd_sum(g1_1); u1_1 = simd_sum(u1_1);
+        if (lane == 0u) {
+            const ulong ob0 = ulong(ts0) * M + row0;
+            const ulong ob1 = ulong(ts1) * M + row0;
+            H[ob0]      = zn_prefill_swiglu(g0_0, u0_0);
+            H[ob0 + 1u] = zn_prefill_swiglu(g1_0, u1_0);
+            H[ob1]      = zn_prefill_swiglu(g0_1, u0_1);
+            H[ob1 + 1u] = zn_prefill_swiglu(g1_1, u1_1);
+        }
+        return;
+    }
+
+    // cnt >= 3: single-pass up to 8 tokens per chunk, 1 output row at a time (1x DRAM weight read for cnt<=8).
+    for (uint rr = 0u; rr < 2u; ++rr) {
+        const ulong base_r = base_r0 + ulong(rr);
+        for (uint first = start; first < end; first += 8u) {
+            const uint cnt = min(8u, end - first);
+            float g[8] = {}, u[8] = {};
+            #pragma unroll
+            for (uint kb = 0u; kb < 4u; ++kb) {
+                const ulong wo = base_r * 128ul + (kb * 32u + lane);
+                const ulong so = base_r * GROUPS + (kb * 8u + (lane >> 2u));
+                const uint2 wgv = Wg2[wo], wuv = Wu2[wo];
+                const float2 sbg = gate_meta.load(so), sbu = up_meta.load(so);
+                for (uint c = 0u; c < cnt; ++c) {
+                    const uint t = sorted_ts[first + c];
+                    float xt[16];
+                    const float sx = q4_q4_load16(X + ulong(t >> 3u) * K + kb * 512u + lane * 16u, xt);
+                    g[c] += zn_prefill_dot16(wgv, xt, sbg, sx);
+                    u[c] += zn_prefill_dot16(wuv, xt, sbu, sx);
+                }
+            }
+            for (uint c = 0u; c < cnt; ++c) {
+                const float vg = simd_sum(g[c]), vu = simd_sum(u[c]);
+                if (lane == 0u) {
+                    H[ulong(sorted_ts[first + c]) * M + row0 + rr] = zn_prefill_swiglu(vg, vu);
+                }
+            }
+        }
+    }
+}
+
+// 16. Zero-SRAM Active-Expert Q4 g64 Down QMV (16 rows/SG, TG=(32,2,1))
+kernel void qwen4_moe_prefill_down_qmv_q4(
+    const device bfloat*   H              [[buffer(0)]],
+    const device uint32_t* exp_offsets    [[buffer(1)]],
+    const device uint32_t* sorted_ts      [[buffer(2)]],
+    const device uint32_t* active_experts [[buffer(3)]],
+    const device uint32_t* Wd             [[buffer(4)]],
+    const device bfloat*   Sd             [[buffer(5)]],
+    const device bfloat*   Bd             [[buffer(6)]],
+    device bfloat*         D_part         [[buffer(7)]],
+    constant ZincParams&   params         [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
+) {
+    const Q4Affine down_meta{Sd, Bd, q4_packed(params.flags, Q4_DOWN)};
+    constexpr uint K = Q4_MOE_INTER;
+    constexpr uint N = Q4_HIDDEN_SIZE;
+    constexpr uint GROUPS = 8u;
+
+    const uint exp_id = active_experts[tgpig.y];
+    const uint row_base = tgpig.x * 32u + sg * 16u;
+    if (row_base >= N) return;
+
+    const uint start = exp_offsets[exp_id];
+    const uint end = exp_offsets[exp_id + 1u];
+    const uint cnt = end - start;
+    if (cnt == 0u) return;
+
+    const device uint2* Wd2 = reinterpret_cast<const device uint2*>(Wd);
+    const uint g = lane >> 2u;
+
+    if (cnt == 1u) {
+        const uint ts = sorted_ts[start];
+        float xt[16];
+        const float sx = q4_q4_load16(H + ulong(ts) * K + lane * 16u, xt);
+        device bfloat* dst = D_part + ulong(ts) * N + row_base;
+        for (uint grp = 0u; grp < 16u; grp += 4u) {
+            float4 result;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const ulong ri = ulong(exp_id) * N + row_base + grp + r;
+                result[r] = simd_sum(zn_prefill_dot16(Wd2[ri * 32ul + lane], xt, down_meta.load(ri * GROUPS + g), sx));
+            }
+            if (lane == 0u) q4_st_bf16x4(dst + grp, result);
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        const uint ts0 = sorted_ts[start], ts1 = sorted_ts[start + 1u];
+        float xt0[16], xt1[16];
+        const float s0 = q4_q4_load16(H + ulong(ts0) * K + lane * 16u, xt0);
+        const float s1 = q4_q4_load16(H + ulong(ts1) * K + lane * 16u, xt1);
+        device bfloat* dst0 = D_part + ulong(ts0) * N + row_base;
+        device bfloat* dst1 = D_part + ulong(ts1) * N + row_base;
+        for (uint grp = 0u; grp < 16u; grp += 4u) {
+            float4 r0, r1;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const ulong ri = ulong(exp_id) * N + row_base + grp + r;
+                const uint2 wv = Wd2[ri * 32ul + lane];
+                const float2 sb = down_meta.load(ri * GROUPS + g);
+                r0[r] = simd_sum(zn_prefill_dot16(wv, xt0, sb, s0));
+                r1[r] = simd_sum(zn_prefill_dot16(wv, xt1, sb, s1));
+            }
+            if (lane == 0u) {
+                q4_st_bf16x4(dst0 + grp, r0);
+                q4_st_bf16x4(dst1 + grp, r1);
+            }
+        }
+        return;
+    }
+
+    const uint cnt_even = cnt & ~1u;
+    for (uint r = 0u; r < 16u; ++r) {
+        const ulong ri = ulong(exp_id) * N + row_base + r;
+        const uint2 wv = Wd2[ri * 32ul + lane];
+        const float2 sb = down_meta.load(ri * GROUPS + g);
+        for (uint t = 0u; t < cnt_even; t += 2u) {
+            const uint ts0 = sorted_ts[start + t];
+            const uint ts1 = sorted_ts[start + t + 1u];
+            float xt0[16], xt1[16];
+            const float s0 = q4_q4_load16(H + ulong(ts0) * K + lane * 16u, xt0);
+            const float s1 = q4_q4_load16(H + ulong(ts1) * K + lane * 16u, xt1);
+            const float d0 = simd_sum(zn_prefill_dot16(wv, xt0, sb, s0));
+            const float d1 = simd_sum(zn_prefill_dot16(wv, xt1, sb, s1));
+            if (lane == 0u) {
+                D_part[ulong(ts0) * N + row_base + r] = bfloat(d0);
+                D_part[ulong(ts1) * N + row_base + r] = bfloat(d1);
+            }
+        }
+        if ((cnt & 1u) != 0u) {
+            const uint ts = sorted_ts[start + cnt_even];
+            float xt[16];
+            const float sx = q4_q4_load16(H + ulong(ts) * K + lane * 16u, xt);
+            const float d = simd_sum(zn_prefill_dot16(wv, xt, sb, sx));
+            if (lane == 0u) {
+                D_part[ulong(ts) * N + row_base + r] = bfloat(d);
+            }
+        }
+    }
 }

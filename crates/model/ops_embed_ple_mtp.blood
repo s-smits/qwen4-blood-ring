@@ -569,41 +569,65 @@ priv fn encode_greedy_head(
         return
     }
 
-    // Only the canonical Q6 head has a packed scan copy. Reserve space for
-    // all candidates so even a complete tie never overflows the arena.
-    let prune = batch == 1u32 && vocab_size == 248320u32 && scratch.remaining() >= 2_100_000u64
+    // Canonical 248,320 Q6 head: B=1 uses the 5,5,4,4 branch-and-bound scan (~6.4 ms);
+    // B=2..4 use zero-barrier multi-row `qwen4_q6_greedy_{pair,3,4}` directly.
+    let b_u64: u64 = batch.to_u64()
+    let prune = batch == 1u32 && vocab_size == 248320u32
+        && scratch.remaining() >= b_u64 * 2_050_000u64
         && projection.is_some() && match msb { .Some(b) => b.len >= 248320u64 * 1152u64, .None => false }
     let num_blocks: u32 = if prune { 1024u32 }
         else if projection.is_some() { (vocab_size + 7u32) / 8u32 } else { 128u32 }
     let saved_off: u64 = scratch.offset
-    let partial_count: u64 = batch.to_u64() * num_blocks.to_u64()
+    let partial_count: u64 = b_u64 * num_blocks.to_u64()
     let partial_vals = scratch.alloc(partial_count * 4u64)?
     let partial_idxs = scratch.alloc(partial_count * 4u64)?
     let params = pack_epm_argmax_params(batch, vocab_size, num_blocks, write_vals)
 
     if prune && projection is .Some(w) && msb is .Some(high) {
-        let ub = scratch.alloc(248320u64 * 4u64)?
-        let ids = scratch.alloc(248320u64 * 4u64)?
-        let lb = scratch.alloc(4u64)?
-        let count = scratch.alloc(4u64)?
+        let v_bytes: u64 = 248320u64 * 4u64
+        let st_prep = scratch.alloc(b_u64 * 128u64 * 16u64)?
+        let gd_prep = scratch.alloc(b_u64 * 128u64 * 4u64)?
+        let ub = scratch.alloc(b_u64 * v_bytes)?
+        let ids = scratch.alloc(b_u64 * v_bytes)?
+        let lb = scratch.alloc(b_u64 * 4u64)?
+        let count = scratch.alloc(b_u64 * 4u64)?
+
+        cmd.set_pso(ctx, "qwen4_head_prep_x")?
+        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep])?
+        cmd.dispatch_tg(1u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
+
         cmd.set_pso(ctx, "qwen4_head_coarse")?
-        cmd.set_bufs(0u64, [logits_buf, high, w.s, w.b, ub, ids, lb, count])?
+        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep, high, w.s, w.b, ub, ids, lb, count])?
         cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+
         cmd.set_pso(ctx, "qwen4_head_seed")?
         cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, lb])?
-        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.dispatch_tg(256u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
         cmd.set_pso(ctx, "qwen4_head_filter")?
         cmd.set_bufs(0u64, [ub, lb, ids, count])?
-        cmd.dispatch_tg(1940u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.dispatch_tg(1940u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
         cmd.set_pso(ctx, "qwen4_head_refine")?
         cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs])?
-        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.dispatch_tg(256u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
     } else if projection is .Some(w) {
+        let greedy_k: str = match batch {
+            1u32 => "qwen4_q6_greedy",
+            2u32 => "qwen4_q6_greedy_pair",
+            3u32 => "qwen4_q6_greedy_3",
+            4u32 => "qwen4_q6_greedy_4",
+            _ => {
+                scratch.offset = saved_off
+                fail qwen4_metal.MetalError.InvalidArgument {
+                    detail: "encode_greedy_head with projection supports batch 1..=4 (got $batch)",
+                }
+            },
+        }
+        let greedy_sgs: u64 = if batch >= 3u32 { 4u64 } else { 2u64 }
         let q = pack_qlinear_params(batch, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
-        cmd.set_pso(ctx, if batch == 2u32 { "qwen4_q6_greedy_pair" } else { "qwen4_q6_greedy" })?
+        cmd.set_pso(ctx, greedy_k)?
         cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, partial_vals, partial_idxs])?
         cmd.set_bytes(6u64, q)?
-        cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 32u64, 2u64, 1u64)?
+        cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 32u64, greedy_sgs, 1u64)?
     } else {
         cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage1")?
         cmd.set_bufs(0u64, [logits_buf, partial_vals, partial_idxs])?

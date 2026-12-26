@@ -54,6 +54,35 @@ static inline void ql_dequant16_q4_f4(
 
 // Bit-for-bit identical to m1_verify_qmv.py _unpack_source(bits=6, vpt=16)
 // and MLX affine_quantized.h 3-byte/4-weight little-endian 6-bit packing.
+// Exact integer q unpack into half4 (0..15 / 0..63 / 0..255 are 100% EXACT in FP16!).
+// Q4, Q6 and Q8 all use SWAR 0x64006400u bit-packing (FP16 1024.0h + q - 1024.0h) to avoid
+// 32-wide uint->float SFU conversions on Apple7.
+static inline void ql_unpack16_q6_h4(
+    const device uint32_t* w,
+    thread half4& o0,
+    thread half4& o1,
+    thread half4& o2,
+    thread half4& o3
+) {
+    const uint w0 = w[0];
+    const uint w1 = w[1];
+    const uint w2 = w[2];
+    const half2 a01 = as_type<half2>((w0 & 63u) | (((w0 >> 6u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    const half2 a23 = as_type<half2>(((w0 >> 12u) & 63u) | (((w0 >> 18u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    o0 = half4(a01, a23);
+    const uint q5 = ((w0 >> 30u) | (w1 << 2u)) & 63u;
+    const half2 b01 = as_type<half2>(((w0 >> 24u) & 63u) | (q5 << 16u) | 0x64006400u) - 1024.0h;
+    const half2 b23 = as_type<half2>(((w1 >> 4u) & 63u) | (((w1 >> 10u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    o1 = half4(b01, b23);
+    const uint q10 = ((w1 >> 28u) | (w2 << 4u)) & 63u;
+    const half2 c01 = as_type<half2>(((w1 >> 16u) & 63u) | (((w1 >> 22u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    const half2 c23 = as_type<half2>(q10 | (((w2 >> 2u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    o2 = half4(c01, c23);
+    const half2 d01 = as_type<half2>(((w2 >> 8u) & 63u) | (((w2 >> 14u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    const half2 d23 = as_type<half2>(((w2 >> 20u) & 63u) | (((w2 >> 26u) & 63u) << 16u) | 0x64006400u) - 1024.0h;
+    o3 = half4(d01, d23);
+}
+
 static inline void ql_dequant16_q6_f4(
     const device uint32_t* w,
     float sc,
@@ -63,33 +92,18 @@ static inline void ql_dequant16_q6_f4(
     thread float4& o2,
     thread float4& o3
 ) {
-    const uint w0 = w[0];
-    const uint w1 = w[1];
-    const uint w2 = w[2];
-    o0 = fma(float4(
-        float((w0 >>  0u) & 63u),
-        float((w0 >>  6u) & 63u),
-        float((w0 >> 12u) & 63u),
-        float((w0 >> 18u) & 63u)
-    ), sc, bi);
-    o1 = fma(float4(
-        float((w0 >> 24u) & 63u),
-        float(((w0 >> 30u) | (w1 << 2u)) & 63u),
-        float((w1 >>  4u) & 63u),
-        float((w1 >> 10u) & 63u)
-    ), sc, bi);
-    o2 = fma(float4(
-        float((w1 >> 16u) & 63u),
-        float((w1 >> 22u) & 63u),
-        float(((w1 >> 28u) | (w2 << 4u)) & 63u),
-        float((w2 >>  2u) & 63u)
-    ), sc, bi);
-    o3 = fma(float4(
-        float((w2 >>  8u) & 63u),
-        float((w2 >> 14u) & 63u),
-        float((w2 >> 20u) & 63u),
-        float((w2 >> 26u) & 63u)
-    ), sc, bi);
+    half4 h0, h1, h2, h3;
+    ql_unpack16_q6_h4(w, h0, h1, h2, h3);
+    o0 = fma(float4(h0), sc, bi);
+    o1 = fma(float4(h1), sc, bi);
+    o2 = fma(float4(h2), sc, bi);
+    o3 = fma(float4(h3), sc, bi);
+}
+
+static inline float4 ql_unpack4_q8_swar(uint32_t w) {
+    const half2 lo = as_type<half2>((w & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
+    const half2 hi = as_type<half2>(((w >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
+    return float4(lo.x, hi.x, lo.y, hi.y);
 }
 
 static inline void ql_dequant16_q8_f4(
@@ -101,10 +115,10 @@ static inline void ql_dequant16_q8_f4(
     thread float4& o2,
     thread float4& o3
 ) {
-    o0 = fma(float4(as_type<uchar4>(w[0])), sc, bi);
-    o1 = fma(float4(as_type<uchar4>(w[1])), sc, bi);
-    o2 = fma(float4(as_type<uchar4>(w[2])), sc, bi);
-    o3 = fma(float4(as_type<uchar4>(w[3])), sc, bi);
+    o0 = fma(ql_unpack4_q8_swar(w[0]), sc, bi);
+    o1 = fma(ql_unpack4_q8_swar(w[1]), sc, bi);
+    o2 = fma(ql_unpack4_q8_swar(w[2]), sc, bi);
+    o3 = fma(ql_unpack4_q8_swar(w[3]), sc, bi);
 }
 
 // Exact integer q unpack into half4 (0..15 / 0..63 / 0..255 are 100% EXACT in FP16!).
@@ -131,22 +145,6 @@ static inline void ql_unpack16_q4_h4(
     const half2 q37 = as_type<half2>(((w1 >> 12u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
     o2 = half4(q04.x, q15.x, q26.x, q37.x);
     o3 = half4(q04.y, q15.y, q26.y, q37.y);
-}
-
-static inline void ql_unpack16_q6_h4(
-    const device uint32_t* w,
-    thread half4& o0,
-    thread half4& o1,
-    thread half4& o2,
-    thread half4& o3
-) {
-    const uint w0 = w[0];
-    const uint w1 = w[1];
-    const uint w2 = w[2];
-    o0 = half4((w0 >>  0u) & 63u, (w0 >>  6u) & 63u, (w0 >> 12u) & 63u, (w0 >> 18u) & 63u);
-    o1 = half4((w0 >> 24u) & 63u, ((w0 >> 30u) | (w1 << 2u)) & 63u, (w1 >>  4u) & 63u, (w1 >> 10u) & 63u);
-    o2 = half4((w1 >> 16u) & 63u, (w1 >> 22u) & 63u, ((w1 >> 28u) | (w2 << 4u)) & 63u, (w2 >>  2u) & 63u);
-    o3 = half4((w2 >>  8u) & 63u, (w2 >> 14u) & 63u, (w2 >> 20u) & 63u, (w2 >> 26u) & 63u);
 }
 
 static inline void ql_unpack16_q8_h4(
@@ -473,8 +471,11 @@ QL_QMV(qwen4_qmv_q8_g64, 8u, 64u)
 QL_QMV(qwen4_qmv_q8_g128, 8u, 128u)
 #undef QL_QMV
 
-// Reuse a Q6 row for paired decode. Retain the QMV reduction order and
-// round before comparing so a BF16 tie goes to the lowest token.
+// Reuse a Q6 row-pair for single and multi-row decode (M = 1..4).
+// Retain the QMV reduction order and round before comparing so a BF16 tie goes to the lowest token.
+// M = 1, 2: TG=(32, 2, 1) (2 SGs x 4 rows/SG = 8 rows/TG).
+// M = 3, 4: TG=(32, 4, 1) (4 SGs x 2 rows/SG = 8 rows/TG): 1 row-pair per SG eliminates
+//           best[M]/id[M] registers completely (-16 regs, zero M1 spills).
 template <uint M>
 kernel void ql_greedy(
     const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
@@ -484,6 +485,58 @@ kernel void ql_greedy(
     uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (M >= 3u) {
+        const uint row = group.x * 8u + sg * 2u;
+        threadgroup float vs4[M][4];
+        threadgroup int is4[M][4];
+        if (row < p.N) {
+            float a[M] = {}, c[M] = {};
+            const bool pair = row + 1u < p.N;
+            const ulong g = ulong(row) * p.g_stride;
+            ql_accum_pair<6u, 64u, M>(
+                x, w + ulong(row) * p.w_stride + lane * 3u, scales + g, biases + g,
+                M, p.K, pair ? p.w_stride : 0u, pair ? p.g_stride : 0u, lane, a, c);
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) {
+                const float av = float(bfloat(simd_sum(a[r])));
+                const float cv = float(bfloat(simd_sum(c[r])));
+                if (lane == 0u) {
+                    float bv = -INFINITY;
+                    int bi = -1;
+                    if ((as_type<uint>(av) & 0x7fffffffu) <= 0x7f800000u) {
+                        bv = av;
+                        bi = int(row);
+                    }
+                    if (pair && (as_type<uint>(cv) & 0x7fffffffu) <= 0x7f800000u && (bi < 0 || cv > bv)) {
+                        bv = cv;
+                        bi = int(row + 1u);
+                    }
+                    vs4[r][sg] = bv;
+                    is4[r][sg] = bi;
+                }
+            }
+        } else if (lane == 0u) {
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) { vs4[r][sg] = -INFINITY; is4[r][sg] = -1; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane < M) {
+            float bv = -INFINITY;
+            int bi = -1;
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                if (is4[lane][s] >= 0 && (bi < 0 || vs4[lane][s] > bv)) {
+                    bv = vs4[lane][s];
+                    bi = is4[lane][s];
+                }
+            }
+            const uint index = lane * ((p.N + 7u) / 8u) + group.x;
+            values[index] = bv;
+            ids[index] = bi;
+        }
+        return;
+    }
+
     float best[M];
     int id[M];
     #pragma unroll
@@ -530,6 +583,8 @@ kernel void ql_greedy(
         device float*, device int*, constant QLinearParams&, uint3, uint, uint);
 QL_GREEDY(qwen4_q6_greedy, 1)
 QL_GREEDY(qwen4_q6_greedy_pair, 2)
+QL_GREEDY(qwen4_q6_greedy_3, 3)
+QL_GREEDY(qwen4_q6_greedy_4, 4)
 #undef QL_GREEDY
 
 // =============================================================================
@@ -1305,64 +1360,100 @@ static inline float qwen4_head_value(const device bfloat* x, const device uint* 
     return float(bfloat(simd_sum(a[0])));
 }
 
-// For code q, the centre is 2*(q>>1)+0.5 or 4*(q>>2)+1.5.
-// Bound the residual by sum |x|*|scale| times 0.5 or 1.5 per code.
-// The extra 0.025 on scale and 0.0004 on bias cover FP32 rounding:
-// two 2048-term sums at unit roundoff 2^-24, with codes at most 63.
-// The absolute floors guard tiny inputs flushed during lane prescaling.
-// Keep extreme and non-finite bounds for the original Q6 evaluation.
-kernel void qwen4_head_coarse(const device bfloat* x [[buffer(0)]], const device uint2* w [[buffer(1)]],
-                              const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
-                              device float* ub [[buffer(4)]], device uint* ids [[buffer(5)]],
-                              device float* threshold [[buffer(6)]], device atomic_uint* count [[buffer(7)]],
-                              uint group [[threadgroup_position_in_grid]],
-                              uint sg [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
-    uint i = group * 4 + sg;
-    if (i == 0 && lane == 0) {
+// Precompute per-16-element activation stats ONCE for all M <= 4 rows (~10 KiB total),
+// eliminating all per-row X stats/abs/guard ALU from the 248,320-row scan.
+// Grid: (1, M, 1), TG: (128, 1, 1) -> 1 thread per 16-element block (128 * 16 = 2048).
+kernel void qwen4_head_prep_x(
+    const device bfloat* x [[buffer(0)]],
+    device float4* stats_out [[buffer(1)]],
+    device float* guard_out [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint r = tgid.y;
+    const uint blk = tid; // 0..127
+    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + ulong(r) * 2048ul + blk * 16u);
+    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+    const float4 xs = (x0 + x1) + (x2 + x3);
+    const float sx = (xs.x + xs.y) + (xs.z + xs.w);
+    const float4 av = abs(x0) + abs(x1) + abs(x2) + abs(x3);
+    const float ax = dot(av, float4(1.0f));
+    const float eb = dot(av, float4(0.525f, 0.525f, 1.525f, 1.525f)) + 1e-27f;
+    const float bias_guard = ax * 0.0004f + 1e-27f;
+    // Q6 computes the dot before applying its scale. A tiny scale
+    // cannot recover a dot that already overflowed in FP32.
+    const float guard = as_type<uint>(ax) >= as_type<uint>(1e34f) ? INFINITY : ax * 1e-28f;
+    const float extra_bias = xs.z + xs.w;
+
+    const ulong s_idx = ulong(r) * 128ul + blk;
+    stats_out[s_idx] = float4(sx, extra_bias, eb, bias_guard);
+    guard_out[s_idx] = guard;
+}
+
+// Zero-I2F half2 SWAR unpack of one 18-bit packed (5,5,4,4) code quartet into exact
+// half4(c0, c1, 2*c2, 2*c3) so raw BF16 x needs no prescaled float4 copy.
+static inline half4 ql_unpack_5544_h4_s2(uint v) {
+    const half2 p01 = as_type<half2>((v & 31u) | (((v >> 5u) & 31u) << 16u) | 0x64006400u) - 1024.0h;
+    const half2 p23 = as_type<half2>(((v >> 10u) & 15u) | (((v >> 14u) & 15u) << 16u) | 0x64006400u) - 1024.0h;
+    return half4(p01, p23 + p23);
+}
+
+// Exact B=1 branch-and-bound coarse scan over the 286 MB 5,5,4,4 packed head:
+// 4 rows per SG iteration (100% L1-resident BF16 x + precomputed stats, zero I2F unpack).
+kernel void qwen4_head_coarse(
+    const device bfloat* x [[buffer(0)]],
+    const device float4* stats_in [[buffer(1)]],
+    const device float* guard_in [[buffer(2)]],
+    const device uint2* w [[buffer(3)]],
+    const device bfloat* s [[buffer(4)]],
+    const device bfloat* b [[buffer(5)]],
+    device float* ub [[buffer(6)]],
+    device uint* ids [[buffer(7)]],
+    device float* threshold [[buffer(8)]],
+    device atomic_uint* count [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint V = 248320u;
+    const uint i = group * 4u + sg;
+    if (i == 0u && lane == 0u) {
         threshold[0] = -INFINITY;
         atomic_store_explicit(count, 0u, memory_order_relaxed);
     }
     float best = -INFINITY;
-    uint bestID = 0;
-    for (uint row = i * 4; row < 248320; row += 4096) {
+    uint bestID = 0u;
+    const device uchar* extra_plane = reinterpret_cast<const device uchar*>(w + QL_HEAD_BLOCKS);
+
+    for (uint row = i * 4u; row < V; row += 4096u) {
         float a[4] = {}, e[4] = {};
-        for (uint k = lane * 16; k < 2048; k += 512) {
-            const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + k);
-            float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-            float4 xs = (x0 + x1) + (x2 + x3);
-            float sx = (xs.x + xs.y) + (xs.z + xs.w);
-            float4 av = abs(x0) + abs(x1) + abs(x2) + abs(x3);
-            float ax = dot(av, float4(1.0f));
-            float eb = dot(av, float4(0.525f, 0.525f, 1.525f, 1.525f)) + 1e-27f;
-            float bias_guard = ax * 0.0004f + 1e-27f;
-            // Q6 computes the dot before applying its scale. A tiny scale
-            // cannot recover a dot that already overflowed in FP32.
-            float guard = as_type<uint>(ax) >= as_type<uint>(1e34f) ? INFINITY : ax * 1e-28f;
-            float extra_bias = xs.z + xs.w;
-            const float4 m = float4(1.0f, 0.03125f, 0.001953125f, 0.0001220703125f);
-            float4 u[4] = {x0 * m, x1 * m, x2 * m, x3 * m};
+        for (uint blk = lane; blk < 128u; blk += 32u) {
+            const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + blk * 16u);
+            const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+            const float4 st = stats_in[blk]; // sx, extra_bias, eb, bias_guard
+            const float gd = guard_in[blk];
             #pragma unroll
-            for (uint t = 0; t < 4; t++) {
-                const ushort4 codes = as_type<ushort4>(w[(row + t) * 128 + (k >> 4)]);
-                const uint extra =
-                    reinterpret_cast<const device uchar*>(w + QL_HEAD_BLOCKS)[(row + t) * 128 + (k >> 4)];
-                float d = 0;
-                #pragma unroll
-                for (uint j = 0; j < 4; j++) {
-                    const uint v = uint(codes[j]) | (((extra >> (2 * j)) & 3u) << 16);
-                    d += dot(u[j], float4(v & 31u, v & 992u, v & 15360u, v & 245760u));
-                }
-                const uint g = (row + t) * 32 + (k >> 6);
-                float sc = float(s[g]), bi = float(b[g]);
-                a[t] = fma(2.f * sc, d, fma(sc, extra_bias, fma(fma(0.5f, sc, bi), sx, a[t])));
-                e[t] += eb * abs(sc) + bias_guard * abs(bi) + guard;
+            for (uint t = 0u; t < 4u; ++t) {
+                const uint r_id = row + t;
+                const uint w_idx = r_id * 128u + blk;
+                const ushort4 codes = as_type<ushort4>(w[w_idx]);
+                const uint extra = extra_plane[w_idx];
+                const half4 q0 = ql_unpack_5544_h4_s2(uint(codes[0]) | ((extra & 3u) << 16u));
+                const half4 q1 = ql_unpack_5544_h4_s2(uint(codes[1]) | (((extra >> 2u) & 3u) << 16u));
+                const half4 q2 = ql_unpack_5544_h4_s2(uint(codes[2]) | (((extra >> 4u) & 3u) << 16u));
+                const half4 q3 = ql_unpack_5544_h4_s2(uint(codes[3]) | (((extra >> 6u) & 3u) << 16u));
+                const float d = dot(x0, float4(q0)) + dot(x1, float4(q1))
+                              + dot(x2, float4(q2)) + dot(x3, float4(q3));
+                const uint g = r_id * 32u + (blk >> 2u);
+                const float sc = float(s[g]), bi = float(b[g]);
+                a[t] = fma(2.0f * sc, d, fma(sc, st.y, fma(fma(0.5f, sc, bi), st.x, a[t])));
+                e[t] += fma(st.z, abs(sc), fma(st.w, abs(bi), gd));
             }
         }
         #pragma unroll
-        for (uint t = 0; t < 4; t++) {
-            float v = simd_sum(a[t]), err = simd_sum(e[t]);
-            if (lane == 0) {
+        for (uint t = 0u; t < 4u; ++t) {
+            const float v = simd_sum(a[t]), err = simd_sum(e[t]);
+            if (lane == 0u) {
                 ub[row + t] =
                     as_type<uint>(err) >= as_type<uint>(1e28f) ? INFINITY : float(bfloat(v + err + 0.0002f));
                 if (v > best) {
@@ -1372,56 +1463,70 @@ kernel void qwen4_head_coarse(const device bfloat* x [[buffer(0)]], const device
             }
         }
     }
-    if (lane == 0) ids[i] = bestID;
+    if (lane == 0u) ids[i] = bestID;
 }
 
-// Score one estimate per SIMD group in the original Q6 format. Positive
-// floats sort by their signed bits. If none qualify, retain every row.
+// Score one estimate per SIMD group in the original Q6 format across M rows (group.y).
+// Positive floats sort by their signed bits. If none qualify, retain every row.
 kernel void qwen4_head_seed(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
                             const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
                             const device uint* ids [[buffer(4)]], device atomic_int* threshold [[buffer(5)]],
-                            uint group [[threadgroup_position_in_grid]],
+                            uint2 group [[threadgroup_position_in_grid]],
                             uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    float v = qwen4_head_value(x, w, s, b, ids[group * 4 + sg], lane);
-    if (lane == 0 && as_type<int>(v) > 0 && as_type<int>(v) <= 0x7f800000)
-        atomic_fetch_max_explicit(threshold, as_type<int>(v), memory_order_relaxed);
+    constexpr uint V = 248320u;
+    const uint r = group.y;
+    const uint g = group.x * 4u + sg;
+    float v = qwen4_head_value(x + ulong(r) * 2048ul, w, s, b, ids[ulong(r) * V + g], lane);
+    if (lane == 0u && as_type<int>(v) > 0 && as_type<int>(v) <= 0x7f800000)
+        atomic_fetch_max_explicit(threshold + r, as_type<int>(v), memory_order_relaxed);
 }
 
-// Reuse the seed buffer. It has space for every row, including tied scores.
+// Reuse the seed buffer across M rows (gid.y). It has space for every row, including tied scores.
 kernel void qwen4_head_filter(const device float* ub [[buffer(0)]],
                               const device float* threshold [[buffer(1)]], device uint* ids [[buffer(2)]],
-                              device atomic_uint* count [[buffer(3)]], uint idx [[thread_position_in_grid]],
+                              device atomic_uint* count [[buffer(3)]], uint2 gid [[thread_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    uint keep = ub[idx] >= threshold[0] || (as_type<uint>(ub[idx]) & 0x7fffffffu) >= 0x7f800000u;
-    uint n = simd_sum(keep), off = simd_prefix_exclusive_sum(keep), p = 0;
-    if (lane == 0 && n) p = atomic_fetch_add_explicit(count, n, memory_order_relaxed);
+    constexpr uint V = 248320u;
+    const uint idx = gid.x;
+    const uint r = gid.y;
+    const ulong off_r = ulong(r) * V;
+    const float u_val = ub[off_r + idx];
+    uint keep = u_val >= threshold[r] || (as_type<uint>(u_val) & 0x7fffffffu) >= 0x7f800000u;
+    uint n = simd_sum(keep), off = simd_prefix_exclusive_sum(keep), p = 0u;
+    if (lane == 0u && n) p = atomic_fetch_add_explicit(count + r, n, memory_order_relaxed);
     p = simd_broadcast_first(p);
-    if (keep) ids[p + off] = idx;
+    if (keep) ids[off_r + p + off] = idx;
 }
 
-// Atomic compaction is unordered. Break ties by the original token ID.
+// Atomic compaction is unordered. Break ties by the original token ID across M rows (group.y).
 kernel void qwen4_head_refine(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
                               const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
                               const device uint* ids [[buffer(4)]], const device uint* count [[buffer(5)]],
                               device float* values [[buffer(6)]], device int* out_ids [[buffer(7)]],
-                              uint group [[threadgroup_position_in_grid]],
+                              uint2 group [[threadgroup_position_in_grid]],
                               uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    uint g = group * 4 + sg;
+    constexpr uint V = 248320u;
+    const uint r = group.y;
+    const uint g = group.x * 4u + sg;
+    const device bfloat* xr = x + ulong(r) * 2048ul;
+    const device uint* ids_r = ids + ulong(r) * V;
+    const uint cnt = count[r];
     float best = -INFINITY;
     int bestID = -1;
-    for (uint p = g; p < count[0]; p += 1024) {
-        int row = ids[p];
-        float v = qwen4_head_value(x, w, s, b, row, lane);
+    for (uint p = g; p < cnt; p += 1024u) {
+        int row = ids_r[p];
+        float v = qwen4_head_value(xr, w, s, b, row, lane);
         if ((as_type<uint>(v) & 0x7fffffffu) <= 0x7f800000u &&
             (bestID < 0 || v > best || (v == best && row < bestID))) {
             best = v;
             bestID = row;
         }
     }
-    if (lane == 0) {
-        values[g] = best;
-        out_ids[g] = bestID;
+    if (lane == 0u) {
+        const ulong out_i = ulong(r) * 1024ul + g;
+        values[out_i] = best;
+        out_ids[out_i] = bestID;
     }
 }

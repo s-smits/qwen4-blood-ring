@@ -10,7 +10,6 @@ namespace qwen4_ple
 
 priv struct SlabShard {
     priv data: Vec<u16>,
-    priv slot_rids: Vec<i64>,
     priv cap: u32,
     priv filled: u32,
 }
@@ -31,7 +30,6 @@ pub struct PleStore {
     priv stat_hits: std.sync.Atomic<u64>,
     priv stat_misses: std.sync.Atomic<u64>,
     priv stat_bytes_read: std.sync.Atomic<u64>,
-    priv stat_misses_since_save: std.sync.Atomic<u64>,
 }
 
 @inline
@@ -54,10 +52,6 @@ priv fn choose_shard_count(cache_rows: u64) -> u64 {
 
 priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
     match (try std.sys.Fs.close(move fd)) { .Ok(_) => (), .Err(_) => () }
-}
-
-priv fn remove_quiet(path: str) needs { std.sys.Fs } {
-    match (try std.sys.Fs.remove(path)) { .Ok(_) => (), .Err(_) => () }
 }
 
 priv fn open_ple_fd(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { PleError } {
@@ -118,7 +112,6 @@ pub fn PleStore.open(
         let cap_s: u64 = ple_shard_quota(cache_rows, num_shards, s)
         let shard = SlabShard {
             data: Vec.filled<u16>(cap_s * row_width, 0u16),
-            slot_rids: Vec.filled<i64>(cap_s, -1i64),
             cap: cap_s.to_u32(),
             filled: 0u32,
         }
@@ -135,7 +128,6 @@ pub fn PleStore.open(
         stat_hits: std.sync.Atomic.new<u64>(0u64),
         stat_misses: std.sync.Atomic.new<u64>(0u64),
         stat_bytes_read: std.sync.Atomic.new<u64>(0u64),
-        stat_misses_since_save: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
@@ -202,26 +194,6 @@ pub fn PleStore.stats(store: PleStore) -> PleStats {
         bytes_read: store.stat_bytes_read.load(.Relaxed),
         cached_entries: cached,
         capacity: store.cache_rows,
-    }
-}
-
-/// Clears every cached row from the sharded LRU and slab shards.
-pub fn PleStore.clear_cache(store: PleStore) {
-    match store.lru {
-        .None => (),
-        .Some(c) => {
-            let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-            for s in 0u64..store.num_shards {
-                std.sync.Mutex.with<cache.Lru<i64, u32>, ()>(c.shard_at(s), { mut lru_s =>
-                    lru_s.clear()
-                    std.sync.Mutex.with<SlabShard, ()>(slab_v[s].value, { mut sl =>
-                        let rids_m: [i64] = sl.slot_rids.view_of_mut()
-                        for i in 0u64..sl.filled.to_u64() { rids_m[i] = -1i64 }
-                        sl.filled = 0u32
-                    })
-                })
-            }
-        },
     }
 }
 
@@ -302,8 +274,6 @@ priv fn cache_insert_row(
             let off: u64 = idx * row_width
             let dst_m: [u16] = sl.data.view_of_mut()
             let _ = std.slice.copy_from<u16>(mut dst_m[off..off + row_width], row_bf16)
-            let rids_m: [i64] = sl.slot_rids.view_of_mut()
-            rids_m[idx] = rid
             slot
         })
         let _ = lru_s.put(rid, target)
@@ -452,15 +422,11 @@ pub fn lookup_rows(
 
         match store.lru {
             .Some(c) => {
-                let inserted: u64 = 0u64
                 for k in 0u64..n_miss {
                     let pos: u64 = primary_positions[k]
                     let off: u64 = pos * w
-                    if cache_insert_row(c, store.slab_shards, w, rids[pos], out_bf16[off..off + w]) {
-                        inserted = inserted + 1u64
-                    }
+                    let _ = cache_insert_row(c, store.slab_shards, w, rids[pos], out_bf16[off..off + w])
                 }
-                let _ = store.stat_misses_since_save.fetch_add(inserted, .Relaxed)
             },
             .None => (),
         }
@@ -493,232 +459,4 @@ pub fn lookup_tokens(
     let (rids, next_hist): (Vec<i64>, [i64; 2]) = compute_ple_row_ids(tokens, hist)
     lookup_rows(store, rids.view_of(), mut out_bf16)?
     next_hist
-}
-
-/// Warms any missing rows from `rids` into the LRU slab cache without requiring an output buffer.
-pub fn prefetch_rows(store: PleStore, rids: [i64]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    if store.cache_rows == 0u64 || rids.len() == 0u64 { return }
-    let missing: Vec<i64> = Vec.new<i64>()
-    let seen: Set<i64> = Set.new<i64>()
-    match store.lru {
-        .None => return,
-        .Some(c) => for i in 0u64..rids.len() {
-            let rid: i64 = rids[i]
-            if rid < 0i64 || rid.to_u64() >= store.row_count || !seen.insert(rid) { continue }
-            let present: bool = std.sync.Mutex.with<cache.Lru<i64, u32>, bool>(
-                c.shard_at(c.shard_index(rid)),
-                { mut lru_s => lru_s.contains(rid) },
-            )
-            if !present { missing.push(rid) }
-        },
-    }
-    if missing.len() == 0u64 { return }
-    let tmp_out: Vec<u16> = Vec.filled<u16>(missing.len() * store.row_width, 0u16)
-    lookup_rows(store, missing.view_of(), mut tmp_out.view_of_mut())?
-}
-
-priv fn write_all_at(fd: std.os.Fd, offset: u64, bytes: [u8]) needs { std.sys.Fs } fails { PleError } {
-    let done: u64 = 0u64
-    let total: u64 = bytes.len()
-    while done < total {
-        let wrote: u64 = try {
-            std.sys.Fs.write_at(fd, offset + done, bytes[done..total])?
-        } catch {
-            e => fail PleError.Io { msg: "write_at failed at offset ${offset + done}: ${e}" },
-        }
-        if wrote == 0u64 { fail PleError.Io { msg: "write_at wrote 0 bytes at offset ${offset + done}" } }
-        done = done + wrote
-    }
-}
-
-priv fn read_exact_at(
-    fd: std.os.Fd,
-    offset: u64,
-    len: u64,
-    mut dst: std.bytes.Bytes,
-) needs { std.sys.Fs } fails { PleError } {
-    dst.clear()
-    let got: u64 = try {
-        std.sys.Fs.read_at(fd, offset, len, mut dst)?
-    } catch {
-        e => fail PleError.Io { msg: "read_at failed at offset $offset: ${e}" },
-    }
-    if got != len { fail PleError.ShortRead { expected: len, got, offset } }
-}
-
-priv fn save_slab_body(
-    store: PleStore,
-    tmp_fd: std.os.Fd,
-    snap_counts: [u64],
-    n_total: u64,
-) -> u64 needs { std.sys.Fs } fails { PleError } {
-    let w: u64 = store.row_width
-    let row_bytes: u64 = w * 2u64
-    let slab_base: u64 = 24u64 + n_total * 8u64
-
-    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
-    hdr.push_str("PLES")
-    hdr.push_u32_be(store.row_count.to_u32())
-    hdr.push_u32_be(w.to_u32())
-    hdr.push_u32_be(store.cache_rows.to_u32())
-    hdr.push_u32_be(n_total.to_u32())
-    hdr.push_u32_be(0u32)
-    write_all_at(tmp_fd, 0u64, hdr.view_of())?
-
-    let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-    let ids_wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SAVE_CHUNK_ROWS * 8u64)
-    let slab_wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SAVE_CHUNK_ROWS * row_bytes)
-    let global_row: u64 = 0u64
-    let valid_saved: u64 = 0u64
-
-    for s in 0u64..store.num_shards {
-        let s_count: u64 = snap_counts[s]
-        let local_off: u64 = 0u64
-        while local_off < s_count {
-            let take: u64 = std.num.min(s_count - local_off, SAVE_CHUNK_ROWS)
-            let (ids_chunk, slab_chunk): (Vec<i64>, Vec<u16>) = std.sync.Mutex.with<SlabShard, (Vec<i64>, Vec<u16>)>(
-                slab_v[s].value,
-                { mut sl =>
-                    let live: u64 = sl.filled.to_u64()
-                    let avail: u64 = if local_off < live { std.num.min(live - local_off, take) } else { 0u64 }
-                    let ids_b: Vec<i64> = Vec.filled<i64>(take, -1i64)
-                    let slab_b: Vec<u16> = Vec.filled<u16>(take * w, 0u16)
-                    if avail > 0u64 {
-                        let ids_dst: [i64] = ids_b.view_of_mut()
-                        let slab_dst: [u16] = slab_b.view_of_mut()
-                        let _ = std.slice.copy_from<i64>(mut ids_dst[0u64..avail], sl.slot_rids.view_of()[local_off..local_off + avail])
-                        let _ = std.slice.copy_from<u16>(mut slab_dst[0u64..avail * w], sl.data.view_of()[local_off * w..(local_off + avail) * w])
-                    }
-                    (move ids_b, move slab_b)
-                },
-            )
-            ids_wire.clear()
-            slab_wire.clear()
-            let ids_v: [i64] = ids_chunk.view_of()
-            let sb_v: [u16] = slab_chunk.view_of()
-            for r in 0u64..take {
-                let rid: i64 = ids_v[r]
-                if rid >= 0i64 { valid_saved = valid_saved + 1u64 }
-                ids_wire.push_u64_le(rid.to_u64())
-                let r_lo: u64 = r * w
-                for c in 0u64..w { slab_wire.push_u16_le(sb_v[r_lo + c]) }
-            }
-            write_all_at(tmp_fd, 24u64 + global_row * 8u64, ids_wire.view_of())?
-            write_all_at(tmp_fd, slab_base + global_row * row_bytes, slab_wire.view_of())?
-            global_row = global_row + take
-            local_off = local_off + take
-        }
-    }
-    valid_saved
-}
-
-/// Persists the warm BF16 slab cache atomically in `<= 8_192`-row chunks (`PLES` v1 format).
-pub fn save_slab_cache(store: PleStore, path: str) -> u64 needs { std.sys.Fs } fails { PleError } {
-    if store.cache_rows == 0u64 || store.num_shards == 0u64 { return 0u64 }
-    let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-    let snap_counts: Vec<u64> = Vec.with_capacity<u64>(store.num_shards)
-    let n_total: u64 = 0u64
-    for s in 0u64..store.num_shards {
-        let f_s: u64 = std.sync.Mutex.with<SlabShard, u64>(slab_v[s].value, { mut sl => sl.filled.to_u64() })
-        snap_counts.push(f_s)
-        n_total = n_total + f_s
-    }
-    if n_total == 0u64 { return 0u64 }
-
-    let tmp_path: str = "${path}.tmp"
-    let tmp_fd: std.os.Fd = open_ple_fd(tmp_path, .ReadWriteCreateTrunc)?
-    errdefer remove_quiet(tmp_path)
-
-    let body_res: Result<u64, PleError> = try save_slab_body(store, tmp_fd, snap_counts.view_of(), n_total)
-    let sync_ok: bool = if body_res.is_ok() { (try std.sys.Fs.sync(tmp_fd, .Ordered)).is_ok() } else { true }
-    let close_ok: bool = (try std.sys.Fs.close(move tmp_fd)).is_ok()
-    let valid_saved: u64 = body_res?
-    if !sync_ok { fail PleError.Io { msg: "sync temp slab file failed" } }
-    if !close_ok { fail PleError.Io { msg: "close temp slab file failed" } }
-    try { std.sys.Fs.rename(tmp_path, path)? } catch { e => fail PleError.Io { msg: "rename slab cache failed: ${e}" } }
-    store.stat_misses_since_save.store(0u64, .Relaxed)
-    valid_saved
-}
-
-/// Dot-method alias for `save_slab_cache`.
-pub fn PleStore.save_slab_cache(store: PleStore, path: str) -> u64 needs { std.sys.Fs } fails { PleError } {
-    save_slab_cache(store, path)?
-}
-
-priv fn load_slab_body(
-    store: PleStore,
-    c: cache.ShardedLru<i64, u32>,
-    fd: std.os.Fd,
-) -> u64 needs { std.sys.Fs } fails { PleError } {
-    let file_len: u64 = try { std.sys.Fs.size(fd)? } catch { e => fail PleError.Io { msg: "stat slab cache failed: ${e}" } }
-    if file_len < 24u64 {
-        fail PleError.InvalidSlabCache { msg: "slab cache smaller than 24-byte header" }
-    }
-    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
-    read_exact_at(fd, 0u64, 24u64, mut hdr_buf)?
-    let hb: [u8] = hdr_buf.view_of()
-    if hb[0] != 80u8 || hb[1] != 76u8 || hb[2] != 69u8 || hb[3] != 83u8 {
-        fail PleError.InvalidSlabCache { msg: "bad PLES magic" }
-    }
-    let r_cnt: u64 = std.bytes.load_u32_be(hb, 4u64).to_u64()
-    let r_w: u64 = std.bytes.load_u32_be(hb, 8u64).to_u64()
-    let c_rows: u64 = std.bytes.load_u32_be(hb, 12u64).to_u64()
-    let n_filled: u64 = std.bytes.load_u32_be(hb, 16u64).to_u64()
-    if r_cnt != store.row_count || r_w != store.row_width || c_rows != store.cache_rows || n_filled > store.cache_rows {
-        fail PleError.InvalidSlabCache { msg: "PLES header mismatch: rows=$r_cnt w=$r_w cap=$c_rows filled=$n_filled" }
-    }
-
-    let w: u64 = store.row_width
-    let row_bytes: u64 = w * 2u64
-    let slab_base: u64 = 24u64 + n_filled * 8u64
-    let expected_len: u64 = slab_base + n_filled * row_bytes
-    if file_len != expected_len {
-        fail PleError.InvalidSlabCache { msg: "PLES file size mismatch: got $file_len, expected $expected_len" }
-    }
-
-    let ids_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SAVE_CHUNK_ROWS * 8u64)
-    let slab_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SAVE_CHUNK_ROWS * row_bytes)
-    let row_u16: Vec<u16> = Vec.filled<u16>(w, 0u16)
-    let loaded: u64 = 0u64
-    let off: u64 = 0u64
-    while off < n_filled {
-        let take: u64 = std.num.min(n_filled - off, SAVE_CHUNK_ROWS)
-        read_exact_at(fd, 24u64 + off * 8u64, take * 8u64, mut ids_buf)?
-        read_exact_at(fd, slab_base + off * row_bytes, take * row_bytes, mut slab_buf)?
-
-        let ib: [u8] = ids_buf.view_of()
-        let sb: [u8] = slab_buf.view_of()
-        let row_m: [u16] = row_u16.view_of_mut()
-        for i in 0u64..take {
-            let rid: i64 = std.bytes.load_i64_le(ib, i * 8u64)
-            if rid >= 0i64 && rid.to_u64() < store.row_count {
-                let s_off: u64 = i * row_bytes
-                for col in 0u64..w { row_m[col] = std.bytes.load_u16_le(sb, s_off + col * 2u64) }
-                if cache_insert_row(c, store.slab_shards, w, rid, row_m) {
-                    loaded = loaded + 1u64
-                }
-            }
-        }
-        off = off + take
-    }
-    loaded
-}
-
-/// Loads a `PLES` warm slab cache into `store` in `<= 8_192`-row chunks.
-pub fn load_slab_cache(store: PleStore, path: str) -> u64 needs { std.sys.Fs } fails { PleError } {
-    if store.cache_rows == 0u64 { return 0u64 }
-    match store.lru {
-        .None => 0u64,
-        .Some(c) => {
-            let fd: std.os.Fd = open_ple_fd(path, .Read)?
-            let res: Result<u64, PleError> = try load_slab_body(store, c, fd)
-            close_fd_quiet(move fd)
-            res?
-        },
-    }
-}
-
-/// Dot-method alias for `load_slab_cache`.
-pub fn PleStore.load_slab_cache(store: PleStore, path: str) -> u64 needs { std.sys.Fs } fails { PleError } {
-    load_slab_cache(store, path)?
 }

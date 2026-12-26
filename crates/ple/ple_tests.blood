@@ -179,17 +179,13 @@ test "dequant_q4_g32_row_bf16 achieves 0-ULP bit-exact parity with libfast_wire.
     }
 }
 
-test "PleStore 16-thread pread, ShardedLru hits/misses, dedup, eviction, and warm slab save/reload" {
+test "PleStore 16-thread pread, ShardedLru hits/misses, dedup, and eviction" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("qwen4_ple_")) {
             .Ok(d) => move d,
             .Err(_) => { assert false; return },
         }
         let data_path: str = match (try tmp.join("ple-q4.rows")) {
-            .Ok(p) => move p,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-        let slab_path: str = match (try tmp.join("ple_slab_v1_256.bin")) {
             .Ok(p) => move p,
             .Err(_) => { tmp.close_quiet(); assert false; return },
         }
@@ -263,46 +259,20 @@ test "PleStore 16-thread pread, ShardedLru hits/misses, dedup, eviction, and war
         let st3: PleStats = store.stats()
         assert st3.cached_entries <= 256u64 && st3.cached_entries > 128u64
 
-        // Save warm slab cache to disk, open a fresh store, reload warm slab, and verify hits!
-        let saved: u64 = match (try save_slab_cache(store, slab_path)) {
-            .Ok(n) => n,
-            .Err(_) => { store.close(); tmp.close_quiet(); assert false; return },
-        }
-        assert saved == st3.cached_entries
-        store.close()
-
-        let store2: PleStore = match (try PleStore.open(data_path, n_rows, ROW_WIDTH, 256u64, 16u64)) {
-            .Ok(s) => move s,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-        let loaded: u64 = match (try load_slab_cache(store2, slab_path)) {
-            .Ok(n) => n,
-            .Err(_) => { store2.close(); tmp.close_quiet(); assert false; return },
-        }
-        assert loaded == saved
-        assert store2.stats().cached_entries == loaded
-
-        // Re-lookup all 400 rows on the reloaded store: reloaded rows must serve as hits and
-        // every single row (hit or miss) must still be bit-exact!
-        let reload_out: Vec<u16> = Vec.filled<u16>(400u64 * ROW_WIDTH, 0u16)
-        assert (try lookup_rows(store2, many_rids.view_of(), mut reload_out.view_of_mut())).is_ok()
-        let st_reload: PleStats = store2.stats()
-        assert st_reload.hits >= loaded
-        for i in 0u64..400u64 * ROW_WIDTH {
-            assert reload_out[i] == many_out[i]
-        }
-
         // Bounds error check: out-of-range row ID fails cleanly.
         let bad_rids: [i64; 1] = [9999i64]
         let bad_out: Vec<u16> = Vec.filled<u16>(ROW_WIDTH, 0u16)
-        assert (try lookup_rows(store2, bad_rids, mut bad_out.view_of_mut())).is_err()
+        assert (try lookup_rows(store, bad_rids, mut bad_out.view_of_mut())).is_err()
 
-        store2.close()
+        store.close()
         tmp.close_quiet()
     }
 }
 
-test "PleStore manifest open, cache_rows=0 bypass, prefetch, and concurrent lookups" {
+test "PleStore manifest open, cache_rows=0 bypass, concurrent lookups, and 128B shard alignment" {
+    // Verify 128B cache-line alignment of per-shard mutexes (zero false sharing across cores).
+    assert std.mem.size_of<std.sync.CachePadded<std.sync.Mutex<cache.Lru<i64, u32>>>>() == std.sync.CACHE_LINE_BYTES
+
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("qwen4_ple_man_")) {
             .Ok(d) => move d,
@@ -350,18 +320,15 @@ test "PleStore manifest open, cache_rows=0 bypass, prefetch, and concurrent look
         assert uncached.stats().misses == 16u64 && uncached.stats().hits == 0u64
         uncached.close()
 
-        // 2. Open via manifest with 256-row cache (64 shards x 4 slots), prefetch, and run
-        // concurrent lookups + concurrent warm slab save across 5 tasks.
+        // 2. Open via manifest with 256-row cache (64 shards x 4 slots), warm cache, and run
+        // concurrent lookups across 4 tasks.
         let cached: PleStore = match (try PleStore.open_manifest(man_path, 256u64, 16u64)) {
             .Ok(s) => move s,
             .Err(_) => { tmp.close_quiet(); assert false; return },
         }
-        let conc_slab_path: str = match (try tmp.join("conc_slab.bin")) {
-            .Ok(p) => move p,
-            .Err(_) => { cached.close(); tmp.close_quiet(); assert false; return },
-        }
         assert cached.shard_count() == 64u64
-        assert (try prefetch_rows(cached, ids)).is_ok()
+        let warm_out: Vec<u16> = Vec.filled<u16>(16u64 * ROW_WIDTH, 0u16)
+        assert (try cached.lookup_rows(ids, mut warm_out.view_of_mut())).is_ok()
         assert cached.stats().cached_entries == 16u64
 
         let ok_all: bool = scope {
@@ -381,92 +348,16 @@ test "PleStore manifest open, cache_rows=0 bypass, prefetch, and concurrent look
                 let b: Vec<u16> = Vec.filled<u16>(16u64 * ROW_WIDTH, 0u16)
                 (try cached.lookup_rows(ids, mut b.view_of_mut())).is_ok()
             }
-            let f4 = fork {
-                (try cached.save_slab_cache(conc_slab_path)).is_ok()
-            }
             let r0: bool = std.tasks.Task.join_ok(move f0)
             let r1: bool = std.tasks.Task.join_ok(move f1)
             let r2: bool = std.tasks.Task.join_ok(move f2)
             let r3: bool = std.tasks.Task.join_ok(move f3)
-            let r4: bool = std.tasks.Task.join_ok(move f4)
-            r0 && r1 && r2 && r3 && r4
+            r0 && r1 && r2 && r3
         }
         assert ok_all
-        // Prefetched 16 rows + 4 concurrent lookups x 16 rows = 64 cache hits after warm!
         assert cached.stats().hits >= 64u64
 
-        cached.clear_cache()
-        assert cached.stats().cached_entries == 0u64
         cached.close()
-        tmp.close_quiet()
-    }
-}
-
-test "PleStore multi-chunk (>8192 rows) warm slab save/reload and 128B shard alignment" {
-    // Verify 128B cache-line alignment of per-shard mutexes (zero false sharing across cores).
-    assert std.mem.size_of<std.sync.CachePadded<std.sync.Mutex<cache.Lru<i64, u32>>>>() == std.sync.CACHE_LINE_BYTES
-
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("qwen4_ple_mc_")) {
-            .Ok(d) => move d,
-            .Err(_) => { assert false; return },
-        }
-        let data_path: str = match (try tmp.join("ple-q4-mc.rows")) {
-            .Ok(p) => move p,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-        let slab_path: str = match (try tmp.join("ple_slab_mc.bin")) {
-            .Ok(p) => move p,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-
-        // 8,500 rows exceeds SAVE_CHUNK_ROWS (8,192) to exercise multi-chunk persistence.
-        let n_rows: u64 = 8_500u64
-        if (try write_synthetic_ple_file(data_path, n_rows)).is_err() {
-            tmp.close_quiet()
-            assert false
-            return
-        }
-
-        // Capacity 12,288 (64 shards x 192 slots) fits all 8,500 rows cleanly with margin.
-        let store: PleStore = match (try PleStore.open(data_path, n_rows, ROW_WIDTH, 12_288u64, 16u64)) {
-            .Ok(s) => move s,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-
-        let rids: Vec<i64> = Vec.with_capacity<i64>(n_rows)
-        for i in 0u64..n_rows {
-            rids.push(i.to_i64())
-        }
-        let out_first: Vec<u16> = Vec.filled<u16>(n_rows * ROW_WIDTH, 0u16)
-        assert (try lookup_rows(store, rids.view_of(), mut out_first.view_of_mut())).is_ok()
-        assert store.stats().misses == n_rows
-
-        let saved: u64 = match (try save_slab_cache(store, slab_path)) {
-            .Ok(n) => n,
-            .Err(_) => { store.close(); tmp.close_quiet(); assert false; return },
-        }
-        assert saved > SAVE_CHUNK_ROWS
-        store.close()
-
-        let store2: PleStore = match (try PleStore.open(data_path, n_rows, ROW_WIDTH, 12_288u64, 16u64)) {
-            .Ok(s) => move s,
-            .Err(_) => { tmp.close_quiet(); assert false; return },
-        }
-        let loaded: u64 = match (try load_slab_cache(store2, slab_path)) {
-            .Ok(n) => n,
-            .Err(_) => { store2.close(); tmp.close_quiet(); assert false; return },
-        }
-        assert loaded == saved
-
-        let out_second: Vec<u16> = Vec.filled<u16>(n_rows * ROW_WIDTH, 0u16)
-        assert (try lookup_rows(store2, rids.view_of(), mut out_second.view_of_mut())).is_ok()
-        assert store2.stats().hits >= loaded
-        for i in 0u64..n_rows * ROW_WIDTH {
-            assert out_second[i] == out_first[i]
-        }
-
-        store2.close()
         tmp.close_quiet()
     }
 }

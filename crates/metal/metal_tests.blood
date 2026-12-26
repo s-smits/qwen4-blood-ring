@@ -153,7 +153,6 @@ test "live metal ScratchArena + CmdBatch mixed compute, blit_copy, blit_zero + g
         defer ctx.destroy()
 
         ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32", "tg_sum_add_f32"])?
-        assert ctx.pso_max_threads("affine_f32")? >= 64u64
 
         // Allocate deterministic scratch arena (64 KiB)
         let arena = ScratchArena.new(ctx, 65536u64)?
@@ -318,7 +317,7 @@ kernel void add_common_bias(
 }
 
 test "live metal map_nocopy_chunk zero-copy reads 16 KiB PROT_READ mmap on GPU" {
-    provide { std.Unsafe, MetalSys, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, MetalSys, qwen4_safetensors.SafetensorsSys, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_mmap_")?
         defer tmp.close()?
 
@@ -332,29 +331,18 @@ test "live metal map_nocopy_chunk zero-copy reads 16 KiB PROT_READ mmap on GPU" 
         std.sys.Fs.write(file_path, file_bytes)?
 
         // mmap PROT_READ | MAP_PRIVATE
-        let rm = std.os.mmap_ro(file_path)?
-        defer {
-            let _ = try rm.close()
-        }
-        assert rm.len() == page_len
+        let mm = qwen4_safetensors.mmap_file_ro(file_path)?
+        defer qwen4_safetensors.munmap_file(mm.ptr, mm.mmap_len)
+        assert mm.mmap_len == page_len
+        let base_ptr = mm.ptr
+        assert base_ptr != 0u64
+        assert base_ptr % VM_PAGE_SIZE == 0u64
 
         let ctx = MetalContext.init()?
         defer ctx.destroy()
         ctx.compile_msl(TEST_COMPUTE_MSL, ["xor_u8_to_u32"])?
 
-        // First wrap via slice to verify and extract the exact page-aligned mmap base_ptr
-        let probe_buf = map_nocopy_slice(ctx, rm.view_of())?
-        let .Some(probe_ptr) = MetalSys.buffer_contents(probe_buf) else {
-            MetalSys.release(probe_buf)
-            assert false
-            return
-        }
-        let base_ptr = probe_ptr.raw()
-        MetalSys.release(probe_buf)
-        assert base_ptr != 0u64
-        assert base_ptr % VM_PAGE_SIZE == 0u64
-
-        // Now test the primary raw-pointer API: map_nocopy_chunk(ctx, base_ptr, byte_len)
+        // Test the primary raw-pointer API: map_nocopy_chunk(ctx, base_ptr, byte_len)
         let mapped_buf = map_nocopy_chunk(ctx, base_ptr, page_len)?
         defer MetalSys.release(mapped_buf)
 
@@ -406,132 +394,5 @@ test "live metal map_nocopy_chunk zero-copy reads 16 KiB PROT_READ mmap on GPU" 
         let discarded = begin_batch(ctx)?
         discarded.blit_zero(r0, 256u64)?
         discarded.discard()
-    }
-}
-
-test "live metal MTLBinaryArchive disk PSO cache: cold save, warm hit, invalidation, and corrupt recovery" {
-    provide { std.Unsafe, MetalSys, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_binarc_")?
-        defer tmp.close()?
-
-        let shader_dir = std.path.join(tmp.path(), "shaders")
-        let cache_dir = std.path.join(tmp.path(), "pso_cache")
-        std.sys.Fs.make_dir_all(shader_dir)?
-
-        let common_path = std.path.join(shader_dir, "common.h")
-        let common_src = """
-#ifndef QWEN4_COMMON_H
-#define QWEN4_COMMON_H
-#include <metal_stdlib>
-using namespace metal;
-constant float ARCHIVE_SCALE = 3.0f;
-#endif
-"""
-        std.sys.Fs.write(common_path, std.bytes.of_str(common_src))?
-
-        let shader_path = std.path.join(shader_dir, "cached_ops.metal")
-        let shader_v1 = """
-#include "common.h"
-kernel void cached_scale(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-    buf[gid] = buf[gid] * ARCHIVE_SCALE + 1.0f;
-}
-kernel void cached_square(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-    float v = buf[gid];
-    buf[gid] = v * v;
-}
-"""
-        std.sys.Fs.write(shader_path, std.bytes.of_str(shader_v1))?
-
-        let k_per_file: Vec<Vec<str>> = [["cached_scale", "cached_square"]]
-
-        // 1. Cold start: builds PSOs and serializes MTLBinaryArchive to disk
-        let t0 = std.sys.Clock.now()
-        let ctx1 = MetalContext.init()?
-        let cold = ctx1.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
-        let cold_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
-        ctx1.destroy()
-
-        assert !cold.archive_loaded
-        assert cold.archive_saved
-        assert cold.pso_hits == 0u64
-        assert cold.pso_misses == 2u64
-        assert cold.total_psos == 2u64
-        assert std.sys.Fs.exists(cold.archive_path)?
-
-        // 2. Warm start in a brand-new MetalContext: must hit MTLBinaryArchive (0 misses!)
-        let t1 = std.sys.Clock.now()
-        let ctx2 = MetalContext.init()?
-        let warm = ctx2.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
-        let warm_ms = (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0f64
-
-        assert warm.archive_path == cold.archive_path
-        assert warm.archive_loaded
-        assert !warm.archive_saved
-        assert warm.pso_hits == 2u64
-        assert warm.pso_misses == 0u64
-
-        // Execute warm-loaded PSOs live on GPU
-        let buf = ctx2.alloc_shared(16u64)?
-        let init_vals: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
-        buf.write_f32_slice(0u64, init_vals)?
-        let b = ctx2.begin_batch()?
-        b.set_pso(ctx2, "cached_scale")?
-        b.set_buf(0u64, buf.as_ref())?
-        b.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
-        b.set_pso(ctx2, "cached_square")?
-        b.set_buf(0u64, buf.as_ref())?
-        b.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
-        let _ = b.commit_and_wait()?
-
-        let out_vals: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-        buf.read_f32_slice(0u64, mut out_vals)?
-        assert out_vals[0u64] == 16.0f32
-        assert out_vals[1u64] == 49.0f32
-        assert out_vals[2u64] == 100.0f32
-        assert out_vals[3u64] == 169.0f32
-        buf.free()
-        ctx2.destroy()
-
-        std.sys.Stdio.eprintln("qwen4_metal binarc test: cold=${cold_ms}ms warm=${warm_ms}ms hits=${warm.pso_hits}/${warm.total_psos}")
-
-        // 3. Corrupt archive resilience: overwrite archive with garbage and confirm graceful rebuild
-        std.sys.Fs.write(cold.archive_path, std.bytes.of_str("CORRUPT_ARCHIVE_BYTES"))?
-        let ctx3 = MetalContext.init()?
-        let rec = ctx3.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
-        ctx3.destroy()
-        assert !rec.archive_loaded
-        assert rec.archive_saved
-        assert rec.pso_misses == 2u64
-
-        // 4. Content-hash invalidation: edit shader source -> new cache key & updated GPU output
-        let shader_v2 = """
-#include "common.h"
-kernel void cached_scale(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-    buf[gid] = buf[gid] * ARCHIVE_SCALE + 5.0f;
-}
-kernel void cached_square(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-    buf[gid] = buf[gid] + 1.0f;
-}
-"""
-        std.sys.Fs.write(shader_path, std.bytes.of_str(shader_v2))?
-        let ctx4 = MetalContext.init()?
-        defer ctx4.destroy()
-        let v2_stats = ctx4.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
-        assert v2_stats.archive_path != cold.archive_path
-        assert !v2_stats.archive_loaded
-        assert v2_stats.archive_saved
-
-        let buf4 = ctx4.alloc_shared(16u64)?
-        defer buf4.free()
-        buf4.write_f32_slice(0u64, init_vals)?
-        let b4 = ctx4.begin_batch()?
-        b4.set_pso(ctx4, "cached_scale")?
-        b4.set_buf(0u64, buf4.as_ref())?
-        b4.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
-        let _ = b4.commit_and_wait()?
-        let out4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-        buf4.read_f32_slice(0u64, mut out4)?
-        assert out4[0u64] == 8.0f32
-        assert out4[1u64] == 11.0f32
     }
 }

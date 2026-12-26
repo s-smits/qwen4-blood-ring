@@ -372,10 +372,10 @@ static inline void hc_down_v5_rps2(
         const uint2  p1  = W2_1[woff];
         const float  sc0 = float(Sp0[g0 + lane_g]), bi0 = float(Bp0[g0 + lane_g]);
         const float  sc1 = float(Sp1[g0 + lane_g]), bi1 = float(Bp1[g0 + lane_g]);
-        const float4 w0a = fma(float4(as_type<uchar4>(p0.x)), sc0, bi0);
-        const float4 w0b = fma(float4(as_type<uchar4>(p0.y)), sc0, bi0);
-        const float4 w1a = fma(float4(as_type<uchar4>(p1.x)), sc1, bi1);
-        const float4 w1b = fma(float4(as_type<uchar4>(p1.y)), sc1, bi1);
+        const float4 w0a = fma(q4_q8_unpack_swar(p0.x), sc0, bi0);
+        const float4 w0b = fma(q4_q8_unpack_swar(p0.y), sc0, bi0);
+        const float4 w1a = fma(q4_q8_unpack_swar(p1.x), sc1, bi1);
+        const float4 w1b = fma(q4_q8_unpack_swar(p1.y), sc1, bi1);
 
         #pragma unroll
         for (uint m = 0u; m < ROWS; ++m) {
@@ -587,39 +587,56 @@ kernel void qwen4_hc_down_v5_q8(
     uint  lane                      [[thread_index_in_simdgroup]]
 ) {
     const uint rows = params.rows;
-    if (rows == 0u || rows > 8u) return;
+    if (rows == 0u || rows > 4u) return;
 
-    // 16-byte aligned 16384 B shared TG workspace (EXACTLY 16 KB -> 2 TGs/core on Apple7/9):
-    //   R <= 4: uses first 64 floats as `part[4][4][R]`
-    //   R >  4: uses [0..2047] as x_s[8][8][32] and [2048..4095] as w_s[8][8][32]
+    // 256 B TG workspace (R <= 4): maximizes occupancy on 32 KiB Apple7 cores.
+    threadgroup float tg_buf[64];
+    const bool has_inject = (params.has_inject != 0u);
+    const uint tg         = tg_pos.y + tg_pos.x;
+
+    switch (rows) {
+        case 1u:
+            hc_down_v5_rps2<1u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                                act, inj, tg_buf, has_inject, tg, sg, lane);
+            break;
+        case 2u:
+            hc_down_v5_rps2<2u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                                act, inj, tg_buf, has_inject, tg, sg, lane);
+            break;
+        case 3u:
+            hc_down_v5_rps2<3u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                                act, inj, tg_buf, has_inject, tg, sg, lane);
+            break;
+        default:
+            hc_down_v5_rps2<4u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                                act, inj, tg_buf, has_inject, tg, sg, lane);
+            break;
+    }
+}
+
+kernel void qwen4_hc_down_mma_q8(
+    const device bfloat*   xn       [[buffer(0)]],
+    const device uint32_t* down_w   [[buffer(1)]],
+    const device bfloat*   down_s   [[buffer(2)]],
+    const device bfloat*   down_b   [[buffer(3)]],
+    const device uint32_t* inject_w [[buffer(4)]],
+    const device bfloat*   inject_s [[buffer(5)]],
+    const device bfloat*   inject_b [[buffer(6)]],
+    device bfloat*         act      [[buffer(7)]],
+    device bfloat*         inj      [[buffer(8)]],
+    constant HcParams&     params   [[buffer(9)]],
+    uint2 tg_pos                    [[threadgroup_position_in_grid]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]]
+) {
+    const uint rows = params.rows;
+    if (rows == 0u || rows > 8u) return;
     threadgroup float4 tg_buf4[1024];
     threadgroup float* tg_buf = reinterpret_cast<threadgroup float*>(tg_buf4);
     const bool has_inject     = (params.has_inject != 0u);
     const uint tg             = tg_pos.y + tg_pos.x;
-
-    if (rows <= 4u) {
-        switch (rows) {
-            case 1u:
-                hc_down_v5_rps2<1u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
-                                    act, inj, tg_buf, has_inject, tg, sg, lane);
-                break;
-            case 2u:
-                hc_down_v5_rps2<2u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
-                                    act, inj, tg_buf, has_inject, tg, sg, lane);
-                break;
-            case 3u:
-                hc_down_v5_rps2<3u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
-                                    act, inj, tg_buf, has_inject, tg, sg, lane);
-                break;
-            default:
-                hc_down_v5_rps2<4u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
-                                    act, inj, tg_buf, has_inject, tg, sg, lane);
-                break;
-        }
-    } else {
-        hc_down_v5_mma(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
-                       act, inj, tg_buf, rows, has_inject, tg, sg, lane);
-    }
+    hc_down_v5_mma(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                   act, inj, tg_buf, rows, has_inject, tg, sg, lane);
 }
 
 // ============================================================================
@@ -681,8 +698,8 @@ static inline void hc_up_v5_impl(
         #pragma unroll
         for (uint c = 0u; c < 4u; ++c) {
             const uint2  p  = W2[c];
-            const float4 w0 = fma(float4(as_type<uchar4>(p.x)), sc, bi);
-            const float4 w1 = fma(float4(as_type<uchar4>(p.y)), sc, bi);
+            const float4 w0 = fma(q4_q8_unpack_swar(p.x), sc, bi);
+            const float4 w1 = fma(q4_q8_unpack_swar(p.y), sc, bi);
             #pragma unroll
             for (uint m = 0u; m < ROWS; ++m) {
                 const uint a_base = (m * 8u + sub) * 9u + c * 2u;
@@ -821,37 +838,49 @@ kernel void qwen4_hc_up_v5_q8(
 ) {
     const uint rows = params.rows;
     const uint tg   = tg_pos.y + tg_pos.x;
-    if (rows == 0u || rows > 8u || tg >= 128u) return;
+    if (rows == 0u || rows > 4u || tg >= 128u) return;
 
-    // 16-byte aligned 16384 B shared TG workspace (EXACTLY 16 KB -> 2 TGs/core on Apple7/9):
-    //   Independent decode uses stride-9 acts4[rows][8][9] for up to four rows.
-    //   Matrix tiles use [0..2047] as act_s[8][256] and [2048..4095] as w_s[4][16][32].
-    threadgroup float4 tg_buf4[1024];
-
-    if (rows <= 2u || (rows <= 4u && (params.flags & Q4_INDEPENDENT_ROWS))) {
-        const uint tid    = sg * 32u + lane;
-        const uint tot_v4 = rows * 64u;
-        for (uint i = tid; i < tot_v4; i += 128u) {
-            const uint m   = i >> 6u;
-            const uint sub = (i >> 3u) & 7u;
-            const uint idx = i & 7u;
-            tg_buf4[(m * 8u + sub) * 9u + idx] = hc_ld_bf16x4(act + (i << 2u));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (rows == 1u) {
-            hc_up_v5_impl<1u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
-        } else if (rows == 3u) {
-            hc_up_v5_impl<3u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
-        } else if (rows == 4u) {
-            hc_up_v5_impl<4u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
-        } else {
-            hc_up_v5_impl<2u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
-        }
-    } else {
-        threadgroup float* tg_buf = reinterpret_cast<threadgroup float*>(tg_buf4);
-        hc_up_v5_mma(tg_buf, xn, act, up_w, up_s, up_b, mixed, rows, tg, sg, lane);
+    // Compact 4608 B TG workspace (acts4[4][8][9]): 6+ TGs/core (75% occupancy vs 25%!).
+    threadgroup float4 tg_buf4[288];
+    const uint tid    = sg * 32u + lane;
+    const uint tot_v4 = rows * 64u;
+    for (uint i = tid; i < tot_v4; i += 128u) {
+        const uint m   = i >> 6u;
+        const uint sub = (i >> 3u) & 7u;
+        const uint idx = i & 7u;
+        tg_buf4[(m * 8u + sub) * 9u + idx] = hc_ld_bf16x4(act + (i << 2u));
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (rows == 1u) {
+        hc_up_v5_impl<1u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
+    } else if (rows == 3u) {
+        hc_up_v5_impl<3u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
+    } else if (rows == 4u) {
+        hc_up_v5_impl<4u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
+    } else {
+        hc_up_v5_impl<2u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
+    }
+}
+
+kernel void qwen4_hc_up_mma_q8(
+    const device bfloat*   xn     [[buffer(0)]],
+    const device bfloat*   act    [[buffer(1)]],
+    const device uint32_t* up_w   [[buffer(2)]],
+    const device bfloat*   up_s   [[buffer(3)]],
+    const device bfloat*   up_b   [[buffer(4)]],
+    device bfloat*         mixed  [[buffer(5)]],
+    constant HcParams&     params [[buffer(6)]],
+    uint2 tg_pos                  [[threadgroup_position_in_grid]],
+    uint  sg                      [[simdgroup_index_in_threadgroup]],
+    uint  lane                    [[thread_index_in_simdgroup]]
+) {
+    const uint rows = params.rows;
+    const uint tg   = tg_pos.y + tg_pos.x;
+    if (rows == 0u || rows > 8u || tg >= 128u) return;
+    threadgroup float4 tg_buf4[1024];
+    threadgroup float* tg_buf = reinterpret_cast<threadgroup float*>(tg_buf4);
+    hc_up_v5_mma(tg_buf, xn, act, up_w, up_s, up_b, mixed, rows, tg, sg, lane);
 }
 
 // ============================================================================

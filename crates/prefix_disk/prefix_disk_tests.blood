@@ -124,7 +124,9 @@ test "header matches Python struct.pack !4sBBIIIQQ byte-for-byte" {
         meta_len: 123u64,
         raw_len: 65536u64,
     }
-    let wire = encode_header(hdr)
+    let wire_buf = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    encode_header_into(hdr, mut wire_buf)
+    let wire = wire_buf.into_vec()
     assert wire.len() == 34u64
     assert wire.len() == HEADER_SIZE
     let expected: [u8; 34] = [
@@ -439,106 +441,10 @@ test "DiskPrefixStore enforces LRU directory quota and write wear-cap on TempDir
     }
 }
 
-test "DiskPrefixConfig.with_gb and owned run_spill_worker over Channel<SpillJob>" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_owned")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let dir = tmp.path()
-        let cfg = DiskPrefixConfig.with_gb(dir, 2u32, 4u32, 0.5f64, 4.0f64)
-        assert cfg.max_disk_bytes == 536_870_912u64
-        assert cfg.max_write_bytes_per_hour == 4_294_967_296u64
-
-        let ch = std.sync.Channel.new<SpillJob>(4u64)
-        defer std.sync.Channel.release(move ch)
-        let sink = ch.sink()
-
-        let p7 = gen_compressible_bytes(2048u64, 0x07u8)
-        let (store_out, stats) = scope {
-            let worker = fork {
-                let s = DiskPrefixStore.open(DiskPrefixConfig.with_gb(dir, 2u32, 4u32, 0.5f64, 4.0f64))?
-                run_spill_worker(ch, move s)
-            }
-            let send_res = sink.send(SpillJob {
-                rid: 7u64,
-                meta: PrefixMeta.raw_blob(2u32, 4u32, p7.len()),
-                raw_payload: p7.clone(),
-                now_ns: 5_000_000u64,
-            })
-            assert (send_res is .Ok(_))
-            std.sync.Sink.release(move sink)
-            match std.tasks.Task.join(move worker) {
-                .Ok(pair) => pair,
-                .Err(e) => fail e,
-            }
-        }
-        assert stats.written == 1u64
-        assert stats.failed == 0u64
-        let loaded = store_out.load_at(7u64)?
-        assert std.bytes.cmp(loaded.raw_payload.view_of(), p7.view_of()) == .Equal
-    }
-}
-
-test "async background writer via Channel<SpillJob> persists snapshots cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_async")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let store = DiskPrefixStore.open(DiskPrefixConfig {
-            cache_dir: tmp.path(),
-            rank: 0u32,
-            kv_bits: 8u32,
-            max_disk_bytes: 16_777_216u64,
-            max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
-        })?
-        let shared_store = Shared.new_mutex(move store)
-        defer Shared.release_mutex(move shared_store)
-        let ch = std.sync.Channel.new<SpillJob>(8u64)
-        defer std.sync.Channel.release(move ch)
-        let sink = ch.sink()
-
-        let p10 = gen_compressible_bytes(4096u64, 0x10u8)
-        let p20 = gen_incompressible_bytes(2048u64, 0x20u64)
-
-        let worker_stats = scope {
-            let worker = fork {
-                let s_ref = shared_store.share()
-                defer Shared.release_mutex(move s_ref)
-                run_spill_worker_shared(ch, s_ref)
-            }
-            let r1 = sink.send(SpillJob {
-                rid: 10u64,
-                meta: PrefixMeta.raw_blob(0u32, 8u32, p10.len()),
-                raw_payload: p10.clone(),
-                now_ns: 1_000_000u64,
-            })
-            assert (r1 is .Ok(_))
-            let r2 = sink.send(SpillJob {
-                rid: 20u64,
-                meta: PrefixMeta.raw_blob(0u32, 8u32, p20.len()),
-                raw_payload: p20.clone(),
-                now_ns: 2_000_000u64,
-            })
-            assert (r2 is .Ok(_))
-            std.sync.Sink.release(move sink)
-            std.tasks.Task.join_ok(move worker)
-        }
-
-        assert worker_stats.written == 2u64
-        assert worker_stats.budget_skipped == 0u64
-        assert worker_stats.failed == 0u64
-
-        let (ok10, ok20, entries_cnt) = Shared.with_mutex(shared_store) { mut s =>
-            let l10 = s.load_at(10u64)?
-            let l20 = s.load_at(20u64)?
-            let m10 = std.bytes.cmp(l10.raw_payload.view_of(), p10.view_of()) == .Equal
-            let m20 = std.bytes.cmp(l20.raw_payload.view_of(), p20.view_of()) == .Equal
-            (m10, m20, s.entry_count())
-        }
-        assert ok10
-        assert ok20
-        assert entries_cnt == 2u64
-    }
+test "DiskPrefixConfig.with_gb sets byte limits" {
+    let cfg = DiskPrefixConfig.with_gb("/tmp/pfx_test", 2u32, 4u32, 0.5f64, 4.0f64)
+    assert cfg.max_disk_bytes == 536_870_912u64
+    assert cfg.max_write_bytes_per_hour == 4_294_967_296u64
 }
 
 /// Fast generator for incompressible bytes (`> 64 KiB` LZ4 max match distance period).
@@ -685,6 +591,17 @@ test "SpillQueue bounds in-flight bytes under try_send, backpressure, oversized 
 
         // 1. try_send rejects second 200 KiB job under a 256 KiB in-flight byte cap, accepts 32 KiB.
         let cap_bytes: u64 = 262_144u64
+        let dir1 = tmp.path()
+        let store1 = DiskPrefixStore.open(DiskPrefixConfig {
+            cache_dir: dir1.clone(),
+            rank: 0u32,
+            kv_bits: 4u32,
+            max_disk_bytes: 16_777_216u64,
+            max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
+        })?
+        let shared_store = Shared.new_mutex(move store1)
+        defer Shared.release_mutex(move shared_store)
+
         let (ch1, sink1) = open_spill_queue(cap_bytes, 8u64)
         defer release_spill_channel(move ch1)
 
@@ -726,34 +643,28 @@ test "SpillQueue bounds in-flight bytes under try_send, backpressure, oversized 
         assert (r_c is .Ok(_))
         assert sink1.inflight_bytes() == 237_568u64
 
-        let dir1 = tmp.path()
-        let (store1, st1) = scope {
+        let st1 = scope {
             let worker = fork {
-                let s = DiskPrefixStore.open(DiskPrefixConfig {
-                    cache_dir: dir1.clone(),
-                    rank: 0u32,
-                    kv_bits: 4u32,
-                    max_disk_bytes: 16_777_216u64,
-                    max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
-                })?
-                run_spill_queue_worker(ch1, move s)
+                let s_ref = shared_store.share()
+                defer Shared.release_mutex(move s_ref)
+                run_spill_queue_worker_shared(ch1, s_ref)
             }
             SpillSink.release(move sink1)
-            match std.tasks.Task.join(move worker) {
-                .Ok(pair) => pair,
-                .Err(e) => fail e,
-            }
+            std.tasks.Task.join_ok(move worker)
         }
         assert st1.written == 2u64
         assert st1.failed == 0u64
         assert st1.peak_inflight_bytes == 237_568u64
         assert st1.peak_inflight_bytes <= cap_bytes
-        assert std.bytes.cmp(store1.load_at(1u64)?.raw_payload.view_of(), p200a.view_of()) == .Equal
-        assert std.bytes.cmp(store1.load_at(3u64)?.raw_payload.view_of(), p32.view_of()) == .Equal
+        let (ok1, ok3) = Shared.with_mutex(shared_store) { mut s =>
+            let m1 = std.bytes.cmp(s.load_at(1u64)?.raw_payload.view_of(), p200a.view_of()) == .Equal
+            let m3 = std.bytes.cmp(s.load_at(3u64)?.raw_payload.view_of(), p32.view_of()) == .Equal
+            (m1, m3)
+        }
+        assert ok1
+        assert ok3
 
         // 2. Backpressured send serializes 4 x 200 KiB jobs under 256 KiB budget (peak never stacks 2x).
-        let shared_store = Shared.new_mutex(move store1)
-        defer Shared.release_mutex(move shared_store)
         let (ch2, sink2) = open_spill_queue(cap_bytes, 8u64)
         defer release_spill_channel(move ch2)
 
@@ -867,7 +778,4 @@ test "zero-copy decode_prefix rejects inflated raw_len header fail-closed" {
 
     let res_pfx = try decode_prefix(blob.view_of(), 0u32, 8u32)
     assert (res_pfx is .Err(.LengthMismatch { expected: 4096u64, actual: 1_073_741_824u64 }))
-
-    let res_frm = try decode_frame(blob.view_of(), 0u32, 8u32)
-    assert (res_frm is .Err(.LengthMismatch { .. }) | .Err(.DecompressFailed))
 }

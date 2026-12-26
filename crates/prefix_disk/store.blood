@@ -581,56 +581,6 @@ pub fn SpillSink.release(move s: SpillSink) {
     Shared.release(move budget)
 }
 
-/// Drains `BoundedSpillJob` items from `ch` into an owned `DiskPrefixStore`, releasing each
-/// job's in-flight byte budget only after its payload and oversized encoder buffers are freed.
-pub fn run_spill_queue_worker(
-    ch: std.sync.Channel<BoundedSpillJob>,
-    move store: DiskPrefixStore,
-) -> (DiskPrefixStore, SpillQueueStats) needs { std.sys.Fs, std.sys.Clock } {
-    let written: u64 = 0u64
-    let budget_skipped: u64 = 0u64
-    let failed: u64 = 0u64
-    let max_inflight_bytes: u64 = 0u64
-    let peak_inflight_bytes: u64 = 0u64
-    loop {
-        let next_item = try {
-            Option<BoundedSpillJob>.Some(ch.recv()?)
-        } catch {
-            std.sync.ChannelClosed {} => Option<BoundedSpillJob>.None
-        }
-        match move next_item {
-            .None => break,
-            .Some(item) => {
-                let BoundedSpillJob { job, budget, reserved_permits, raw_bytes } = move item
-                let ts = if job.now_ns == 0u64 { std.sys.Clock.now() } else { job.now_ns }
-                let outcome = try save_at_owned(mut store, job.rid, job.meta, move job.raw_payload, ts)
-                release_spill_budget(budget, raw_bytes, reserved_permits)
-                let (cfg_max, cur_peak) = Shared.with(budget) { b =>
-                    (b.max_inflight_bytes, b.peak_inflight_bytes.load(std.sync.Ordering.Acquire))
-                }
-                max_inflight_bytes = cfg_max
-                if cur_peak > peak_inflight_bytes { peak_inflight_bytes = cur_peak }
-                Shared.release(move budget)
-                match outcome {
-                    .Ok(.Written { .. }) => written += 1u64,
-                    .Ok(.BudgetExceeded) => budget_skipped += 1u64,
-                    .Err(_) => failed += 1u64,
-                }
-            }
-        }
-    }
-    (
-        move store,
-        SpillQueueStats {
-            written,
-            budget_skipped,
-            failed,
-            max_inflight_bytes,
-            peak_inflight_bytes,
-        },
-    )
-}
-
 /// Drains `BoundedSpillJob` items from `ch` into a shared mutex-protected `DiskPrefixStore`,
 /// releasing each job's in-flight byte budget only after its payload and oversized encoder
 /// buffers are freed.
@@ -677,71 +627,6 @@ pub fn run_spill_queue_worker_shared(
         max_inflight_bytes,
         peak_inflight_bytes,
     }
-}
-
-/// Drains `SpillJob` items from `ch` until the channel closes, writing each job into `store`.
-///
-/// Designed to run inside a background task (`scope { fork { run_spill_worker(...) } }`)
-/// with `std.tasks.PoolTasks` (real OS thread) or `std.tasks.Tasks.Deterministic` (in tests).
-pub fn run_spill_worker(
-    ch: std.sync.Channel<SpillJob>,
-    move store: DiskPrefixStore,
-) -> (DiskPrefixStore, AsyncWriterStats) needs { std.sys.Fs, std.sys.Clock } {
-    let written: u64 = 0u64
-    let budget_skipped: u64 = 0u64
-    let failed: u64 = 0u64
-    loop {
-        let next_job = try {
-            Option<SpillJob>.Some(ch.recv()?)
-        } catch {
-            std.sync.ChannelClosed {} => Option<SpillJob>.None
-        }
-        match move next_job {
-            .None => break,
-            .Some(job) => {
-                let ts = if job.now_ns == 0u64 { std.sys.Clock.now() } else { job.now_ns }
-                match (try save_at_owned(mut store, job.rid, job.meta, move job.raw_payload, ts)) {
-                    .Ok(.Written { .. }) => written += 1u64,
-                    .Ok(.BudgetExceeded) => budget_skipped += 1u64,
-                    .Err(_) => failed += 1u64,
-                }
-            }
-        }
-    }
-    (move store, AsyncWriterStats { written, budget_skipped, failed })
-}
-
-/// Drains `SpillJob` items from `ch` into a mutex-protected `DiskPrefixStore` shared with readers.
-///
-/// Compression happens on the worker's own `PrefixEncoder` (zero-alloc reuse `<= 8 MiB`, immediate
-/// shrink `> 8 MiB`, outside the mutex!) and the atomic file write happens outside the mutex; the
-/// mutex is held only for quick budget checks, index updates, and LRU quota enforcement.
-pub fn run_spill_worker_shared(
-    ch: std.sync.Channel<SpillJob>,
-    store: Shared<Mutex<DiskPrefixStore>>,
-) -> AsyncWriterStats needs { std.sys.Fs, std.sys.Clock } {
-    let encoder = PrefixEncoder.new()
-    let written: u64 = 0u64
-    let budget_skipped: u64 = 0u64
-    let failed: u64 = 0u64
-    loop {
-        let next_job = try {
-            Option<SpillJob>.Some(ch.recv()?)
-        } catch {
-            std.sync.ChannelClosed {} => Option<SpillJob>.None
-        }
-        match move next_job {
-            .None => break,
-            .Some(job) => {
-                match process_shared_spill_job(mut encoder, store, move job) {
-                    .Written => written += 1u64,
-                    .BudgetSkipped => budget_skipped += 1u64,
-                    .Failed => failed += 1u64,
-                }
-            }
-        }
-    }
-    AsyncWriterStats { written, budget_skipped, failed }
 }
 
 priv fn precheck_save(
@@ -812,23 +697,6 @@ priv fn finish_encoded_save(
         payload_bytes: info.payload_len,
         codec: info.codec,
     }
-}
-
-priv fn save_at_owned(
-    mut s: DiskPrefixStore,
-    rid: u64,
-    meta: PrefixMeta,
-    move raw_payload: Vec<u8>,
-    now_ns: u64,
-) -> SaveOutcome needs { std.sys.Fs } fails { PrefixError } {
-    if !precheck_save(mut s, meta, now_ns)? {
-        return .BudgetExceeded
-    }
-    let info = {
-        let payload = move raw_payload
-        encode_with_cleanup(mut s.encoder, meta, payload.view_of())?
-    }
-    finish_encoded_save(mut s, rid, info, now_ns)?
 }
 
 priv fn process_shared_spill_job(

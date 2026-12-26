@@ -501,18 +501,19 @@ kernel void qwen4_oxil_gu_pack256_affine(
         const device bfloat* xp = X + ulong(tok0) * K + lane * 16u;
         #pragma unroll
         for (uint kb = 0u; kb < 4u; ++kb) {
-            float xt[16];
-            const float sx = q4_q4_load16(xp + kb * 512u, xt);
+            float4 xt[4];
+            const float sx = q4_q4_load16_swar(xp + kb * 512u, xt);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
             const ulong wo0 = base_r0 * 128ul + w_off;
             const ulong so0 = base_r0 * GROUPS + s_off;
             const ulong wo1 = base_r1 * 128ul + w_off;
             const ulong so1 = base_r1 * GROUPS + s_off;
-            g0 += q4_q4_dot16(Wg2[wo0], xt, gate_meta.load(so0), sx);
-            u0 += q4_q4_dot16(Wu2[wo0], xt, up_meta.load(so0), sx);
-            g1 += q4_q4_dot16(Wg2[wo1], xt, gate_meta.load(so1), sx);
-            u1 += q4_q4_dot16(Wu2[wo1], xt, up_meta.load(so1), sx);
+            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
+            g0 += q4_q4_dot16_swar(wg0, xt, gate_meta.load(so0), sx);
+            u0 += q4_q4_dot16_swar(wu0, xt, up_meta.load(so0),   sx);
+            g1 += q4_q4_dot16_swar(wg1, xt, gate_meta.load(so1), sx);
+            u1 += q4_q4_dot16_swar(wu1, xt, up_meta.load(so1),   sx);
         }
         g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
         if (lane == 0u) {
@@ -532,19 +533,20 @@ kernel void qwen4_oxil_gu_pack256_affine(
         const device bfloat* x1p = X + ulong(tok1) * K + lane * 16u;
         #pragma unroll
         for (uint kb = 0u; kb < 4u; ++kb) {
-            float xt0[16], xt1[16];
-            const float s0 = q4_q4_load16(x0p + kb * 512u, xt0);
-            const float s1 = q4_q4_load16(x1p + kb * 512u, xt1);
+            float4 xt0[4], xt1[4];
+            const float s0 = q4_q4_load16_swar(x0p + kb * 512u, xt0);
+            const float s1 = q4_q4_load16_swar(x1p + kb * 512u, xt1);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
             const ulong wo0 = base_r0 * 128ul + w_off;
             const ulong so0 = base_r0 * GROUPS + s_off;
             const ulong wo1 = base_r1 * 128ul + w_off;
             const ulong so1 = base_r1 * GROUPS + s_off;
-            q4_q4_dot16_x2(Wg2[wo0], xt0, s0, xt1, s1, gate_meta.load(so0), g0_0, g0_1);
-            q4_q4_dot16_x2(Wu2[wo0], xt0, s0, xt1, s1, up_meta.load(so0), u0_0, u0_1);
-            q4_q4_dot16_x2(Wg2[wo1], xt0, s0, xt1, s1, gate_meta.load(so1), g1_0, g1_1);
-            q4_q4_dot16_x2(Wu2[wo1], xt0, s0, xt1, s1, up_meta.load(so1), u1_0, u1_1);
+            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
+            q4_q4_dot16_x2_swar(wg0, xt0, s0, xt1, s1, gate_meta.load(so0), g0_0, g0_1);
+            q4_q4_dot16_x2_swar(wu0, xt0, s0, xt1, s1, up_meta.load(so0),   u0_0, u0_1);
+            q4_q4_dot16_x2_swar(wg1, xt0, s0, xt1, s1, gate_meta.load(so1), g1_0, g1_1);
+            q4_q4_dot16_x2_swar(wu1, xt0, s0, xt1, s1, up_meta.load(so1),   u1_0, u1_1);
         }
         g0_0 = simd_sum(g0_0); u0_0 = simd_sum(u0_0); g1_0 = simd_sum(g1_0); u1_0 = simd_sum(u1_0);
         g0_1 = simd_sum(g0_1); u0_1 = simd_sum(u0_1); g1_1 = simd_sum(g1_1); u1_1 = simd_sum(u1_1);
@@ -631,15 +633,22 @@ kernel void qwen4_oxil_down_pack256_q4(
 
     if (cnt == 1u) {
         const uint ts0 = sorted_slots[start];
-        float xt0[16];
-        const float sx0 = q4_q4_load16(H + ulong(start) * K + lane * 16u, xt0);
+        float4 xt0[4];
+        const float sx0 = q4_q4_load16_swar(H + ulong(start) * K + lane * 16u, xt0);
         device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
-        for (uint r = 0u; r < RPS; ++r) {
-            const ulong ri = ulong(exp_id) * N + (row0 + r);
-            const ulong so = ri * GROUPS + g;
-            const float d = simd_sum(q4_q4_dot16(Wd2[ri * 32ul + lane], xt0, down_meta.load(so), sx0));
+        const ulong base0 = ulong(exp_id) * N + row0;
+        for (uint r = 0u; r < RPS; r += 4u) {
+            const uint2 w0 = Wd2[(base0 + r + 0u) * 32ul + lane];
+            const uint2 w1 = Wd2[(base0 + r + 1u) * 32ul + lane];
+            const uint2 w2 = Wd2[(base0 + r + 2u) * 32ul + lane];
+            const uint2 w3 = Wd2[(base0 + r + 3u) * 32ul + lane];
+            const float d0 = simd_sum(q4_q4_dot16_swar(w0, xt0, down_meta.load((base0 + r + 0u) * GROUPS + g), sx0));
+            const float d1 = simd_sum(q4_q4_dot16_swar(w1, xt0, down_meta.load((base0 + r + 1u) * GROUPS + g), sx0));
+            const float d2 = simd_sum(q4_q4_dot16_swar(w2, xt0, down_meta.load((base0 + r + 2u) * GROUPS + g), sx0));
+            const float d3 = simd_sum(q4_q4_dot16_swar(w3, xt0, down_meta.load((base0 + r + 3u) * GROUPS + g), sx0));
             if (lane == 0u) {
-                dst0[r] = bfloat(d);
+                dst0[r + 0u] = bfloat(d0); dst0[r + 1u] = bfloat(d1);
+                dst0[r + 2u] = bfloat(d2); dst0[r + 3u] = bfloat(d3);
             }
         }
         return;
@@ -648,21 +657,29 @@ kernel void qwen4_oxil_down_pack256_q4(
     if (cnt == 2u) {
         const uint ts0 = sorted_slots[start];
         const uint ts1 = sorted_slots[start + 1u];
-        float xt0[16], xt1[16];
-        const float sx0 = q4_q4_load16(H + ulong(start)      * K + lane * 16u, xt0);
-        const float sx1 = q4_q4_load16(H + ulong(start + 1u) * K + lane * 16u, xt1);
+        float4 xt0[4], xt1[4];
+        const float sx0 = q4_q4_load16_swar(H + ulong(start)      * K + lane * 16u, xt0);
+        const float sx1 = q4_q4_load16_swar(H + ulong(start + 1u) * K + lane * 16u, xt1);
         device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
         device bfloat* dst1 = D_part + ulong(ts1) * N + row0;
-        for (uint r = 0u; r < RPS; ++r) {
-            const ulong ri = ulong(exp_id) * N + (row0 + r);
-            const ulong so = ri * GROUPS + g;
-            float a0 = 0.0f, a1 = 0.0f;
-            q4_q4_dot16_x2(Wd2[ri * 32ul + lane], xt0, sx0, xt1, sx1, down_meta.load(so), a0, a1);
-            a0 = simd_sum(a0);
-            a1 = simd_sum(a1);
+        const ulong base0 = ulong(exp_id) * N + row0;
+        for (uint r = 0u; r < RPS; r += 4u) {
+            const uint2 w0 = Wd2[(base0 + r + 0u) * 32ul + lane];
+            const uint2 w1 = Wd2[(base0 + r + 1u) * 32ul + lane];
+            const uint2 w2 = Wd2[(base0 + r + 2u) * 32ul + lane];
+            const uint2 w3 = Wd2[(base0 + r + 3u) * 32ul + lane];
+            float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f, a2 = 0.0f, b2 = 0.0f, a3 = 0.0f, b3 = 0.0f;
+            q4_q4_dot16_x2_swar(w0, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 0u) * GROUPS + g), a0, b0);
+            q4_q4_dot16_x2_swar(w1, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 1u) * GROUPS + g), a1, b1);
+            q4_q4_dot16_x2_swar(w2, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 2u) * GROUPS + g), a2, b2);
+            q4_q4_dot16_x2_swar(w3, xt0, sx0, xt1, sx1, down_meta.load((base0 + r + 3u) * GROUPS + g), a3, b3);
+            a0 = simd_sum(a0); b0 = simd_sum(b0); a1 = simd_sum(a1); b1 = simd_sum(b1);
+            a2 = simd_sum(a2); b2 = simd_sum(b2); a3 = simd_sum(a3); b3 = simd_sum(b3);
             if (lane == 0u) {
-                dst0[r] = bfloat(a0);
-                dst1[r] = bfloat(a1);
+                dst0[r + 0u] = bfloat(a0); dst1[r + 0u] = bfloat(b0);
+                dst0[r + 1u] = bfloat(a1); dst1[r + 1u] = bfloat(b1);
+                dst0[r + 2u] = bfloat(a2); dst1[r + 2u] = bfloat(b2);
+                dst0[r + 3u] = bfloat(a3); dst1[r + 3u] = bfloat(b3);
             }
         }
         return;

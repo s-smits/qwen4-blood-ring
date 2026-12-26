@@ -160,8 +160,7 @@ kernel void qwen4_attn_prep_qk(
         : (k_raw + (size_t(t) * hkv + (h - hq)) * D);
     const device bfloat* w_ptr = is_q ? q_norm_w : k_norm_w;
 
-    threadgroup float  local_inv_rms[1];
-    threadgroup float  local_sums[32];
+    threadgroup float  local_sums[2];
     threadgroup bfloat normed[D];
 
     // Step 1: RMSNorm in FP32 matching MLX's rms_single_row lane reduction, cast to BF16.
@@ -174,23 +173,12 @@ kernel void qwen4_attn_prep_qk(
         acc += tx[i] * tx[i];
     }
     acc = simd_sum(acc);
-    if (sg == 0u) {
-        local_sums[lane] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0u) {
         local_sums[sg] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float tot = simd_sum(local_sums[lane]);
-        if (lane == 0u) {
-            local_inv_rms[0] = metal::precise::rsqrt(tot / float(D) + eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float inv_rms = local_inv_rms[0];
+    const float inv_rms = metal::precise::rsqrt((local_sums[0] + local_sums[1]) / float(D) + eps);
     #pragma unroll
     for (uint i = 0u; i < N_READS; ++i) {
         const float sc = float(w_ptr[base_d + i]) + w_off;

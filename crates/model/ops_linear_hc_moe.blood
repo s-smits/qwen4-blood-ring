@@ -18,7 +18,9 @@ pub fn qlinear_kernel_names() -> Vec<str> {
         "qwen4_qmv_q6_g64",
         "qwen4_q6_greedy",
         "qwen4_q6_greedy_pair",
-        "qwen4_head_pack", "qwen4_head_coarse", "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine",
+        "qwen4_q6_greedy_3",
+        "qwen4_q6_greedy_4",
+        "qwen4_head_pack", "qwen4_head_prep_x", "qwen4_head_coarse", "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine",
         "qwen4_qmv_q8_g64",
         "qwen4_qmv_q8_g128",
         "qwen4_qmv_fused4_q8_g64",
@@ -50,7 +52,9 @@ pub fn hc_kernel_names() -> Vec<str> {
         "qwen4_hc_fused_write_norm",
         "qwen4_hc_write_only",
         "qwen4_hc_down_v5_q8",
+        "qwen4_hc_down_mma_q8",
         "qwen4_hc_up_v5_q8",
+        "qwen4_hc_up_mma_q8",
         "qwen4_hc_prefill_silu_div4",
         "qwen4_hc_prefill_tail_inject",
     ]
@@ -75,6 +79,9 @@ pub fn zinc_moe_kernel_names() -> Vec<str> {
         "qwen4_moe_prefill_gu_grouped_q4",
         "qwen4_moe_prefill_down_grouped_q4",
         "qwen4_moe_prefill_reduce_bf16",
+        "qwen4_moe_prefill_group_active",
+        "qwen4_moe_prefill_gu_qmv_q4",
+        "qwen4_moe_prefill_down_qmv_q4",
     ]
     out
 }
@@ -433,16 +440,20 @@ pub fn encode_hc_forward_ex(
             .Some(ib) => ib,
             .None => act,
         }
-        let rows_per_tg: u64 = if rows <= 4u32 { 4u64 } else { 2u64 }
-        let n_tgs: u64 = (256u64 / rows_per_tg) + (if has_inject_bool { 4u64 / rows_per_tg } else { 0u64 })
+        let n_tgs: u64 = if rows <= 4u32 {
+            64u64 + (if has_inject_bool { 1u64 } else { 0u64 })
+        } else {
+            32u64 + (if has_inject_bool { 1u64 } else { 0u64 })
+        }
 
-        cmd.set_pso(ctx, "qwen4_hc_down_v5_q8")?
+        cmd.set_pso(ctx, if rows <= 4u32 { "qwen4_hc_down_v5_q8" } else { "qwen4_hc_down_mma_q8" })?
         cmd.set_bufs(0u64, [xn, hc.down.w, hc.down.s, hc.down.b, inj_w.w, inj_w.s, inj_w.b, act, inj_buf])?
         cmd.set_bytes(9u64, hc_params)?
         cmd.dispatch_tg(1u64, n_tgs, 1u64, 32u64, 8u64, 1u64)?
 
-        // Step 3A (rows <= 8): qwen4_hc_up_v5_q8
-        cmd.set_pso(ctx, "qwen4_hc_up_v5_q8")?
+        // Step 3A (rows <= 8): qwen4_hc_up_v5_q8 (low SRAM, 6+ TGs/core) vs qwen4_hc_up_mma_q8
+        let up_v5: bool = rows <= 2u32 || (rows <= 4u32 && cmd.independent_rows)
+        cmd.set_pso(ctx, if up_v5 { "qwen4_hc_up_v5_q8" } else { "qwen4_hc_up_mma_q8" })?
         cmd.set_bufs(0u64, [xn, act, hc.up.w, hc.up.s, hc.up.b, mixed])?
         cmd.set_bytes(6u64, hc_params)?
         cmd.dispatch_tg(1u64, 128u64, 1u64, 32u64, 4u64, 1u64)?
@@ -885,31 +896,53 @@ priv fn encode_moe_impl(
             let sorted_ts = scratch.alloc(t_u64 * 8u64 * 4u64)?
             let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
 
-            // 3. qwen4_moe_prefill_group_experts: TG=(256, 1, 1), Grid=(1, 1, 1)
-            cmd.set_pso(ctx, "qwen4_moe_prefill_group_experts")?
-            cmd.set_bufs(0u64, [inds, exp_offsets, sorted_ts])?
-            cmd.set_bytes(3u64, zinc_params)?
-            cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-
-            // The matrix path handles 64 gate/up or 128 down rows per group.
-            // The short-prompt path handles 8 or 32 rows respectively.
+            // The matrix path (T >= 128) uses 12.5 KiB MMA tiles; the short-prompt
+            // path (33 <= T < 128) uses zero-SRAM LPT active-expert indirect QMV.
             let matrix = num_tokens >= 128u32
-            let gu_groups = if matrix { 8u64 } else { 64u64 }
-            let down_groups = if matrix { 16u64 } else { 64u64 }
-            cmd.set_pso(ctx, "qwen4_moe_prefill_gu_grouped_q4")?
-            cmd.set_bufs(0u64, [
-                x, exp_offsets, sorted_ts, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w,
-                moe.sw_up.s, moe.sw_up.b, h_mid,
-            ])?
-            cmd.set_bytes(10u64, zinc_params)?
-            cmd.dispatch_tg(gu_groups, 256u64, 1u64, 32u64, 8u64, 1u64)?
+            if matrix {
+                cmd.set_pso(ctx, "qwen4_moe_prefill_group_experts")?
+                cmd.set_bufs(0u64, [inds, exp_offsets, sorted_ts])?
+                cmd.set_bytes(3u64, zinc_params)?
+                cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
 
-            cmd.set_pso(ctx, "qwen4_moe_prefill_down_grouped_q4")?
-            cmd.set_bufs(0u64, [
-                h_mid, exp_offsets, sorted_ts, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
-            ])?
-            cmd.set_bytes(7u64, zinc_params)?
-            cmd.dispatch_tg(down_groups, 256u64, 1u64, 32u64, 8u64, 1u64)?
+                cmd.set_pso(ctx, "qwen4_moe_prefill_gu_grouped_q4")?
+                cmd.set_bufs(0u64, [
+                    x, exp_offsets, sorted_ts, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w,
+                    moe.sw_up.s, moe.sw_up.b, h_mid,
+                ])?
+                cmd.set_bytes(10u64, zinc_params)?
+                cmd.dispatch_tg(8u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+
+                cmd.set_pso(ctx, "qwen4_moe_prefill_down_grouped_q4")?
+                cmd.set_bufs(0u64, [
+                    h_mid, exp_offsets, sorted_ts, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
+                ])?
+                cmd.set_bytes(7u64, zinc_params)?
+                cmd.dispatch_tg(16u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+            } else {
+                let active_experts = scratch.alloc(256u64 * 4u64)?
+                let indirect_args = scratch.alloc(6u64 * 4u64)?
+                cmd.set_pso(ctx, "qwen4_moe_prefill_group_active")?
+                cmd.set_bufs(0u64, [inds, exp_offsets, sorted_ts, active_experts, indirect_args])?
+                cmd.set_bytes(5u64, zinc_params)?
+                cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+
+                cmd.set_pso(ctx, "qwen4_moe_prefill_gu_qmv_q4")?
+                cmd.set_bufs(0u64, [
+                    x, exp_offsets, sorted_ts, active_experts, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b,
+                    moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid,
+                ])?
+                cmd.set_bytes(11u64, zinc_params)?
+                cmd.dispatch_indirect(indirect_args, 32u64, 2u64, 1u64)?
+
+                cmd.set_pso(ctx, "qwen4_moe_prefill_down_qmv_q4")?
+                cmd.set_bufs(0u64, [
+                    h_mid, exp_offsets, sorted_ts, active_experts, moe.sw_down.w, moe.sw_down.s,
+                    moe.sw_down.b, d_part,
+                ])?
+                cmd.set_bytes(8u64, zinc_params)?
+                cmd.dispatch_indirect(indirect_args.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
+            }
 
             // 6. qwen4_moe_prefill_reduce_bf16: TG=(256, 1, 1), Grid=(2, T, 1)
             cmd.set_pso(ctx, "qwen4_moe_prefill_reduce_bf16")?
@@ -1213,21 +1246,23 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
                 bb.write_u16_slice(66u64 * 8u64, later.view_of())?
                 let scratch = qwen4_metal.ScratchArena.new(ctx, 4096u64)?
                 defer scratch.free()
-                let ids = ctx.alloc_shared(16u64)?
+                let ids = ctx.alloc_shared(32u64)?
                 defer ids.free()
                 let neg = Vec.filled<u16>(k_dim.to_u64(), f32_to_bf16_rne(-0.5f32))
                 x_buf.write_u16_slice(k_dim.to_u64() * 2u64, neg.view_of())?
-                for m in [1u32, 2u32] {
+                for m in [1u32, 2u32, 3u32, 4u32] {
                     let cmd = ctx.begin_batch()?
                     encode_qlinear(mut cmd, ctx, ql, x_buf.as_ref(), y_buf.as_ref(), m)?
-                    encode_argmax_248k(mut cmd, ctx, mut scratch, y_buf.as_ref(), ids.slice(0u64, 8u64), .None, m, n_dim)?
-                    encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), ids.slice(8u64, 8u64),
+                    encode_argmax_248k(mut cmd, ctx, mut scratch, y_buf.as_ref(), ids.slice(0u64, 16u64), .None, m, n_dim)?
+                    encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), ids.slice(16u64, 16u64),
                         .None, m, n_dim, .Some(ql))?
                     let _ = cmd.commit_and_wait()?
-                    let top: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+                    let top: [i32; 8] = [-1i32; 8]
                     ids.read_i32_slice(0u64, mut top)?
-                    assert top[0] == 7i32 && top[2] == top[0]
-                    if m == 2u32 { assert top[1] == 0i32 && top[3] == top[1] }
+                    assert top[0] == 7i32 && top[4] == top[0]
+                    if m >= 2u32 { assert top[1] == 0i32 && top[5] == top[1] }
+                    if m >= 3u32 { assert top[2] == 7i32 && top[6] == top[2] }
+                    if m >= 4u32 { assert top[3] == 7i32 && top[7] == top[3] }
                     assert scratch.offset == 0u64
                 }
                 x_buf.write_u16_slice(0u64, x_host.view_of())?
@@ -1667,6 +1702,20 @@ test "live metal GPU: Q6 greedy scan preserves extreme activations and ties" {
         let winners: [i32; 2] = [-1i32, -1i32]
         ids.read_i32_slice(0u64, mut winners)?
         assert winners[0] == 0i32 && winners[1] == 248319i32
+
+        // Also verify multi-row 5,5,4,4 head_msb exact branch-and-bound for B=2 and B=3!
+        let .Some(msb2) = stage_head_msb(ctx, .Some(w)) else { assert false; return }
+        defer msb2.free()
+        let big_scratch = qwen4_metal.ScratchArena.new(ctx, 10u64 * 1024u64 * 1024u64)?
+        defer big_scratch.free()
+        let ids3 = ctx.alloc_shared(12u64)?
+        defer ids3.free()
+        let cmd_m3 = ctx.begin_batch()?
+        encode_greedy_head(mut cmd_m3, ctx, mut big_scratch, x.as_ref(), ids3.as_ref(), .None, 3u32, 248320u32, .Some(w), .Some(msb2.as_ref()))?
+        let _ = cmd_m3.commit_and_wait()?
+        let w3: [i32; 3] = [-1i32, -1i32, -1i32]
+        ids3.read_i32_slice(0u64, mut w3)?
+        assert w3[0] == 0i32 && w3[1] == 248319i32 && w3[2] == 0i32
         let logits = Vec.filled<u16>(3u64 * stride, 0u16)
         y.read_u16_slice(0u64, mut logits)?
         for r in 0u64..3u64 {

@@ -7,14 +7,24 @@ namespace qwen4_wire
 
 pub const WHT6_BYTES_PER_GROUP: u64 = 48u64
 pub const WHT5_BYTES_PER_GROUP: u64 = 40u64
+pub const WHT4NF_BYTES_PER_GROUP: u64 = 32u64
 pub const INT8_BYTES_PER_GROUP: u64 = 64u64
 pub const SCALE_BYTES_PER_GROUP: u64 = 2u64
 pub const GROUP_SIZE: u64 = 64u64
-pub const PAR_MIN_GROUPS: u64 = 1024u64
+pub const PAR_MIN_GROUPS: u64 = 256u64
 
 priv const CODEC_WHT6: u8 = 0u8
 priv const CODEC_WHT5: u8 = 1u8
 priv const CODEC_INT8: u8 = 2u8
+priv const CODEC_WHT4NF: u8 = 3u8
+
+// Symmetric 16-level Lloyd-Max optimal centroids for N(0, 1) (WHT4-NF: 4.25 bpe, 20.5 dB SQNR).
+priv const WHT4NF_LUT: [f32; 16] = [
+    -2.7326f32, -2.0690f32, -1.6180f32, -1.2562f32,
+    -0.9424f32, -0.6568f32, -0.3881f32, -0.1284f32,
+     0.1284f32,  0.3881f32,  0.6568f32,  0.9424f32,
+     1.2562f32,  1.6180f32,  2.0690f32,  2.7326f32,
+]
 
 /// Convert raw BF16 bits (uint16) to IEEE-754 float32.
 @inline(always)
@@ -905,6 +915,168 @@ pub fn decode_int8_g64(in_q8: [u8], in_s16: [u8], n_groups: u64, mut out_bf16: [
     }
 }
 
+/// Branchless NEON 4-lane WHT4-NF quantizer (16-level Lloyd-Max Gaussian, bit-identical to scalar).
+@inline(always)
+@overflow(wrap)
+priv fn quant_wht4nf_x4(v: simd<f32, 4>) -> (u8, u8) {
+    let a: simd<f32, 4> = vabs4(v)
+    let z: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let o: simd<f32, 4> = std.simd.f32x4.splat(1.0f32)
+    let k: simd<f32, 4> =
+        std.simd.f32x4.select(a < std.simd.f32x4.splat(0.25825f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(0.52245f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(0.79960f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(1.09930f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(1.43710f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(1.84350f32), z, o)
+        + std.simd.f32x4.select(a < std.simd.f32x4.splat(2.40080f32), z, o)
+    let codes: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.select(
+        v >= z,
+        std.simd.f32x4.splat(8.0f32) + k,
+        std.simd.f32x4.splat(7.0f32) - k,
+    ))
+    let c0: u8 = codes[0u64].to_u8()
+    let c1: u8 = codes[1u64].to_u8()
+    let c2: u8 = codes[2u64].to_u8()
+    let c3: u8 = codes[3u64].to_u8()
+    (c0 | (c1 << 4u8), c2 | (c3 << 4u8))
+}
+
+/// Core 1-group WHT4-NF encoder (RMS-scaled 16-level Lloyd-Max Gaussian, 32 B packed nibbles + 2 B fp16 RMS).
+@inline(always)
+@overflow(wrap)
+priv fn encode_wht4nf_at(in_bf16: [u16], in_off: u64, mut out_q4: [u8], q_off: u64) -> u16
+    requires in_off <= in_bf16.len && in_bf16.len - in_off >= 64u64
+        && q_off <= out_q4.len && out_q4.len - q_off >= 32u64
+{
+    let w: [simd<f32, 4>; 16] = load_bf16_fwht64(in_bf16, in_off)
+    let acc0: simd<f32, 4> = w[0u64] * w[0u64] + w[1u64] * w[1u64] + w[2u64] * w[2u64] + w[3u64] * w[3u64]
+    let acc1: simd<f32, 4> = w[4u64] * w[4u64] + w[5u64] * w[5u64] + w[6u64] * w[6u64] + w[7u64] * w[7u64]
+    let acc2: simd<f32, 4> = w[8u64] * w[8u64] + w[9u64] * w[9u64] + w[10u64] * w[10u64] + w[11u64] * w[11u64]
+    let acc3: simd<f32, 4> = w[12u64] * w[12u64] + w[13u64] * w[13u64] + w[14u64] * w[14u64] + w[15u64] * w[15u64]
+    let s4: [f32; 4] = std.simd.f32x4.to_array((acc0 + acc1) + (acc2 + acc3))
+    let sum_sq: f32 = (s4[0u64] + s4[1u64]) + (s4[2u64] + s4[3u64])
+    let rms: f32 = std.f32.sqrt(sum_sq * 0.015625f32)
+    if !(rms >= 1e-8f32) {
+        rms = 1e-8f32
+    }
+    let sc_bits: u16 = f32_to_fp16_bits(rms)
+    let sc_q: f32 = fp16_bits_to_f32(sc_bits)
+    let inv: f32 = if sc_q >= 1e-8f32 { 1.0f32 / sc_q } else { 1.0f32 / rms }
+    let vinv: simd<f32, 4> = std.simd.f32x4.splat(inv)
+    for k in 0u64..16u64 {
+        let (p0, p1) = quant_wht4nf_x4(w[k] * vinv)
+        out_q4[q_off + k * 2u64] = p0
+        out_q4[q_off + k * 2u64 + 1u64] = p1
+    }
+    sc_bits
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_wht4nf_16(
+    in_q4: [u8],
+    q_at: u64,
+    vsc: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>)
+    requires q_at <= in_q4.len && in_q4.len - q_at >= 8u64
+{
+    let b0: u8 = in_q4[q_at];       let b1: u8 = in_q4[q_at + 1u64]
+    let b2: u8 = in_q4[q_at + 2u64]; let b3: u8 = in_q4[q_at + 3u64]
+    let b4: u8 = in_q4[q_at + 4u64]; let b5: u8 = in_q4[q_at + 5u64]
+    let b6: u8 = in_q4[q_at + 6u64]; let b7: u8 = in_q4[q_at + 7u64]
+    let c0: simd<f32, 4> = std.simd.f32x4.from_array([
+        WHT4NF_LUT[(b0 & 15u8).to_u64()], WHT4NF_LUT[(b2 & 15u8).to_u64()],
+        WHT4NF_LUT[(b4 & 15u8).to_u64()], WHT4NF_LUT[(b6 & 15u8).to_u64()],
+    ]) * vsc
+    let c1: simd<f32, 4> = std.simd.f32x4.from_array([
+        WHT4NF_LUT[(b0 >> 4u8).to_u64()], WHT4NF_LUT[(b2 >> 4u8).to_u64()],
+        WHT4NF_LUT[(b4 >> 4u8).to_u64()], WHT4NF_LUT[(b6 >> 4u8).to_u64()],
+    ]) * vsc
+    let c2: simd<f32, 4> = std.simd.f32x4.from_array([
+        WHT4NF_LUT[(b1 & 15u8).to_u64()], WHT4NF_LUT[(b3 & 15u8).to_u64()],
+        WHT4NF_LUT[(b5 & 15u8).to_u64()], WHT4NF_LUT[(b7 & 15u8).to_u64()],
+    ]) * vsc
+    let c3: simd<f32, 4> = std.simd.f32x4.from_array([
+        WHT4NF_LUT[(b1 >> 4u8).to_u64()], WHT4NF_LUT[(b3 >> 4u8).to_u64()],
+        WHT4NF_LUT[(b5 >> 4u8).to_u64()], WHT4NF_LUT[(b7 >> 4u8).to_u64()],
+    ]) * vsc
+    wht4x4_cols(c0, c1, c2, c3)
+}
+
+/// Encode `n_groups` groups of 64 BF16 elements using WHT-64 + 4-bit RMS Lloyd-Max (32 B/group + 2 B fp16 RMS).
+@overflow(wrap)
+pub fn encode_wht4nf_g64(in_bf16: [u16], n_groups: u64, mut out_q4: [u8], mut out_s16: [u8]) {
+    if n_groups == 0u64 || in_bf16.len() / 64u64 < n_groups || out_q4.len() / 32u64 < n_groups || out_s16.len() / 2u64 < n_groups {
+        return
+    }
+    let in_len: u64 = in_bf16.len()
+    let q_len: u64 = out_q4.len()
+    let s_len: u64 = out_s16.len()
+    let g: u64 = 0u64
+    let in_off: u64 = 0u64
+    let q_off: u64 = 0u64
+    let s_off: u64 = 0u64
+    while g < n_groups && in_len - in_off >= 64u64 && q_len - q_off >= 32u64 && s_len - s_off >= 2u64 {
+        let sc_bits: u16 = encode_wht4nf_at(in_bf16, in_off, mut out_q4, q_off)
+        std.bytes.store_u16_le_slice(mut out_s16, s_off, sc_bits)
+        g = g + 1u64
+        in_off = in_off + 64u64
+        q_off = q_off + 32u64
+        s_off = s_off + 2u64
+    }
+}
+
+/// Encode `n_groups` WHT4-NF groups directly into one contiguous `[q4 | s16]` buffer (34 B/group).
+@overflow(wrap)
+pub fn encode_wht4nf_g64_contig(in_bf16: [u16], n_groups: u64, mut out_qs: [u8]) {
+    if n_groups == 0u64 || in_bf16.len() / 64u64 < n_groups || out_qs.len() / 34u64 < n_groups {
+        return
+    }
+    let in_len: u64 = in_bf16.len()
+    let qs_len: u64 = out_qs.len()
+    let g: u64 = 0u64
+    let in_off: u64 = 0u64
+    let q_off: u64 = 0u64
+    let s_off: u64 = n_groups * 32u64
+    while g < n_groups && in_len - in_off >= 64u64 && qs_len - q_off >= 32u64 && s_off <= qs_len && qs_len - s_off >= 2u64 {
+        let sc_bits: u16 = encode_wht4nf_at(in_bf16, in_off, mut out_qs, q_off)
+        std.bytes.store_u16_le_slice(mut out_qs, s_off, sc_bits)
+        g = g + 1u64
+        in_off = in_off + 64u64
+        q_off = q_off + 32u64
+        s_off = s_off + 2u64
+    }
+}
+
+/// Decode `n_groups` groups of WHT4-NF (32 B nibble-packed + 2 B fp16 RMS) into 64 BF16 elements per group.
+@overflow(wrap)
+pub fn decode_wht4nf_g64(in_q4: [u8], in_s16: [u8], n_groups: u64, mut out_bf16: [u16]) {
+    if n_groups == 0u64 || in_q4.len() / 32u64 < n_groups || in_s16.len() / 2u64 < n_groups || out_bf16.len() / 64u64 < n_groups {
+        return
+    }
+    let q_len: u64 = in_q4.len()
+    let s_len: u64 = in_s16.len()
+    let out_len: u64 = out_bf16.len()
+    let g: u64 = 0u64
+    let q_off: u64 = 0u64
+    let s_off: u64 = 0u64
+    let out_off: u64 = 0u64
+    while g < n_groups && q_len - q_off >= 32u64 && s_len - s_off >= 2u64 && out_len - out_off >= 64u64 {
+        let vsc: simd<f32, 4> = std.simd.f32x4.splat(fp16_bits_to_f32(std.bytes.load_u16_le(in_s16, s_off)))
+        let (v0, v1, v2, v3) = unpack_wht4nf_16(in_q4, q_off, vsc)
+        let (v4, v5, v6, v7) = unpack_wht4nf_16(in_q4, q_off + 8u64, vsc)
+        let (v8, v9, v10, v11) = unpack_wht4nf_16(in_q4, q_off + 16u64, vsc)
+        let (v12, v13, v14, v15) = unpack_wht4nf_16(in_q4, q_off + 24u64, vsc)
+        let v: [simd<f32, 4>; 16] = [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15]
+        finish_fwht64_store_bf16(mut v, mut out_bf16, out_off)
+        g = g + 1u64
+        q_off = q_off + 32u64
+        s_off = s_off + 2u64
+        out_off = out_off + 64u64
+    }
+}
+
 // ============================================================================
 // Coarse-grained parallel batch versions (inline < 1024; 4..8 coarse chunks >= 1024)
 // ============================================================================
@@ -918,11 +1090,13 @@ priv fn run_par_encode(
     mut out_s16: [u8],
     codec: u8,
 ) needs { std.tasks.Tasks } {
-    if n_groups < 1024u64 {
+    if n_groups < PAR_MIN_GROUPS {
         if codec == CODEC_WHT6 {
             encode_wht6_g64(in_bf16, n_groups, mut out_q, mut out_s16)
         } else if codec == CODEC_WHT5 {
             encode_wht5_g64(in_bf16, n_groups, mut out_q, mut out_s16)
+        } else if codec == CODEC_WHT4NF {
+            encode_wht4nf_g64(in_bf16, n_groups, mut out_q, mut out_s16)
         } else {
             encode_int8_g64(in_bf16, n_groups, mut out_q, mut out_s16)
         }
@@ -931,9 +1105,9 @@ priv fn run_par_encode(
     if in_bf16.len() / 64u64 < n_groups || out_q.len() / bpg < n_groups || out_s16.len() / 2u64 < n_groups {
         return
     }
-    // Coarse-grain into at most 8 chunks (32x fewer tasks & locks than 256-group chunks)
-    let split_g: u64 = (n_groups + 7u64) / 8u64
-    let chunk_groups: u64 = if split_g < 256u64 { 256u64 } else { split_g }
+    // Coarse-grain across M1's 4 P-cores (up to 8 chunks for large prefills).
+    let split_g: u64 = if n_groups < 2048u64 { (n_groups + 3u64) / 4u64 } else { (n_groups + 7u64) / 8u64 }
+    let chunk_groups: u64 = if split_g < 64u64 { 64u64 } else { split_g }
     let s_buf: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new(Vec.filled<u8>(n_groups * 2u64, 0u8))
     std.tasks.par_for_chunks_mut(mut out_q[0u64..n_groups * bpg], chunk_groups * bpg) { chunk_idx, mut q_chunk =>
         let g_start: u64 = chunk_idx * chunk_groups
@@ -950,6 +1124,8 @@ priv fn run_par_encode(
                 encode_wht6_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             } else if codec == CODEC_WHT5 {
                 encode_wht5_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
+            } else if codec == CODEC_WHT4NF {
+                encode_wht4nf_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             } else {
                 encode_int8_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             }
@@ -971,11 +1147,13 @@ priv fn run_par_encode_contig(
     mut out_qs: [u8],
     codec: u8,
 ) needs { std.tasks.Tasks } {
-    if n_groups < 1024u64 {
+    if n_groups < PAR_MIN_GROUPS {
         if codec == CODEC_WHT6 {
             encode_wht6_g64_contig(in_bf16, n_groups, mut out_qs)
         } else if codec == CODEC_WHT5 {
             encode_wht5_g64_contig(in_bf16, n_groups, mut out_qs)
+        } else if codec == CODEC_WHT4NF {
+            encode_wht4nf_g64_contig(in_bf16, n_groups, mut out_qs)
         } else {
             encode_int8_g64_contig(in_bf16, n_groups, mut out_qs)
         }
@@ -987,8 +1165,8 @@ priv fn run_par_encode_contig(
     }
     let q_total: u64 = n_groups * bpg
     let s_total: u64 = n_groups * 2u64
-    let split_g: u64 = (n_groups + 7u64) / 8u64
-    let chunk_groups: u64 = if split_g < 256u64 { 256u64 } else { split_g }
+    let split_g: u64 = if n_groups < 2048u64 { (n_groups + 3u64) / 4u64 } else { (n_groups + 7u64) / 8u64 }
+    let chunk_groups: u64 = if split_g < 64u64 { 64u64 } else { split_g }
     let s_buf: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new(Vec.filled<u8>(s_total, 0u8))
     std.tasks.par_for_chunks_mut(mut out_qs[0u64..q_total], chunk_groups * bpg) { chunk_idx, mut q_chunk =>
         let g_start: u64 = chunk_idx * chunk_groups
@@ -1004,6 +1182,8 @@ priv fn run_par_encode_contig(
                 encode_wht6_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             } else if codec == CODEC_WHT5 {
                 encode_wht5_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
+            } else if codec == CODEC_WHT4NF {
+                encode_wht4nf_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             } else {
                 encode_int8_g64(in_sub, sub, mut q_chunk[done * bpg..(done + sub) * bpg], mut local_s[0u64..sub * 2u64])
             }
@@ -1026,11 +1206,13 @@ priv fn run_par_decode(
     mut out_bf16: [u16],
     codec: u8,
 ) needs { std.tasks.Tasks } {
-    if n_groups < 1024u64 {
+    if n_groups < PAR_MIN_GROUPS {
         if codec == CODEC_WHT6 {
             decode_wht6_g64(in_q, in_s16, n_groups, mut out_bf16)
         } else if codec == CODEC_WHT5 {
             decode_wht5_g64(in_q, in_s16, n_groups, mut out_bf16)
+        } else if codec == CODEC_WHT4NF {
+            decode_wht4nf_g64(in_q, in_s16, n_groups, mut out_bf16)
         } else {
             decode_int8_g64(in_q, in_s16, n_groups, mut out_bf16)
         }
@@ -1039,8 +1221,8 @@ priv fn run_par_decode(
     if in_q.len() / bpg < n_groups || in_s16.len() / 2u64 < n_groups || out_bf16.len() / 64u64 < n_groups {
         return
     }
-    let split_g: u64 = (n_groups + 7u64) / 8u64
-    let chunk_groups: u64 = if split_g < 256u64 { 256u64 } else { split_g }
+    let split_g: u64 = if n_groups < 2048u64 { (n_groups + 3u64) / 4u64 } else { (n_groups + 7u64) / 8u64 }
+    let chunk_groups: u64 = if split_g < 64u64 { 64u64 } else { split_g }
     std.tasks.par_for_chunks_mut(mut out_bf16[0u64..n_groups * 64u64], chunk_groups * 64u64) { chunk_idx, mut dst_chunk =>
         let g_start: u64 = chunk_idx * chunk_groups
         let g_cnt: u64 = dst_chunk.len() / 64u64
@@ -1050,6 +1232,8 @@ priv fn run_par_decode(
             decode_wht6_g64(q_sub, s_sub, g_cnt, mut dst_chunk)
         } else if codec == CODEC_WHT5 {
             decode_wht5_g64(q_sub, s_sub, g_cnt, mut dst_chunk)
+        } else if codec == CODEC_WHT4NF {
+            decode_wht4nf_g64(q_sub, s_sub, g_cnt, mut dst_chunk)
         } else {
             decode_int8_g64(q_sub, s_sub, g_cnt, mut dst_chunk)
         }
@@ -1078,6 +1262,18 @@ pub fn encode_wht5_g64_contig_par(in_bf16: [u16], n_groups: u64, mut out_qs: [u8
 
 pub fn decode_wht5_g64_par(in_q5: [u8], in_s16: [u8], n_groups: u64, mut out_bf16: [u16]) needs { std.tasks.Tasks } {
     run_par_decode(in_q5, in_s16, n_groups, WHT5_BYTES_PER_GROUP, mut out_bf16, CODEC_WHT5)
+}
+
+pub fn encode_wht4nf_g64_par(in_bf16: [u16], n_groups: u64, mut out_q4: [u8], mut out_s16: [u8]) needs { std.tasks.Tasks } {
+    run_par_encode(in_bf16, n_groups, WHT4NF_BYTES_PER_GROUP, mut out_q4, mut out_s16, CODEC_WHT4NF)
+}
+
+pub fn encode_wht4nf_g64_contig_par(in_bf16: [u16], n_groups: u64, mut out_qs: [u8]) needs { std.tasks.Tasks } {
+    run_par_encode_contig(in_bf16, n_groups, WHT4NF_BYTES_PER_GROUP, mut out_qs, CODEC_WHT4NF)
+}
+
+pub fn decode_wht4nf_g64_par(in_q4: [u8], in_s16: [u8], n_groups: u64, mut out_bf16: [u16]) needs { std.tasks.Tasks } {
+    run_par_decode(in_q4, in_s16, n_groups, WHT4NF_BYTES_PER_GROUP, mut out_bf16, CODEC_WHT4NF)
 }
 
 pub fn encode_int8_g64_par(in_bf16: [u16], n_groups: u64, mut out_q8: [u8], mut out_s16: [u8]) needs { std.tasks.Tasks } {

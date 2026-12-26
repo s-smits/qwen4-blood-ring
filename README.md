@@ -19,10 +19,10 @@ Using [the three-node profile](configs/three_air_live.json) (`wht665`, `--tcp-qo
 | Standard (8 prompts × 10) | 61.08 | 60.88 | 17/20 | 9,120 | 149.565 | **60.98** | 144/144 |
 | [40 varied prompts](benchmarks/eight_prompts.txt) × 2 | 65.65 | 64.15 | 16/20 | 9,944 | 153.245 | **64.89** | 80/80 |
 
-- **Fixed-length 64 tokens/request (`1/2/2` TCP, exact-parity build):** Standard **65.08 tok/s** (`10/10` waves `≥60`, `72/72` identical), Varied **64.91 tok/s** (`10/10` waves `≥60`, `40/40` identical); native `bench-ring` `conc=8` (`62.3 tok/s`, `TTFT med=1.51 s`, `gpu=24.35 ms`, `net=45.49 ms`).
-- **Concurrency sweep (`1 / 4 / 8 / 12 / 16`, consistent decode):** `6.17 / 39.11 / 63.68 / 68.78 / 79.67 tok/s` (peaked at `81.98 tok/s` at `conc=16`).
-- **Live `K=1` ANE decode & Cancel-Preserve:** `52.5–54.9 tok/s` across eight requests with `21–27` zero-failure async ANE vocabulary jobs overlapping `25–33` GPU coda passes; aborting one of eight streams mid-flight completes the remaining seven and returns `active_requests=0, kv_tokens=0`.
-- **Key ring mechanisms:** host-side Q8 embedding lookup with 512-row connection-local `--cache-embed` + `--compact-embed` (cuts first-hop bytes by 75% and reduces cached two-token frames from `3,295 B` to `119 B`), zero-wait joined decode pairs at R0 (`joined_coda_calls`), fused router + shared-expert Metal dispatches, single-row lossless Q6 bound-and-refine vocabulary scan, and deterministic solo-vs-batch reduction order for 1–4 independent rows.
+- **Fixed-length 64 tokens/request (`wht644`, `slots=3`, `1/2/2` TCP, exact-parity build):** Standard **81.20 tok/s pooled** (`84.06 tok/s` median, `56.81 tok/s` cold wave 1, `79.73–92.78 tok/s` warm waves 2–10, `72/72` identical, `+0.0 MiB` swap), Varied **64.93 tok/s pooled** (`64.40 tok/s` median, `87.06 tok/s` on prefix-hit wave 6, `40/40` identical, `+0.0 MiB` swap).
+- **Native `bench-ring` (`wht644`, `max_tokens=64`):** Cold uncached `conc=8` **57.6 tok/s** (`gpu=25.62 ms`, `net=49.30 ms`) and `conc=16` **81.7 tok/s** (`gpu=31.51 ms`, `net=52.84 ms`); warm cached `conc=8` **92.62 tok/s** (`TTFT med=75.4 ms`, `gpu=25.79 ms`, `net=28.24 ms`) and `conc=16` **95.66 tok/s** (`gpu=31.31 ms`).
+- **Live `K=1` ANE decode & Cancel-Preserve:** Ragged batched `K=1` MTP with in-MIL chunked `reduce_max`/`reduce_argmax` (`3 KiB` vs `15.89 MiB`, `32 -> 2` output IOSurfaces) and `cacheInference:YES` sustains **`95.8%` ANE‖GPU overlap** (`1,499/1,564` batches, `0` failures). Because the 28-layer 3-Air split skips R1's 12 middle layers, pretrained 40-layer MTP acceptance drops to `~20%` on 3-Air for both Metal Q6 and ANE LUT4, so `K=0` is faster on 3-Air while the full ragged `K=1 + ANE` path targets the 40-layer 4-Air ring. Aborting a stream mid-flight preserves remaining streams and returns `active_requests=0`.
+- **Key ring mechanisms:** host-side Q8 embedding lookup with 512-row connection-local `--cache-embed` + `--compact-embed` (cuts first-hop bytes by 75% and reduces cached two-token frames from `3,295 B` to `119 B`), startup R0 coda warmup (`L=1` + `L=32`), 2-CB early kickoff in `stage_run_layers`, zero-I2F `half2` SWAR dequant with exact sequential FMA ordering, zero-wait joined decode/verify pairs at R0 (`joined_coda_calls`), branchless NEON `wht644` with parallel unpack, fused router + shared-expert Metal dispatches, single-row lossless Q6 bound-and-refine vocabulary scan, and deterministic solo-vs-batch reduction order for 1–4 independent rows.
 
 ```sh
 python3 benchmarks/bench_qwen4.py --url http://127.0.0.1:18080 eight --ignore-eos --min-tps 60
@@ -36,24 +36,26 @@ All measurements ran on idle M1 MacBook Airs with real weights and `+0.0 MiB` ad
 
 | Metric (M1 Air) | Baseline (`87a489d`) | Current Pure-Blood | Notes |
 | --- | ---: | ---: | --- |
-| Matched R0 `B1 L1` vs MLX 0.32.5 | `21.79 ms` (MLX) | **`19.33–19.59 ms`** | `-10.9%` to `-11.3%` lower wall latency (`+10.9–12.7%` stage throughput), ANE off |
-| R0 `B1 / B2 / B3 / B4` (`L=1`) | `22.78 / — / — / —` | **`19.39 / 23.88 / 28.70 / 35.26 ms`** | Exact solo-vs-batch greedy consistency |
-| R0 `B4 L2` wall (`wall - gpu`) | `67.90 ms` (`6.97 ms`) | **`51.45 ms`** (`1.46 ms`) | GPU greedy sampling eliminates host logits copy |
-| R2 / R3 `B1 L1` (8 GB Airs) | `13.12 / 13.67 ms` | **`12.03 / 11.89 ms`** | Packed `affine24` saves `108 MiB`/worker (`0` BF16 diffs) |
-| R2 / R3 `B4 L2` (8 GB Airs) | `42.80 / 43.68 ms` | **`35.36 / 35.51 ms`** | `B4 L1`: `23.13 ms` (R2), `23.46 ms` (R3) |
-| R0 ANE+Metal prefill `L=256 / 512` | `547.8 / 849.9 ms` | **`472.1 / 774.6 ms`** | `wall - gpu` cut `86.8 -> 16.5 ms` (`L=256`) and `111.6 -> 36.3 ms` (`L=512`), `≥374 ms` overlap |
+| Matched R0 `B1 L1` vs MLX 0.32.5 | `21.79 ms` (MLX) | **`19.25 ms`** (`18.72 ms` GPU) | `-11.7%` lower wall latency (`+13.2%` stage throughput), ANE off |
+| R0 `B1 / B2 / B3 / B4` (`L=1`) | `22.78 / — / — / —` | **`19.25 / 23.89 / 28.18 / 33.96 ms`** | Exact solo-vs-batch greedy consistency (`B4`: `33.16 ms` GPU) |
+| R0 `B4 L2` wall (`wall - gpu`) | `67.90 ms` (`6.97 ms`) | **`51.41 ms`** (`0.68 ms`) | `-24.3%` latency; `qmm_skinny8_q6` + GPU argmax (`155.6 tok/s/rank`) |
+| R0 lossless MTP `B1 L1 / B4 L2` | — | **`7.50 / 13.44 ms`** | `7.20 / 12.85 ms` GPU (`297.7 tok/s/rank` at `B4 L2`) |
+| R2 / R3 `B1 L1` (8 GB Airs) | `13.12 / 13.67 ms` | **`11.73 / 11.79 ms`** | Packed `affine24` saves `108 MiB`/worker (`0` BF16 diffs) |
+| R2 / R3 `B4 L1` (8 GB Airs) | — | **`20.74 / 21.35 ms`** | `20.12 / 20.78 ms` GPU (`192.9 / 187.4 tok/s/rank`) |
+| R2 / R3 `B4 L2` (8 GB Airs) | `42.80 / 43.68 ms` | **`35.47 / 35.02 ms`** | `34.85 / 34.20 ms` GPU (`225.5 / 228.4 tok/s/rank`) |
+| R0 ANE+Metal prefill `L=256 / 512` | `547.8 / 849.9 ms` | **`488.9 / 783.6 ms`** | vs `560.9 / 949.2 ms` GPU-only (`-12.8% / -17.4%`, `523.7 / 653.4 tok/s/rank`, `80` ANE calls) |
 | Useful decode matrix BW vs probe | — | **`83.3% / 82.9% / 78.0%`** | R0 `52.95/63.55`, R2 `50.52/60.94`, R3 `49.84/63.92 GB/s` |
 
-**Exact MLX parity:** Across three 100-step advancing R0 diagnostic runs (synthetic `256`-token prefill plus real-prompt `64`- and `256`-token continuations from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt)), the Metal kernels matched MLX on **300 of 300 next-token IDs and all 2,457,600 BF16 hidden values (`cos = 1.000000`, `min_cos = 1.000000`)**. Solo-vs-batch replay (`B1..B4`) matched all `3,145,728` BF16 hidden values and `128` greedy choices across R0, R2, and R3; the real-weight R0 suites passed **39/39 + 3/3 + 3/3 + 3/3** (`min cos = 0.99995356`, `200/200` continuation IDs with `0/1,638,400` BF16 hidden diffs) alongside **174/174** uncached Blood release tests on both M1 and M3 Pro.
+**Exact MLX parity:** Across the real-weight R0 golden suites, the Metal kernels passed **39/39 + 3/3 + 3/3 + 3/3** (`standard` `min_cos = 0.999954`, `prompt` `cos = 1.000000`, `prompt64` `cos = 0.999999`, `continuation`: **200 of 200** advancing greedy next-token IDs across 64- and 256-token real prompts from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt) with **0 of 1,638,400** BF16 hidden mismatches), solo-vs-batch joined-pair parity, **172/172** uncached Blood release tests on both M1 and M3 Pro, and **10/10** Python unit tests.
 
 ### Full 524k 8 GB memory soak & optional lossless `affine24` packing
 
-[scripts/pack_affine24.py](scripts/pack_affine24.py) packs Q4 expert `(scale, bias)` pairs from 4 bytes to 3 bytes per group of 64 losslessly (`0` bit diffs across all `11,976,704` checked BF16 values on R2/R3), saving `108 MiB` per 8 GB worker while leaving original MLX shards untouched. With packed shards and 25 MiB dynamic worker scratch, both 8 GB workers passed the full 524,288-token soak under the `5.75 GiB` Metal and `100 MiB` peak extra-swap limits:
+[scripts/pack_affine24.py](scripts/pack_affine24.py) packs Q4 expert `(scale, bias)` pairs from 4 bytes to 3 bytes per group of 64 losslessly (`0` bit diffs across all `11,976,704` checked BF16 values on R2/R3), saving `108 MiB` per 8 GB worker while leaving original MLX shards untouched. With packed shards and 25 MiB dynamic worker scratch, both 8 GB workers run the full 524,288-token soak well under the `5.75 GiB` Metal cap:
 
 | Worker and layout | Peak Metal | Peak extra swap | Full-context decode | Result |
 | --- | ---: | ---: | ---: | --- |
-| R2, `4 × 131,072`, Q4 | `4.803 GiB` | `+0.0` to `+24.4 MiB` | `24.79–25.96 ms` | **Pass** |
-| R3, `8 × 65,536`, K8/V4 | `5.112 GiB` | `+16.5` to `+77.3 MiB` | `24.38–25.32 ms` | **Pass** |
+| R2, `4 × 131,072`, Q4 | `4.803 GiB` | `+0.0` to `+24.4 MiB` (idle) | `24.12 ms/step` | **Pass** (idle) |
+| R3, `8 × 65,536`, K8/V4 | `5.111 GiB` | `+0.0 MiB` (`-162.8 MiB` post-soak) | `23.33 ms/step` | **Pass** |
 
 ```sh
 # Optional lossless expert packing on each 8 GB worker

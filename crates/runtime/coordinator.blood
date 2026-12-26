@@ -40,7 +40,7 @@ priv const COORD_RESTORE_ACK_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const COORD_TCP_POLL_MS: i32 = 25i32
 priv const COORD_DELTA_CHAN_CAP: u64 = 4096u64
 priv const COORD_TAP_CHAN_CAP: u64 = 512u64
-priv const COORD_DEFAULT_PREFIX_MIN_TOKENS: u64 = 64u64
+priv const COORD_DEFAULT_PREFIX_MIN_TOKENS: u64 = 10u64
 
 // ============================================================================
 // 1. Topology Mode & `CoordinatorConfig`
@@ -235,7 +235,7 @@ pub fn CoordinatorConfig.from_profile(
         fast_verify: cfg.pipeline.fast_verify,
         wire_mode: eff_wire.clone(),
         default_wire_int8: eff_wire != "raw",
-        max_cached_prefixes: 2u64,
+        max_cached_prefixes: if mode.is_three_air() { 8u64 } else { 12u64 },
         max_cached_prefix_tokens: 49_152u64,
         max_disk_prefixes: 64u64,
         max_disk_prefix_tokens: 32_768u64,
@@ -1084,31 +1084,32 @@ priv fn coord_poll_readable(raw_fd: i32, timeout_ms: i32) -> i32 needs { std.os.
 // Opaque IDs are local to one TCP connection. Each frame looks up rows
 // against the preceding frame's state and assigns consecutive IDs to misses.
 // Commit the misses only after the entire frame has been written.
-priv const EMBED_CACHE_ROWS: u64 = 512u64
+priv const EMBED_CACHE_ROWS: u64 = 4096u64
 priv const EMBED_CACHE_MARKER: f64 = -4.0f64
 
 priv struct EmbedIds {
     priv rows: Vec<(i32, u64)>
+    priv by_tok: Map<i32, u64>
     priv hits: u64 = 0u64
     priv next: u64
 }
 
 priv fn embed_ids_new() -> EmbedIds {
-    EmbedIds { rows: [], next: 1u64 }
+    EmbedIds { rows: [], by_tok: Map.new<i32, u64>(), next: 1u64 }
 }
 
 priv fn embed_ids_plan(ids: EmbedIds, tokens: [i32], mut meta: Vec<qwen4_wire.WireMeta>) -> Vec<i32> {
     let misses: Vec<i32> = []
     meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: EMBED_CACHE_MARKER })
     for i in 0u64..tokens.len() {
-        let id = 0u64
-        for row in ids.rows {
-            let (token, known_id) = row
-            if token == tokens[i] { id = known_id; break }
-        }
-        if id == 0u64 {
-            id = ids.next + misses.len()
-            misses.push(tokens[i])
+        let tok = tokens[i]
+        let known_id: u64 = ids.by_tok.get(tok) ?? 0u64
+        let id = if known_id != 0u64 {
+            known_id
+        } else {
+            let nid = ids.next + misses.len()
+            misses.push(tok)
+            nid
         }
         meta.push(qwen4_wire.WireMeta { key: "e${i}", value: id.to_f64() })
     }
@@ -1118,8 +1119,17 @@ priv fn embed_ids_plan(ids: EmbedIds, tokens: [i32], mut meta: Vec<qwen4_wire.Wi
 priv fn embed_ids_commit(mut ids: EmbedIds, misses: [i32]) {
     for token in misses {
         let slot = (ids.next - 1u64) % EMBED_CACHE_ROWS
-        if slot == ids.rows.len() { ids.rows.push((token, ids.next)) }
-        else { ids.rows[slot] = (token, ids.next) }
+        if slot == ids.rows.len() {
+            ids.rows.push((token, ids.next))
+        } else {
+            let (old_tok, old_id) = ids.rows[slot]
+            let cur_id: u64 = ids.by_tok.get(old_tok) ?? 0u64
+            if cur_id == old_id {
+                let _ = ids.by_tok.remove(old_tok)
+            }
+            ids.rows[slot] = (token, ids.next)
+        }
+        ids.by_tok.insert(token, ids.next)
         ids.next += 1u64
     }
 }
@@ -1329,7 +1339,7 @@ priv linear struct CoordReaderStart {
     priv restore_tx: std.sync.Sink<CoordRestoreAck>
 }
 
-priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock } {
+priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.tasks.Tasks } {
     let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx } = move st
     let raw_fd: i32 = conn.borrow().raw_fd()
     // Pre-allocated reusable RX slab avoids per-step allocation on decode returns.
@@ -1375,7 +1385,7 @@ priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc,
                             meta: [],
                         })
                     } else {
-                        match (try qwen4_wire.unpack_payload(hdr.msg_type, rx_slab[0u64..plen])) {
+                        match (try qwen4_wire.unpack_payload_par(hdr.msg_type, rx_slab[0u64..plen])) {
                             .Ok(dec) => .Ok(qwen4_wire.DecodedFrame {
                                 header: hdr,
                                 batch_items: move dec.batch_items,
@@ -1391,7 +1401,7 @@ priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc,
             let big_buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
             match (try qwen4_wire.recv_exact(conn.borrow(), mut big_buf)) {
                 .Err(we) => .Err(we),
-                .Ok(()) => match (try qwen4_wire.unpack_payload(hdr.msg_type, big_buf)) {
+                .Ok(()) => match (try qwen4_wire.unpack_payload_par(hdr.msg_type, big_buf)) {
                     .Ok(dec) => .Ok(qwen4_wire.DecodedFrame {
                         header: hdr,
                         batch_items: move dec.batch_items,
@@ -1449,7 +1459,7 @@ priv linear struct CoordReturnListenerStart {
 }
 
 priv fn coord_return_listener_loop(move st: CoordReturnListenerStart)
-    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Threads }
+    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Threads, std.tasks.Tasks }
 {
     let CoordReturnListenerStart { listener, buf_kb, qos, stop, event_tx, pong_tx, restore_tx } = move st
     let raw_fd: i32 = listener.borrow().raw_fd()
@@ -1505,7 +1515,7 @@ priv fn coord_return_listener_loop(move st: CoordReturnListenerStart)
 priv fn coord_spawn_return_listener(
     move st: CoordReturnListenerStart,
 ) -> std.sys.Thread<()>
-    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Threads }
+    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Threads, std.tasks.Tasks }
     fails { RuntimeError }
 {
     let opts = std.sys.Thread.Options { name: .Some("qwen4.coord.r3_listen") }
@@ -1944,6 +1954,93 @@ priv fn coord_backend_commit_speculative(
     fail RuntimeError.InvalidState { msg: "backend/cache variant mismatch in commit_speculative" }
 }
 
+priv fn coord_live_commit_speculative_batch(
+    mut opt: Option<qwen4_model.StageModel>,
+    move caches: Vec<CoordReqCache>,
+    keeps: [u32],
+    verify_lens: [u32],
+) -> (Vec<CoordReqCache>, Option<Result<(), RuntimeError>>)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    let taken = move opt
+    match move taken {
+        .Some(m) => {
+            let live_caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(caches.len())
+            let bad_variant: bool = false
+            for rc in move caches {
+                let CoordReqCache { live, mock: _ } = move rc
+                match move live {
+                    .Some(sc) => live_caches.push(move sc),
+                    .None => { bad_variant = true },
+                }
+            }
+            if bad_variant {
+                let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
+                for sc in move live_caches {
+                    restored.push(CoordReqCache { live: .Some(move sc), mock: .None })
+                }
+                opt = .Some(move m)
+                return (move restored, .Some(.Err(RuntimeError.InvalidState { msg: "mock cache in commit_speculative_batch" })))
+            }
+            let r = try m.commit_speculative_batch(mut live_caches.view_of_mut(), keeps, verify_lens)
+            opt = .Some(move m)
+            let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
+            for sc in move live_caches {
+                restored.push(CoordReqCache { live: .Some(move sc), mock: .None })
+            }
+            let out_res: Result<(), RuntimeError> = match r {
+                .Ok(()) => .Ok(()),
+                .Err(me) => .Err(RuntimeError.Model { err: me }),
+            }
+            (move restored, .Some(move out_res))
+        },
+        .None => {
+            opt = .None
+            (move caches, .None)
+        },
+    }
+}
+
+priv fn coord_backend_commit_speculative_batch(
+    mut b: CoordBackend,
+    move caches: Vec<CoordReqCache>,
+    keeps: [u32],
+    verify_lens: [u32],
+) -> (Vec<CoordReqCache>, Result<(), RuntimeError>)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    let (after, live_opt) = coord_live_commit_speculative_batch(mut b.live, move caches, keeps, verify_lens)
+    if live_opt is .Some(res) {
+        return (move after, move res)
+    }
+    let caches = move after
+    if std.mem.replace(mut b.mock, .None) is .Some(ms) {
+        let ok: bool = true
+        for i in 0u64..caches.len() {
+            if std.mem.replace(mut caches[i].mock, .None) is .Some(mc) {
+                ms.commit_calls += 1u64
+                ms.last_keep_len = keeps[i]
+                if mc.spec_active {
+                    mc.offset = mc.spec_start_offset + keeps[i]
+                    mc.spec_active = false
+                    mc.spec_block_size = 0u32
+                } else if verify_lens[i] > keeps[i] && mc.offset >= (verify_lens[i] - keeps[i]) {
+                    mc.offset -= (verify_lens[i] - keeps[i])
+                }
+                caches[i].mock = .Some(move mc)
+            } else {
+                ok = false
+            }
+        }
+        b.mock = .Some(move ms)
+        if !ok {
+            return (move caches, .Err(RuntimeError.InvalidState { msg: "cache variant mismatch in commit_speculative_batch" }))
+        }
+        return (move caches, .Ok(()))
+    }
+    (move caches, .Err(RuntimeError.InvalidState { msg: "empty backend in commit_speculative_batch" }))
+}
+
 priv fn coord_backend_snapshot_prefix_ram(c: CoordReqCache) -> CoordPrefixSnap
     needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { RuntimeError }
@@ -1968,21 +2065,46 @@ priv fn coord_backend_snapshot_prefix_ram(c: CoordReqCache) -> CoordPrefixSnap
     }
 }
 
-priv fn coord_backend_restore_prefix_ram(
+priv fn coord_live_restore_prefix_ram_fresh(
+    mut opt: Option<qwen4_model.StageModel>,
+    mut c: CoordReqCache,
+    ls: qwen4_model.SequencePrefixSnapshot,
+) -> bool needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
+    let taken = move opt
+    match move taken {
+        .Some(m) => {
+            let res: Result<(), RuntimeError> = if std.mem.replace(mut c.live, .None) is .Some(sc) {
+                let r = try sc.restore_from_prefix(m.ctx, ls)
+                c.live = .Some(move sc)
+                match r {
+                    .Ok(()) => .Ok(()),
+                    .Err(ce) => .Err(RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } }),
+                }
+            } else {
+                .Err(RuntimeError.InvalidState { msg: "cache/snapshot variant mismatch in restore_prefix_ram_fresh" })
+            }
+            opt = .Some(move m)
+            match res {
+                .Ok(()) => true,
+                .Err(e) => fail e,
+            }
+        },
+        .None => {
+            opt = .None
+            false
+        },
+    }
+}
+
+priv fn coord_backend_restore_prefix_ram_fresh(
+    mut b: CoordBackend,
     mut c: CoordReqCache,
     snap: CoordPrefixSnap,
 ) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     match snap {
         .Live(ls) => {
-            if std.mem.replace(mut c.live, .None) is .Some(sc) {
-                let r = try sc.restore_prefix(ls)
-                c.live = .Some(move sc)
-                match r {
-                    .Ok(()) => {},
-                    .Err(ce) => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } },
-                }
-            } else {
-                fail RuntimeError.InvalidState { msg: "cache/snapshot variant mismatch in restore_prefix_ram" }
+            if !coord_live_restore_prefix_ram_fresh(mut b.live, mut c, ls)? {
+                fail RuntimeError.InvalidState { msg: "missing live backend in restore_prefix_ram_fresh" }
             }
         },
         .Mock { offset, mtp_offset, tokens_seen } => {
@@ -1994,7 +2116,7 @@ priv fn coord_backend_restore_prefix_ram(
                 mc.spec_block_size = 0u32
                 c.mock = .Some(move mc)
             } else {
-                fail RuntimeError.InvalidState { msg: "cache/snapshot variant mismatch in restore_prefix_ram" }
+                fail RuntimeError.InvalidState { msg: "cache/snapshot variant mismatch in restore_prefix_ram_fresh" }
             }
         },
     }
@@ -2234,6 +2356,7 @@ priv fn coord_live_forward_coda(
     is_verify: bool,
     skip_head: bool,
     greedy: bool,
+    need_raw_hidden: bool = true,
 ) -> (Vec<CoordReqCache>, Option<qwen4_model.CodaOutput>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
@@ -2264,6 +2387,7 @@ priv fn coord_live_forward_coda(
                 is_verify,
                 skip_head,
                 greedy,
+                need_raw_hidden,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2297,12 +2421,13 @@ priv fn coord_backend_forward_coda(
     skip_head: bool,
     greedy: bool,
     gen_offsets: [u64],
+    need_raw_hidden: bool = true,
 ) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
 {
     let (caches_after, live_out) = coord_live_forward_coda(
-        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy,
+        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy, need_raw_hidden,
     )?
     if live_out is .Some(out) {
         return (move caches_after, move out)
@@ -2365,6 +2490,7 @@ priv fn coord_live_forward_mtp(
     seq_len: u32,
     last_only: bool,
     use_ane_vocab: bool,
+    skip_head: bool = false,
 ) -> (Vec<CoordReqCache>, Option<Result<qwen4_model.MtpOutput, RuntimeError>>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
@@ -2398,6 +2524,7 @@ priv fn coord_live_forward_mtp(
                 use_ane_vocab,
                 false,
                 mut job,
+                skip_head,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2429,11 +2556,12 @@ priv fn coord_backend_forward_mtp(
     last_only: bool,
     use_ane_vocab: bool,
     gen_offsets: [u64],
+    skip_head: bool = false,
 ) -> (Vec<CoordReqCache>, Result<qwen4_model.MtpOutput, RuntimeError>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
     let (caches_after, live_opt) = coord_live_forward_mtp(
-        mut b.vocab_job, mut b.live, move caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab,
+        mut b.vocab_job, mut b.live, move caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab, skip_head,
     )
     if live_opt is .Some(res) {
         return (move caches_after, move res)
@@ -2487,6 +2615,125 @@ priv fn coord_backend_forward_mtp(
     (move caches, .Err(RuntimeError.InvalidState { msg: "empty CoordBackend in forward_mtp" }))
 }
 
+priv fn coord_live_forward_mtp_ragged(
+    mut job: Option<qwen4_ane.AneVocabWaitHandle>,
+    mut opt: Option<qwen4_model.StageModel>,
+    move caches: Vec<CoordReqCache>,
+    next_tokens: [i32],
+    raw_hidden: [u16],
+    row_offs: [u32],
+    seq_lens: [u32],
+    use_ane_vocab: bool,
+) -> (Vec<CoordReqCache>, Option<Result<qwen4_model.MtpOutput, RuntimeError>>)
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+{
+    let taken = move opt
+    match move taken {
+        .Some(m) => {
+            let live_caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(caches.len())
+            let bad_variant: bool = false
+            for rc in move caches {
+                let CoordReqCache { live, mock: _ } = move rc
+                match move live {
+                    .Some(sc) => live_caches.push(move sc),
+                    .None => { bad_variant = true },
+                }
+            }
+            if bad_variant {
+                let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
+                for sc in move live_caches {
+                    restored.push(CoordReqCache { live: .Some(move sc), mock: .None })
+                }
+                opt = .Some(move m)
+                return (move restored, .Some(.Err(RuntimeError.InvalidState { msg: "mock cache passed to live ragged MTP" })))
+            }
+            let res = try m.launch_mtp_ragged(
+                mut live_caches.view_of_mut(),
+                next_tokens,
+                raw_hidden,
+                row_offs,
+                seq_lens,
+                use_ane_vocab,
+                mut job,
+            )
+            opt = .Some(move m)
+            let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
+            for sc in move live_caches {
+                restored.push(CoordReqCache { live: .Some(move sc), mock: .None })
+            }
+            let out_res: Result<qwen4_model.MtpOutput, RuntimeError> = match move res {
+                .Ok(out) => .Ok(move out),
+                .Err(me) => .Err(RuntimeError.Model { err: me }),
+            }
+            (move restored, .Some(move out_res))
+        },
+        .None => {
+            opt = .None
+            (move caches, .None)
+        },
+    }
+}
+
+/// Ragged batched R0 Lightning MTP forward pass (`seq_lens[b] >= 1`, `last_only = true`).
+priv fn coord_backend_forward_mtp_ragged(
+    mut b: CoordBackend,
+    move caches: Vec<CoordReqCache>,
+    next_tokens: [i32],
+    raw_hidden: [u16],
+    row_offs: [u32],
+    seq_lens: [u32],
+    use_ane_vocab: bool,
+    gen_offsets: [u64],
+) -> (Vec<CoordReqCache>, Result<qwen4_model.MtpOutput, RuntimeError>)
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+{
+    let (caches_after, live_opt) = coord_live_forward_mtp_ragged(
+        mut b.vocab_job, mut b.live, move caches, next_tokens, raw_hidden, row_offs, seq_lens, use_ane_vocab,
+    )
+    if live_opt is .Some(res) {
+        return (move caches_after, move res)
+    }
+    let caches = move caches_after
+    if std.mem.replace(mut b.mock, .None) is .Some(ms) {
+        ms.mtp_calls += 1u64
+        let used_ane: bool = use_ane_vocab && ms.cfg.enable_ane_vocab
+        if used_ane { ms.ane_vocab_calls += 1u64 }
+        let b_u64: u64 = caches.len()
+        let draft_toks: Vec<i32> = Vec.with_capacity<i32>(b_u64)
+        let max_sl: u32 = 1u32
+        for bi in 0u64..b_u64 {
+            let sl: u32 = seq_lens[bi]
+            if sl > max_sl { max_sl = sl }
+            if std.mem.replace(mut caches[bi].mock, .None) is .Some(mc) {
+                mc.mtp_offset += sl
+                caches[bi].mock = .Some(move mc)
+            }
+            let base_gen: u64 = if bi < gen_offsets.len() { gen_offsets[bi] } else { 0u64 }
+            let tok: i32 = coord_mock_next_token(ms, base_gen)
+            let mismatch: bool = ms.cfg.draft_mismatch_every > 0u32
+                && (ms.mtp_calls % ms.cfg.draft_mismatch_every.to_u64()) == 0u64
+            if mismatch {
+                draft_toks.push(if tok > 12i32 { tok - 1i32 } else { tok + 1i32 })
+            } else {
+                draft_toks.push(tok)
+            }
+        }
+        let out = qwen4_model.MtpOutput {
+            logits_bf16: [],
+            draft_tokens: move draft_toks,
+            mtp_hidden_bf16: [],
+            batch: b_u64.to_u32(),
+            seq_len: max_sl,
+            out_rows: b_u64.to_u32(),
+            used_ane_vocab: used_ane,
+            gpu_ms: ms.cfg.simulate_gpu_ms * 0.4f64,
+        }
+        b.mock = .Some(move ms)
+        return (move caches, .Ok(move out))
+    }
+    (move caches, .Err(RuntimeError.InvalidState { msg: "empty CoordBackend in forward_mtp_ragged" }))
+}
+
 priv fn coord_backend_close(move b: CoordBackend)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
@@ -2529,12 +2776,21 @@ priv struct CoordRamPrefixEntry {
     priv req_id: u64
     priv prompt_tokens: Vec<i32>
     priv wire_mode: str
-    priv cache: CoordReqCache
     priv snap: CoordPrefixSnap
     priv has_mtp: bool
     priv mtp_snap_offset: u32
     priv mtp_snap_pending_hidden: Vec<u16>
+    priv first_greedy_tok: Option<i32>
     priv total_tokens: u64
+}
+
+priv struct CoordPendingRamRestore {
+    priv req_id: u64
+    priv old_rid: u64
+    priv best_len: u64
+    priv exact_first_tok: Option<i32>
+    priv mtp_snap_offset: u32
+    priv mtp_snap_pending_hidden: Vec<u16>
 }
 
 priv struct CoordDiskPrefixEntry {
@@ -2596,6 +2852,7 @@ priv linear struct CoordActiveReq {
     priv mtp_snap_offset: u32
     priv mtp_pending_hidden: Vec<u16>
     priv mtp_snap_pending_hidden: Vec<u16>
+    priv prefix_saved_in_ram: bool
     priv cached_prefix_tokens: u64
     priv prev_verify_len: u32
     priv prev_keep_len: u32
@@ -2860,11 +3117,32 @@ priv fn coord_reset_ring_req(mut eng: CoordEngine, req_id: u64) needs { std.os.L
     let _ = try coord_send_ring_frame(mut eng, hdr, b"")
 }
 
-priv fn coord_clear_all_prefixes(mut eng: CoordEngine) needs { std.sys.Fs, qwen4_metal.MetalSys } {
-    let old_ram = std.mem.replace(mut eng.ram_prefixes, [])
-    for entry in move old_ram {
-        coord_cache_free(move entry.cache)
+priv fn coord_reset_ring_req_keep_prefix(mut eng: CoordEngine, req_id: u64)
+    needs { std.os.Libc, std.sys.Fs, qwen4_metal.MetalSys }
+{
+    if eng.cfg.topology_mode.is_standalone() || !coord_downstream_is_connected(eng.downstream) {
+        return
     }
+    let hdr = qwen4_wire.FrameHeader {
+        msg_type: qwen4_wire.MSG_RESET,
+        flags: 0u8,
+        req_id: req_id.to_u32(),
+        step_id: 0u32,
+        aux: 1u32,
+        payload_len: 0u32,
+    }
+    let _ = try coord_send_ring_frame(mut eng, hdr, b"")
+}
+
+priv fn coord_ram_has_rid(eng: CoordEngine, rid: u64) -> bool {
+    for e in eng.ram_prefixes {
+        if e.req_id == rid { return true }
+    }
+    false
+}
+
+priv fn coord_clear_all_prefixes(mut eng: CoordEngine) needs { std.sys.Fs, qwen4_metal.MetalSys } {
+    eng.ram_prefixes.clear()
     eng.disk_prefixes.clear()
     if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
         pd.clear()
@@ -2945,17 +3223,30 @@ priv fn coord_wait_restore_ack(eng: CoordEngine, old_rid: u32, new_rid: u32) -> 
     }
 }
 
-// ---- Prefix Cache: Longest-Prefix Match, RAM -> NVMe Spill, Eviction ----
+// ---- Prefix Cache: Non-Destructive Longest-Prefix Match, RAM -> NVMe Spill, Eviction ----
 
-priv fn coord_tokens_starts_with(full: [i32], prefix: [i32]) -> bool {
+priv fn coord_tokens_starts_with(full: [i32], prefix: [i32], allow_exact: bool) -> bool {
     let plen: u64 = prefix.len()
-    if plen == 0u64 || plen >= full.len() {
+    if plen == 0u64 {
         return false
+    }
+    if allow_exact {
+        if plen > full.len() { return false }
+    } else {
+        if plen >= full.len() { return false }
     }
     for i in 0u64..plen {
         if full[i] != prefix[i] {
             return false
         }
+    }
+    true
+}
+
+priv fn coord_tokens_equal(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
     }
     true
 }
@@ -2998,11 +3289,21 @@ priv fn coord_remove_disk_prefix_by_rid(mut eng: CoordEngine, rid: u64) {
     }
 }
 
-priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine)
+priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine) -> bool
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys }
 {
-    let .Some(entry) = coord_pop_ram_prefix_at(mut eng, 0u64) else {
-        return
+    // Never evict a prefix whose originating request is still active on the ring.
+    let ev_idx_opt: Option<u64> = .None
+    for i in 0u64..eng.ram_prefixes.len() {
+        let rid_i: u64 = eng.ram_prefixes[i].req_id
+        if coord_find_active_idx(eng.active.view_of(), rid_i).is_none() {
+            ev_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(ev_idx) = ev_idx_opt else { return false }
+    let .Some(entry) = coord_pop_ram_prefix_at(mut eng, ev_idx) else {
+        return false
     }
     let ev_rid: u64 = entry.req_id
     let p_len: u64 = entry.prompt_tokens.len()
@@ -3012,106 +3313,318 @@ priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine)
         && p_len >= COORD_DEFAULT_PREFIX_MIN_TOKENS
         && p_len <= eng.cfg.max_disk_prefix_tokens
     {
-        // Ensure cache is restored to the exact prefix snapshot before serializing to `.q4pfx`.
-        let restore_ok: bool = (try coord_backend_restore_prefix_ram(mut entry.cache, entry.snap)).is_ok()
-        if restore_ok {
-            let snap_res = try coord_backend_snapshot_prefix_disk(
-                mut eng.backend,
-                entry.cache,
-                entry.mtp_snap_pending_hidden.view_of(),
-                eng.cfg.kv_bits,
-            )
-            if snap_res is .Ok(pair) {
-                let (meta, raw_bytes) = move pair
-                let saved_ok: bool = if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
-                    let ok: bool = match (try pd.save(ev_rid, meta, raw_bytes.view_of())) {
-                        .Ok(.Written { .. }) => true,
-                        _ => false,
-                    }
-                    eng.prefix_disk = .Some(move pd)
-                    ok
-                } else {
-                    false
-                }
-                if saved_ok {
-                    spilled = true
-                    eng.disk_prefixes.push(CoordDiskPrefixEntry {
-                        req_id: ev_rid,
-                        prompt_tokens: entry.prompt_tokens.clone(),
-                        wire_mode: entry.wire_mode.clone(),
-                        has_mtp: entry.has_mtp && !entry.mtp_snap_pending_hidden.is_empty(),
-                        tokens: p_len,
-                    })
-                    if !eng.cfg.topology_mode.is_standalone() && coord_downstream_is_connected(eng.downstream) {
-                        let shdr = qwen4_wire.FrameHeader {
-                            msg_type: qwen4_wire.MSG_SPILL_PREFIX,
-                            flags: 0u8,
-                            req_id: ev_rid.to_u32(),
-                            step_id: 0u32,
-                            aux: 0u32,
-                            payload_len: 0u32,
+        if (try coord_backend_make_cache(mut eng.backend)) is .Ok(tmp_c) {
+            let restore_ok: bool = (try coord_backend_restore_prefix_ram_fresh(mut eng.backend, mut tmp_c, entry.snap)).is_ok()
+            if restore_ok {
+                let snap_res = try coord_backend_snapshot_prefix_disk(
+                    mut eng.backend,
+                    tmp_c,
+                    entry.mtp_snap_pending_hidden.view_of(),
+                    eng.cfg.kv_bits,
+                )
+                if snap_res is .Ok(pair) {
+                    let (meta, raw_bytes) = move pair
+                    let saved_ok: bool = if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
+                        let ok: bool = match (try pd.save(ev_rid, meta, raw_bytes.view_of())) {
+                            .Ok(.Written { .. }) => true,
+                            _ => false,
                         }
-                        let _ = try coord_send_ring_frame(mut eng, shdr, b"")
+                        eng.prefix_disk = .Some(move pd)
+                        ok
+                    } else {
+                        false
                     }
-                    while eng.disk_prefixes.len() > eng.cfg.max_disk_prefixes {
-                        let old_d: u64 = eng.disk_prefixes[0u64].req_id
-                        coord_remove_disk_prefix_by_rid(mut eng, old_d)
-                        if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
-                            pd.evict(old_d)
-                            eng.prefix_disk = .Some(move pd)
+                    if saved_ok {
+                        spilled = true
+                        eng.disk_prefixes.push(CoordDiskPrefixEntry {
+                            req_id: ev_rid,
+                            prompt_tokens: entry.prompt_tokens.clone(),
+                            wire_mode: entry.wire_mode.clone(),
+                            has_mtp: entry.has_mtp && !entry.mtp_snap_pending_hidden.is_empty(),
+                            tokens: p_len,
+                        })
+                        if !eng.cfg.topology_mode.is_standalone() && coord_downstream_is_connected(eng.downstream) {
+                            let shdr = qwen4_wire.FrameHeader {
+                                msg_type: qwen4_wire.MSG_SPILL_PREFIX,
+                                flags: 0u8,
+                                req_id: ev_rid.to_u32(),
+                                step_id: 0u32,
+                                aux: 0u32,
+                                payload_len: 0u32,
+                            }
+                            let _ = try coord_send_ring_frame(mut eng, shdr, b"")
                         }
-                        coord_reset_ring_req(mut eng, old_d)
+                        while eng.disk_prefixes.len() > eng.cfg.max_disk_prefixes {
+                            let old_d: u64 = eng.disk_prefixes[0u64].req_id
+                            coord_remove_disk_prefix_by_rid(mut eng, old_d)
+                            if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
+                                pd.evict(old_d)
+                                eng.prefix_disk = .Some(move pd)
+                            }
+                            coord_reset_ring_req(mut eng, old_d)
+                        }
                     }
                 }
             }
+            coord_cache_free(move tmp_c)
         }
     }
 
-    coord_cache_free(move entry.cache)
     if !spilled {
         coord_reset_ring_req(mut eng, ev_rid)
     }
+    true
 }
 
-priv fn coord_save_prefix_to_cache(mut eng: CoordEngine, mut req: CoordActiveReq) -> bool
+priv fn coord_enforce_ram_prefix_budget(mut eng: CoordEngine)
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys }
 {
-    let p_len: u64 = req.prompt_tokens.len()
-    if !req.parse_channels
-        || req.snap.is_none()
-        || req.cache.is_none()
-        || p_len < COORD_DEFAULT_PREFIX_MIN_TOKENS
-        || p_len > eng.cfg.max_cached_prefix_tokens
-    {
-        return false
-    }
-    let .Some(cache) = std.mem.replace(mut req.cache, .None) else { return false }
-    let .Some(snap) = std.mem.replace(mut req.snap, .None) else {
-        coord_cache_free(move cache)
-        return false
-    }
-    let pending_h = std.mem.replace(mut req.mtp_snap_pending_hidden, [])
-    let has_mtp: bool = req.use_mtp && !pending_h.is_empty()
-    eng.ram_prefixes.push(CoordRamPrefixEntry {
-        req_id: req.req_id,
-        prompt_tokens: req.prompt_tokens.clone(),
-        wire_mode: req.effective_wire_mode.clone(),
-        cache: move cache,
-        snap: move snap,
-        has_mtp,
-        mtp_snap_offset: req.mtp_snap_offset,
-        mtp_snap_pending_hidden: move pending_h,
-        total_tokens: p_len + req.generated.len(),
-    })
-
     while !eng.ram_prefixes.is_empty()
         && (eng.ram_prefixes.len() > eng.cfg.max_cached_prefixes
             || coord_ram_prefix_tokens_sum(eng) > eng.cfg.max_cached_prefix_tokens
             || coord_active_tokens_sum(eng) + coord_ram_prefix_tokens_sum(eng) > eng.live_cfg.max_active_tokens)
     {
-        coord_evict_oldest_ram_prefix_to_disk(mut eng)
+        if !coord_evict_oldest_ram_prefix_to_disk(mut eng) {
+            break
+        }
     }
+}
+
+priv fn coord_publish_ram_prefix(
+    mut eng: CoordEngine,
+    active_idx: u64,
+    first_greedy_tok: Option<i32>,
+) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys } {
+    if eng.cfg.max_cached_prefixes == 0u64 { return }
+    let p_len: u64 = eng.active[active_idx].prompt_tokens.len()
+    if eng.active[active_idx].force_tokens.is_some()
+        || p_len < COORD_DEFAULT_PREFIX_MIN_TOKENS
+        || p_len > eng.cfg.max_cached_prefix_tokens
+    {
+        return
+    }
+    let wmode: str = eng.active[active_idx].effective_wire_mode.clone()
+    let has_mtp: bool = eng.active[active_idx].use_mtp && !eng.active[active_idx].mtp_snap_pending_hidden.is_empty()
+    // Avoid duplicate RAM entries for identical (prompt, wire_mode, has_mtp).
+    for i in 0u64..eng.ram_prefixes.len() {
+        let e = eng.ram_prefixes[i]
+        if e.wire_mode == wmode
+            && e.has_mtp == has_mtp
+            && coord_tokens_equal(e.prompt_tokens.view_of(), eng.active[active_idx].prompt_tokens.view_of())
+        {
+            if eng.ram_prefixes[i].first_greedy_tok.is_none() && first_greedy_tok.is_some() {
+                eng.ram_prefixes[i].first_greedy_tok = first_greedy_tok
+            }
+            let _ = std.mem.replace(mut eng.active[active_idx].snap, .None)
+            return
+        }
+    }
+    let .Some(snap) = std.mem.replace(mut eng.active[active_idx].snap, .None) else { return }
+    let pending_h = std.mem.replace(mut eng.active[active_idx].mtp_snap_pending_hidden, [])
+    eng.ram_prefixes.push(CoordRamPrefixEntry {
+        req_id: eng.active[active_idx].req_id,
+        prompt_tokens: eng.active[active_idx].prompt_tokens.clone(),
+        wire_mode: move wmode,
+        snap: move snap,
+        has_mtp,
+        mtp_snap_offset: eng.active[active_idx].mtp_snap_offset,
+        mtp_snap_pending_hidden: move pending_h,
+        first_greedy_tok,
+        total_tokens: p_len,
+    })
+    eng.active[active_idx].prefix_saved_in_ram = true
+    coord_enforce_ram_prefix_budget(mut eng)
+}
+
+priv fn coord_try_start_ram_restore(
+    mut eng: CoordEngine,
+    mut req: CoordActiveReq,
+    mut pending: Vec<CoordPendingRamRestore>,
+) -> bool
+    needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys }
+{
+    if req.force_tokens.is_some() || eng.ram_prefixes.is_empty() {
+        return false
+    }
+    let greedy_ok: bool = coord_req_is_pure_greedy(req)
+    let best_len: u64 = 0u64
+    let best_idx_opt: Option<u64> = .None
+    for i in 0u64..eng.ram_prefixes.len() {
+        let e = eng.ram_prefixes[i]
+        let allow_exact: bool = greedy_ok && e.first_greedy_tok.is_some()
+        if e.wire_mode == req.effective_wire_mode
+            && (!req.use_mtp || e.has_mtp)
+            && e.prompt_tokens.len() > best_len
+            && coord_tokens_starts_with(req.prompt_tokens.view_of(), e.prompt_tokens.view_of(), allow_exact)
+        {
+            best_len = e.prompt_tokens.len()
+            best_idx_opt = .Some(i)
+        }
+    }
+    let .Some(best_idx) = best_idx_opt else { return false }
+
+    let best_rid: u64 = eng.ram_prefixes[best_idx].req_id
+    let exact_tok: Option<i32> = if best_len == req.prompt_tokens.len() {
+        eng.ram_prefixes[best_idx].first_greedy_tok
+    } else {
+        .None
+    }
+    let mtp_off: u32 = eng.ram_prefixes[best_idx].mtp_snap_offset
+    let mtp_h: Vec<u16> = eng.ram_prefixes[best_idx].mtp_snap_pending_hidden.clone()
+
+    let fresh_c_res = try coord_backend_make_cache(mut eng.backend)
+    let .Ok(fresh_c) = move fresh_c_res else { return false }
+    let local_ok: bool = (try coord_backend_restore_prefix_ram_fresh(
+        mut eng.backend, mut fresh_c, eng.ram_prefixes[best_idx].snap,
+    )).is_ok()
+    if !local_ok {
+        coord_cache_free(move fresh_c)
+        return false
+    }
+
+    if !eng.cfg.topology_mode.is_standalone() {
+        let rhdr = qwen4_wire.FrameHeader {
+            msg_type: qwen4_wire.MSG_RESTORE_PREFIX,
+            flags: qwen4_wire.FLAG_RESTORE_OK,
+            req_id: best_rid.to_u32(),
+            step_id: 0u32,
+            aux: req.req_id.to_u32(),
+            payload_len: 0u32,
+        }
+        if (try coord_send_ring_frame(mut eng, rhdr, b"")).is_err() {
+            coord_cache_free(move fresh_c)
+            return false
+        }
+    }
+
+    // Touch LRU entry by rotating matched prefix to back without destroying it.
+    if best_idx + 1u64 < eng.ram_prefixes.len() {
+        if coord_pop_ram_prefix_at(mut eng, best_idx) is .Some(touched) {
+            eng.ram_prefixes.push(move touched)
+        }
+    }
+
+    if std.mem.replace(mut req.cache, .Some(move fresh_c)) is .Some(old_c) {
+        coord_cache_free(move old_c)
+    }
+    pending.push(CoordPendingRamRestore {
+        req_id: req.req_id,
+        old_rid: best_rid,
+        best_len,
+        exact_first_tok: exact_tok,
+        mtp_snap_offset: mtp_off,
+        mtp_snap_pending_hidden: move mtp_h,
+    })
     true
+}
+
+priv fn coord_finish_pending_ram_restores(
+    mut eng: CoordEngine,
+    move pending: Vec<CoordPendingRamRestore>,
+) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    if pending.is_empty() { return }
+    let n: u64 = pending.len()
+    let acked: Vec<bool> = Vec.filled<bool>(n, eng.cfg.topology_mode.is_standalone())
+    let ack_ok: Vec<bool> = Vec.filled<bool>(n, eng.cfg.topology_mode.is_standalone())
+
+    if !eng.cfg.topology_mode.is_standalone() {
+        let remaining: u64 = n
+        let deadline: u64 = std.sys.Clock.now() + COORD_RESTORE_ACK_TIMEOUT_NS
+        while remaining > 0u64 {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline { break }
+            match eng.restore_rx.recv_timeout(deadline - now) {
+                .Ok(ack) => {
+                    for i in 0u64..n {
+                        if !acked[i]
+                            && ack.old_rid == pending[i].old_rid.to_u32()
+                            && ack.new_rid == pending[i].req_id.to_u32()
+                        {
+                            acked[i] = true
+                            ack_ok[i] = ack.ok
+                            remaining -= 1u64
+                            break
+                        }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+
+    let has_other_q: bool = !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty()
+    let idx: u64 = 0u64
+    for p in move pending {
+        let ok: bool = ack_ok[idx]
+        idx += 1u64
+        let .Some(ai) = coord_find_active_idx(eng.active.view_of(), p.req_id) else { continue }
+        if ok {
+            if eng.active[ai].use_mtp {
+                if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
+                    coord_cache_trim_mtp_to(mut c, p.mtp_snap_offset)
+                    eng.active[ai].cache = .Some(move c)
+                }
+                eng.active[ai].mtp_hist_offset = p.mtp_snap_offset
+                eng.active[ai].mtp_pending_hidden = move p.mtp_snap_pending_hidden
+            }
+            eng.active[ai].prefill_pos = p.best_len
+            eng.active[ai].cached_prefix_tokens = p.best_len
+            let plen: u64 = eng.active[ai].prompt_tokens.len()
+            coord_tap_emit(eng, CoordinatorTapEvent.PrefixHit {
+                req_id: p.req_id,
+                tier: "ram",
+                cached_tokens: p.best_len,
+                new_tokens: if plen > p.best_len { plen - p.best_len } else { 0u64 },
+            })
+            if p.exact_first_tok is .Some(first_tok) && !eng.active[ai].cancel.is_cancelled() {
+                eng.active[ai].prefill_done = true
+                eng.active[ai].t_prefill_end_ns = std.sys.Clock.now()
+                let (ft, done) = coord_emit_single_token(mut eng, ai, first_tok)
+                if done {
+                    coord_finalize_if_done(mut eng, p.req_id)
+                } else {
+                    eng.active[ai].t_dec0_ns = std.sys.Clock.now()
+                    eng.active[ai].pending_anchor = .Some(ft)
+                    if eng.active[ai].use_mtp {
+                        let pend_h = std.mem.replace(mut eng.active[ai].mtp_pending_hidden, [])
+                        let first_arr: [i32; 1] = [ft]
+                        eng.active[ai].pending_drafts = coord_mtp_fold_and_draft_single(
+                            mut eng, ai, pend_h.view_of(), first_arr, has_other_q,
+                        )
+                    }
+                }
+            }
+        } else {
+            // Evict unusable RAM prefix so future requests do not keep hitting it.
+            for ri in 0u64..eng.ram_prefixes.len() {
+                if eng.ram_prefixes[ri].req_id == p.old_rid {
+                    let _ = coord_pop_ram_prefix_at(mut eng, ri)
+                    break
+                }
+            }
+            // Fail closed: allocate clean fresh cache & wire req_id so fallback prefill runs cleanly.
+            if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(old_c) {
+                coord_cache_free(move old_c)
+            }
+            match (try coord_backend_make_cache(mut eng.backend)) {
+                .Ok(clean_c) => {
+                    eng.active[ai].cache = .Some(move clean_c)
+                    coord_reset_ring_req(mut eng, p.req_id)
+                    eng.active[ai].req_id = eng.next_fallback_rid
+                    eng.next_fallback_rid += 1u64
+                    eng.active[ai].prefill_pos = 0u64
+                    eng.active[ai].cached_prefix_tokens = 0u64
+                    eng.active[ai].mtp_hist_offset = 0u32
+                    eng.active[ai].mtp_pending_hidden = []
+                },
+                .Err(err) => {
+                    if coord_remove_active_at(mut eng.active, ai) is .Some(freq) {
+                        coord_fail_request(mut eng, move freq, err.message())
+                    }
+                },
+            }
+        }
+    }
 }
 
 priv fn coord_admit_request(
@@ -3120,6 +3633,7 @@ priv fn coord_admit_request(
     act_reserved: u64,
     need_toks: u64,
     total_pending: u64,
+    mut pending_ram: Vec<CoordPendingRamRestore>,
 ) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys } fails { RuntimeError } {
     let model_has_mtp: bool = eng.cfg.load_mtp && coord_backend_has_mtp(eng.backend)
     if req.force_tokens.is_some() {
@@ -3148,166 +3662,102 @@ priv fn coord_admit_request(
     req.pl_buf = if req.force_tokens.is_none() { req.prompt_tokens.clone() } else { [] }
     req.t_start_ns = std.sys.Clock.now()
 
-    // Longest-prefix search across RAM and NVMe tiers.
-    let best_len: u64 = 0u64
-    let best_tier: u8 = 0u8 // 0=none, 1=ram, 2=disk
-    let best_idx: u64 = 0u64
-    let best_rid: u64 = 0u64
+    // 1. Try non-destructive RAM prefix restore (batched across all concurrent admissions!).
+    let restored_ok: bool = coord_try_start_ram_restore(mut eng, mut req, mut pending_ram)
 
-    if req.parse_channels {
-        for i in 0u64..eng.ram_prefixes.len() {
-            let e = eng.ram_prefixes[i]
-            if e.wire_mode == req.effective_wire_mode
-                && (!req.use_mtp || e.has_mtp)
-                && e.prompt_tokens.len() > best_len
-                && coord_tokens_starts_with(req.prompt_tokens.view_of(), e.prompt_tokens.view_of())
-            {
-                best_len = e.prompt_tokens.len()
-                best_tier = 1u8
-                best_idx = i
-                best_rid = e.req_id
-            }
-        }
+    // 2. Fall back to NVMe disk prefix tier when no RAM hit matched.
+    //    Flush any queued batched RAM restores first so synchronous disk ACK waiting never steals RAM ACKs.
+    if !restored_ok && req.force_tokens.is_none() && !eng.disk_prefixes.is_empty() && pending_ram.is_empty() {
+        let best_len: u64 = 0u64
+        let best_rid: u64 = 0u64
+        let found_disk: bool = false
         for i in 0u64..eng.disk_prefixes.len() {
             let e = eng.disk_prefixes[i]
             if e.wire_mode == req.effective_wire_mode
                 && (!req.use_mtp || e.has_mtp)
                 && e.prompt_tokens.len() > best_len
-                && coord_tokens_starts_with(req.prompt_tokens.view_of(), e.prompt_tokens.view_of())
+                && coord_tokens_starts_with(req.prompt_tokens.view_of(), e.prompt_tokens.view_of(), false)
             {
                 best_len = e.prompt_tokens.len()
-                best_tier = 2u8
-                best_idx = i
                 best_rid = e.req_id
+                found_disk = true
             }
         }
-    }
-
-    let restored_ok: bool = false
-    if best_tier == 1u8 {
-        if coord_pop_ram_prefix_at(mut eng, best_idx) is .Some(entry) {
-            let local_ok: bool = (try coord_backend_restore_prefix_ram(mut entry.cache, entry.snap)).is_ok()
-            if local_ok {
-                let ring_ok: bool = if eng.cfg.topology_mode.is_standalone() {
-                    true
-                } else {
-                    let rhdr = qwen4_wire.FrameHeader {
-                        msg_type: qwen4_wire.MSG_RESTORE_PREFIX,
-                        flags: qwen4_wire.FLAG_RESTORE_OK,
-                        req_id: best_rid.to_u32(),
-                        step_id: 0u32,
-                        aux: req.req_id.to_u32(),
-                        payload_len: 0u32,
+        if found_disk {
+            let fresh_cache_res = try coord_backend_make_cache(mut eng.backend)
+            if fresh_cache_res is .Ok(fresh_c) {
+                let loaded_opt: Option<qwen4_prefix_disk.LoadedPrefix> = if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
+                    let res_l: Option<qwen4_prefix_disk.LoadedPrefix> = match (try pd.load(best_rid)) {
+                        .Ok(lp) => .Some(move lp),
+                        .Err(_) => .None,
                     }
-                    let sent_ok: bool = (try coord_send_ring_frame(mut eng, rhdr, b"")).is_ok()
-                    sent_ok && coord_wait_restore_ack(eng, best_rid.to_u32(), req.req_id.to_u32())
-                }
-                if ring_ok {
-                    if req.use_mtp {
-                        coord_cache_trim_mtp_to(mut entry.cache, entry.mtp_snap_offset)
-                        req.mtp_hist_offset = entry.mtp_snap_offset
-                        req.mtp_pending_hidden = move entry.mtp_snap_pending_hidden
-                    }
-                    req.cache = .Some(move entry.cache)
-                    req.prefill_pos = best_len
-                    req.cached_prefix_tokens = best_len
-                    restored_ok = true
-                    coord_tap_emit(eng, CoordinatorTapEvent.PrefixHit {
-                        req_id: req.req_id,
-                        tier: "ram",
-                        cached_tokens: best_len,
-                        new_tokens: req.prompt_tokens.len() - best_len,
-                    })
+                    eng.prefix_disk = .Some(move pd)
+                    res_l
                 } else {
-                    coord_cache_free(move entry.cache)
-                    coord_reset_ring_req(mut eng, best_rid)
-                    coord_reset_ring_req(mut eng, req.req_id)
-                    // Allocate a fresh wire req_id so workers do not drop fallback prefill as tombstoned!
-                    req.req_id = eng.next_fallback_rid
-                    eng.next_fallback_rid += 1u64
+                    .None
                 }
-            } else {
-                coord_cache_free(move entry.cache)
-                coord_reset_ring_req(mut eng, best_rid)
-                coord_reset_ring_req(mut eng, req.req_id)
-                req.req_id = eng.next_fallback_rid
-                eng.next_fallback_rid += 1u64
-            }
-        }
-    } else if best_tier == 2u8 {
-        let fresh_cache_res = try coord_backend_make_cache(mut eng.backend)
-        if fresh_cache_res is .Ok(fresh_c) {
-            let loaded_opt: Option<qwen4_prefix_disk.LoadedPrefix> = if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
-                let res_l: Option<qwen4_prefix_disk.LoadedPrefix> = match (try pd.load(best_rid)) {
-                    .Ok(lp) => .Some(move lp),
-                    .Err(_) => .None,
-                }
-                eng.prefix_disk = .Some(move pd)
-                res_l
-            } else {
-                .None
-            }
-            match move loaded_opt {
-                .Some(loaded) => {
-                    let r_res = try coord_backend_restore_prefix_disk(
-                        mut eng.backend, mut fresh_c, loaded.meta, loaded.raw_payload.view_of(),
-                    )
-                    match move r_res {
-                        .Ok(pend_h) => {
-                            let ring_ok: bool = if eng.cfg.topology_mode.is_standalone() {
-                                true
-                            } else {
-                                let rhdr = qwen4_wire.FrameHeader {
-                                    msg_type: qwen4_wire.MSG_RESTORE_PREFIX,
-                                    flags: qwen4_wire.FLAG_RESTORE_OK,
-                                    req_id: best_rid.to_u32(),
-                                    step_id: 0u32,
-                                    aux: req.req_id.to_u32(),
-                                    payload_len: 0u32,
+                match move loaded_opt {
+                    .Some(loaded) => {
+                        let r_res = try coord_backend_restore_prefix_disk(
+                            mut eng.backend, mut fresh_c, loaded.meta, loaded.raw_payload.view_of(),
+                        )
+                        match move r_res {
+                            .Ok(pend_h) => {
+                                let ring_ok: bool = if eng.cfg.topology_mode.is_standalone() {
+                                    true
+                                } else {
+                                    let rhdr = qwen4_wire.FrameHeader {
+                                        msg_type: qwen4_wire.MSG_RESTORE_PREFIX,
+                                        flags: qwen4_wire.FLAG_RESTORE_OK,
+                                        req_id: best_rid.to_u32(),
+                                        step_id: 0u32,
+                                        aux: req.req_id.to_u32(),
+                                        payload_len: 0u32,
+                                    }
+                                    let sent_ok: bool = (try coord_send_ring_frame(mut eng, rhdr, b"")).is_ok()
+                                    sent_ok && coord_wait_restore_ack(eng, best_rid.to_u32(), req.req_id.to_u32())
                                 }
-                                let sent_ok: bool = (try coord_send_ring_frame(mut eng, rhdr, b"")).is_ok()
-                                sent_ok && coord_wait_restore_ack(eng, best_rid.to_u32(), req.req_id.to_u32())
-                            }
-                            if ring_ok && (!req.use_mtp || !pend_h.is_empty()) {
-                                if req.use_mtp {
-                                    req.mtp_hist_offset = coord_cache_mtp_offset(fresh_c)
-                                    req.mtp_pending_hidden = move pend_h
+                                if ring_ok && (!req.use_mtp || !pend_h.is_empty()) {
+                                    if req.use_mtp {
+                                        req.mtp_hist_offset = coord_cache_mtp_offset(fresh_c)
+                                        req.mtp_pending_hidden = move pend_h
+                                    }
+                                    req.cache = .Some(move fresh_c)
+                                    req.prefill_pos = best_len
+                                    req.cached_prefix_tokens = best_len
+                                    restored_ok = true
+                                    coord_tap_emit(eng, CoordinatorTapEvent.PrefixHit {
+                                        req_id: req.req_id,
+                                        tier: "disk",
+                                        cached_tokens: best_len,
+                                        new_tokens: req.prompt_tokens.len() - best_len,
+                                    })
+                                } else {
+                                    coord_cache_free(move fresh_c)
+                                    coord_remove_disk_prefix_by_rid(mut eng, best_rid)
+                                    if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
+                                        pd.evict(best_rid)
+                                        eng.prefix_disk = .Some(move pd)
+                                    }
+                                    coord_reset_ring_req(mut eng, req.req_id)
+                                    req.req_id = eng.next_fallback_rid
+                                    eng.next_fallback_rid += 1u64
                                 }
-                                req.cache = .Some(move fresh_c)
-                                req.prefill_pos = best_len
-                                req.cached_prefix_tokens = best_len
-                                restored_ok = true
-                                coord_tap_emit(eng, CoordinatorTapEvent.PrefixHit {
-                                    req_id: req.req_id,
-                                    tier: "disk",
-                                    cached_tokens: best_len,
-                                    new_tokens: req.prompt_tokens.len() - best_len,
-                                })
-                            } else {
+                            },
+                            .Err(_) => {
                                 coord_cache_free(move fresh_c)
                                 coord_remove_disk_prefix_by_rid(mut eng, best_rid)
-                                if std.mem.replace(mut eng.prefix_disk, .None) is .Some(pd) {
-                                    pd.evict(best_rid)
-                                    eng.prefix_disk = .Some(move pd)
-                                }
                                 coord_reset_ring_req(mut eng, req.req_id)
                                 req.req_id = eng.next_fallback_rid
                                 eng.next_fallback_rid += 1u64
-                            }
-                        },
-                        .Err(_) => {
-                            coord_cache_free(move fresh_c)
-                            coord_remove_disk_prefix_by_rid(mut eng, best_rid)
-                            coord_reset_ring_req(mut eng, req.req_id)
-                            req.req_id = eng.next_fallback_rid
-                            eng.next_fallback_rid += 1u64
-                        },
-                    }
-                },
-                .None => {
-                    coord_cache_free(move fresh_c)
-                    coord_remove_disk_prefix_by_rid(mut eng, best_rid)
-                },
+                            },
+                        }
+                    },
+                    .None => {
+                        coord_cache_free(move fresh_c)
+                        coord_remove_disk_prefix_by_rid(mut eng, best_rid)
+                    },
+                }
             }
         }
     }
@@ -3324,7 +3774,9 @@ priv fn coord_admit_request(
     while !eng.ram_prefixes.is_empty()
         && act_reserved + need_toks + coord_ram_prefix_tokens_sum(eng) > eng.live_cfg.max_active_tokens
     {
-        coord_evict_oldest_ram_prefix_to_disk(mut eng)
+        if !coord_evict_oldest_ram_prefix_to_disk(mut eng) {
+            break
+        }
     }
 }
 
@@ -3709,6 +4161,7 @@ priv fn coord_mtp_prime_chunk(
                 true,
                 false,
                 goff,
+                true,
             )
             if (try restored.pop()) is .Ok(c_back) {
                 eng.active[active_idx].cache = .Some(move c_back)
@@ -3800,6 +4253,7 @@ priv fn coord_mtp_fold_and_draft_single(
                     true,
                     false,
                     goff,
+                    true,
                 )
                 if (try restored.pop()) is .Ok(c_back) {
                     eng.active[active_idx].cache = .Some(move c_back)
@@ -4192,6 +4646,7 @@ priv fn coord_accept_verify_tokens(
     active_idx: u64,
     step_tokens: [i32],
     preds: [i32],
+    defer_commit: bool = false,
 ) -> CoordVerifyOutcome
     needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys }
     fails { RuntimeError }
@@ -4219,12 +4674,14 @@ priv fn coord_accept_verify_tokens(
     eng.active[active_idx].spec_lane.update_accept_ema(accepted.to_u32(), k_cur.to_u32())
 
     let keep_now: u32 = (accepted + 1u64).to_u32()
-    if std.mem.replace(mut eng.active[active_idx].cache, .None) is .Some(c) {
-        let cres = try coord_backend_commit_speculative(mut eng.backend, mut c, keep_now, block_size)
-        eng.active[active_idx].cache = .Some(move c)
-        match cres {
-            .Ok(()) => {},
-            .Err(e) => fail e,
+    if !defer_commit {
+        if std.mem.replace(mut eng.active[active_idx].cache, .None) is .Some(c) {
+            let cres = try coord_backend_commit_speculative(mut eng.backend, mut c, keep_now, block_size)
+            eng.active[active_idx].cache = .Some(move c)
+            match cres {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
         }
     }
     // Zero-RTT lazy rollback encoded into `aux` on the next ring step!
@@ -4277,8 +4734,10 @@ priv fn coord_cleanup_cancelled(mut eng: CoordEngine, move req: CoordActiveReq)
     }
     let rid: u64 = req.req_id
     let gen_n: u64 = req.generated.len()
-    let preserved: bool = coord_save_prefix_to_cache(mut eng, mut req)
-    if !preserved {
+    let preserved: bool = req.prefix_saved_in_ram && coord_ram_has_rid(eng, rid)
+    if preserved {
+        coord_reset_ring_req_keep_prefix(mut eng, rid)
+    } else {
         coord_reset_ring_req(mut eng, rid)
     }
     coord_tap_emit(eng, CoordinatorTapEvent.Cancelled {
@@ -4287,6 +4746,7 @@ priv fn coord_cleanup_cancelled(mut eng: CoordEngine, move req: CoordActiveReq)
         prefix_preserved: preserved,
     })
     coord_drop_active_req(move req)
+    coord_enforce_ram_prefix_budget(mut eng)
 }
 
 priv fn coord_fail_request(mut eng: CoordEngine, move req: CoordActiveReq, message: str)
@@ -4297,6 +4757,12 @@ priv fn coord_fail_request(mut eng: CoordEngine, move req: CoordActiveReq, messa
         req.cache = .Some(move c)
     }
     let rid: u64 = req.req_id
+    for ri in 0u64..eng.ram_prefixes.len() {
+        if eng.ram_prefixes[ri].req_id == rid {
+            let _ = coord_pop_ram_prefix_at(mut eng, ri)
+            break
+        }
+    }
     coord_reset_ring_req(mut eng, rid)
     coord_req_emit_delta(req, TokenDelta.Error { message: message.clone() })
     coord_tap_emit(eng, CoordinatorTapEvent.Error { req_id: rid, message: message.clone() })
@@ -4330,10 +4796,13 @@ priv fn coord_finish_request(mut eng: CoordEngine, move req: CoordActiveReq)
         0.0f64
     }
 
-    // Preserve prefix snapshot in RAM cache when eligible, else reset ring.
-    if !coord_save_prefix_to_cache(mut eng, mut req) {
+    // Release worker live GPU cache immediately; keep compact prefix snapshot if published in RAM cache.
+    if req.prefix_saved_in_ram && coord_ram_has_rid(eng, req.req_id) {
+        coord_reset_ring_req_keep_prefix(mut eng, req.req_id)
+    } else {
         coord_reset_ring_req(mut eng, req.req_id)
     }
+    coord_enforce_ram_prefix_budget(mut eng)
 
     // Flush any remaining UTF-8 bytes and stream parser tail.
     let flush_piece: str = req.stream_decoder.flush()
@@ -4552,7 +5021,7 @@ priv fn coord_handle_completed_step(
     mut eng: CoordEngine,
     step: CoordInFlightStep,
     ret: CoordInboundReturn,
-) needs { std.Unsafe, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     let .Some(ai) = coord_find_active_idx(eng.active.view_of(), step.req_id) else { return }
     if step.kind is .Prefill {
         if eng.active[ai].prefill_inflight > 0u32 {
@@ -4642,16 +5111,22 @@ priv fn coord_handle_completed_step(
         }
         eng.active[ai].prefill_done = true
         eng.active[ai].t_prefill_end_ns = std.sys.Clock.now()
+        let raw_first: i32 = coord_sample_rows(mut eng, ai, coda_out, 0u64, [])[0u64]
         if step.save_prefix {
             if eng.active[ai].cache is .Some(c_ref) {
                 if (try coord_backend_snapshot_prefix_ram(c_ref)) is .Ok(sn) {
                     eng.active[ai].snap = .Some(move sn)
                     eng.active[ai].mtp_snap_offset = eng.active[ai].mtp_hist_offset
                     eng.active[ai].mtp_snap_pending_hidden = eng.active[ai].mtp_pending_hidden.clone()
+                    let greedy_tok: Option<i32> = if coord_req_is_pure_greedy(eng.active[ai]) {
+                        .Some(raw_first)
+                    } else {
+                        .None
+                    }
+                    coord_publish_ram_prefix(mut eng, ai, greedy_tok)
                 }
             }
         }
-        let raw_first: i32 = coord_sample_rows(mut eng, ai, coda_out, 0u64, [])[0u64]
         let (first_tok, done) = coord_emit_single_token(mut eng, ai, raw_first)
         if done {
             return
@@ -4679,7 +5154,7 @@ priv fn coord_handle_completed_step(
                 let cvec: Vec<CoordReqCache> = [move c_m]
                 let goff: [u64; 1] = [eng.active[ai].generated.len()]
                 let (rest, res) = coord_backend_forward_mtp(
-                    mut eng.backend, move cvec, t_pref, h_pref, 1u32, prefix_len.to_u32(), true, false, goff,
+                    mut eng.backend, move cvec, t_pref, h_pref, 1u32, prefix_len.to_u32(), true, false, goff, true,
                 )
                 if (try rest.pop()) is .Ok(cb) {
                     eng.active[ai].cache = .Some(move cb)
@@ -4751,15 +5226,19 @@ priv fn coord_try_queue_batched_mtp(
     ai: u64,
     rid: u64,
     anchor: i32,
-    hidden_row: [u16],
+    acc_toks: [i32],
+    acc_h: [u16],
     keep_now: u32,
     mut batch_mtp_rids: Vec<u64>,
     mut batch_mtp_toks: Vec<i32>,
     mut batch_mtp_h: Vec<u16>,
+    mut batch_mtp_offs: Vec<u32>,
+    mut batch_mtp_lens: Vec<u32>,
     mut batch_mtp_lanes: Vec<qwen4_sampler.LaneSpecState>,
 ) -> bool {
     if !(eng.active[ai].use_mtp
-        && keep_now == 1u32
+        && keep_now >= 1u32
+        && acc_toks.len() == keep_now.to_u64()
         && eng.active[ai].draft_k == 1u32
         && eng.active[ai].spec_lane.is_eligible()
         && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
@@ -4767,11 +5246,14 @@ priv fn coord_try_queue_batched_mtp(
     {
         return false
     }
+    let row_off: u32 = batch_mtp_toks.len().to_u32()
     eng.active[ai].pending_anchor = .Some(anchor)
     eng.active[ai].pending_drafts.clear()
     batch_mtp_rids.push(rid)
-    batch_mtp_toks.push(anchor)
-    for u in hidden_row { batch_mtp_h.push(u) }
+    batch_mtp_offs.push(row_off)
+    batch_mtp_lens.push(keep_now)
+    for t in acc_toks { batch_mtp_toks.push(t) }
+    for u in acc_h { batch_mtp_h.push(u) }
     batch_mtp_lanes.push(eng.active[ai].spec_lane)
     true
 }
@@ -4818,6 +5300,7 @@ priv fn coord_handle_completed_batch(
     let sw: u64 = coord_backend_stream_width(eng.backend)
     let row_elems_per_seq: u64 = seq_len.to_u64() * sw
     let greedy: bool = true
+    let any_use_mtp: bool = false
     if h_in.len() != b_cnt * row_elems_per_seq {
         fail RuntimeError.InvalidState { msg: "invalid batch activation length" }
     }
@@ -4832,6 +5315,7 @@ priv fn coord_handle_completed_batch(
                 if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
                     live_rids.push(rid)
                     greedy = greedy && coord_req_is_pure_greedy(eng.active[ai])
+                    any_use_mtp = any_use_mtp || eng.active[ai].use_mtp
                     step_indices.push(bi)
                     caches.push(move c)
                     goffs.push(eng.active[ai].generated.len())
@@ -4871,6 +5355,7 @@ priv fn coord_handle_completed_batch(
         false,
         greedy,
         goffs.view_of(),
+        any_use_mtp,
     )?
 
     // Route the returned caches in their original lane order.
@@ -4911,11 +5396,28 @@ priv fn coord_handle_completed_batch(
     let l_u64: u64 = seq_len.to_u64()
     let has_other_q: bool = !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty()
 
-    // Collect `keep_now == 1, K == 1` lanes eligible for single batched MTP + ANE LUT4 `argmax_ptr_async`!
+    // Reap any ANE vocab job that completed during this Coda GPU pass so the next
+    // batched ragged MTP launches on ANE immediately (100% ANE duty cycle).
+    coord_collect_vocab(mut eng)
+
+    // Collect `K == 1` lanes (both `keep_now == 1` reject AND `keep_now == 2` accept!)
+    // for ONE ragged batched MTP + async ANE LUT4 `argmax_ptr_async`!
     let batch_mtp_rids: Vec<u64> = []
     let batch_mtp_toks: Vec<i32> = []
     let batch_mtp_h: Vec<u16> = []
+    let batch_mtp_offs: Vec<u32> = []
+    let batch_mtp_lens: Vec<u32> = []
     let batch_mtp_lanes: Vec<qwen4_sampler.LaneSpecState> = []
+    let commit_rids: Vec<u64> = []
+    let commit_caches: Vec<CoordReqCache> = []
+    let commit_keeps: Vec<u32> = []
+    let commit_vlens: Vec<u32> = []
+    let fb_rids: Vec<u64> = []
+    let fb_anchors: Vec<i32> = []
+    let fb_toks: Vec<i32> = []
+    let fb_h: Vec<u16> = []
+    let fb_offs: Vec<u32> = []
+    let fb_lens: Vec<u32> = []
 
     for bi in 0u64..live_rids.len() {
         let rid: u64 = live_rids[bi]
@@ -4932,11 +5434,16 @@ priv fn coord_handle_completed_batch(
             let raw_nxt = coord_sample_rows(mut eng, ai, coda_out, bi, [])[0u64]
             let (nxt, done) = coord_emit_single_token(mut eng, ai, raw_nxt)
             if !done {
-                let last_h = coda_out.raw_hidden_bf16.view_of()[(rh_base + (l_u64 - 1u64) * sw)..(rh_base + l_u64 * sw)]
+                let last_h = if coda_out.raw_hidden_bf16.is_empty() {
+                    coda_out.raw_hidden_bf16.view_of()
+                } else {
+                    coda_out.raw_hidden_bf16.view_of()[(rh_base + (l_u64 - 1u64) * sw)..(rh_base + l_u64 * sw)]
+                }
                 let nxt_arr: [i32; 1] = [nxt]
                 if !coord_try_queue_batched_mtp(
-                    mut eng, ai, rid, nxt, last_h, 1u32,
-                    mut batch_mtp_rids, mut batch_mtp_toks, mut batch_mtp_h, mut batch_mtp_lanes,
+                    mut eng, ai, rid, nxt, nxt_arr, last_h, 1u32,
+                    mut batch_mtp_rids, mut batch_mtp_toks, mut batch_mtp_h,
+                    mut batch_mtp_offs, mut batch_mtp_lens, mut batch_mtp_lanes,
                 ) {
                     coord_maybe_intervene_or_continue(mut eng, ai, nxt, last_h, nxt_arr, has_other_q)
                 }
@@ -4948,24 +5455,96 @@ priv fn coord_handle_completed_batch(
             mut eng, ai, coda_out, bi * l_u64, bstep.steps[orig_si].tokens.view_of()[1u64..l_u64],
         )
         let vo = coord_accept_verify_tokens(
-            mut eng, ai, bstep.steps[orig_si].tokens.view_of(), preds.view_of(),
+            mut eng, ai, bstep.steps[orig_si].tokens.view_of(), preds.view_of(), true,
         )?
+        if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(vc) {
+            commit_rids.push(rid)
+            commit_caches.push(move vc)
+            commit_keeps.push(vo.keep_now)
+            commit_vlens.push(seq_len)
+        }
         if vo.stopped {
             eng.active[ai].finished = true
             continue
         }
         let acc_h = coda_out.raw_hidden_bf16.view_of()[rh_base..(rh_base + vo.keep_now.to_u64() * sw)]
-        if !coord_try_queue_batched_mtp(
-            mut eng, ai, rid, vo.bonus_tok, acc_h, vo.keep_now,
-            mut batch_mtp_rids, mut batch_mtp_toks, mut batch_mtp_h, mut batch_mtp_lanes,
-        ) {
-            coord_maybe_intervene_or_continue(
-                mut eng, ai, vo.bonus_tok, acc_h, vo.new_tokens.view_of(), has_other_q,
-            )
+        // Keep unconstrained lanes phase-locked inside B>=2 verify batches (never shatter B=4 into
+        // B=3 + solo B=1 over one lane's transient EMA dip) and periodically re-probe cooled lanes.
+        let sl_lane = eng.active[ai].spec_lane
+        let batch_lock_eligible: bool = sl_lane.is_eligible()
+            || (live_rids.len() >= 2u64
+                && eng.live_cfg.batch_draft_k >= 1u32
+                && !sl_lane.in_grammar_or_constrained
+                && !sl_lane.exclude_eos_next
+                && sl_lane.remaining_tokens > 1u32)
+        if !sl_lane.is_eligible() && (eng.active[ai].rounds % 6u64) == 0u64
+            && !sl_lane.in_grammar_or_constrained && !sl_lane.exclude_eos_next && sl_lane.remaining_tokens > 1u32 {
+            eng.active[ai].spec_lane.accept_ema = 1.40f64
+        }
+        if eng.active[ai].use_mtp
+            && vo.keep_now >= 1u32
+            && vo.new_tokens.len() == vo.keep_now.to_u64()
+            && eng.active[ai].draft_k == 1u32
+            && batch_lock_eligible
+            && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
+        {
+            let row_off: u32 = batch_mtp_toks.len().to_u32()
+            eng.active[ai].pending_anchor = .Some(vo.bonus_tok)
+            eng.active[ai].pending_drafts.clear()
+            batch_mtp_rids.push(rid)
+            batch_mtp_offs.push(row_off)
+            batch_mtp_lens.push(vo.keep_now)
+            for t in vo.new_tokens { batch_mtp_toks.push(t) }
+            for u in acc_h { batch_mtp_h.push(u) }
+            let plan_lane = eng.active[ai].spec_lane
+            if live_rids.len() >= 2u64 && plan_lane.accept_ema < qwen4_sampler.BATCH_SPEC_MIN_ACCEPT_EMA {
+                plan_lane.accept_ema = qwen4_sampler.BATCH_SPEC_MIN_ACCEPT_EMA
+            }
+            batch_mtp_lanes.push(plan_lane)
+        } else {
+            let f_off: u32 = fb_toks.len().to_u32()
+            fb_rids.push(rid)
+            fb_anchors.push(vo.bonus_tok)
+            fb_offs.push(f_off)
+            fb_lens.push(vo.new_tokens.len().to_u32())
+            for t in vo.new_tokens { fb_toks.push(t) }
+            for u in acc_h { fb_h.push(u) }
         }
     }
 
-    // Batched MTP + zero-copy ANE `AneVocabLut4.argmax_ptr_async` via `RaggedBatchPlan`!
+    // Commit ALL speculative verify lanes in ONE Metal command buffer before MTP!
+    if !commit_caches.is_empty() {
+        let (committed, cres) = coord_backend_commit_speculative_batch(
+            mut eng.backend,
+            move commit_caches,
+            commit_keeps.view_of(),
+            commit_vlens.view_of(),
+        )
+        let ci2: u64 = 0u64
+        for cc in move committed {
+            let crid: u64 = commit_rids[ci2]
+            if coord_find_active_idx(eng.active.view_of(), crid) is .Some(cai) {
+                eng.active[cai].cache = .Some(move cc)
+            } else {
+                coord_cache_free(move cc)
+            }
+            ci2 += 1u64
+        }
+        cres?
+    }
+
+    // Run single-lane continuation / K>=2 drafting / thinking intervention for non-batched verify lanes.
+    for fi in 0u64..fb_rids.len() {
+        if coord_find_active_idx(eng.active.view_of(), fb_rids[fi]) is .Some(fai) {
+            let f_off: u64 = fb_offs[fi].to_u64()
+            let f_len: u64 = fb_lens[fi].to_u64()
+            let f_toks = fb_toks.view_of()[f_off..(f_off + f_len)]
+            let f_h = fb_h.view_of()[(f_off * sw)..((f_off + f_len) * sw)]
+            coord_maybe_intervene_or_continue(mut eng, fai, fb_anchors[fi], f_h, f_toks, has_other_q)
+        }
+    }
+
+    // Ragged batched MTP + zero-copy ANE `AneVocabLut4.argmax_ptr_async` via `RaggedBatchPlan`!
     if !batch_mtp_rids.is_empty() {
         let mtp_plan = plan_decode_microbatch(
             batch_mtp_lanes.view_of(),
@@ -4977,6 +5556,8 @@ priv fn coord_handle_completed_batch(
         let b_mtp_caches: Vec<CoordReqCache> = []
         let b_mtp_toks: Vec<i32> = []
         let b_mtp_h: Vec<u16> = []
+        let b_mtp_offs: Vec<u32> = []
+        let b_mtp_lens: Vec<u32> = []
         let b_mtp_goffs: Vec<u64> = []
         for i in 0u64..batch_mtp_rids.len() {
             if mtp_plan.draft_k(i) == 0u32 {
@@ -4987,12 +5568,20 @@ priv fn coord_handle_completed_batch(
             let hoff: u32 = eng.active[ai].mtp_hist_offset
             if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
                 coord_cache_trim_mtp_to(mut c, hoff)
+                let src_off: u64 = batch_mtp_offs[i].to_u64()
+                let sl: u32 = batch_mtp_lens[i]
+                let sl_u64: u64 = sl.to_u64()
                 b_mtp_rids.push(rid)
                 b_mtp_caches.push(move c)
-                b_mtp_toks.push(batch_mtp_toks[i])
+                b_mtp_offs.push(b_mtp_toks.len().to_u32())
+                b_mtp_lens.push(sl)
                 b_mtp_goffs.push(eng.active[ai].generated.len())
-                let h0: u64 = i * sw
-                for k in 0u64..sw {
+                for ti in 0u64..sl_u64 {
+                    b_mtp_toks.push(batch_mtp_toks[src_off + ti])
+                }
+                let h0: u64 = src_off * sw
+                let h_len: u64 = sl_u64 * sw
+                for k in 0u64..h_len {
                     b_mtp_h.push(batch_mtp_h[h0 + k])
                 }
             }
@@ -5000,14 +5589,13 @@ priv fn coord_handle_completed_batch(
         if !b_mtp_caches.is_empty() {
             let use_ane = coord_use_vocab(mut eng, has_other_q)
             let b_n: u32 = b_mtp_caches.len().to_u32()
-            let (rest_m, mtp_res) = coord_backend_forward_mtp(
+            let (rest_m, mtp_res) = coord_backend_forward_mtp_ragged(
                 mut eng.backend,
                 move b_mtp_caches,
                 b_mtp_toks.view_of(),
                 b_mtp_h.view_of(),
-                b_n,
-                1u32,
-                true,
+                b_mtp_offs.view_of(),
+                b_mtp_lens.view_of(),
                 use_ane,
                 b_mtp_goffs.view_of(),
             )
@@ -5022,7 +5610,7 @@ priv fn coord_handle_completed_batch(
                 if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
                     eng.active[ai].cache = .Some(move cm)
                     if ok_toks_opt is .Some(dtoks) {
-                        eng.active[ai].mtp_hist_offset += 1u32
+                        eng.active[ai].mtp_hist_offset += b_mtp_lens[mi]
                         eng.active[ai].mtp_draft_ms_total += draft_ms / b_n.to_f64()
                         if dtoks.is_empty() && eng.backend.vocab_job.is_some() {
                             eng.active[ai].busy = true
@@ -5054,27 +5642,39 @@ priv fn coord_take_at<T: std.Storable>(mut queue: Vec<T>, index: u64) -> Option<
     .Some(move taken)
 }
 
-priv fn coord_is_decode_pair(eng: CoordEngine, bs: CoordInFlightBatch, ret: CoordInboundReturn) -> bool {
-    if bs.is_verify || bs.steps.len() != 2u64 { return false }
+priv fn coord_is_decode_pair(
+    eng: CoordEngine,
+    bs: CoordInFlightBatch,
+    ret: CoordInboundReturn,
+    match_verify: Option<bool> = .None,
+) -> bool {
+    if bs.steps.len() != 2u64 { return false }
+    if match_verify is .Some(mv) && bs.is_verify != mv { return false }
+    let expect_len: u64 = if bs.is_verify { 2u64 } else { 1u64 }
     // A malformed frame must fail only its own requests. Validate before
     // removing another batch from the inbox or allocating a joined tensor.
     if !coord_batch_items_match(bs, ret) { return false }
     let .Ok(h) = try coord_extract_h_bf16(ret.frame.tensors.view_of()) else { return false }
-    if h.len() != 2u64 * coord_backend_stream_width(eng.backend) { return false }
+    if h.len() != 2u64 * expect_len * coord_backend_stream_width(eng.backend) { return false }
     for st in bs.steps {
-        if st.tokens.len() != 1u64 || !(st.kind is .Decode) { return false }
+        if st.tokens.len() != expect_len || !(st.kind is .Decode) { return false }
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), st.req_id) else { return false }
-        if eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished || eng.active[ai].use_mtp || !coord_req_is_pure_greedy(eng.active[ai]) { return false }
+        if eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished || !coord_req_is_pure_greedy(eng.active[ai]) { return false }
+        if bs.is_verify != eng.active[ai].use_mtp { return false }
     }
     true
 }
 
-priv fn coord_pop_ready_batch(mut eng: CoordEngine, pairs_only: bool = false) -> Option<(CoordInFlightBatch, CoordInboundReturn)> {
+priv fn coord_pop_ready_batch(
+    mut eng: CoordEngine,
+    pairs_only: bool = false,
+    match_verify: Option<bool> = .None,
+) -> Option<(CoordInFlightBatch, CoordInboundReturn)> {
     for bi in 0u64..eng.in_flight_batches.len() {
         let bid: u32 = eng.in_flight_batches[bi].batch_id
         for ri in 0u64..eng.r3_batch_inbox.len() {
             if eng.r3_batch_inbox[ri].frame.header.step_id == bid {
-                if pairs_only && !coord_is_decode_pair(eng, eng.in_flight_batches[bi], eng.r3_batch_inbox[ri]) { return .None }
+                if pairs_only && !coord_is_decode_pair(eng, eng.in_flight_batches[bi], eng.r3_batch_inbox[ri], match_verify) { continue }
                 let b_found = coord_take_at(mut eng.in_flight_batches, bi)
                 let r_found = coord_take_at(mut eng.r3_batch_inbox, ri)
                 match (move b_found, move r_found) {
@@ -5087,9 +5687,10 @@ priv fn coord_pop_ready_batch(mut eng: CoordEngine, pairs_only: bool = false) ->
     .None
 }
 
-priv fn coord_pop_ready_step(mut eng: CoordEngine) -> Option<(CoordInFlightStep, CoordInboundReturn)> {
+priv fn coord_pop_ready_step(mut eng: CoordEngine, prefills_only: bool = false) -> Option<(CoordInFlightStep, CoordInboundReturn)> {
     // Strict per-request FIFO: only inspect the earliest in-flight step per `req_id`.
     for si in 0u64..eng.in_flight.len() {
+        if prefills_only && !(eng.in_flight[si].kind is .Prefill) { continue }
         let rid = eng.in_flight[si].req_id
         let already = false
         for prev in 0u64..si {
@@ -5340,6 +5941,7 @@ priv fn coord_materialize_submitted(
         mtp_snap_offset: 0u32,
         mtp_pending_hidden: [],
         mtp_snap_pending_hidden: [],
+        prefix_saved_in_ram: false,
         cached_prefix_tokens: 0u64,
         prev_verify_len: 0u32,
         prev_keep_len: 0u32,
@@ -5512,7 +6114,7 @@ priv fn coord_contains_u64(xs: [u64], v: u64) -> bool {
 /// A submitted draft only suspends its own lanes. Resolve by request ID
 /// because other slots may finish and reorder the active list meanwhile.
 /// A failed draft leaves its verified anchor ready for ordinary decoding.
-priv fn coord_collect_vocab(mut eng: CoordEngine) {
+priv fn coord_collect_vocab(mut eng: CoordEngine) needs { std.Unsafe, qwen4_ane.AneSys } {
     let ready = match eng.backend.vocab_job {
         .Some(h) => h.poll(),
         .None => false,
@@ -5573,6 +6175,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     coord_collect_vocab(mut eng)
 
     // 1. Admit requests from `waiting` into `active` within concurrency & KV token budgets.
+    //    Batch all RAM prefix restores across this tick so all concurrent hits share 1 single RTT!
+    let pending_ram_restores: Vec<CoordPendingRamRestore> = []
     while !eng.waiting.is_empty() && eng.active.len() < eng.live_cfg.max_concurrency.to_u64() {
         if eng.waiting[0u64].cancel.is_cancelled() {
             if coord_pop_front_waiting(mut eng.waiting) is .Some(cancelled_w) {
@@ -5608,12 +6212,13 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         }
         let total_pending: u64 = eng.active.len() + eng.waiting.len()
         let .Some(req) = coord_pop_front_waiting(mut eng.waiting) else { break }
-        let admit_res = try coord_admit_request(mut eng, mut req, act_res, need, total_pending)
+        let admit_res = try coord_admit_request(mut eng, mut req, act_res, need, total_pending, mut pending_ram_restores)
         match admit_res {
             .Ok(()) => eng.active.push_linear(move req),
             .Err(err) => coord_fail_request(mut eng, move req, err.message()),
         }
     }
+    coord_finish_pending_ram_restores(mut eng, move pending_ram_restores)
 
     // 2. Cancel-Preserve sweep for non-busy active requests whose client disconnected.
     let cancel_rids: Vec<u64> = []
@@ -5636,7 +6241,46 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     let cfg_inf: u64 = eng.live_cfg.max_ring_inflight.to_u64()
     let max_inf: u64 = if cfg_inf == 0u64 || p_slots == 0u64 { 1u64 } else if cfg_inf < p_slots { cfg_inf } else { p_slots }
 
-    // 3. Dispatch chunked prefill steps.
+    // 3a. Re-check deferred unstarted prefills against newly published RAM prefixes
+    //     (only mutate eng.active when a matching RAM prefix actually exists).
+    if !eng.ram_prefixes.is_empty() {
+        let late_restores: Vec<CoordPendingRamRestore> = []
+        let check_rids: Vec<u64> = Vec.with_capacity<u64>(eng.active.len())
+        for i in 0u64..eng.active.len() {
+            let r = eng.active[i]
+            if !r.finished && !r.cancel.is_cancelled() && !r.prefill_done
+                && r.prefill_pos == 0u64 && r.prefill_inflight == 0u32 && r.force_tokens.is_none()
+            {
+                let greedy_ok: bool = coord_req_is_pure_greedy(r)
+                let matched: bool = false
+                for pi in 0u64..eng.ram_prefixes.len() {
+                    let e = eng.ram_prefixes[pi]
+                    let allow_exact: bool = greedy_ok && e.first_greedy_tok.is_some()
+                    if e.wire_mode == r.effective_wire_mode
+                        && (!r.use_mtp || e.has_mtp)
+                        && coord_tokens_starts_with(r.prompt_tokens.view_of(), e.prompt_tokens.view_of(), allow_exact)
+                    {
+                        matched = true
+                        break
+                    }
+                }
+                if matched {
+                    check_rids.push(r.req_id)
+                }
+            }
+        }
+        for rid in check_rids {
+            if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
+                if coord_remove_active_at(mut eng.active, ai) is .Some(req_late) {
+                    let _ = coord_try_start_ram_restore(mut eng, mut req_late, mut late_restores)
+                    eng.active.push_linear(move req_late)
+                }
+            }
+        }
+        coord_finish_pending_ram_restores(mut eng, move late_restores)
+    }
+
+    // 3b. Dispatch chunked prefill steps (with in-flight identical-prefix coalescing for greedy waves).
     let prefill_order: Vec<u64> = Vec.with_capacity<u64>(eng.active.len())
     for i in 0u64..eng.active.len() {
         prefill_order.push(eng.active[i].req_id)
@@ -5656,6 +6300,41 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         }
         let chunk_start: u64 = eng.active[ai].prefill_pos
         let plen: u64 = eng.active[ai].prompt_tokens.len()
+
+        // In-flight identical-prefix coalescing: when another active request is already
+        // prefilling this exact prompt and will publish a reusable RAM snapshot on completion,
+        // hold redundant identical cold prefills so they clone the snapshot instead of recomputing.
+        if chunk_start == 0u64
+            && eng.active[ai].prefill_inflight == 0u32
+            && eng.active[ai].force_tokens.is_none()
+            && eng.cfg.max_cached_prefixes > 0u64
+            && plen >= COORD_DEFAULT_PREFIX_MIN_TOKENS
+            && plen <= eng.cfg.max_cached_prefix_tokens
+            && coord_req_is_pure_greedy(eng.active[ai])
+        {
+            let leader_in_flight: bool = false
+            for j in 0u64..eng.active.len() {
+                if j == ai { continue }
+                let o = eng.active[j]
+                if !o.finished
+                    && !o.cancel.is_cancelled()
+                    && !o.prefill_done
+                    && o.prefill_inflight > 0u32
+                    && o.force_tokens.is_none()
+                    && o.effective_wire_mode == eng.active[ai].effective_wire_mode
+                    && (!eng.active[ai].use_mtp || o.use_mtp)
+                    && coord_req_is_pure_greedy(o)
+                    && coord_tokens_equal(o.prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of())
+                {
+                    leader_in_flight = true
+                    break
+                }
+            }
+            if leader_in_flight {
+                continue
+            }
+        }
+
         let end_raw: u64 = chunk_start + eng.active[ai].prefill_chunk.to_u64()
         let end: u64 = if end_raw < plen { end_raw } else { plen }
         let chunk = std.slice.to_vec(eng.active[ai].prompt_tokens.view_of()[chunk_start..end])
@@ -5665,7 +6344,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         }
         let is_final: bool = end == plen
         let save_pfx: bool = is_final
-            && eng.active[ai].parse_channels
+            && eng.active[ai].force_tokens.is_none()
+            && eng.cfg.max_cached_prefixes > 0u64
             && plen >= COORD_DEFAULT_PREFIX_MIN_TOKENS
             && plen <= eng.cfg.max_cached_prefix_tokens
         match (try coord_dispatch_single_step(
@@ -5747,6 +6427,42 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 continue
             }
 
+            // Longest-remaining-tokens-first ordering lets later-prefilled lanes
+            // catch up to early leaders so concurrent waves finish together.
+            if ready_n > 1u64 {
+                let rems: Vec<u64> = Vec.with_capacity<u64>(ready_n)
+                for j in 0u64..ready_n {
+                    let rem_t: u64 = match coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[j]) {
+                        .Some(ai) => {
+                            let mt = eng.active[ai].max_tokens.to_u64()
+                            let gl = eng.active[ai].generated.len()
+                            if mt > gl { mt - gl } else { 0u64 }
+                        },
+                        .None => 0u64,
+                    }
+                    rems.push(rem_t)
+                }
+                for a in 0u64..ready_n {
+                    let best: u64 = a
+                    for b in (a + 1u64)..ready_n {
+                        if rems[b] > rems[best] { best = b }
+                    }
+                    if best != a {
+                        let tr = rems[a]; rems[a] = rems[best]; rems[best] = tr
+                        let tid = groups[gi].ready_rids[a]
+                        groups[gi].ready_rids[a] = groups[gi].ready_rids[best]
+                        groups[gi].ready_rids[best] = tid
+                        let tt = groups[gi].ready_toks[a].clone()
+                        groups[gi].ready_toks[a] = groups[gi].ready_toks[best].clone()
+                        groups[gi].ready_toks[best] = move tt
+                    }
+                }
+            }
+
+            let has_inflight_prefill: bool = false
+            for st_p in eng.in_flight {
+                if st_p.kind is .Prefill { has_inflight_prefill = true; break }
+            }
             let cursor: u64 = 0u64
             while cursor < ready_n && eng.in_flight.len() + eng.in_flight_batches.len() < max_inf {
                 let rem: u64 = ready_n - cursor
@@ -5754,6 +6470,11 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 let take: u64 = if rem >= target_b {
                     let _ = eng.group_hold_since_ns.remove(gkey)
                     target_b
+                } else if !has_inflight_prefill && rem >= 2u64 && cur_inf + 1u64 >= max_inf {
+                    // Final pipeline slot (e.g. B=2 remainder in 3+3+2): dispatch
+                    // immediately rather than burning a 1.5 ms hold with all peers busy.
+                    let _ = eng.group_hold_since_ns.remove(gkey)
+                    rem
                 } else {
                     // Hold `1 <= rem < target_b` for up to 1.5 ms when `in_flight >= 1`
                     // so `4 x B=4` stays locked in phase instead of leaking solo `B=1` steps.
@@ -5887,20 +6608,54 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         eng.last_activity_ns = std.sys.Clock.now()
     }
 
-    // 6. Process completed micro-batch or single step (strict per-request FIFO).
+    // 6. Process completed prefills first (prevents decode-wave TTFT starvation),
+    //    then completed decode/verify micro-batches (with opportunistic 1.2 ms B=2+2 join),
+    //    then any remaining single steps.
+    if coord_pop_ready_step(mut eng, true) is .Some(pair) {
+        let (step, ret) = move pair
+        eng.last_activity_ns = std.sys.Clock.now()
+        eng.ring_stalled = false
+        let rid: u64 = step.req_id
+        match (try coord_handle_completed_step(mut eng, step, ret)) {
+            .Ok(()) => coord_finalize_if_done(mut eng, rid),
+            .Err(err) => {
+                if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
+                    if coord_remove_active_at(mut eng.active, ai) is .Some(freq) {
+                        coord_fail_request(mut eng, move freq, err.message())
+                    }
+                }
+            },
+        }
+        return !eng.shutting_down
+    }
+
     if coord_pop_ready_batch(mut eng) is .Some(pair) {
         let (bstep, ret) = move pair
         eng.last_activity_ns = std.sys.Clock.now()
         eng.ring_stalled = false
         let extra: Option<CoordInboundReturn> = .None
-        // Coalesce completed K=0 pairs at R0. The worker batch size and the
-        // order of requests within each pair stay unchanged.
+        // Coalesce completed K=0 pairs at R0 into a single B=4 coda (saves 12.5 ms GPU/join).
+        // If another batch is in flight and r3_batch_inbox is momentarily empty, wait up to 1.2 ms
+        // reactively on event_rx so back-to-back B=2 pairs join instead of running two solo B=2 codas.
         if eng.live_cfg.micro_batch_max >= 4u32 && eng.cfg.topology_mode.is_three_air()
-            && !eng.r3_batch_inbox.is_empty() && coord_is_decode_pair(eng, bstep, ret) {
-            if coord_pop_ready_batch(mut eng, true) is .Some(pair2) {
-                let (bs2, ret2) = move pair2
-                for st in move bs2.steps { bstep.steps.push(move st) }
-                extra = .Some(move ret2)
+            && coord_is_decode_pair(eng, bstep, ret) {
+            if eng.r3_batch_inbox.is_empty() && !eng.in_flight_batches.is_empty() {
+                let join_deadline: u64 = std.sys.Clock.now() + 1_200_000u64
+                while eng.r3_batch_inbox.is_empty() {
+                    let now_j: u64 = std.sys.Clock.now()
+                    if now_j >= join_deadline { break }
+                    match eng.event_rx.recv_timeout(join_deadline - now_j) {
+                        .Ok(ev) => coord_handle_engine_event(mut eng, move ev),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            if !eng.r3_batch_inbox.is_empty() {
+                if coord_pop_ready_batch(mut eng, true, .Some(bstep.is_verify)) is .Some(pair2) {
+                    let (bs2, ret2) = move pair2
+                    for st in move bs2.steps { bstep.steps.push(move st) }
+                    extra = .Some(move ret2)
+                }
             }
         }
         let rids_done: Vec<u64> = Vec.with_capacity<u64>(bstep.steps.len())
@@ -6010,10 +6765,7 @@ priv fn coord_engine_teardown(move eng: CoordEngine)
 
     waiting.drain_with { move w => coord_drop_active_req(move w) }
     active.drain_with { move a => coord_drop_active_req(move a) }
-
-    for entry in move ram_prefixes {
-        coord_cache_free(move entry.cache)
-    }
+    let _ = move ram_prefixes
 
     tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
 
@@ -6072,6 +6824,22 @@ priv fn coord_init_engine(
                     match move m_r {
                         .Err(me) => .Err(RuntimeError.Model { err: me }),
                         .Ok(model) => {
+                            // Warm up R0 Coda decode (L=1) and prefill (L=32) PSOs & mmap page
+                            // tables before READY so cold Wave 1 never pays 1.6s page-fault stalls.
+                            if (try model.make_cache()) is .Ok(warm_c) {
+                                let sw_w: u64 = model.weights.config.hc_count.to_u64()
+                                    * model.weights.config.hidden_size.to_u64()
+                                let z1: Vec<u16> = Vec.filled<u16>(sw_w, 0u16)
+                                let z32: Vec<u16> = Vec.filled<u16>(32u64 * sw_w, 0u16)
+                                let wc: Vec<qwen4_model.SequenceCache> = [move warm_c]
+                                let _ = try model.forward_coda_sampled(
+                                    mut wc.view_of_mut(), z1.view_of(), 1u32, 1u32, true, false, false, true, false,
+                                )
+                                let _ = try model.forward_coda_sampled(
+                                    mut wc.view_of_mut(), z32.view_of(), 1u32, 32u32, true, false, false, true, false,
+                                )
+                                for c_drop in move wc { c_drop.free_all() }
+                            }
                             let eos: Vec<i32> = []
                             coord_push_eos_unique(mut eos, qwen4_tokenizer.ID_ENDOFTEXT)
                             coord_push_eos_unique(mut eos, qwen4_tokenizer.ID_IM_END)
@@ -6458,6 +7226,7 @@ priv fn coord_start_impl(
         std.sys.Stdio,
         std.sys.Clock,
         std.sys.Threads,
+        std.tasks.Tasks,
         SysmonSys,
         qwen4_wire.WireSys,
         qwen4_safetensors.SafetensorsSys,
@@ -6664,6 +7433,7 @@ pub fn Coordinator.start(cfg: CoordinatorConfig) -> Coordinator
         std.sys.Stdio,
         std.sys.Clock,
         std.sys.Threads,
+        std.tasks.Tasks,
         SysmonSys,
         qwen4_wire.WireSys,
         qwen4_safetensors.SafetensorsSys,
@@ -6689,6 +7459,7 @@ pub fn Coordinator.start_with_mock(
         std.sys.Stdio,
         std.sys.Clock,
         std.sys.Threads,
+        std.tasks.Tasks,
         SysmonSys,
         qwen4_wire.WireSys,
         qwen4_safetensors.SafetensorsSys,
@@ -7434,7 +8205,7 @@ test "taking a ready return preserves FIFO order and leaves invalid indices alon
 test "a malformed batch cannot join a pair and fails both original streams without running coda" {
     provide {
         std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.Stdio.Null,
-        std.sys.Clock.Live, std.sys.Threads.Live, SysmonSys,
+        std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys,
         qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
     } {
         let cfg = CoordinatorConfig.standalone_r0("", "")
@@ -7598,6 +8369,7 @@ test "Standalone R0 streaming with <think>, <tool_call>, WakeHook, /config hot-u
         std.sys.Stdio.Null,
         std.sys.Clock.Live,
         std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
         SysmonSys,
         qwen4_wire.WireSys,
         qwen4_safetensors.SafetensorsSys,
@@ -7757,6 +8529,7 @@ test "Live TCP loopback 3-Air ring: Wht6 local embed TX, MSG_PING, lazy rollback
         std.sys.Stdio.Null,
         std.sys.Clock.Live,
         std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
         SysmonSys,
         qwen4_wire.WireSys,
         qwen4_safetensors.SafetensorsSys,

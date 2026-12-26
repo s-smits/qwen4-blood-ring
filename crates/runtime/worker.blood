@@ -529,11 +529,8 @@ pub fn PleShadowState.seed(mut st: PleShadowState, rid: u32, h: [i64; 2]) {
     st.hist.insert(rid, h)
 }
 
-/// Updates shadow PLE history on `MSG_RESTORE_PREFIX(old_rid -> new_rid)`.
+/// Updates shadow PLE history non-destructively on `MSG_RESTORE_PREFIX(old_rid -> new_rid)`.
 pub fn PleShadowState.on_restore_prefix(mut st: PleShadowState, old_rid: u32, new_rid: u32) {
-    let _ = st.hist.remove(old_rid)
-    let _ = st.pending_hist.remove(old_rid)
-    let _ = st.pending_toks.remove(old_rid)
     match st.snaps.get_view(old_rid) {
         .Some(snap) => {
             let h: [i64; 2] = [snap[0u64], snap[1u64]]
@@ -721,6 +718,8 @@ pub fn resolve_outgoing_codec_for_hop(flags: u8, is_tail: bool) -> qwen4_wire.Wi
     match mode {
         .Wht668 => if is_tail { .Int8 } else { .Wht6 },
         .Wht665 => if is_tail { .Wht5 } else { .Wht6 },
+        .Wht655 => .Wht5,
+        .Wht644 => .Wht644,
         other => other,
     }
 }
@@ -1631,7 +1630,11 @@ priv fn wk_decode_work_item(
     // Update shadow PLE history on lifecycle control messages immediately in arrival order.
     if has_ple {
         if mtype == qwen4_wire.MSG_RESET {
-            Shared.with_mutex(ple_shadow) { mut st => st.evict(hdr.req_id) }
+            if hdr.req_id != 0u32 && hdr.aux == 1u32 {
+                Shared.with_mutex(ple_shadow) { mut st => st.on_spill_prefix(hdr.req_id) }
+            } else {
+                Shared.with_mutex(ple_shadow) { mut st => st.evict(hdr.req_id) }
+            }
         } else if mtype == qwen4_wire.MSG_RESTORE_PREFIX {
             Shared.with_mutex(ple_shadow) { mut st => st.on_restore_prefix(hdr.req_id, hdr.aux) }
         } else if mtype == qwen4_wire.MSG_SPILL_PREFIX {
@@ -1678,9 +1681,9 @@ priv fn wk_decode_work_item(
         }
     }
 
-    // Standard off-GPU decode (tokens on R1, or WHT6/WHT5/INT8 SIMD on Wi-Fi / 3-Air).
+    // Standard off-GPU decode (tokens on R1, or parallel SIMD WHT6/WHT5/WHT4NF/INT8 on Wi-Fi / 3-Air).
     let dec_res = try {
-        let d = qwen4_wire.unpack_payload(mtype, raw_payload.view_of())?
+        let d = qwen4_wire.unpack_payload_par(mtype, raw_payload.view_of())?
         wk_expand_embeddings(mut d, ple_hidden_size, mut embed_rows, mtype == qwen4_wire.MSG_STEP_BATCH)?
         move d
     }
@@ -2143,13 +2146,13 @@ priv fn wk_warmup_model(mut model: qwen4_model.StageModel)
     let t0: u64 = std.perf.now_ns()
     let has_embed: bool = model.weights.manifest.has_embed
     let stream_w: u64 = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
-    let lens: [u32; 2] = [1u32, 4u32]
+    let lens: [u32; 3] = [1u32, 4u32, 32u32]
 
     for sl in lens {
         match (try model.make_cache()) {
             .Ok(c) => {
                 let cs: Vec<qwen4_model.SequenceCache> = [move c]
-                let is_ver: bool = sl > 1u32
+                let is_ver: bool = sl == 4u32
                 let _res = if has_embed {
                     let toks: Vec<i32> = Vec.filled<i32>(sl.to_u64(), 1i32)
                     try model.forward_prelude_and_layers(
@@ -2549,7 +2552,7 @@ priv fn wk_attach_step_telemetry(
     wk_upsert_meta(mut meta, "${pfx}_gpu_ms", gpu_ms)
     wk_upsert_meta(mut meta, "${pfx}_q_ms", q_wait_ms)
 
-    if is_batch || seq_len >= 64u32 || (step_id & 7u32) == 0u32 {
+    if seq_len >= 64u32 || (step_id & 7u32) == 0u32 {
         wk_upsert_meta(mut meta, "${pfx}_peak_rss_gb", read_peak_rss_mb() / 1024.0f64)
         let now_ns: u64 = std.perf.now_ns()
         if w.last_swap_used_mb < 0.0f64 || (now_ns - w.last_swap_sample_ns) >= 2_000_000_000u64 {
@@ -2727,12 +2730,25 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     }
 
     // ---- 2. MSG_RESET -> free GPU KV slabs + record tombstone + RAM/NVMe prefix + PLE shadow ----
+    // aux == 1: release live SequenceCache GPU slabs while preserving self-contained RAM prefix_snaps[req_id].
     if mtype == qwen4_wire.MSG_RESET {
         w.stats.resets += 1u64
         if req_id == 0u32 {
             w.evicted_tombstones.clear()
             wk_evict_all_reqs(mut w)
             Shared.with_mutex(w.prefix_disk) { mut ds => ds.clear() }
+        } else if aux == 1u32 {
+            w.evicted_tombstones.record(req_id)
+            match w.caches_by_req.remove(req_id) {
+                .Some(c) => {
+                    if c.spec_tx.is_some() {
+                        let _ = try c.abort_spec_tx()
+                    }
+                    c.free_all()
+                },
+                .None => {},
+            }
+            Shared.with_mutex(w.ple_shadow) { mut st => st.on_spill_prefix(req_id) }
         } else {
             w.evicted_tombstones.record(req_id)
             wk_evict_req(mut w, req_id)
@@ -2752,54 +2768,38 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         return
     }
 
-    // ---- 3. MSG_SPILL_PREFIX -> serialize snapshot & send to async NVMe spill channel ----
+    // ---- 3. MSG_SPILL_PREFIX -> serialize host snapshot directly & send to async NVMe spill channel ----
     if mtype == qwen4_wire.MSG_SPILL_PREFIX {
         w.stats.prefix_spills += 1u64
-        let old_c_opt = w.caches_by_req.remove(req_id)
-        let snap_opt = w.prefix_snaps.remove(req_id)
-        match move old_c_opt {
-            .Some(c) => {
-                if c.spec_tx.is_some() {
-                    let _ = try c.abort_spec_tx()
-                }
-                match move snap_opt {
-                    .Some(snap) => {
-                        let prep_res = try {
-                            c.restore_prefix(snap)?
-                            true
-                        } catch {
-                            _ => false,
-                        }
-                        if prep_res {
-                            match (try w.model.snapshot_prefix_bytes(c)) {
-                                .Ok((meta, raw_pl)) => {
-                                    let rid_u64: u64 = req_id.to_u64()
-                                    Shared.with_mutex(w.in_flight_spills) { mut infl => let _ = infl.insert(rid_u64) }
-                                    let job = qwen4_prefix_disk.SpillJob {
-                                        rid: rid_u64,
-                                        meta: move meta,
-                                        raw_payload: move raw_pl,
-                                        now_ns: 0u64,
-                                    }
-                                    match w.spill_tx.send(move job) {
-                                        .Ok(_) => {},
-                                        .Err(_) => {
-                                            Shared.with_mutex(w.in_flight_spills) { mut infl => let _ = infl.remove(rid_u64) }
-                                        },
-                                    }
-                                },
-                                .Err(err) => {
-                                    w.stats.errors += 1u64
-                                    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Spill serialize failed for req=$req_id: ${std.text.show(err)}")
-                                },
-                            }
-                        }
-                    },
-                    .None => {},
-                }
-                c.free_all()
-            },
-            .None => {},
+        if w.caches_by_req.remove(req_id) is .Some(old_c) {
+            if old_c.spec_tx.is_some() {
+                let _ = try old_c.abort_spec_tx()
+            }
+            old_c.free_all()
+        }
+        if w.prefix_snaps.remove(req_id) is .Some(snap) {
+            match (try snap.to_prefix_bytes(w.model.weights, w.model.kv_bits)) {
+                .Ok((meta, raw_pl)) => {
+                    let rid_u64: u64 = req_id.to_u64()
+                    Shared.with_mutex(w.in_flight_spills) { mut infl => let _ = infl.insert(rid_u64) }
+                    let job = qwen4_prefix_disk.SpillJob {
+                        rid: rid_u64,
+                        meta: move meta,
+                        raw_payload: move raw_pl,
+                        now_ns: 0u64,
+                    }
+                    match w.spill_tx.send(move job) {
+                        .Ok(_) => {},
+                        .Err(_) => {
+                            Shared.with_mutex(w.in_flight_spills) { mut infl => let _ = infl.remove(rid_u64) }
+                        },
+                    }
+                },
+                .Err(err) => {
+                    w.stats.errors += 1u64
+                    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Spill serialize failed for req=$req_id: ${std.text.show(err)}")
+                },
+            }
         }
         if !is_tail {
             let fwd_hdr = qwen4_wire.FrameHeader {
@@ -2815,47 +2815,46 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         return
     }
 
-    // ---- 4. MSG_RESTORE_PREFIX -> restore from RAM or NVMe .q4pfx into new_req_id (`aux`) ----
+    // ---- 4. MSG_RESTORE_PREFIX -> non-destructive clone from RAM or NVMe .q4pfx into new_req_id (`aux`) ----
     if mtype == qwen4_wire.MSG_RESTORE_PREFIX {
-        let old_c_opt = w.caches_by_req.remove(req_id)
-        let snap_opt = w.prefix_snaps.remove(req_id)
         let out_flags: u8 = flags
 
         if (flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8 {
             w.evicted_tombstones.remove(aux)
-            let restored_from_ram: bool = match (move old_c_opt, move snap_opt) {
-                (.Some(c), .Some(snap)) => {
-                    if c.spec_tx.is_some() {
-                        let _ = try c.abort_spec_tx()
-                    }
-                    let ok_r: bool = match (try c.restore_prefix(snap)) {
-                        .Ok(_) => true,
-                        .Err(ce) => {
-                            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM prefix restore failed req=$req_id->$aux: ${std.text.show(ce)}")
+            let restored_from_ram: bool = match w.prefix_snaps.get_view(req_id) {
+                .Some(snap) => {
+                    match (try w.model.make_cache()) {
+                        .Ok(new_c) => {
+                            let ok_r: bool = match (try new_c.restore_from_prefix(w.model.ctx, snap)) {
+                                .Ok(_) => true,
+                                .Err(ce) => {
+                                    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM prefix clone failed req=$req_id->$aux: ${std.text.show(ce)}")
+                                    false
+                                },
+                            }
+                            if ok_r {
+                                match new_c.ple {
+                                    .Some(p) => {
+                                        let th: [i64; 2] = p.tok_hist
+                                        Shared.with_mutex(w.ple_shadow) { mut st => st.seed(aux, th) }
+                                    },
+                                    .None => {},
+                                }
+                                wk_put_cache(mut w, aux, move new_c)
+                                w.stats.prefix_restores_ram += 1u64
+                                true
+                            } else {
+                                new_c.free_all()
+                                false
+                            }
+                        },
+                        .Err(me) => {
+                            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM prefix cache alloc failed req=$req_id->$aux: ${std.text.show(me)}")
                             false
                         },
                     }
-                    if ok_r {
-                        match c.ple {
-                            .Some(p) => {
-                                let th: [i64; 2] = p.tok_hist
-                                Shared.with_mutex(w.ple_shadow) { mut st => st.seed(aux, th) }
-                            },
-                            .None => {},
-                        }
-                        wk_put_cache(mut w, aux, move c)
-                        w.stats.prefix_restores_ram += 1u64
-                        true
-                    } else {
-                        c.free_all()
-                        false
-                    }
                 },
-                (.Some(c), .None) => {
-                    c.free_all()
-                    false
-                },
-                (.None, _) => false,
+                .None => false,
             }
 
             if !restored_from_ram {
@@ -2903,10 +2902,6 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
                 }
             }
         } else {
-            match move old_c_opt {
-                .Some(c) => c.free_all(),
-                .None => {},
-            }
             out_flags = out_flags & (~qwen4_wire.FLAG_RESTORE_OK)
             wk_evict_req(mut w, aux)
         }
@@ -3104,19 +3099,68 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
                     },
                 }
             }
-            if !is_tomb[bi_idx] {
-                match (try wk_commit_prev_spec(mut w.model, mut c, bi.aux)) {
-                    .Ok(_) => {},
-                    .Err(err) => {
-                        c.free_all()
-                        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Batch spec commit failed (req=${bi.req_id}): ${err.message()}")
-                        gather_ok = false
-                        break
-                    },
-                }
-            }
             batch_rids.push(bi.req_id)
             batch_caches.push(move c)
+        }
+
+        // Batch ALL pending speculative verify commits across the micro-batch into ONE Metal CB!
+        if gather_ok {
+            let need_spec: bool = false
+            let spec_keeps: Vec<u32> = Vec.with_capacity<u32>(batch_caches.len())
+            let spec_vlens: Vec<u32> = Vec.with_capacity<u32>(batch_caches.len())
+            for bi_idx in 0u64..batch_caches.len() {
+                if !is_tomb[bi_idx] {
+                    let (vlen, klen) = qwen4_wire.decode_commit_aux(batch_items[bi_idx].aux)
+                    if vlen > 0u32 && batch_caches[bi_idx].spec_tx.is_some() {
+                        need_spec = true
+                        spec_keeps.push(klen)
+                        spec_vlens.push(vlen)
+                    } else {
+                        spec_keeps.push(0u32)
+                        spec_vlens.push(0u32)
+                    }
+                } else {
+                    spec_keeps.push(0u32)
+                    spec_vlens.push(0u32)
+                }
+            }
+            if need_spec {
+                let commit_indices: Vec<u64> = []
+                let commit_c: Vec<qwen4_model.SequenceCache> = []
+                let commit_k: Vec<u32> = []
+                let commit_v: Vec<u32> = []
+                let empty_sc_template = qwen4_model.SequenceCache {
+                    gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
+                    ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
+                }
+                for bi_idx in 0u64..batch_caches.len() {
+                    if spec_vlens[bi_idx] > 0u32 {
+                        let placeholder = qwen4_model.SequenceCache {
+                            gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
+                            ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
+                        }
+                        commit_indices.push(bi_idx)
+                        commit_c.push(std.mem.replace(mut batch_caches[bi_idx], move placeholder))
+                        commit_k.push(spec_keeps[bi_idx])
+                        commit_v.push(spec_vlens[bi_idx])
+                    }
+                }
+                let _ = empty_sc_template
+                let cres = try w.model.commit_speculative_batch(
+                    mut commit_c.view_of_mut(), commit_k.view_of(), commit_v.view_of(),
+                )
+                let ci_pos: u64 = 0u64
+                for cc_back in move commit_c {
+                    let target_idx = commit_indices[ci_pos]
+                    let dummy_old = std.mem.replace(mut batch_caches[target_idx], move cc_back)
+                    dummy_old.free_all()
+                    ci_pos += 1u64
+                }
+                if cres is .Err(err) {
+                    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Batched spec commit failed: ${std.text.show(err)}")
+                    gather_ok = false
+                }
+            }
         }
 
         if !gather_ok {
@@ -3533,14 +3577,14 @@ test "cached WHT6 embeddings reject bad IDs, wrap at capacity and commit frames 
     let _ = cache.expand(meta.view_of(), seeds.view_of())?
     embed_ids_commit(mut ids, misses.view_of())
     meta.clear()
-    let more = embed_ids_plan(ids, [777i32, 0i32], mut meta)
+    let more = embed_ids_plan(ids, [9999i32, 0i32], mut meta)
     let one = Vec.filled<u16>(2048u64, 42u16)
     let out = cache.expand(meta.view_of(), one.view_of())?
     embed_ids_commit(mut ids, more.view_of())
     assert out[0u64] == 42u16 && out[8192u64] == 0u16
     assert cache.rows.len() == EMBED_CACHE_ROWS && ids.rows.len() == EMBED_CACHE_ROWS
     meta.clear()
-    let evicted = embed_ids_plan(ids, [0i32, 777i32], mut meta)
+    let evicted = embed_ids_plan(ids, [0i32, 9999i32], mut meta)
     assert evicted.len() == 1u64 && evicted[0u64] == 0i32
     let prior = cache.next
     for bad in [0.0f64, 1.0f64, 2.5f64, 1234567.0f64] {
