@@ -14,16 +14,18 @@ The Blood v0.0.23 runtime in [crates/](crates/) uses Metal 3.1 and the ANE direc
 
 The target is **60 aggregate tokens/s across eight simultaneous requests**. The HTTP client starts one thread per request and times the entire wave, including prefill and the last stream to finish. A fixed-length wave requires eight explicit usage counts of 64 tokens, 512 in total, within 8.533 seconds.
 
-With packed experts on both 8 GB workers and ordinary R0 weights, all 15 fixed-length waves exceeded 60 tok/s. The standard client ran on R0. The varied client ran on another Mac over an SSH tunnel, sending 40 different prompts in five groups of eight and repeating the groups in reverse order. Each group in the fixed run had 512 generated tokens.
+With the revised Q8 and Q6 projections, the [40 varied prompts](benchmarks/eight_prompts.txt) reached **65.43 tok/s** over ten fixed-length waves. The slowest wave reached 61.39 tok/s. With natural stopping, the same prompts averaged **57.25 tok/s** and two waves reached 60. Eleven of 80 streams stopped early. Shorter replies leave fewer requests running together towards the end of a wave.
 
-| Prompts | Stopping rule | Waves at ≥60 tok/s | Generated tokens | Total wall seconds | Pooled tok/s |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Standard | Fixed length | 5/5 | 2,560 | 40.0700 | **63.89** |
-| Varied | Fixed length | 10/10 | 5,120 | 78.1568 | **65.51** |
-| Standard | Natural | 10/10 | 5,050 | 79.9832 | **63.14** |
-| Varied | Natural | 1/10 | 4,697 | 85.7345 | **54.79** |
+Both builds used packed experts on the two 8 GB workers and ordinary R0 weights. The standard client ran on R0. The varied client ran on another Mac over an SSH tunnel. It sent five groups of eight prompts in order with natural stopping, ran both directions at fixed length and then repeated the natural run in reverse order. The embedding cache stayed enabled.
 
-The ten fixed varied rates were 65.44, 66.99, 66.31, 64.72, 66.05, 67.31, 62.31, 64.37, 65.79 and 66.10 tok/s. The fixed varied run followed one natural pass through the same prompts during the session, with the embedding cache enabled. Twelve varied streams stopped early in the two natural passes. One natural wave took 12.26 seconds and included a 4.46-second gap between the first two text events on a stream. We retained that wave. The fixed-length result does not guarantee 60 tok/s for ordinary chat.
+| Prompts | Stopping rule | Waves at ≥60 tok/s | Generated tokens | Total wall seconds | Pooled tok/s | Previous `f7a69d3` tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | Fixed length | 4/5 | 2,560 | 41.3556 | **61.90** | 63.89 |
+| Varied | Fixed length | 10/10 | 5,120 | 78.2473 | **65.43** | 65.51 |
+| Standard | Natural | 9/10 | 5,050 | 81.2109 | **62.18** | 63.14 |
+| Varied | Natural | 2/10 | 4,711 | 82.2859 | **57.25** | 54.79 |
+
+Each column of throughput figures comes from a separate session. The previous build cleared 60 tok/s in all 15 fixed waves, all ten standard natural waves and one varied natural wave. Its slowest varied natural wave included a 4.46-second gap between the first two text events on one stream. All timings include stalls. The two fixed-length results on varied prompts differ by less than 0.1 tok/s.
 
 The standard benchmark repeats eight numbered prompts. Each run used five pipeline slots, greedy decoding and no drafting. Each session began with a warm-up, an interrupted request and a recovery check. With natural stopping, seven streams returned 64 tokens and one returned 57. Pooled throughput divides total generated tokens by total wall time.
 
@@ -86,6 +88,7 @@ Separate sweeps used natural stopping and one wave at each concurrency. These wa
 | Fused MoE, `311ab3e`, tok/s | 8.45 | 39.17 | 64.38 | 69.80 | 75.53 |
 | Fused MoE + Q6 scan, tok/s | 8.71 | 39.64 | 69.62 | 71.67 | **76.68** |
 | Packed workers, tok/s | 8.24 | 37.27 | 62.22 | 69.43 | **76.93** |
+| Revised Q8 and Q6 projections, tok/s | 8.23 | 38.18 | 66.32 | 73.13 | **78.97** |
 
 The historical 34.6 tok/s at eight requests had AWDL enabled. An earlier 62.5 tok/s result came from 16 requests. The `97bf182` build independently measured 62.50 tok/s across ten waves of eight. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
 
@@ -177,6 +180,8 @@ The throughput trials used K=0. In a separate live K=1 wave, eight clients gener
 
 The packed-worker session also recovered from an interrupted stream. When one of eight clients disconnected, the other seven finished and all KV allocations were released. A separate K=1 wave completed 27 ANE vocabulary jobs without failures, with 33 coda passes started during a pending job. Its eight requests generated 469 tokens at 50.03 tok/s. The long request recorded 20 prefill calls with at least 33.07 ms of GPU and ANE overlap.
 
+The session with the revised projections also passed cancellation and recovery. The K=1 wave completed 22 ANE vocabulary jobs without failures, with 27 coda passes started during a pending job. Its eight requests generated 504 tokens at 54.89 tok/s. The long request recorded 20 prefill calls with at least 31.98 ms of overlap.
+
 The ANE vocabulary scan now shares its one- to four-row code between slices and IOSurface pointers. For wider batches it can load eight aligned FP16 values at once. In an isolated R0 test over 248,320 rows at stride 32 (three warm-ups and 20 alternating samples per implementation), the eight-lane pointer scan fell from 1.028 to 0.264 ms. The two-lane scan measured 0.317 and 0.315 ms. These timings exclude ANE inference and networking.
 
 #### Decode bandwidth
@@ -220,6 +225,24 @@ For the consolidated router, we ran the previous build (A) and new build (B) in 
 
 The main benefit was lower memory use. Separate B1 profiles reached 80.75%, 79.83% and 76.62% of the read probe on R0, R2 and R3 respectively. B4 L2 wall and GPU times were 51.454 and 50.009 ms on R0, 36.114 and 35.191 ms on R2, and 37.128 and 35.873 ms on R3. With automatic ANE prefill, R0 took 484.786 ms for 256 input tokens and 777.533 ms for 512. The 512-token run recorded at least 381.29 ms of overlap across seven passes.
 
+#### Two- and three-row projections
+
+The Q8 kernels use a fixed loop count for pairs with 2,048 inputs and handle complete triples without checking the fourth row. Three-row and four-row Q6 vocabulary projections share the same loop over output columns. Other shapes retain their bounds checks. We kept the five-slot scheduler. The alternative with three slots reached only 55.24 tok/s for varied prompts with natural stopping in an earlier trial.
+
+The following wall times compare the new kernels with `f7a69d3` on the same weights and advancing caches. We ran new, previous, previous, new for each batch size, with eight warm-ups and 67 measured steps per run. Each entry is the median of the two run medians in milliseconds.
+
+| Rank | B1 | B2 | B3 | B4 |
+| --- | ---: | ---: | ---: | ---: |
+| R0 | 19.477 → 19.278 | 24.335 → 24.296 | **32.352 → 28.696** | 33.907 → 33.971 |
+| R2 | 11.982 → 11.942 | 15.140 → 15.120 | **19.799 → 18.649** | 22.011 → 22.343 |
+| R3 | 12.004 → 12.139 | 15.454 → 15.249 | **19.916 → 18.692** | 22.267 → 22.468 |
+
+The largest gain was 11.3% lower latency on R0 for three requests. Four-row latency rose slightly on all ranks. Eight simultaneous requests normally use pairs and joined pairs, so this three-row gain does not imply a comparable change in Wi-Fi throughput.
+
+No paired run added swap. The separate single-row profiles reached at least 79.81% of the read probe on R0, 80.66% on R2 and 78.55% on R3. At B4 L2 the wall and GPU medians were 51.828 and 50.409 ms on R0, 36.462 and 34.936 ms on R2, and 36.731 and 35.438 ms on R3.
+
+For a separate exact comparison, we gave the three ranks the same synthetic inputs with real weights before and after the change. Batches of one through four sequences started with prefixes of 37, 96, 256 and 43 tokens, using the first lengths for smaller batches. We checked 16 greedy steps and all logits of step 17. All 4,177,920 BF16 hidden values, 160 greedy choices and 2,483,200 BF16 logits matched bit for bit.
+
 #### Long-context memory
 
 Both 8 GB workers completed 524,288 prefill tokens and 16 decode steps per slot with other jobs running. All four R2 cache slots ended at 131,088 tokens and all eight R3 slots at 65,552. Each QSA offset was checked. The hardware limits were 5.75 GiB for memory and 100 MiB for peak system swap above the pre-load reading.
@@ -248,9 +271,9 @@ The QSA index now grows to match an existing long KV reservation. Standard worke
 
 ### Verification
 
-The release suite passed **187/187** tests on both M1 and M3 Pro, including a Q6 scan regression test and a scalar comparison of both ANE scan paths for 8,748 input shapes. That comparison also passed with AddressSanitizer. The synthetic stage fixture uses a sparse file for the zero-filled expert banks. Relative to `97bf182`, the Blood, Metal and header files under `crates/` and `shaders/` shrank by 201 lines including tests. The three-, four- and five-node profiles now share one hop builder. The three-node profile still skips R1's port, and only the designated Ethernet links can use USB4.
+The release suite passed **187/187** tests on both M1 and M3 Pro, including a Q6 scan regression test and a scalar comparison of both ANE scan paths for 8,748 input shapes. That comparison also passed with AddressSanitizer. The synthetic stage fixture uses a sparse file for the zero-filled expert banks. Relative to `97bf182`, the Blood, Metal and header files under `crates/` and `shaders/` shrank by 164 lines including tests. The three-, four- and five-node profiles now share one hop builder. The three-node profile still skips R1's port, and only the designated Ethernet links can use USB4.
 
-Zinc and OXIL now share router bindings, scratch allocation and flags. The two kernels use independent test paths for 1, 2, 4, 8, 16 and 32 tokens. Previously the automatic dispatch could call OXIL on both sides from eight tokens onward. Paired Zinc and OXIL use the same routing arithmetic. Direct prefill has a separate fixture for its BF16 rounding. Relative to `3bb609d`, the runtime and shaders shrank by 40 lines including tests. The optional converter and its six tests add 285 Python lines outside the serving path.
+Zinc and OXIL now share router bindings, scratch allocation and flags. The two kernels use independent test paths for 1, 2, 4, 8, 16 and 32 tokens. Previously the automatic dispatch could call OXIL on both sides from eight tokens onward. Paired Zinc and OXIL use the same routing arithmetic. Direct prefill has a separate fixture for its BF16 rounding. The routing and packing change in `f7a69d3` removed 40 lines from the runtime and shaders including tests. The projection change adds 10 lines of Metal and 27 lines of tests. The optional converter and its six tests add 285 Python lines outside the serving path.
 
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_pack_affine24.py'

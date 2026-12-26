@@ -340,6 +340,25 @@ static inline void ql_qmv_d2_pair(
     }
 }
 
+// Four complete output columns. Fixed row counts avoid per-row bounds
+// checks. The canonical Q6 head also supplies constant input strides.
+template <uint BITS, uint GS, uint ROWS>
+static inline void ql_full4(
+    const device bfloat* x, const device uint* w,
+    const device bfloat* scales, const device bfloat* biases,
+    device bfloat* y, uint K, ulong Kw, ulong Kg, uint stride,
+    uint out_col, uint out_row, uint flags, uint lane
+) {
+    #pragma unroll
+    for (uint r = 0u; r < 4u; r += 2u) {
+        const ulong row = ulong(out_row + r);
+        ql_qmv_d2_pair<BITS, GS, ROWS>(
+            x, w + row * Kw + lane * ql_words_per_16<BITS>(),
+            scales + row * Kg, biases + row * Kg,
+            y, ROWS, K, Kw, Kg, stride, out_col, out_row + r, true, flags, lane);
+    }
+}
+
 template <uint BITS, uint GS>
 static inline void ql_qmv_dispatch(
     const device bfloat* x,
@@ -377,20 +396,15 @@ static inline void ql_qmv_dispatch(
         return;
     }
 
-    // Skip inactive-row checks for complete pairs and quads.
-    if (BITS == 8u && (M == 2u || M == 4u) && valid_r == 4u) {
-        #pragma unroll
-        for (uint rb = 0u; rb < 4u; rb += 2u) {
-            const ulong row = ulong(out_row + rb);
-            const device uint* wp = w + row * Kw + ulong(simd_lid) * WORDS;
-            if (M == 2u) {
-                ql_qmv_d2_pair<BITS, GS, 2u>(x, wp, scales + row * Kg, biases + row * Kg,
-                    y_base, 2u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid);
-            } else {
-                ql_qmv_d2_pair<BITS, GS, 4u>(x, wp, scales + row * Kg, biases + row * Kg,
-                    y_base, 4u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid);
-            }
-        }
+    if (BITS == 8u && M >= 2u && M <= 4u && valid_r == 4u) {
+        if (M == 2u && GS == 64u && K == 2048u && Kw == 512ul && Kg == 32ul)
+            ql_full4<8u, 64u, 2u>(x, w, scales, biases, y_base, 2048u, 512ul, 32ul, out_stride, out_col_off, out_row, epilogue_flags, simd_lid);
+        else if (M == 2u)
+            ql_full4<8u, GS, 2u>(x, w, scales, biases, y_base, K, Kw, Kg, out_stride, out_col_off, out_row, epilogue_flags, simd_lid);
+        else if (M == 3u)
+            ql_full4<8u, GS, 3u>(x, w, scales, biases, y_base, K, Kw, Kg, out_stride, out_col_off, out_row, epilogue_flags, simd_lid);
+        else
+            ql_full4<8u, GS, 4u>(x, w, scales, biases, y_base, K, Kw, Kg, out_stride, out_col_off, out_row, epilogue_flags, simd_lid);
         return;
     }
     for (uint m0 = 0u; m0 < M; m0 += 4u) {
@@ -514,16 +528,12 @@ kernel void qwen4_qmv_q6_g64(
     uint simd_lid [[thread_index_in_simdgroup]]
 ) {
     const uint out_row = tgid.x * 8u + simd_gid * 4u;
-    // At the four-row vocabulary head all 248,320 outputs are complete.
-    // Constant strides let the compiler unroll the four K tiles per lane.
-    if (p.M == 4u && p.K == 2048u && p.N == 248320u && p.w_stride == 384u && p.g_stride == 32u && p.flags == 0u) {
-        #pragma unroll
-        for (uint rb = 0u; rb < 4u; rb += 2u) {
-            const uint row = out_row + rb;
-            ql_qmv_d2_pair<6u, 64u, 4u>(x, w + row * 384u + simd_lid * 3u,
-                scales + row * 32u, biases + row * 32u,
-                y, 4u, 2048u, 384ul, 32ul, 248320u, 0u, row, true, 0u, simd_lid);
-        }
+    if ((p.M == 3u || p.M == 4u) && p.K == 2048u && p.N == 248320u &&
+        p.w_stride == 384u && p.g_stride == 32u && p.flags == 0u) {
+        if (p.M == 3u)
+            ql_full4<6u, 64u, 3u>(x, w, scales, biases, y, 2048u, 384ul, 32ul, 248320u, 0u, out_row, 0u, simd_lid);
+        else
+            ql_full4<6u, 64u, 4u>(x, w, scales, biases, y, 2048u, 384ul, 32ul, 248320u, 0u, out_row, 0u, simd_lid);
         return;
     }
     ql_qmv_dispatch<6u, 64u>(
