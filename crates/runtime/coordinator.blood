@@ -85,6 +85,7 @@ pub struct CoordinatorConfig {
     pub ane_decode_mode: str
     pub scratch_mb: u64
     pub pipeline_slots: u32
+    pub max_waves: u32 = 0u32
     pub micro_batch_max: u32
     pub max_concurrency: u32
     pub max_ring_inflight: u32
@@ -2034,7 +2035,10 @@ priv linear struct CoordEngine {
     priv ram_prefixes: Vec<CoordRamPrefixEntry> = []
     priv disk_prefixes: Vec<CoordDiskPrefixEntry> = []
     priv tap_subs: Vec<CoordTapSub>
-    priv group_hold_since_ns: Map<str, u64>
+    priv group_hold_since_ns: Map<u64, u64>
+    priv scratch_rids: Vec<u64> = []
+    priv scratch_held_rids: Vec<u64> = []
+    priv scratch_tx_payload: std.bytes.Bytes
     priv next_tap_id: u64 = 1u64
     priv next_batch_id: u32 = 1u32
     priv next_ping_id: u32 = 1u32
@@ -2493,25 +2497,42 @@ priv fn coord_finish_pending_ram_restores(mut eng: CoordEngine, move pending: Ve
     }
 }
 
+priv fn coord_is_wired_topology(mode: RingTopologyMode) -> bool {
+    mode is .FourAirEthernet || mode is .FourAirUsb4Pairing1 || mode is .FiveAirWired
+}
+
+/// Effective batch speculative draft ceiling: respects `batch_draft_k == 0` everywhere,
+/// and unlocks `K=2..3` (governed by `AdaptiveKTracker` + BM=8 knee) on wired rings.
+priv fn coord_effective_batch_draft_k(eng: CoordEngine) -> u32 {
+    if eng.live_cfg.batch_draft_k == 0u32 { return 0u32 }
+    if coord_is_wired_topology(eng.cfg.topology_mode) {
+        let hi = if eng.live_cfg.draft_k > eng.live_cfg.batch_draft_k { eng.live_cfg.draft_k } else { eng.live_cfg.batch_draft_k }
+        if hi > 3u32 { 3u32 } else { hi }
+    } else {
+        eng.live_cfg.batch_draft_k
+    }
+}
+
 priv fn coord_admit_request(
     mut eng: CoordEngine, mut req: CoordActiveReq, act_reserved: u64, need_toks: u64,
     total_pending: u64, mut pending_ram: Vec<CoordPendingRamRestore>,
 ) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys } fails { RuntimeError } {
     let model_has_mtp = eng.cfg.load_mtp && eng.backend.info.has_mtp
+    let eff_bk = coord_effective_batch_draft_k(eng)
     if req.force_tokens.is_some() {
         req.use_mtp = false
     } else if eng.live_cfg.adaptive_k0_at > 0u32 && total_pending >= eng.live_cfg.adaptive_k0_at.to_u64() {
-        req.use_mtp = eng.live_cfg.batch_draft_k > 0u32 && model_has_mtp && req.draft_k > 0u32
-        if req.use_mtp && req.draft_k > eng.live_cfg.batch_draft_k { req.draft_k = eng.live_cfg.batch_draft_k }
+        req.use_mtp = eff_bk > 0u32 && model_has_mtp && req.draft_k > 0u32
+        if req.use_mtp && req.draft_k > eff_bk { req.draft_k = eff_bk }
     } else {
         req.use_mtp = model_has_mtp && req.draft_k > 0u32
     }
     req.adaptive_k = match eng.cfg.topology_mode {
         .FourAirUsb4Pairing1 => qwen4_sampler.AdaptiveKTracker.for_wired_usb4(),
         .FourAirEthernet | .FiveAirWired => qwen4_sampler.AdaptiveKTracker.for_wired_ring(1.2f64),
-        _ => qwen4_sampler.AdaptiveKTracker.with_batch_draft_k(eng.live_cfg.batch_draft_k.to_i32()),
+        _ => qwen4_sampler.AdaptiveKTracker.with_batch_draft_k(eff_bk.to_i32()),
     }
-    req.adaptive_k.set_batch_draft_k(eng.live_cfg.batch_draft_k.to_i32())
+    req.adaptive_k.set_batch_draft_k(eff_bk.to_i32())
     req.spec_lane = qwen4_sampler.LaneSpecState.new(req.req_id.to_u32(), req.max_tokens)
     req.effective_wire_mode = if eng.cfg.topology_mode.is_three_air() {
         if req.wire_int8 && eng.live_cfg.wire_mode != "raw" { eng.live_cfg.wire_mode.clone() } else { "wht6" }
@@ -2519,7 +2540,7 @@ priv fn coord_admit_request(
 
     if req.force_tokens.is_none() {
         req.pl_idx = qwen4_sampler.PromptSuffixIndex.from_tokens(req.prompt_tokens.view_of())
-        eng.shared_ngram.record_sequence(req.prompt_tokens.view_of(), 256u64)
+        eng.shared_ngram.record_sequence(req.prompt_tokens.view_of(), 16_384u64)
     } else {
         req.pl_idx = qwen4_sampler.PromptSuffixIndex.new()
     }
@@ -2672,11 +2693,12 @@ priv fn coord_send_step_or_batch(
             wire_mode, eng.cfg.compact_embed, eng.cfg.cache_embed, hdr,
         )? { coord_clear_all_prefixes(mut eng) }
     } else {
-        let payload = try {
-            if is_batch { qwen4_wire.pack_tokens_batch_payload(items, flat_toks, batch, seq_len)? }
-            else { qwen4_wire.pack_tokens_step_payload(flat_toks, next_toks)? }
+        try {
+            if is_batch { qwen4_wire.pack_tokens_batch_payload_into(items, flat_toks, batch, seq_len, mut eng.scratch_tx_payload)? }
+            else { qwen4_wire.pack_tokens_step_payload_into(flat_toks, next_toks, mut eng.scratch_tx_payload)? }
         } catch { we => fail RuntimeError.Wire { err: we } }
-        coord_send_ring_frame(mut eng, qwen4_wire.FrameHeader { payload_len: payload.len().to_u32(), ..hdr }, payload.view_of())?
+        let pl_v = eng.scratch_tx_payload.view_of()
+        coord_send_ring_frame(mut eng, qwen4_wire.FrameHeader { payload_len: pl_v.len().to_u32(), ..hdr }, pl_v)?
     }
 }
 
@@ -2831,9 +2853,11 @@ priv fn coord_mtp_fold_and_draft_single(
     } else { return [] }
 
     // O(1) CPU prompt-lookup + cross-request n-gram fast path.
+    // Cap multi-request `k_pl` to `eff_k_i` so post-prefill lanes stay phase-locked at identical `seq_len`.
     if eng.active[active_idx].min_cum_prob <= 0.0f32 && eng.active[active_idx].force_tokens.is_none() {
         let pl_out: [i32; 8] = [0i32; 8]
-        let k_pl = eng.active[active_idx].adaptive_k.prompt_lookup_k(active_cnt_i, eng.active[active_idx].draft_k.to_i32())
+        let raw_k_pl = eng.active[active_idx].adaptive_k.prompt_lookup_k(active_cnt_i, eng.active[active_idx].draft_k.to_i32())
+        let k_pl = if active_cnt_i > 1i32 && raw_k_pl > eff_k_i { eff_k_i } else { raw_k_pl }
         let raw_pl = coord_try_cpu_draft(eng, active_idx, [], 3i32, 8i32, k_pl, mut pl_out)
         let min_req = if active_cnt_i <= 1i32 && eff_k_i > 2i32 { 2i32 } else { eff_k_i }
         if raw_pl >= min_req && raw_pl > 0i32 {
@@ -3036,8 +3060,9 @@ priv fn coord_maybe_intervene_or_continue(
         }
     }
     if eng.active[active_idx].use_mtp && eng.live_cfg.adaptive_k0_at > 0u32 && eng.active.len() >= eng.live_cfg.adaptive_k0_at.to_u64() {
-        if eng.live_cfg.batch_draft_k > 0u32 {
-            if eng.active[active_idx].draft_k > eng.live_cfg.batch_draft_k { eng.active[active_idx].draft_k = eng.live_cfg.batch_draft_k }
+        let eff_bk = coord_effective_batch_draft_k(eng)
+        if eff_bk > 0u32 {
+            if eng.active[active_idx].draft_k > eff_bk { eng.active[active_idx].draft_k = eff_bk }
         } else {
             eng.active[active_idx].use_mtp = false
             eng.active[active_idx].mtp_pending_hidden.clear()
@@ -3353,12 +3378,13 @@ priv fn coord_try_queue_batched_mtp(
     mut batch_mtp_offs: Vec<u32>, mut batch_mtp_lens: Vec<u32>, mut batch_mtp_lanes: Vec<qwen4_sampler.LaneSpecState>,
     require_cache: bool,
 ) -> bool {
+    let eff_bk = coord_effective_batch_draft_k(eng)
     let sl_lane = eng.active[ai].spec_lane
     let lock_elig = sl_lane.is_eligible()
-        || (live_cnt >= 2u64 && eng.live_cfg.batch_draft_k >= 1u32
+        || (live_cnt >= 2u64 && eff_bk >= 1u32
             && !sl_lane.in_grammar_or_constrained && !sl_lane.exclude_eos_next && sl_lane.remaining_tokens > 1u32)
     if !(eng.active[ai].use_mtp && keep_now >= 1u32 && acc_toks.len() == keep_now.to_u64()
-        && eng.live_cfg.batch_draft_k >= 1u32 && eng.active[ai].draft_k >= 1u32 && lock_elig
+        && eff_bk >= 1u32 && eng.active[ai].draft_k >= 1u32 && lock_elig
         && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none()
         && (!require_cache || eng.active[ai].cache.is_some()))
     { return false }
@@ -3523,11 +3549,12 @@ priv fn coord_handle_completed_batch(
 
     // Ragged batched CPU prompt-lookup + multi-step MTP + async ANE LUT4 argmax.
     if !batch_mtp_rids.is_empty() {
-        let mtp_plan = plan_decode_microbatch(batch_mtp_lanes.view_of(), eng.live_cfg.micro_batch_max, eng.live_cfg.batch_draft_k)
+        let eff_bk = coord_effective_batch_draft_k(eng)
+        let mtp_plan = plan_decode_microbatch(batch_mtp_lanes.view_of(), eng.live_cfg.micro_batch_max, eff_bk)
         let td0 = std.sys.Clock.now()
         let elig_indices: Vec<u64> = []
         let elig_lanes: Vec<qwen4_sampler.LaneSpecState> = []
-        let target_k = if eng.live_cfg.batch_draft_k > 3u32 { 3u32 } else { eng.live_cfg.batch_draft_k }
+        let target_k = if eff_bk > 3u32 { 3u32 } else { eff_bk }
         let first_elig_ai: Option<u64> = .None
         for i in 0u64..batch_mtp_rids.len() {
             let pk = mtp_plan.draft_k(i)
@@ -3564,16 +3591,28 @@ priv fn coord_handle_completed_batch(
             let pl_out: [i32; 8] = [0i32; 8]
             for idx in elig_indices {
                 let .Some(ai) = coord_find_active_idx(eng.active.view_of(), batch_mtp_rids[idx]) else { continue }
-                let got = if eng.active[ai].min_cum_prob <= 0.0f32 && eng.active[ai].force_tokens.is_none() {
-                    coord_try_cpu_draft(eng, ai, [], 3i32, 8i32, target_k.to_i32(), mut pl_out)
-                } else { 0i32 }
-                if got == target_k.to_i32() {
-                    let ds = Vec.with_capacity<i32>(target_k.to_u64())
-                    for j in 0u64..target_k.to_u64() { ds.push(pl_out[j]) }
-                    eng.active[ai].pending_drafts = move ds
-                    eng.active[ai].pl_hits += 1u64; eng.pl_hits_total += 1u64
-                    pl_sel.push(idx)
-                } else { mtp_sel.push(idx) }
+                let full_cpu = false
+                if eng.active[ai].min_cum_prob <= 0.0f32 && eng.active[ai].force_tokens.is_none() {
+                    let ds: [i32; 8] = [0i32; 8]
+                    let have = 0u64
+                    let need_u = target_k.to_u64()
+                    while have < need_u {
+                        let got = coord_try_cpu_draft(eng, ai, ds[0u64..have], 3i32, 8i32, (need_u - have).to_i32(), mut pl_out)
+                        if got <= 0i32 { break }
+                        let add = if got.to_u64() > need_u - have { need_u - have } else { got.to_u64() }
+                        for j in 0u64..add { ds[have + j] = pl_out[j] }
+                        have += add
+                    }
+                    if have == need_u {
+                        let dvec = Vec.with_capacity<i32>(need_u)
+                        for j in 0u64..need_u { dvec.push(ds[j]) }
+                        eng.active[ai].pending_drafts = move dvec
+                        eng.active[ai].pl_hits += 1u64; eng.pl_hits_total += 1u64
+                        pl_sel.push(idx)
+                        full_cpu = true
+                    }
+                }
+                if !full_cpu { mtp_sel.push(idx) }
             }
 
             let p_cnt = mtp_sel.len()
@@ -3643,9 +3682,20 @@ priv fn coord_handle_completed_batch(
                                 let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
                                 let extended = false
                                 if eng.active[ai].min_cum_prob <= 0.0f32 && eng.active[ai].force_tokens.is_none() {
-                                    if coord_try_cpu_draft(eng, ai, eng.active[ai].pending_drafts.view_of(), 3i32, 8i32, need_rem, mut pl_out) == need_rem {
-                                        for j in 0u64..need_rem.to_u64() { eng.active[ai].pending_drafts.push(pl_out[j]) }
+                                    let base_len = eng.active[ai].pending_drafts.len()
+                                    let need_u = need_rem.to_u64()
+                                    let added = 0u64
+                                    while added < need_u {
+                                        let got = coord_try_cpu_draft(eng, ai, eng.active[ai].pending_drafts.view_of(), 3i32, 8i32, (need_u - added).to_i32(), mut pl_out)
+                                        if got <= 0i32 { break }
+                                        let take = if got.to_u64() > need_u - added { need_u - added } else { got.to_u64() }
+                                        for j in 0u64..take { eng.active[ai].pending_drafts.push(pl_out[j]) }
+                                        added += take
+                                    }
+                                    if added == need_u {
                                         eng.active[ai].pl_hits += 1u64; eng.pl_hits_total += 1u64; extended = true
+                                    } else if added > 0u64 {
+                                        while eng.active[ai].pending_drafts.len() > base_len { let _ = try eng.active[ai].pending_drafts.pop() }
                                     }
                                 }
                                 if !extended && std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
@@ -3960,10 +4010,12 @@ priv struct CoordBatchGroup {
 }
 
 priv fn coord_target_batch(total: u64, ready: u64, slots: u64, limit: u64) -> u64 {
-    let b = (total + slots - 1u64) / slots
-    if limit <= 1u64 { return 1u64 }
-    if b <= 1u64 { return if ready >= 2u64 { 2u64 } else { 1u64 } }
-    if b < limit { b } else { limit }
+    qwen4_sampler.PipelineWavePlan.plan(total, ready, slots.to_u32(), limit.to_u32()).batch_size.to_u64()
+}
+
+priv fn coord_group_key(seq_len: u32, is_verify: bool, wire_mode: str, fast_verify: bool) -> u64 {
+    let wm_code = match qwen4_wire.WireMode.from_str(wire_mode) { .Some(wm) => wm.code().to_u64(), .None => 0u64 }
+    (seq_len.to_u64() << 8u64) | (wm_code << 2u64) | (if is_verify { 2u64 } else { 0u64 }) | (if fast_verify { 1u64 } else { 0u64 })
 }
 
 priv fn coord_find_or_add_group(mut groups: Vec<CoordBatchGroup>, seq_len: u32, is_verify: bool, wire_mode: str, fast_verify: bool) -> u64 {
@@ -4072,14 +4124,18 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
 
     let dispatched = false
     let was_empty = eng.in_flight.is_empty() && eng.in_flight_batches.is_empty()
-    let p_slots = eng.live_cfg.pipeline_slots.to_u64()
+    let p_slots = if eng.cfg.max_waves > 0u32 {
+        coord_clamp_u32(eng.cfg.max_waves, 1u32, 8u32).to_u64()
+    } else {
+        eng.live_cfg.pipeline_slots.to_u64()
+    }
     let cfg_inf = eng.live_cfg.max_ring_inflight.to_u64()
     let max_inf = if cfg_inf == 0u64 || p_slots == 0u64 { 1u64 } else if cfg_inf < p_slots { cfg_inf } else { p_slots }
 
     // 3a. Re-check deferred unstarted prefills against newly published RAM prefixes.
     if !eng.ram_prefixes.is_empty() {
         let late_restores: Vec<CoordPendingRamRestore> = []
-        let check_rids = Vec.with_capacity<u64>(eng.active.len())
+        eng.scratch_rids.clear()
         for i in 0u64..eng.active.len() {
             let r = eng.active[i]
             if !r.finished && !r.cancel.is_cancelled() && !r.prefill_done && r.prefill_pos == 0u64 && r.prefill_inflight == 0u32 && r.force_tokens.is_none() {
@@ -4087,11 +4143,13 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 for e in eng.ram_prefixes {
                     if e.wire_mode == r.effective_wire_mode && (!r.use_mtp || e.has_mtp)
                         && coord_tokens_starts_with(r.prompt_tokens.view_of(), e.prompt_tokens.view_of(), greedy_ok && e.first_greedy_tok.is_some())
-                    { check_rids.push(r.req_id); break }
+                    { eng.scratch_rids.push(r.req_id); break }
                 }
             }
         }
-        for rid in check_rids {
+        let n_late = eng.scratch_rids.len()
+        for li in 0u64..n_late {
+            let rid = eng.scratch_rids[li]
             if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
                 if coord_remove_active_at(mut eng.active, ai) is .Some(req_late) {
                     let _ = coord_try_start_ram_restore(mut eng, mut req_late, mut late_restores)
@@ -4102,11 +4160,18 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         coord_finish_pending_ram_restores(mut eng, move late_restores)
     }
 
-    // 3b. Dispatch chunked prefill steps (with identical-prefix coalescing).
-    let active_order = Vec.with_capacity<u64>(eng.active.len())
-    for i in 0u64..eng.active.len() { active_order.push(eng.active[i].req_id) }
-    for rid in active_order {
+    // 3b. Dispatch chunked prefill steps (with identical-prefix coalescing; skips scan when all lanes are in decode).
+    eng.scratch_rids.clear()
+    for i in 0u64..eng.active.len() {
+        let r = eng.active[i]
+        if !r.finished && !r.cancel.is_cancelled() && !r.prefill_done && r.prefill_pos < r.prompt_tokens.len() && r.prefill_inflight.to_u64() < max_inf {
+            eng.scratch_rids.push(r.req_id)
+        }
+    }
+    let n_prefill_cands = eng.scratch_rids.len()
+    for pi in 0u64..n_prefill_cands {
         if eng.in_flight.len() + eng.in_flight_batches.len() >= max_inf { break }
+        let rid = eng.scratch_rids[pi]
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
         if eng.active[ai].finished || eng.active[ai].cancel.is_cancelled() || eng.active[ai].prefill_done
             || eng.active[ai].prefill_pos >= eng.active[ai].prompt_tokens.len()
@@ -4147,24 +4212,28 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         }
     }
 
-    // 4. Pipeline-aware heterogeneous decode micro-batches (B >= 2) with 1.5 ms phase-lock hold.
-    let held_rids: Vec<u64> = []
+    // 4. Pipeline-aware multi-wave decode micro-batches (1..=max_waves, B >= 2) with 1.5 ms phase-lock hold.
+    eng.scratch_held_rids.clear()
     let any_holding = false
     let now_sched_ns = std.sys.Clock.now()
+    let eff_bk = coord_effective_batch_draft_k(eng)
     if eng.live_cfg.micro_batch_max > 1u32 {
         let groups: Vec<CoordBatchGroup> = []
         for i in 0u64..eng.active.len() {
             let r = eng.active[i]
             if r.finished || r.cancel.is_cancelled() || !r.pending_inject.is_empty() || (r.use_mtp && !r.fast_verify) { continue }
             if !r.prefill_done {
-                if !r.use_mtp && r.prefill_inflight > 0u32 && r.prefill_pos == r.prompt_tokens.len() {
-                    let gi = coord_find_or_add_group(mut groups, 1u32, false, r.effective_wire_mode, r.fast_verify)
+                if r.prefill_inflight > 0u32 && r.prefill_pos == r.prompt_tokens.len() {
+                    let elen_p = if r.use_mtp && r.spec_lane.is_eligible() {
+                        1u32 + (if r.draft_k < eff_bk { r.draft_k } else { eff_bk })
+                    } else { 1u32 }
+                    let gi = coord_find_or_add_group(mut groups, elen_p, r.use_mtp && elen_p > 1u32, r.effective_wire_mode, r.fast_verify)
                     groups[gi].total_in_group += 1u64
                 }
                 continue
             }
             let elen = if r.pending_anchor.is_some() { (1u64 + r.pending_drafts.len()).to_u32() }
-                else if r.use_mtp && r.spec_lane.is_eligible() { 1u32 + (if r.draft_k < eng.live_cfg.batch_draft_k { r.draft_k } else { eng.live_cfg.batch_draft_k }) }
+                else if r.use_mtp && r.spec_lane.is_eligible() { 1u32 + (if r.draft_k < eff_bk { r.draft_k } else { eff_bk }) }
                 else { 1u32 }
             let gi = coord_find_or_add_group(mut groups, elen, r.use_mtp && elen > 1u32, r.effective_wire_mode, r.fast_verify)
             groups[gi].total_in_group += 1u64
@@ -4181,22 +4250,23 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         let has_inflight_prefill = false
         for st_p in eng.in_flight { if st_p.kind is .Prefill { has_inflight_prefill = true; break } }
         for gi in 0u64..groups.len() {
-            let gkey = "${groups[gi].seq_len}:${groups[gi].is_verify}:${groups[gi].wire_mode}:${groups[gi].fast_verify}"
+            let gkey = coord_group_key(groups[gi].seq_len, groups[gi].is_verify, groups[gi].wire_mode, groups[gi].fast_verify)
             let ready_n = groups[gi].ready_rids.len()
-            let target_b = if ready_n > 0u64 { coord_target_batch(groups[gi].total_in_group, ready_n, max_inf, mb_max) } else { 0u64 }
-            if target_b < 2u64 { let _ = eng.group_hold_since_ns.remove(gkey); continue }
+            let wave_plan = qwen4_sampler.PipelineWavePlan.plan(groups[gi].total_in_group, ready_n, max_inf.to_u32(), mb_max.to_u32())
+            let target_b = wave_plan.batch_size.to_u64()
+            if target_b < 2u64 { if !eng.group_hold_since_ns.is_empty() { let _ = eng.group_hold_since_ns.remove(gkey) }; continue }
 
-            // Longest-remaining-tokens-first ordering lets later-prefilled lanes catch up.
-            if ready_n > 1u64 {
-                let rems = Vec.with_capacity<u64>(ready_n)
+            // Longest-remaining-tokens-first ordering lets later-prefilled lanes catch up (stack-allocated for <=32 lanes).
+            if ready_n > 1u64 && ready_n <= 32u64 {
+                let rems: [u64; 32] = [0u64; 32]
                 for j in 0u64..ready_n {
-                    rems.push(match coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[j]) {
+                    rems[j] = match coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[j]) {
                         .Some(ai) => {
                             let mt = eng.active[ai].max_tokens.to_u64()
                             if mt > eng.active[ai].generated.len() { mt - eng.active[ai].generated.len() } else { 0u64 }
                         },
                         .None => 0u64,
-                    })
+                    }
                 }
                 for a in 0u64..ready_n {
                     let best = a
@@ -4214,17 +4284,17 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 let rem = ready_n - cursor
                 let cur_inf = eng.in_flight.len() + eng.in_flight_batches.len()
                 let take: u64 = if rem >= target_b {
-                    let _ = eng.group_hold_since_ns.remove(gkey); target_b
+                    if !eng.group_hold_since_ns.is_empty() { let _ = eng.group_hold_since_ns.remove(gkey) }; target_b
                 } else if !has_inflight_prefill && rem >= 2u64 && cur_inf + 1u64 >= max_inf {
-                    let _ = eng.group_hold_since_ns.remove(gkey); rem
+                    if !eng.group_hold_since_ns.is_empty() { let _ = eng.group_hold_since_ns.remove(gkey) }; rem
                 } else {
                     let since_ns = match eng.group_hold_since_ns.lookup(gkey) {
                         .Some(t0) => t0,
-                        .None => { eng.group_hold_since_ns.insert(gkey.clone(), now_sched_ns); now_sched_ns },
+                        .None => { eng.group_hold_since_ns.insert(gkey, now_sched_ns); now_sched_ns },
                     }
                     let held_ns = if now_sched_ns >= since_ns { now_sched_ns - since_ns } else { 0u64 }
                     if should_hold_partial_batch(rem, target_b, cur_inf, p_slots, held_ns) {
-                        for j in cursor..ready_n { held_rids.push(groups[gi].ready_rids[j]) }
+                        for j in cursor..ready_n { eng.scratch_held_rids.push(groups[gi].ready_rids[j]) }
                         any_holding = true; break
                     }
                     let _ = eng.group_hold_since_ns.remove(gkey)
@@ -4243,11 +4313,18 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     }
 
     // 5. Single-request decodes & thinking-loop/budget injects.
-    let dec_order = Vec.with_capacity<u64>(eng.active.len())
-    for i in 0u64..eng.active.len() { dec_order.push(eng.active[i].req_id) }
-    for rid in dec_order {
+    eng.scratch_rids.clear()
+    for i in 0u64..eng.active.len() {
+        let r = eng.active[i]
+        if r.prefill_done && !r.finished && !r.cancel.is_cancelled() && !r.busy && r.pending_anchor.is_some() {
+            eng.scratch_rids.push(r.req_id)
+        }
+    }
+    let n_dec_cands = eng.scratch_rids.len()
+    for di in 0u64..n_dec_cands {
         if eng.in_flight.len() + eng.in_flight_batches.len() >= max_inf { break }
-        if coord_contains_u64(held_rids.view_of(), rid) { continue }
+        let rid = eng.scratch_rids[di]
+        if coord_contains_u64(eng.scratch_held_rids.view_of(), rid) { continue }
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
         if !eng.active[ai].prefill_done || eng.active[ai].finished || eng.active[ai].cancel.is_cancelled() || eng.active[ai].busy { continue }
         let .Some(anc) = eng.active[ai].pending_anchor else { continue }
@@ -4426,7 +4503,8 @@ priv fn coord_init_engine(
         prefix_disk: move prefix_disk_opt, downstream: move downstream, tx_sink: move tx_sink, tx_reset_seen: move tx_reset_seen,
         event_rx: move event_rx, pong_rx: move pong_rx, restore_rx: move restore_rx,
         waiting: Vec.new_linear<CoordActiveReq>(), active: Vec.new_linear<CoordActiveReq>(),
-        tap_subs: Vec.new_linear<CoordTapSub>(), group_hold_since_ns: Map.new<str, u64>(),
+        tap_subs: Vec.new_linear<CoordTapSub>(), group_hold_since_ns: Map.new<u64, u64>(),
+        scratch_tx_payload: std.bytes.Bytes.with_capacity(4096u64),
         started_ns: now_ns, last_activity_ns: now_ns, last_prune_ns: now_ns,
         rank_peak_rss_gb: Map.new(), rank_swap_used_mb: Map.new(),
     }
@@ -4978,6 +5056,9 @@ priv struct CoordMockRingAudit {
     priv pings: u64 = 0u64
     priv steps: u64 = 0u64
     priv batches: u64 = 0u64
+    priv batch_b2: u64 = 0u64
+    priv batch_b4: u64 = 0u64
+    priv max_batch_seq_len: u32 = 0u32
     priv resets: Vec<u32> = []
     priv restores: Vec<(u32, u32)> = []
     priv spills: Vec<u32> = []
@@ -5051,6 +5132,10 @@ priv fn coord_test_ring_worker_loop(move st: CoordMockRingWorkerStart) needs { s
                     Shared.with_mutex(audit) { mut a =>
                         if is_batch {
                             a.batches += 1u64
+                            if frame.batch_items.len() == 2u64 { a.batch_b2 += 1u64 }
+                            if frame.batch_items.len() == 4u64 { a.batch_b4 += 1u64 }
+                            let sl_seen = if has_t && frame.tensors[0u64].shape.len() >= 2u64 { frame.tensors[0u64].shape[1u64] } else { 1u32 }
+                            if sl_seen > a.max_batch_seq_len { a.max_batch_seq_len = sl_seen }
                             for bi in frame.batch_items {
                                 let (pv, pk) = qwen4_wire.decode_commit_aux(bi.aux)
                                 if pv > 0u32 { a.nonzero_commit_aux.push((pv, pk)) }
@@ -5382,5 +5467,117 @@ test "O(1) PromptSuffixIndex + SharedNgramCache CPU drafting and B=4 K=2 high-ac
         assert rep.rows.len() == 1u64 && rep.rows[0u64].completed_requests == 4u32
         assert rep.rows[0u64].prompt_lookup_hits > 0u64 && rep.rows[0u64].acceptance_rate >= 0.80f64
         assert rep.rows[0u64].avg_draft_k >= 1.5f64 && rep.rows[0u64].tokens_per_round >= 2.5f64
+    }
+}
+
+test "4-Air wired ring 4-wave zero-bubble scheduling: conc=8 (4xB=2, K=3) and conc=16 (4xB=4) exact determinism" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys,
+        qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let script = Vec.with_capacity<i32>(32u64)
+        for i in 0u64..24u64 { script.push((97u64 + (i % 20u64)).to_i32()) }
+        script.push(130i32)
+
+        let cfg = CoordinatorConfig.four_air_ethernet("", "", true, false)
+        cfg.downstream_host = "listen"; cfg.downstream_port = 0u16
+        cfg.return_listen_host = "127.0.0.1"; cfg.return_listen_port = 0u16
+        cfg.prefill_chunk = 32u32; cfg.default_draft_k = 3u32; cfg.batch_draft_k = 1u32
+        cfg.adaptive_k0_at = 5u32; cfg.max_cached_prefixes = 0u64
+
+        let mcfg = MockR0Config {
+            vocab_size: 160u32, stream_width: 64u32, script_tokens: script.clone(),
+            draft_mismatch_every: 0u32, eos_id: 130i32, simulate_gpu_ms: 0.05f64,
+        }
+        let coord = Coordinator.start_with_mock(cfg, move mcfg, coord_test_make_tokenizer()?)?
+        defer coord.shutdown()
+
+        let w_stop = Shared.new_atomic<bool>(false)
+        defer Shared.release_atomic<bool>(move w_stop)
+        let audit = Shared.new_mutex(CoordMockRingAudit {})
+        defer Shared.release_mutex(move audit)
+        let worker_th = coord_test_spawn_ring_worker(CoordMockRingWorkerStart {
+            down_port: coord.bound_downstream_port, return_port: coord.bound_return_port,
+            stream_width: 64u32, stop: w_stop.share(), audit: audit.share(),
+        })?
+        defer { Shared.with(w_stop) { a => a.store(true, std.sync.Ordering.Release) }; std.sys.Thread.join(move worker_th) }
+
+        let ping_ok = false
+        for _attempt in 0u64..20u64 {
+            if (try coord.ping_ring(1u32)) is .Ok(rtts) && rtts.len() == 1u64 { ping_ok = true; break }
+            std.sys.Clock.sleep(std.time.millis(20i64))
+        }
+        assert ping_ok
+
+        // Reference single-stream deterministic output.
+        let ref_res = coord.generate(.Tokens { ids: [65i32, 66i32, 67i32, 68i32, 69i32] }, GenerateParams.greedy(16u32))?
+        assert ref_res.tokens.len() == 16u64
+
+        // conc=8: prove 4 concurrent waves of B=2 stay in flight, wired K=3 unlocks (L=4), and all 8 match ref_res bit-exact.
+        let handles8 = Vec.new_linear<RequestHandle>()
+        defer handles8.drain_with { move h => h.release() }
+        let done8 = Vec.filled<bool>(8u64, false)
+        let toks8 = Vec.filled<Vec<i32>>(8u64, [])
+        for i in 0u64..8u64 {
+            let p_ids: Vec<i32> = [65i32 + i.to_i32(), 66i32, 67i32, 68i32, 69i32]
+            handles8.push_linear(coord.submit(.Tokens { ids: move p_ids }, GenerateParams.greedy(16u32), WakeHook.none())?)
+        }
+        let peak_waves_8 = 0u64
+        let fin8 = 0u64
+        while fin8 < 8u64 {
+            let _ = coord.step_once(1_000_000u64)
+            let inf_b = coord.engine.in_flight_batches.len()
+            if inf_b > peak_waves_8 { peak_waves_8 = inf_b }
+            for i in 0u64..8u64 {
+                if done8[i] { continue }
+                loop {
+                    let r = handles8[i].deltas.try_recv()
+                    if r is .Err(.Empty) { break }
+                    if r is .Err(.Closed) { done8[i] = true; fin8 += 1u64; break }
+                    if std.Result.ok(move r) is .Some(.Done { tokens, .. }) {
+                        toks8[i] = move tokens; done8[i] = true; fin8 += 1u64; break
+                    }
+                }
+            }
+        }
+        assert peak_waves_8 == 4u64
+        for i in 0u64..8u64 { assert toks8[i] == ref_res.tokens }
+
+        // conc=16: prove 4 concurrent waves of B=4 stay in flight and all 16 match ref_res bit-exact (zero starvation).
+        let handles16 = Vec.new_linear<RequestHandle>()
+        defer handles16.drain_with { move h => h.release() }
+        let done16 = Vec.filled<bool>(16u64, false)
+        let toks16 = Vec.filled<Vec<i32>>(16u64, [])
+        for i in 0u64..16u64 {
+            let p_ids: Vec<i32> = [70i32 + i.to_i32(), 71i32, 72i32, 73i32, 74i32]
+            handles16.push_linear(coord.submit(.Tokens { ids: move p_ids }, GenerateParams.greedy(16u32), WakeHook.none())?)
+        }
+        let peak_waves_16 = 0u64
+        let fin16 = 0u64
+        while fin16 < 16u64 {
+            let _ = coord.step_once(1_000_000u64)
+            let inf_b = coord.engine.in_flight_batches.len()
+            if inf_b > peak_waves_16 { peak_waves_16 = inf_b }
+            for i in 0u64..16u64 {
+                if done16[i] { continue }
+                loop {
+                    let r = handles16[i].deltas.try_recv()
+                    if r is .Err(.Empty) { break }
+                    if r is .Err(.Closed) { done16[i] = true; fin16 += 1u64; break }
+                    if std.Result.ok(move r) is .Some(.Done { tokens, .. }) {
+                        toks16[i] = move tokens; done16[i] = true; fin16 += 1u64; break
+                    }
+                }
+            }
+        }
+        assert peak_waves_16 == 4u64
+        for i in 0u64..16u64 { assert toks16[i] == ref_res.tokens }
+
+        Shared.with_mutex(audit) { a =>
+            assert a.batch_b2 >= 4u64 && a.batch_b4 >= 4u64
+            assert a.max_batch_seq_len == 4u32
+            assert a.saw_token_frames > 0u64
+        }
     }
 }
