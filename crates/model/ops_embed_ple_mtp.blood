@@ -411,9 +411,9 @@ priv fn encode_greedy_head(
     }
 
     let b_u64: u64 = batch.to_u64()
-    let prune = batch == 1u32 && vocab_size == 248320u32
-        && scratch.remaining() >= b_u64 * 2_050_000u64
-        && projection.is_some() && match msb { .Some(b) => b.len >= 248320u64 * 1152u64, .None => false }
+    let prune = batch >= 1u32 && batch <= 16u32 && vocab_size == 248320u32
+        && scratch.remaining() >= b_u64 * 1_510_000u64 + 4096u64
+        && projection.is_some() && match msb { .Some(b) => b.len >= 264_212_480u64, .None => false }
     let use_skinny8: bool = projection.is_some() && batch >= 4u32 && batch <= 8u32
     let use_skinny16: bool = projection.is_some() && batch >= 9u32 && batch <= 16u32
     let num_blocks: u32 = if prune { 1024u32 }
@@ -428,23 +428,29 @@ priv fn encode_greedy_head(
     let params = pack_epm_argmax_params(batch, vocab_size, num_blocks, write_vals)
 
     if prune && projection is .Some(w) && msb is .Some(high) {
-        let v_bytes: u64 = 248320u64 * 4u64
-        let st_prep = scratch.alloc(b_u64 * 128u64 * 16u64)?
-        let gd_prep = scratch.alloc(b_u64 * 128u64 * 4u64)?
-        let ub = scratch.alloc(b_u64 * v_bytes)?
-        let ids = scratch.alloc(b_u64 * v_bytes)?
+        let ub_bytes: u64 = 248320u64 * 2u64
+        let id_bytes: u64 = 248320u64 * 4u64
+        let x_stats = scratch.alloc(b_u64 * 8u64)?
+        let ub = scratch.alloc(b_u64 * ub_bytes)?
+        let ids = scratch.alloc(b_u64 * id_bytes)?
         let lb = scratch.alloc(b_u64 * 4u64)?
         let count = scratch.alloc(b_u64 * 4u64)?
+        let m_bytes = [0u8; 4]
+        put_u32_le(mut m_bytes, 0u64, batch)
+
+        let coarse_smem: u64 = if batch == 1u32 { 4_160u64 } else if batch <= 8u32 { 10_880u64 } else { 13_056u64 }
 
         cmd.set_pso(ctx, "qwen4_head_prep_x")?
-        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep])?
+        cmd.set_bufs(0u64, [logits_buf, x_stats, lb, count, ids])?
         cmd.dispatch_tg(1u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
         cmd.set_pso(ctx, "qwen4_head_coarse")?
-        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep, high, w.s, w.b, ub, ids, lb, count])?
-        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.set_bufs(0u64, [logits_buf, x_stats, high, ub, ids])?
+        cmd.set_bytes(5u64, m_bytes)?
+        cmd.set_tg_mem(0u64, coarse_smem)?
+        cmd.dispatch_tg(7760u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
         cmd.set_pso(ctx, "qwen4_head_seed")?
         cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, lb])?
-        cmd.dispatch_tg(256u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.dispatch_tg(64u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
         cmd.set_pso(ctx, "qwen4_head_filter")?
         cmd.set_bufs(0u64, [ub, lb, ids, count])?
         cmd.dispatch_tg(1940u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
@@ -765,5 +771,252 @@ test "live metal GPU: qwen4_qmm_skinny8_q6_greedy matches qmm_skinny8_q6 + argma
             fused_ids.read_i32_slice(0u64, mut f_out)?
             assert r_out == f_out
         }
+    }
+}
+
+test "live metal GPU: multi-row Cauchy-Schwarz LM-head parity, survivor rate, and timing (M=1,4,8,16)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+
+        let vocab: u32 = 248_320u32
+        let k_dim: u32 = 2048u32
+        let gs: u32 = 64u32
+        let kw: u64 = 384u64
+        let kg: u64 = 32u64
+        let v_u64: u64 = vocab.to_u64()
+
+        let w_buf = ctx.alloc_shared(v_u64 * kw * 4u64)?
+        let s_buf = ctx.alloc_shared(v_u64 * kg * 2u64)?
+        let b_buf = ctx.alloc_shared(v_u64 * kg * 2u64)?
+        defer w_buf.free()
+        defer s_buf.free()
+        defer b_buf.free()
+
+        // Fill realistic Q6 g64 LM-head weights (Gaussian-like via 4-uniform sum, scale ~0.0025, bias ~-0.08)
+        let .Some(wp_raw) = qwen4_metal.MetalSys.buffer_contents(w_buf.handle) else { assert false; return }
+        let .Some(sp_raw) = qwen4_metal.MetalSys.buffer_contents(s_buf.handle) else { assert false; return }
+        let .Some(bp_raw) = qwen4_metal.MetalSys.buffer_contents(b_buf.handle) else { assert false; return }
+        let wp = std.ffi.MutPtr.from_raw<u32>(wp_raw.raw())
+        let sp = std.ffi.MutPtr.from_raw<u16>(sp_raw.raw())
+        let bp = std.ffi.MutPtr.from_raw<u16>(bp_raw.raw())
+
+        // Fast deterministic xorshift64* fill across all 248,320 x 384 words (~95M u32s)
+        let st: u64 = 0x9E37_79B9_7F4A_7C15u64
+        let total_w: u64 = v_u64 * kw
+        for i in 0u64..total_w {
+            st = st ^ (st >> 12u64)
+            st = st ^ (st << 25u64)
+            st = st ^ (st >> 27u64)
+            let rnd: u64 = st.wrapping_mul(0x2545_F491_4F6C_DD1Du64)
+            wp.write_at(i, (rnd >> 32u64).to_u32())
+        }
+        let sc_lut: [u16; 8] = [
+            f32_to_bf16_rne(0.0018f32), f32_to_bf16_rne(0.0022f32), f32_to_bf16_rne(0.0025f32), f32_to_bf16_rne(0.0029f32),
+            f32_to_bf16_rne(0.0020f32), f32_to_bf16_rne(0.0024f32), f32_to_bf16_rne(0.0027f32), f32_to_bf16_rne(0.0031f32),
+        ]
+        let bi_lut: [u16; 8] = [
+            f32_to_bf16_rne(-0.0567f32), f32_to_bf16_rne(-0.0693f32), f32_to_bf16_rne(-0.07875f32), f32_to_bf16_rne(-0.09135f32),
+            f32_to_bf16_rne(-0.0630f32), f32_to_bf16_rne(-0.0756f32), f32_to_bf16_rne(-0.08505f32), f32_to_bf16_rne(-0.09765f32),
+        ]
+        let total_g: u64 = v_u64 * kg
+        for i in 0u64..total_g {
+            let sel: u64 = (i ^ (i >> 5u64)) & 7u64
+            sp.write_at(i, sc_lut[sel])
+            bp.write_at(i, bi_lut[sel])
+        }
+
+        let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
+        let pack_t0 = std.perf.now_ns()
+        let .Some(msb) = stage_head_msb(ctx, .Some(ql)) else {
+            assert false
+            return
+        }
+        defer msb.free()
+        let pack_ms: f64 = (std.perf.now_ns() - pack_t0).to_f64() / 1e6
+        std.sys.Stdio.eprintln("[lmhead-cauchy] pack 248320x2048 Q6->Q4g256+L2: ${pack_ms} ms (${msb.len / 1048576u64} MiB)")
+
+        // Prepare 16 rows of realistic heavy-tailed Qwen4-like hidden states (aligned to target rows +
+        // competing runner-up row + heavy-tailed outlier channels), plus 16 pure-random rows.
+        let x_real = ctx.alloc_shared(16u64 * k_dim.to_u64() * 2u64)?
+        let x_rand = ctx.alloc_shared(16u64 * k_dim.to_u64() * 2u64)?
+        defer x_real.free()
+        defer x_rand.free()
+
+        let targets: [u64; 16] = [
+            17u64, 1024u64, 15_321u64, 42_000u64, 65_535u64, 88_888u64, 101_010u64, 123_456u64,
+            144_000u64, 160_007u64, 177_777u64, 199_999u64, 210_555u64, 225_000u64, 240_123u64, 248_319u64,
+        ]
+        let xr_host = Vec.filled<u16>(16u64 * k_dim.to_u64(), 0u16)
+        let xn_host = Vec.filled<u16>(16u64 * k_dim.to_u64(), 0u16)
+        for r in 0u64..16u64 {
+            let trow: u64 = targets[r]
+            let rrow: u64 = (trow + 777u64) % v_u64
+            for g in 0u64..kg {
+                let sc: f32 = bf16_to_f32_bits(sp.read_at(trow * kg + g))
+                let bi: f32 = bf16_to_f32_bits(bp.read_at(trow * kg + g))
+                let rsc: f32 = bf16_to_f32_bits(sp.read_at(rrow * kg + g))
+                let rbi: f32 = bf16_to_f32_bits(bp.read_at(rrow * kg + g))
+                for b16 in 0u64..4u64 {
+                    let wi: u64 = trow * kw + (g * 4u64 + b16) * 3u64
+                    let w0: u32 = wp.read_at(wi)
+                    let w1: u32 = wp.read_at(wi + 1u64)
+                    let w2: u32 = wp.read_at(wi + 2u64)
+                    let rwi: u64 = rrow * kw + (g * 4u64 + b16) * 3u64
+                    let rw0: u32 = wp.read_at(rwi)
+                    let rw1: u32 = wp.read_at(rwi + 1u64)
+                    let rw2: u32 = wp.read_at(rwi + 2u64)
+                    for j in 0u64..16u64 {
+                        let bit_off: u32 = (j * 6u64).to_u32()
+                        let qv: u32 = if bit_off <= 26u32 {
+                            (w0 >> bit_off) & 63u32
+                        } else if bit_off == 30u32 {
+                            ((w0 >> 30u32) | (w1 << 2u32)) & 63u32
+                        } else if bit_off < 60u32 {
+                            (w1 >> (bit_off - 32u32)) & 63u32
+                        } else if bit_off == 60u32 {
+                            ((w1 >> 28u32) | (w2 << 4u32)) & 63u32
+                        } else {
+                            (w2 >> (bit_off - 64u32)) & 63u32
+                        }
+                        let rqv: u32 = if bit_off <= 26u32 {
+                            (rw0 >> bit_off) & 63u32
+                        } else if bit_off == 30u32 {
+                            ((rw0 >> 30u32) | (rw1 << 2u32)) & 63u32
+                        } else if bit_off < 60u32 {
+                            (rw1 >> (bit_off - 32u32)) & 63u32
+                        } else if bit_off == 60u32 {
+                            ((rw1 >> 28u32) | (rw2 << 4u32)) & 63u32
+                        } else {
+                            (rw2 >> (bit_off - 64u32)) & 63u32
+                        }
+                        let w_val: f32 = qv.to_f32() * sc + bi
+                        let rw_val: f32 = rqv.to_f32() * rsc + rbi
+                        let k_idx: u64 = g * 64u64 + b16 * 16u64 + j
+                        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                        let noise: f32 = ((((st >> 40u64) & 255u64).to_f32() - 127.5f32) / 127.5f32) * 0.8f32
+                        // Heavy-tailed outlier channels every 512 dims (like Qwen4 post-RMSNorm)
+                        let outlier: f32 = if (k_idx & 511u64) == 7u64 { 6.0f32 } else { 0.0f32 }
+                        // Close competing runner-up (7.0 vs 6.5) + heavy-tailed noise -> realistic LLM entropy
+                        let x_val: f32 = w_val * 7.0f32 + rw_val * 6.5f32 + noise + outlier
+                        xr_host[r * k_dim.to_u64() + k_idx] = f32_to_bf16_rne(x_val)
+                        xn_host[r * k_dim.to_u64() + k_idx] = f32_to_bf16_rne(noise + (if (k_idx & 511u64) == 7u64 { 3.0f32 } else { 0.0f32 }))
+                    }
+                }
+            }
+        }
+        x_real.write_u16_slice(0u64, xr_host.view_of())?
+        x_rand.write_u16_slice(0u64, xn_host.view_of())?
+
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 48u64 * 1024u64 * 1024u64)?
+        defer scratch.free()
+        let ref_ids = ctx.alloc_shared(64u64)?
+        let pru_ids = ctx.alloc_shared(64u64)?
+        let diag_cnt = ctx.alloc_shared(64u64)?
+        defer ref_ids.free()
+        defer pru_ids.free()
+        defer diag_cnt.free()
+
+        for mode_idx in [0u32, 1u32] {
+            let label: str = if mode_idx == 0u32 { "heavy-tail" } else { "pure-rand" }
+            let x_cur = if mode_idx == 0u32 { x_real.as_ref() } else { x_rand.as_ref() }
+            for m_u32 in [1u32, 2u32, 4u32, 8u32, 12u32, 16u32] {
+                let m_u64: u64 = m_u32.to_u64()
+                // 1. Verify exact argmax parity vs brute-force Q6 greedy
+                let cmd = ctx.begin_batch()?
+                encode_greedy_head(mut cmd, ctx, mut scratch, x_cur, ref_ids.as_ref(), .None, m_u32, vocab, .Some(ql))?
+                encode_greedy_head(mut cmd, ctx, mut scratch, x_cur, pru_ids.as_ref(), .None, m_u32, vocab, .Some(ql), .Some(msb.as_ref()))?
+                let _ = cmd.commit_and_wait()?
+
+                let r_out = Vec.filled<i32>(m_u64, -1i32)
+                let p_out = Vec.filled<i32>(m_u64, -2i32)
+                ref_ids.read_i32_slice(0u64, mut r_out)?
+                pru_ids.read_i32_slice(0u64, mut p_out)?
+                for ri in 0u64..m_u64 {
+                    assert r_out[ri] == p_out[ri]
+                }
+
+                // 2. Measure exact survivor count via prep_x -> coarse -> seed -> filter
+                let saved = scratch.offset
+                let xs_b = scratch.alloc(m_u64 * 8u64)?
+                let ub_b = scratch.alloc(m_u64 * v_u64 * 2u64)?
+                let id_b = scratch.alloc(m_u64 * v_u64 * 4u64)?
+                let lb_b = scratch.alloc(m_u64 * 4u64)?
+                let m_bytes = [0u8; 4]
+                put_u32_le(mut m_bytes, 0u64, m_u32)
+                let coarse_smem: u64 = if m_u32 == 1u32 { 4_160u64 } else if m_u32 <= 8u32 { 10_880u64 } else { 13_056u64 }
+                let dcmd = ctx.begin_batch()?
+                dcmd.set_pso(ctx, "qwen4_head_prep_x")?
+                dcmd.set_bufs(0u64, [x_cur, xs_b, lb_b, diag_cnt.as_ref(), id_b])?
+                dcmd.dispatch_tg(1u64, m_u64, 1u64, 128u64, 1u64, 1u64)?
+                dcmd.set_pso(ctx, "qwen4_head_coarse")?
+                dcmd.set_bufs(0u64, [x_cur, xs_b, msb.as_ref(), ub_b, id_b])?
+                dcmd.set_bytes(5u64, m_bytes)?
+                dcmd.set_tg_mem(0u64, coarse_smem)?
+                dcmd.dispatch_tg(7760u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                dcmd.set_pso(ctx, "qwen4_head_seed")?
+                dcmd.set_bufs(0u64, [x_cur, ql.w, ql.s, ql.b, id_b, lb_b])?
+                dcmd.dispatch_tg(64u64, m_u64, 1u64, 128u64, 1u64, 1u64)?
+                dcmd.set_pso(ctx, "qwen4_head_filter")?
+                dcmd.set_bufs(0u64, [ub_b, lb_b, id_b, diag_cnt.as_ref()])?
+                dcmd.dispatch_tg(1940u64, m_u64, 1u64, 128u64, 1u64, 1u64)?
+                let _ = dcmd.commit_and_wait()?
+                scratch.offset = saved
+
+                let cnts = Vec.filled<i32>(m_u64, 0i32)
+                diag_cnt.read_i32_slice(0u64, mut cnts)?
+                let tot_surv: u64 = 0u64
+                for ri in 0u64..m_u64 { tot_surv += cnts[ri].to_u64() }
+                let avg_surv: f64 = tot_surv.to_f64() / m_u64.to_f64()
+                let surv_pct: f64 = 100.0 * avg_surv / v_u64.to_f64()
+                if mode_idx == 0u32 {
+                    assert surv_pct < 0.2
+                }
+
+                // 3. Time brute-force Q6 vs Cauchy-Schwarz pruned (1 warmup + 3 timed runs)
+                let bf_sum: f64 = 0.0
+                let pr_sum: f64 = 0.0
+                for it in 0u32..4u32 {
+                    let c_bf = ctx.begin_batch()?
+                    encode_greedy_head(mut c_bf, ctx, mut scratch, x_cur, ref_ids.as_ref(), .None, m_u32, vocab, .Some(ql))?
+                    let t_bf = c_bf.commit_and_wait()?
+                    let c_pr = ctx.begin_batch()?
+                    encode_greedy_head(mut c_pr, ctx, mut scratch, x_cur, pru_ids.as_ref(), .None, m_u32, vocab, .Some(ql), .Some(msb.as_ref()))?
+                    let t_pr = c_pr.commit_and_wait()?
+                    if it > 0u32 { bf_sum += t_bf; pr_sum += t_pr }
+                }
+                let bf_ms: f64 = bf_sum / 3.0
+                let pr_ms: f64 = pr_sum / 3.0
+                let spd: f64 = bf_ms / pr_ms
+                if mode_idx == 0u32 {
+                    assert pr_ms < bf_ms
+                }
+                std.sys.Stdio.eprintln(
+                    "[lmhead-cauchy] ${label} M=${m_u32}: 0/${m_u32} mismatch | surv=${avg_surv} (${surv_pct}%) | Q6=${bf_ms} ms vs Cauchy=${pr_ms} ms (${spd}x)"
+                )
+            }
+        }
+
+        // Verify all-negative logits (ordered-int threshold handles negative maxima with 0 mismatches)
+        for i in 0u64..total_g {
+            bp.write_at(i, f32_to_bf16_rne(-0.5f32))
+        }
+        let .Some(msb_neg) = stage_head_msb(ctx, .Some(ql)) else { assert false; return }
+        defer msb_neg.free()
+        let x_pos = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
+        defer x_pos.free()
+        let xp_host = Vec.filled<u16>(4u64 * k_dim.to_u64(), f32_to_bf16_rne(0.25f32))
+        for r in 0u64..4u64 { xp_host[r * k_dim.to_u64() + r] = f32_to_bf16_rne(1.0f32) }
+        x_pos.write_u16_slice(0u64, xp_host.view_of())?
+        let c_neg = ctx.begin_batch()?
+        encode_greedy_head(mut c_neg, ctx, mut scratch, x_pos.as_ref(), ref_ids.as_ref(), .None, 4u32, vocab, .Some(ql))?
+        encode_greedy_head(mut c_neg, ctx, mut scratch, x_pos.as_ref(), pru_ids.as_ref(), .None, 4u32, vocab, .Some(ql), .Some(msb_neg.as_ref()))?
+        let _ = c_neg.commit_and_wait()?
+        let rn = Vec.filled<i32>(4u64, -1i32)
+        let pn = Vec.filled<i32>(4u64, -2i32)
+        ref_ids.read_i32_slice(0u64, mut rn)?
+        pru_ids.read_i32_slice(0u64, mut pn)?
+        assert rn == pn
     }
 }
