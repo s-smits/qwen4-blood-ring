@@ -38,6 +38,22 @@ priv struct VocabPartData {
     chunk_w: [u64; 16]
 }
 
+/// One GPU↔ANE decode synchronization step inside a single unbroken `MTLCommandBuffer`.
+@derive(Copy)
+pub struct AneEventStep {
+    pub mdl: ObjcHandle
+    pub req: ObjcHandle
+    pub surfaces: SurfacePair
+    pub cin: u64
+    pub cout: u64
+    pub seq: u64
+    pub tokens: u64
+    pub src_bf16: std.ffi.Ptr<u8>
+    pub dst_bf16: std.ffi.MutPtr<u8>
+    pub wait_val: u64
+    pub signal_val: u64
+}
+
 priv linear enum WorkerJob {
     VocabArgmax {
         io_in: IoSurfaceHandle
@@ -76,6 +92,11 @@ priv linear enum WorkerJob {
         dst_bf16: std.ffi.MutPtr<u8>
         reply: std.sync.Sink<Result<u64, AneError>>
     }
+    EvalEventChain {
+        event: ObjcHandle
+        steps: Vec<AneEventStep>
+        reply: std.sync.Sink<Result<u64, AneError>>
+    }
     Barrier {
         reply: std.sync.Sink<()>
     }
@@ -88,6 +109,7 @@ priv fn drop_worker_job(move job: WorkerJob) {
         .LinearPacked { reply, .. } => std.sync.Sink.release(move reply),
         .EvalDirect { reply, .. } => std.sync.Sink.release(move reply),
         .EvalBf16 { reply, .. } => std.sync.Sink.release(move reply),
+        .EvalEventChain { reply, .. } => std.sync.Sink.release(move reply),
         .Barrier { reply } => std.sync.Sink.release(move reply),
         .Shutdown => (),
     }
@@ -464,6 +486,43 @@ priv fn ane_worker_loop(
                 last_bf16_tokens = tokens
                 let _ = Shared.with(inflight) { a => a.fetch_sub(1u64, .Release) }
                 let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            },
+            .EvalEventChain { event, steps, reply } => {
+                let total_ns: u64 = 0u64
+                let final_sig: u64 = if steps.is_empty() { 0u64 } else { steps[steps.len() - 1u64].signal_val }
+                let chain_res = try {
+                    for i in 0u64..steps.len() {
+                        let st = steps[i]
+                        let deadline = std.perf.now_ns() + 5_000_000_000u64
+                        let spins: u32 = 0u32
+                        while AneSys.event_signaled_value(event) < st.wait_val {
+                            spins += 1u32
+                            if (spins & 63u32) == 0u32 {
+                                if std.perf.now_ns() >= deadline {
+                                    fail AneError.WorkerFailed { detail: "MTLSharedEvent wait timeout in ANE decode chain" }
+                                }
+                                let _ = AneSys.sched_yield()
+                            }
+                        }
+                        let surf_id = st.surfaces.in_0.raw_addr()
+                        let prev_tokens = if surf_id == last_bf16_surf { last_bf16_tokens } else { st.seq }
+                        let step_ns = eval_bf16_impl(
+                            st.mdl, st.req, st.surfaces, opts, st.cin, st.cout, st.seq, st.tokens,
+                            prev_tokens, st.src_bf16, st.dst_bf16, mut bf16_work, mut work_in_fp16,
+                        )?
+                        last_bf16_surf = surf_id
+                        last_bf16_tokens = st.tokens
+                        total_ns += step_ns
+                        AneSys.event_set_signaled_value(event, st.signal_val)
+                    }
+                    total_ns
+                }
+                if chain_res is .Err(_) && final_sig > 0u64 {
+                    AneSys.event_set_signaled_value(event, final_sig)
+                }
+                let _ = Shared.with(inflight) { a => a.fetch_sub(1u64, .Release) }
+                let _ = reply.send(move chain_res)
                 std.sync.Sink.release(move reply)
             },
             .Barrier { reply } => {
@@ -1061,6 +1120,56 @@ pub fn AneSharedExpertLut4.surfaces(se: AneSharedExpertLut4) -> SurfacePair {
 
 pub fn AneSharedExpertLut4.eval_direct_async(ctx: AneContext, se: AneSharedExpertLut4) -> AneEvalWaitHandle fails { AneError } {
     AneLinear.eval_direct_async(ctx, se.inner)?
+}
+
+pub fn AneSharedExpertLut4.make_event_step(
+    se: AneSharedExpertLut4,
+    src_bf16: std.ffi.Ptr<u16>,
+    dst_bf16: std.ffi.MutPtr<u16>,
+    tokens: u64,
+    wait_val: u64,
+    signal_val: u64,
+) -> AneEventStep needs { std.Unsafe } fails { AneError } {
+    if tokens == 0u64 || tokens > se.seq {
+        fail .InvalidArgs { detail: "AneSharedExpertLut4 event step tokens out of range" }
+    }
+    AneEventStep {
+        mdl: se.inner.mdl,
+        req: se.inner.req_0,
+        surfaces: se.inner.surfaces,
+        cin: se.inner.cin,
+        cout: se.inner.cout,
+        seq: se.inner.seq,
+        tokens,
+        src_bf16: std.ffi.Ptr.from_raw<u8>(src_bf16.raw()),
+        dst_bf16: std.ffi.MutPtr.from_raw<u8>(dst_bf16.raw()),
+        wait_val,
+        signal_val,
+    }
+}
+
+pub fn AneContext.submit_event_chain(
+    ctx: AneContext,
+    event_raw: u64,
+    move steps: Vec<AneEventStep>,
+) -> AneEvalWaitHandle needs { std.Unsafe } fails { AneError } {
+    if event_raw == 0u64 {
+        fail .InvalidArgs { detail: "submit_event_chain requires non-null MTLSharedEvent" }
+    }
+    let reply_ch = std.sync.Channel.unbounded<Result<u64, AneError>>()
+    let reply_tx = reply_ch.sink()
+    let _ = Shared.with(ctx.inflight) { a => a.fetch_add(1u64, .AcqRel) }
+    let job = WorkerJob.EvalEventChain {
+        event: ObjcHandle.from_raw(event_raw),
+        steps: move steps,
+        reply: move reply_tx,
+    }
+    if !send_worker_job(ctx.worker_tx, move job) {
+        let _ = Shared.with(ctx.inflight) { a => a.fetch_sub(1u64, .Release) }
+        std.sync.Channel.release(move reply_ch)
+        fail .WorkerFailed { detail: "ANE worker channel closed" }
+    }
+    AneEvalWaitHandle { rx: move reply_ch }
 }
 
 pub fn AneSharedExpertLut4.eval_bf16_async(
