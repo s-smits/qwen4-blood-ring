@@ -20,7 +20,7 @@ pub fn GpuBuffer.slice(buf: GpuBuffer, offset: u64, sub_len: u64) -> BufferRef r
 pub struct ScratchArena { pub buf: GpuBuffer, pub offset: u64, pub peak_offset: u64 }
 
 pub struct MetalContext {
-    pub device: ObjcHandle, pub queue: ObjcHandle,
+    pub device: ObjcHandle, pub queue: ObjcHandle, pub residency_set: ObjcHandle,
     pub psos: Map<str, ObjcHandle>, pub libs: Vec<ObjcHandle>, pub weight_chunks: Vec<ObjcHandle>,
     pub max_buffer_len: u64, pub recommended_working_set: u64,
 }
@@ -33,7 +33,8 @@ pub fn MetalContext.init() -> MetalContext needs { MetalSys } fails { MetalError
     errdefer MetalSys.release(dev)
     let .Some(q) = MetalSys.new_queue(dev) else { fail MetalError.QueueCreateFailed }
     MetalContext {
-        device: dev, queue: q, psos: Map.new<str, ObjcHandle>(), libs: [], weight_chunks: [],
+        device: dev, queue: q, residency_set: ObjcHandle.zero(),
+        psos: Map.new<str, ObjcHandle>(), libs: [], weight_chunks: [],
         max_buffer_len: MetalSys.max_buffer_length(dev), recommended_working_set: MetalSys.recommended_max_working_set_size(dev),
     }
 }
@@ -50,18 +51,92 @@ pub fn MetalContext.get_pso(ctx: MetalContext, name: str) -> ObjcHandle fails { 
 }
 
 pub fn MetalContext.destroy(move ctx: MetalContext) needs { MetalSys } {
+    if !ctx.residency_set.is_null() {
+        MetalSys.queue_remove_residency_set(ctx.queue, ctx.residency_set)
+        MetalSys.residency_end(ctx.residency_set)
+        MetalSys.residency_remove_all(ctx.residency_set)
+        MetalSys.commit(ctx.residency_set)
+        MetalSys.release(ctx.residency_set)
+    }
     for pso in ctx.psos.values_view() { release_nonnull(pso) }
     for chunk in ctx.weight_chunks { release_nonnull(chunk) }
     for lib in ctx.libs { release_nonnull(lib) }
     release_nonnull(ctx.queue); release_nonnull(ctx.device)
 }
 
-/// Compiles MSL source at runtime (Metal 3.2 + fast math) and registers each named kernel PSO.
+priv fn MetalContext.ensure_residency_set(mut ctx: MetalContext, initial_cap: u64) -> ObjcHandle needs { MetalSys } fails { MetalError } {
+    if !ctx.residency_set.is_null() { return ctx.residency_set }
+    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
+    let .Some(desc) = MetalSys.new_objc(MetalSys.residency_set_desc_cls()) else {
+        fail MetalError.ResidencySetFailed { detail: "MTLResidencySetDescriptor new returned nil" }
+    }
+    defer MetalSys.release(desc)
+    if initial_cap > 0u64 { MetalSys.set_initial_capacity(desc, initial_cap) }
+    let err: Option<ObjcHandle> = .None
+    let .Some(set) = MetalSys.new_residency_set(ctx.device, desc, mut err) else {
+        fail MetalError.ResidencySetFailed { detail: nserror_description(err) }
+    }
+    MetalSys.queue_add_residency_set(ctx.queue, set)
+    ctx.residency_set = set
+    set
+}
+
+/// Pins Metal buffer/heap allocations into the context's queue-level Metal 3.2 `MTLResidencySet`.
+pub fn MetalContext.pin_handles(mut ctx: MetalContext, handles: [ObjcHandle]) needs { MetalSys } fails { MetalError } {
+    if handles.is_empty() { return }
+    let set = ctx.ensure_residency_set(handles.len())?
+    for h in handles { if !h.is_null() { MetalSys.residency_add_alloc(set, h) } }
+    MetalSys.commit(set)
+}
+
+/// Pins `BufferRef` backing allocations into the queue-level `MTLResidencySet`.
+pub fn MetalContext.pin_residency(mut ctx: MetalContext, bufs: [BufferRef]) needs { MetalSys } fails { MetalError } {
+    if bufs.is_empty() { return }
+    let set = ctx.ensure_residency_set(bufs.len())?
+    for b in bufs { if !b.handle.is_null() { MetalSys.residency_add_alloc(set, b.handle) } }
+    MetalSys.commit(set)
+}
+
+/// Pins all registered mmap weight chunks into the queue-level `MTLResidencySet`.
+pub fn MetalContext.pin_weight_chunks(mut ctx: MetalContext) needs { MetalSys } fails { MetalError } {
+    ctx.pin_handles(ctx.weight_chunks.view_of())?
+}
+
+/// Removes allocations from the queue-level `MTLResidencySet` and commits the update.
+pub fn MetalContext.unpin_handles(ctx: MetalContext, handles: [ObjcHandle]) needs { MetalSys } {
+    if ctx.residency_set.is_null() || handles.is_empty() { return }
+    for h in handles { if !h.is_null() { MetalSys.residency_remove_alloc(ctx.residency_set, h) } }
+    MetalSys.commit(ctx.residency_set)
+}
+
+pub fn MetalContext.unpin_residency(ctx: MetalContext, bufs: [BufferRef]) needs { MetalSys } {
+    if ctx.residency_set.is_null() || bufs.is_empty() { return }
+    for b in bufs { if !b.handle.is_null() { MetalSys.residency_remove_alloc(ctx.residency_set, b.handle) } }
+    MetalSys.commit(ctx.residency_set)
+}
+
+pub fn MetalContext.request_residency(ctx: MetalContext) needs { MetalSys } {
+    if !ctx.residency_set.is_null() { MetalSys.residency_request(ctx.residency_set) }
+}
+
+pub fn MetalContext.end_residency(ctx: MetalContext) needs { MetalSys } {
+    if !ctx.residency_set.is_null() { MetalSys.residency_end(ctx.residency_set) }
+}
+
+pub fn MetalContext.residency_count(ctx: MetalContext) -> u64 needs { MetalSys } {
+    if ctx.residency_set.is_null() { 0u64 } else { MetalSys.residency_allocation_count(ctx.residency_set) }
+}
+
+pub fn MetalContext.residency_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } {
+    if ctx.residency_set.is_null() { 0u64 } else { MetalSys.residency_allocated_size(ctx.residency_set) }
+}
+
+/// Compiles MSL source at runtime (Metal 3.2 + MTLMathModeFast) and registers each named kernel PSO.
 pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names: [str]) needs { MetalSys, std.sys.Stdio } fails { MetalError } {
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(opts) = MetalSys.new_compile_options(MetalSys.compile_options_cls()) else { fail MetalError.CompileOptionsFailed }
+    let .Some(opts) = MetalSys.new_objc(MetalSys.compile_options_cls()) else { fail MetalError.CompileOptionsFailed }
     defer MetalSys.release(opts)
-    MetalSys.set_fast_math_enabled(opts, 1u8); MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_2)
+    MetalSys.set_math_mode(opts, MTL_MATH_MODE_FAST); MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_2)
 
     let lib_err: Option<ObjcHandle> = .None
     let .Some(lib) = MetalSys.new_library_src(ctx.device, nsstring_from_str(source)?, .Some(opts), mut lib_err) else {
