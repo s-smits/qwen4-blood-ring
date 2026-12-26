@@ -27,13 +27,17 @@ pub fn qlinear_kernel_names() -> Vec<str> {
 /// Canonical Hyper-Connection kernel names in `shaders/hc_kernels.metal`.
 pub fn hc_kernel_names() -> Vec<str> {
     let out: Vec<str> = [
-        "qwen4_hc_fused_norm", "qwen4_hc_fused_write_norm", "qwen4_hc_write_only",
+        "qwen4_hc_fused_norm", "qwen4_hc_fused_write_norm",
+        "qwen4_hc_fused_norm_inj", "qwen4_hc_fused_write_norm_inj",
+        "qwen4_hc_write_only",
         "qwen4_hc_down_v5_q8", "qwen4_hc_down_mma_q8",
         "qwen4_hc_up_v5_q8", "qwen4_hc_up_mma_q8",
         "qwen4_hc_prefill_silu_div4", "qwen4_hc_prefill_tail_inject",
     ]
     out
 }
+
+priv const HC_FLAG_INJ_PART: u32 = 8u32
 
 /// Canonical Zinc v3 + Prefill MoE kernel names in `shaders/zinc_moe.metal`.
 pub fn zinc_moe_kernel_names() -> Vec<str> {
@@ -60,20 +64,26 @@ priv fn qlinear_bn(bm: u32) -> u64 {
 }
 
 priv fn select_qlinear_kernel(bits: u32, gs: u32, bm: u32) -> str fails { qwen4_metal.MetalError } {
-    let suffix = match (bits, gs) {
-        (4u32, 64u32) => "q4_g64",
-        (6u32, 64u32) => "q6_g64",
-        (8u32, 64u32) => "q8_g64",
-        (8u32, 128u32) => "q8_g128",
+    match (bm, bits, gs) {
+        (1u32,  4u32, 64u32)  => "qwen4_qmv_q4_g64",
+        (1u32,  6u32, 64u32)  => "qwen4_qmv_q6_g64",
+        (1u32,  8u32, 64u32)  => "qwen4_qmv_q8_g64",
+        (1u32,  8u32, 128u32) => "qwen4_qmv_q8_g128",
+        (8u32,  4u32, 64u32)  => "qwen4_qmm_skinny8_q4_g64",
+        (8u32,  6u32, 64u32)  => "qwen4_qmm_skinny8_q6_g64",
+        (8u32,  8u32, 64u32)  => "qwen4_qmm_skinny8_q8_g64",
+        (8u32,  8u32, 128u32) => "qwen4_qmm_skinny8_q8_g128",
+        (16u32, 4u32, 64u32)  => "qwen4_qmm_skinny16_q4_g64",
+        (16u32, 6u32, 64u32)  => "qwen4_qmm_skinny16_q6_g64",
+        (16u32, 8u32, 64u32)  => "qwen4_qmm_skinny16_q8_g64",
+        (16u32, 8u32, 128u32) => "qwen4_qmm_skinny16_q8_g128",
+        (_,     4u32, 64u32)  => "qwen4_qmm_q4_g64",
+        (_,     6u32, 64u32)  => "qwen4_qmm_q6_g64",
+        (_,     8u32, 64u32)  => "qwen4_qmm_q8_g64",
+        (_,     8u32, 128u32) => "qwen4_qmm_q8_g128",
         _ => fail qwen4_metal.MetalError.InvalidArgument {
             detail: "unsupported QLinear affine format (bits=$bits, gs=$gs)",
         },
-    }
-    match bm {
-        1u32 => "qwen4_qmv_$suffix",
-        8u32 => "qwen4_qmm_skinny8_$suffix",
-        16u32 => "qwen4_qmm_skinny16_$suffix",
-        _ => "qwen4_qmm_$suffix",
     }
 }
 
@@ -246,35 +256,53 @@ pub fn encode_hc_forward_ex(
     let xn = scratch.alloc(rows_u64 * 8192u64 * 2u64)?
     let act = scratch.alloc(rows_u64 * 256u64 * 2u64)?
 
+    let fuse_inj: bool = can_use_v5 && has_inject_bool
+    let inj_w = match hc.inject { .Some(iw) => iw, .None => hc.down }
+    let inj_part = if fuse_inj { scratch.alloc(rows_u64 * 16u64 * 4u64)? } else { act }
+
     let base_flags: u32 = (if rmsnorm_ones_centered { 0u32 } else { HC_FLAG_ZERO_CENTERED })
         | (if !can_use_v5 { HC_FLAG_PRECISE_RSQRT } else { 0u32 })
+        | (if fuse_inj { HC_FLAG_INJ_PART } else { 0u32 })
         | (if cmd.independent_rows { INDEPENDENT_ROWS } else { 0u32 })
     let hc_params = hc_pack_params(hc, rows, has_inject_u32, has_write_u32, base_flags)
 
     match (prev_branch, prev_inj) {
         (.Some(br), .Some(pi)) => {
-            cmd.set_pso(ctx, "qwen4_hc_fused_write_norm")?
-            cmd.set_bufs(0u64, [h, br, pi, hc.norm, h, xn])?
-            cmd.set_bytes(6u64, hc_params)?
+            if fuse_inj {
+                cmd.set_pso(ctx, "qwen4_hc_fused_write_norm_inj")?
+                cmd.set_bufs(0u64, [h, br, pi, hc.norm, h, xn, inj_w.w, inj_w.s, inj_w.b, inj_part])?
+                cmd.set_bytes(10u64, hc_params)?
+            } else {
+                cmd.set_pso(ctx, "qwen4_hc_fused_write_norm")?
+                cmd.set_bufs(0u64, [h, br, pi, hc.norm, h, xn])?
+                cmd.set_bytes(6u64, hc_params)?
+            }
             cmd.dispatch_tg(1u64, 4u64, rows_u64, 256u64, 1u64, 1u64)?
         }
         _ => {
-            cmd.set_pso(ctx, "qwen4_hc_fused_norm")?
-            cmd.set_bufs(0u64, [h, hc.norm, xn])?
-            cmd.set_bytes(3u64, hc_params)?
+            if fuse_inj {
+                cmd.set_pso(ctx, "qwen4_hc_fused_norm_inj")?
+                cmd.set_bufs(0u64, [h, hc.norm, xn, inj_w.w, inj_w.s, inj_w.b, inj_part])?
+                cmd.set_bytes(7u64, hc_params)?
+            } else {
+                cmd.set_pso(ctx, "qwen4_hc_fused_norm")?
+                cmd.set_bufs(0u64, [h, hc.norm, xn])?
+                cmd.set_bytes(3u64, hc_params)?
+            }
             cmd.dispatch_tg(1u64, 4u64, rows_u64, 256u64, 1u64, 1u64)?
         }
     }
+    cmd.memory_barrier_buffers()?
 
-    let inj_w = match hc.inject { .Some(iw) => iw, .None => hc.down }
     if can_use_v5 {
         let inj_buf = match inj_opt { .Some(ib) => ib, .None => act }
-        let n_tgs: u64 = (if rows <= 4u32 { 64u64 } else { 32u64 }) + (if has_inject_bool { 1u64 } else { 0u64 })
+        let n_tgs: u64 = if rows <= 4u32 { 64u64 } else { 32u64 }
         let gz_mma: u64 = if rows <= 4u32 { 1u64 } else { ceil_div_u64(rows_u64, 8u64) }
         cmd.set_pso(ctx, if rows <= 4u32 { "qwen4_hc_down_v5_q8" } else { "qwen4_hc_down_mma_q8" })?
-        cmd.set_bufs(0u64, [xn, hc.down.w, hc.down.s, hc.down.b, inj_w.w, inj_w.s, inj_w.b, act, inj_buf])?
+        cmd.set_bufs(0u64, [xn, hc.down.w, hc.down.s, hc.down.b, if fuse_inj { inj_part } else { inj_w.w }, inj_w.s, inj_w.b, act, inj_buf])?
         cmd.set_bytes(9u64, hc_params)?
         cmd.dispatch_tg(1u64, n_tgs, gz_mma, 32u64, 8u64, 1u64)?
+        cmd.memory_barrier_buffers()?
 
         let up_v5: bool = rows <= 2u32 || (rows <= 4u32 && cmd.independent_rows)
         cmd.set_pso(ctx, if up_v5 { "qwen4_hc_up_v5_q8" } else { "qwen4_hc_up_mma_q8" })?
@@ -282,16 +310,8 @@ pub fn encode_hc_forward_ex(
         cmd.set_bytes(6u64, hc_params)?
         cmd.dispatch_tg(1u64, 128u64, if up_v5 { 1u64 } else { ceil_div_u64(rows_u64, 8u64) }, 32u64, 4u64, 1u64)?
     } else {
-        encode_qlinear(mut cmd, ctx, hc.down, xn, act, rows)?
-        cmd.set_pso(ctx, "qwen4_hc_prefill_silu_div4")?
-        cmd.set_bufs(0u64, [act, act])?
-        cmd.set_bytes(2u64, hc_params)?
-        cmd.dispatch_tg(ceil_div_u64(rows_u64 * 256u64, 256u64), 1u64, 1u64, 256u64, 1u64, 1u64)?
-
-        let up_raw = scratch.alloc(rows_u64 * 8192u64 * 2u64)?
-        encode_qlinear(mut cmd, ctx, hc.up, act, up_raw, rows)?
-
         let use_raw_inj: bool = has_inject_bool && (inj_w.bits != 8u32 || inj_w.gs != 64u32)
+        encode_qlinear(mut cmd, ctx, hc.down, xn, act, rows)?
         let inj_b2 = if use_raw_inj {
             let inj_raw = scratch.alloc(rows_u64 * 4u64 * 2u64)?
             encode_qlinear(mut cmd, ctx, inj_w, xn, inj_raw, rows)?
@@ -299,6 +319,18 @@ pub fn encode_hc_forward_ex(
         } else {
             inj_w.w
         }
+        cmd.memory_barrier_buffers()?
+
+        cmd.set_pso(ctx, "qwen4_hc_prefill_silu_div4")?
+        cmd.set_bufs(0u64, [act, act])?
+        cmd.set_bytes(2u64, hc_params)?
+        cmd.dispatch_tg(ceil_div_u64(rows_u64 * 256u64, 256u64), 1u64, 1u64, 256u64, 1u64, 1u64)?
+        cmd.memory_barrier_buffers()?
+
+        let up_raw = scratch.alloc(rows_u64 * 8192u64 * 2u64)?
+        encode_qlinear(mut cmd, ctx, hc.up, act, up_raw, rows)?
+        cmd.memory_barrier_buffers()?
+
         let inj_out = match inj_opt { .Some(ib) => ib, .None => mixed }
         let tail_params = hc_pack_params(hc, rows, has_inject_u32, has_write_u32, if use_raw_inj { base_flags | HC_FLAG_INJ_RAW } else { base_flags })
 
@@ -373,18 +405,14 @@ priv fn qlinear_matches(w: QLinearWeights, n: u32, k: u32, bits: u32, gs: u32) -
     w.n == n && w.k == k && w.bits == bits && w.gs == gs
 }
 
-pub fn encode_shared_expert_gpu(
-    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    moe: MoeLayerWeights, x: qwen4_metal.BufferRef, shared_y: qwen4_metal.BufferRef, num_tokens: u32,
+priv fn encode_shared_expert_gu(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    moe: MoeLayerWeights, x: qwen4_metal.BufferRef, se_h: qwen4_metal.BufferRef, num_tokens: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    if num_tokens == 0u32 { return }
     if moe.se_gate.bits != 8u32 || moe.se_gate.gs != 128u32 || moe.se_up.bits != 8u32 || moe.se_up.gs != 128u32 {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "shared expert gate/up requires Q8 g128" }
     }
-    let saved_off: u64 = scratch.offset
-    defer { scratch.offset = saved_off }
     let inter_u64: u64 = moe.se_gate.n.to_u64()
-    let se_h = scratch.alloc(num_tokens.to_u64() * inter_u64 * 2u64)?
     let se_params = pack_qlinear_params(
         num_tokens, moe.se_gate.n, moe.se_gate.k, 8u32, 128u32,
         moe.se_gate.w_stride(), moe.se_gate.g_stride(), 0u32,
@@ -398,6 +426,18 @@ pub fn encode_shared_expert_gpu(
     } else {
         cmd.dispatch_tg(ceil_div_u64(inter_u64, 32u64), ceil_div_u64(num_tokens.to_u64(), 32u64), 1u64, 128u64, 1u64, 1u64)?
     }
+}
+
+pub fn encode_shared_expert_gpu(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    moe: MoeLayerWeights, x: qwen4_metal.BufferRef, shared_y: qwen4_metal.BufferRef, num_tokens: u32,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    if num_tokens == 0u32 { return }
+    let saved_off: u64 = scratch.offset
+    defer { scratch.offset = saved_off }
+    let se_h = scratch.alloc(num_tokens.to_u64() * moe.se_gate.n.to_u64() * 2u64)?
+    encode_shared_expert_gu(mut cmd, ctx, moe, x, se_h, num_tokens)?
+    cmd.memory_barrier_buffers()?
     encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)?
 }
 
@@ -439,13 +479,10 @@ priv fn encode_moe_impl(
         && qlinear_matches(moe.se_gate, 512u32, 2048u32, 8u32, 128u32)
         && qlinear_matches(moe.se_up, 512u32, 2048u32, 8u32, 128u32)
         && qlinear_matches(moe.se_down, 2048u32, 512u32, 8u32, 128u32)
+    let split_shared = need_shgate && !join_shared
 
     let shared_y = match mode {
-        .GpuFused => {
-            let sy = scratch.alloc(t_u64 * 2048u64 * 2u64)?
-            if !join_shared { encode_shared_expert_gpu(mut cmd, ctx, mut scratch, moe, x, sy, num_tokens)? }
-            sy
-        }
+        .GpuFused => scratch.alloc(t_u64 * 2048u64 * 2u64)?,
         .AnePregated { shared_y } => shared_y,
         .RoutedOnly => y,
     }
@@ -456,61 +493,79 @@ priv fn encode_moe_impl(
     let scores = scratch.alloc(t_u64 * 8u64 * 4u64)?
     let h_mid = scratch.alloc(t_u64 * 8u64 * 512u64 * 2u64)?
 
+    // Reserve OXIL routing buffers before `se_mark` so `se_h` can be released before `d_part`.
+    let ox_active = if oxil { scratch.alloc(256u64 * 4u64)? } else { logits }
+    let ox_offsets = if oxil { scratch.alloc(257u64 * 4u64)? } else { logits }
+    let ox_num_active = if oxil { scratch.alloc(16u64)? } else { logits }
+    let ox_indirect = if oxil { scratch.alloc(24u64)? } else { logits }
+
+    let se_mark: u64 = scratch.offset
+    let se_h = if join_shared {
+        scratch.alloc(t_u64 * 1024u64)?
+    } else if split_shared {
+        scratch.alloc(t_u64 * moe.se_gate.n.to_u64() * 2u64)?
+    } else {
+        shared_y
+    }
+
     let gate = moe.se_router_gate
     let shgate_w = if gate.w.handle.is_null() { moe.gate_bf16 } else { gate.w }
     let shgate_s = if gate.s.handle.is_null() { moe.gate_bf16 } else { gate.s }
     let shgate_b = if gate.b.handle.is_null() { moe.gate_bf16 } else { gate.b }
-    let se_h = if join_shared { scratch.alloc(t_u64 * 1024u64)? } else { shared_y }
     let short = oxil || num_tokens <= 16u32 || route is .ZincPairs
     let route_gu_mma = join_shared && num_tokens >= 5u32 && num_tokens <= 16u32
     let router = if route_gu_mma { "qwen4_zinc_route_gu_mma" }
         else if join_shared { "qwen4_zinc_route_gu" }
         else if short { "qwen4_zinc_v3_rtr_multi" } else { "qwen4_moe_prefill_router_bf16" }
 
+    // Stage 1: Router (and shared-expert GU concurrently when split_shared).
+    if split_shared { encode_shared_expert_gu(mut cmd, ctx, moe, x, se_h, num_tokens)? }
     cmd.set_pso(ctx, router)?
     cmd.set_bufs(0u64, [x, moe.gate_bf16, shgate_w, shgate_s, shgate_b, logits, out_shgate])?
     if join_shared {
         cmd.set_bufs(7u64, [moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, se_h])?
         cmd.set_bytes(14u64, zinc_params)?
         if route_gu_mma {
-            cmd.dispatch_tg(41u64, ceil_div_u64(t_u64, 8u64), 1u64, 128u64, 1u64, 1u64)?
+            cmd.dispatch_tg(40u64, ceil_div_u64(t_u64, 8u64), 1u64, 128u64, 1u64, 1u64)?
         } else {
-            cmd.dispatch_tg(257u64, 1u64, 1u64, 32u64, 2u64, 1u64)?
+            cmd.dispatch_tg(256u64, 1u64, 1u64, 32u64, 2u64, 1u64)?
         }
     } else {
         cmd.set_bytes(7u64, zinc_params)?
         if short {
-            cmd.dispatch_tg(1u64, if need_shgate { 33u64 } else { 32u64 }, 1u64, 32u64, 8u64, 1u64)?
+            cmd.dispatch_tg(1u64, 32u64, 1u64, 32u64, 8u64, 1u64)?
         } else {
             cmd.dispatch_tg(if need_shgate { 9u64 } else { 8u64 }, ceil_div_u64(t_u64, 32u64), 1u64, 32u64, 4u64, 1u64)?
         }
     }
+    cmd.memory_barrier_buffers()?
 
     if oxil {
-        if join_shared { encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)? }
-        let active_experts = scratch.alloc(256u64 * 4u64)?
-        let exp_offsets = scratch.alloc(257u64 * 4u64)?
-        let num_active_experts = scratch.alloc(16u64)?
-        let indirect_args = scratch.alloc(24u64)?
-        let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
-
+        // Stage 2: 1-TG route_pack_256 || 64-TG se_down (zero mutual data dependency -> true concurrent overlap!).
         cmd.set_pso(ctx, "qwen4_oxil_route_pack_256")?
-        cmd.set_bufs(0u64, [logits, active_experts, exp_offsets, inds, scores, num_active_experts, indirect_args])?
+        cmd.set_bufs(0u64, [logits, ox_active, ox_offsets, inds, scores, ox_num_active, ox_indirect])?
         cmd.set_bytes(7u64, zinc_params)?
         cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        if join_shared || split_shared { encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)? }
+        cmd.memory_barrier_buffers()?
+
+        scratch.offset = se_mark
+        let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
 
         cmd.set_pso(ctx, "qwen4_oxil_gu_pack256_affine")?
         cmd.set_bufs(0u64, [
-            x, active_experts, exp_offsets, inds, num_active_experts,
+            x, ox_active, ox_offsets, inds, ox_num_active,
             moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid,
         ])?
         cmd.set_bytes(12u64, zinc_params)?
-        cmd.dispatch_indirect(indirect_args, 32u64, 2u64, 1u64)?
+        cmd.dispatch_indirect(ox_indirect, 32u64, 2u64, 1u64)?
+        cmd.memory_barrier_buffers()?
 
         cmd.set_pso(ctx, "qwen4_oxil_down_pack256_q4")?
-        cmd.set_bufs(0u64, [h_mid, active_experts, exp_offsets, inds, num_active_experts, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part])?
+        cmd.set_bufs(0u64, [h_mid, ox_active, ox_offsets, inds, ox_num_active, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part])?
         cmd.set_bytes(9u64, zinc_params)?
-        cmd.dispatch_indirect(indirect_args.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
+        cmd.dispatch_indirect(ox_indirect.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
+        cmd.memory_barrier_buffers()?
 
         cmd.set_pso(ctx, "qwen4_oxil_reduce_bf16")?
         cmd.set_bufs(0u64, [d_part, scores, shared_y, out_shgate, y])?
@@ -527,12 +582,15 @@ priv fn encode_moe_impl(
         } else {
             cmd.set_bytes(4u64, zinc_params)?
             cmd.dispatch_tg(1u64, p_u64, 1u64, 64u64, 1u64, 1u64)?
+            if split_shared { encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)? }
         }
+        cmd.memory_barrier_buffers()?
 
         cmd.set_pso(ctx, "qwen4_zinc_gu_pairs_affine")?
         cmd.set_bufs(0u64, [x, inds, pair_masks, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid])?
         cmd.set_bytes(10u64, zinc_params)?
         cmd.dispatch_tg(1u64, 128u64, t_u64 * 8u64, 32u64, 2u64, 1u64)?
+        cmd.memory_barrier_buffers()?
 
         cmd.set_pso(ctx, "qwen4_zinc_v3_down_pairs")?
         cmd.set_bufs(0u64, [h_mid, inds, scores, pair_masks, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, shared_y, out_shgate, y])?
@@ -543,12 +601,16 @@ priv fn encode_moe_impl(
         cmd.set_bufs(0u64, [logits, inds, scores])?
         cmd.set_bytes(3u64, zinc_params)?
         cmd.dispatch_tg(t_u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        if split_shared { encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)? }
+        cmd.memory_barrier_buffers()?
 
+        scratch.offset = se_mark
         if num_tokens <= 32u32 {
             cmd.set_pso(ctx, "qwen4_moe_prefill_gu_q4")?
             cmd.set_bufs(0u64, [x, inds, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid])?
             cmd.set_bytes(9u64, zinc_params)?
             cmd.dispatch_tg(128u64, t_u64 * 8u64, 1u64, 32u64, 2u64, 1u64)?
+            cmd.memory_barrier_buffers()?
 
             cmd.set_pso(ctx, "qwen4_moe_prefill_down_q4")?
             cmd.set_bufs(0u64, [h_mid, inds, scores, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, shared_y, out_shgate, y])?
@@ -564,16 +626,19 @@ priv fn encode_moe_impl(
                 cmd.set_bufs(0u64, [inds, exp_offsets, sorted_ts])?
                 cmd.set_bytes(3u64, zinc_params)?
                 cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+                cmd.memory_barrier_buffers()?
 
                 cmd.set_pso(ctx, "qwen4_moe_prefill_gu_grouped_q4")?
                 cmd.set_bufs(0u64, [x, exp_offsets, sorted_ts, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid])?
                 cmd.set_bytes(10u64, zinc_params)?
                 cmd.dispatch_tg(8u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+                cmd.memory_barrier_buffers()?
 
                 cmd.set_pso(ctx, "qwen4_moe_prefill_down_grouped_q4")?
                 cmd.set_bufs(0u64, [h_mid, exp_offsets, sorted_ts, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part])?
                 cmd.set_bytes(7u64, zinc_params)?
                 cmd.dispatch_tg(16u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+                cmd.memory_barrier_buffers()?
             } else {
                 let active_experts = scratch.alloc(256u64 * 4u64)?
                 let indirect_args = scratch.alloc(24u64)?
@@ -581,16 +646,19 @@ priv fn encode_moe_impl(
                 cmd.set_bufs(0u64, [inds, exp_offsets, sorted_ts, active_experts, indirect_args])?
                 cmd.set_bytes(5u64, zinc_params)?
                 cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+                cmd.memory_barrier_buffers()?
 
                 cmd.set_pso(ctx, "qwen4_moe_prefill_gu_qmv_q4")?
                 cmd.set_bufs(0u64, [x, exp_offsets, sorted_ts, active_experts, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid])?
                 cmd.set_bytes(11u64, zinc_params)?
                 cmd.dispatch_indirect(indirect_args, 32u64, 2u64, 1u64)?
+                cmd.memory_barrier_buffers()?
 
                 cmd.set_pso(ctx, "qwen4_moe_prefill_down_qmv_q4")?
                 cmd.set_bufs(0u64, [h_mid, exp_offsets, sorted_ts, active_experts, moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part])?
                 cmd.set_bytes(8u64, zinc_params)?
                 cmd.dispatch_indirect(indirect_args.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
+                cmd.memory_barrier_buffers()?
             }
 
             cmd.set_pso(ctx, "qwen4_moe_prefill_reduce_bf16")?
@@ -1096,6 +1164,138 @@ test "live metal GPU: Q6 greedy scan preserves extreme activations and ties" {
                 let expected = if j == stride - 1u64 { -value } else if j == 0u64 || j == 3u64 || j == 4u64 { value } else { 0.0f32 }
                 assert logits[r * stride + j] == f32_to_bf16_rne(expected)
             }
+        }
+    }
+}
+
+test "live metal GPU: concurrent CmdBatch 0-ULP parity for HC (T=4,8,16) and MoE/OXIL (T=4,8,16,33,128)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir(
+            "shaders",
+            ["qlinear.metal", "hc_kernels.metal", "zinc_moe.metal", "oxil_moe_pack256.metal"],
+            [qlinear_kernel_names(), hc_kernel_names(), zinc_moe_kernel_names(), oxil_moe_kernel_names()],
+        )?
+
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 16u64 * 1024u64 * 1024u64)?
+        defer scratch.free()
+
+        // 1. HC forward: serial vs concurrent (0-ULP) and cross-T inject consistency (T=4,8,16).
+        let norm_buf = ctx.alloc_shared(8192u64 * 2u64)?
+        defer norm_buf.free()
+        let norm_w = Vec.with_capacity<u16>(8192u64)
+        for i in 0u64..8192u64 {
+            norm_w.push(f32_to_bf16_rne(((i % 17u64).to_f32() - 8.0f32) * 0.01f32))
+        }
+        norm_buf.write_u16_slice(0u64, norm_w.view_of())?
+        let (down_ql, dw, ds, db) = pack_uniform_qweight(ctx, 1u64, 256u32, 8192u32, 8u32, 64u32, 37u32, 0.001f32, -0.02f32)?
+        let (up_ql, uw, us, ub) = pack_uniform_qweight(ctx, 1u64, 8192u32, 256u32, 8u32, 64u32, 29u32, 0.001f32, -0.015f32)?
+        let (inj_ql, iw, is_, ib) = pack_uniform_qweight(ctx, 1u64, 4u32, 8192u32, 8u32, 64u32, 41u32, 0.001f32, -0.025f32)?
+        defer dw.free(); defer ds.free(); defer db.free()
+        defer uw.free(); defer us.free(); defer ub.free()
+        defer iw.free(); defer is_.free(); defer ib.free()
+        let hc = HcWeights { norm: norm_buf.as_ref(), down: down_ql, up: up_ql, inject: .Some(inj_ql) }
+
+        let h_src = Vec.with_capacity<u16>(16u64 * 8192u64)
+        let br_src = Vec.with_capacity<u16>(16u64 * 2048u64)
+        let pi_src = Vec.with_capacity<u16>(16u64 * 4u64)
+        for r in 0u64..16u64 {
+            for k in 0u64..8192u64 { h_src.push(f32_to_bf16_rne((((r * 7u64 + k) % 23u64).to_f32() - 11.0f32) * 0.04f32)) }
+            for k in 0u64..2048u64 { br_src.push(f32_to_bf16_rne((((r * 5u64 + k) % 19u64).to_f32() - 9.0f32) * 0.03f32)) }
+            for s in 0u64..4u64 { pi_src.push(f32_to_bf16_rne(0.75f32 + ((r + s) % 5u64).to_f32() * 0.1f32)) }
+        }
+        let h_a = ctx.alloc_shared(16u64 * 8192u64 * 2u64)?
+        let h_b = ctx.alloc_shared(16u64 * 8192u64 * 2u64)?
+        let br_b = ctx.alloc_shared(16u64 * 2048u64 * 2u64)?
+        let pi_b = ctx.alloc_shared(16u64 * 4u64 * 2u64)?
+        defer h_a.free(); defer h_b.free(); defer br_b.free(); defer pi_b.free()
+        br_b.write_u16_slice(0u64, br_src.view_of())?
+        pi_b.write_u16_slice(0u64, pi_src.view_of())?
+
+        let ref_inj4 = Vec.filled<u16>(16u64, 0u16)
+        for rows in [4u32, 8u32, 16u32] {
+            let r_u64 = rows.to_u64()
+            h_a.write_u16_slice(0u64, h_src.view_of())?
+            h_b.write_u16_slice(0u64, h_src.view_of())?
+
+            scratch.reset()
+            let cmd_s = ctx.begin_batch()?
+            let (mix_s, inj_s_opt) = encode_hc_forward_ex(mut cmd_s, ctx, mut scratch, hc, h_a.as_ref(), .Some(br_b.as_ref()), .Some(pi_b.as_ref()), rows, false)?
+            let .Some(inj_s) = inj_s_opt else { assert false; return }
+            let _ = cmd_s.commit_and_wait()?
+            let ms = Vec.filled<u16>(r_u64 * 2048u64, 0u16)
+            let is_v = Vec.filled<u16>(r_u64 * 4u64, 0u16)
+            scratch.buf.read_u16_slice(mix_s.offset, mut ms)?
+            scratch.buf.read_u16_slice(inj_s.offset, mut is_v)?
+
+            scratch.reset()
+            let cmd_c = ctx.begin_batch_concurrent()?
+            let (mix_c, inj_c_opt) = encode_hc_forward_ex(mut cmd_c, ctx, mut scratch, hc, h_b.as_ref(), .Some(br_b.as_ref()), .Some(pi_b.as_ref()), rows, false)?
+            let .Some(inj_c) = inj_c_opt else { assert false; return }
+            let _ = cmd_c.commit_and_wait()?
+            let mc = Vec.filled<u16>(r_u64 * 2048u64, 0u16)
+            let ic_v = Vec.filled<u16>(r_u64 * 4u64, 0u16)
+            scratch.buf.read_u16_slice(mix_c.offset, mut mc)?
+            scratch.buf.read_u16_slice(inj_c.offset, mut ic_v)?
+
+            for i in 0u64..(r_u64 * 2048u64) { assert ms[i] == mc[i] }
+            for i in 0u64..(r_u64 * 4u64) { assert is_v[i] == ic_v[i] }
+            if rows == 4u32 {
+                for i in 0u64..16u64 { ref_inj4[i] = is_v[i] }
+            } else {
+                for i in 0u64..16u64 { assert is_v[i] == ref_inj4[i] }
+            }
+        }
+
+        // 2. MoE/OXIL forward: serial vs concurrent (0-ULP across ZincPairs, OXIL, prefill QMV, prefill MMA).
+        let gate_buf = ctx.alloc_shared(256u64 * 2048u64 * 2u64)?
+        defer gate_buf.free()
+        gate_buf.zero_cpu()
+        for e in 0u64..8u64 { gate_buf.write_u16_slice(e * 2048u64 * 2u64, [f32_to_bf16_rne(2.0f32)])? }
+        let (sw_gate, swgw, swgs, swgb) = pack_uniform_qweight(ctx, 256u64, 512u32, 2048u32, 4u32, 64u32, 1u32, 1.0f32 / 1024.0f32, 0.0f32)?
+        let (sw_up, swuw, swus, swub) = pack_uniform_qweight(ctx, 256u64, 512u32, 2048u32, 4u32, 64u32, 1u32, 1.0f32 / 2048.0f32, 0.0f32)?
+        let (sw_down, swdw, swds, swdb) = pack_uniform_qweight(ctx, 256u64, 2048u32, 512u32, 4u32, 64u32, 1u32, 1.0f32 / 512.0f32, 0.0f32)?
+        let (se_gate, segw, segs, segb) = pack_uniform_qweight(ctx, 1u64, 512u32, 2048u32, 8u32, 128u32, 1u32, 1.0f32 / 1024.0f32, 0.0f32)?
+        let (se_up, seuw, seus, seub) = pack_uniform_qweight(ctx, 1u64, 512u32, 2048u32, 8u32, 128u32, 1u32, 1.0f32 / 2048.0f32, 0.0f32)?
+        let (se_down, sedw, seds, sedb) = pack_uniform_qweight(ctx, 1u64, 2048u32, 512u32, 8u32, 128u32, 1u32, 1.0f32 / 512.0f32, 0.0f32)?
+        let (se_rtr, serw, sers, serb) = pack_uniform_qweight(ctx, 1u64, 1u32, 2048u32, 8u32, 64u32, 2u32, 1.0f32 / 2048.0f32, 0.0f32)?
+        defer swgw.free(); defer swgs.free(); defer swgb.free()
+        defer swuw.free(); defer swus.free(); defer swub.free()
+        defer swdw.free(); defer swds.free(); defer swdb.free()
+        defer segw.free(); defer segs.free(); defer segb.free()
+        defer seuw.free(); defer seus.free(); defer seub.free()
+        defer sedw.free(); defer seds.free(); defer sedb.free()
+        defer serw.free(); defer sers.free(); defer serb.free()
+        let moe = MoeLayerWeights { gate_bf16: gate_buf.as_ref(), sw_gate, sw_up, sw_down, se_gate, se_up, se_down, se_router_gate: se_rtr }
+
+        let x_buf = ctx.alloc_shared(128u64 * 2048u64 * 2u64)?
+        let y_ser = ctx.alloc_shared(128u64 * 2048u64 * 2u64)?
+        let y_con = ctx.alloc_shared(128u64 * 2048u64 * 2u64)?
+        defer x_buf.free(); defer y_ser.free(); defer y_con.free()
+        fill_buf_u16_const(x_buf, f32_to_bf16_rne(1.0f32))
+
+        for nt in [4u32, 8u32, 16u32, 33u32, 128u32] {
+            let count = nt.to_u64() * 2048u64
+            scratch.reset()
+            y_ser.zero_cpu()
+            let cs = ctx.begin_batch()?
+            encode_moe_forward(mut cs, ctx, mut scratch, moe, x_buf.as_ref(), y_ser.as_ref(), nt, .None)?
+            let _ = cs.commit_and_wait()?
+            assert scratch.offset == 0u64
+
+            scratch.reset()
+            y_con.zero_cpu()
+            let cc = ctx.begin_batch_concurrent()?
+            encode_moe_forward(mut cc, ctx, mut scratch, moe, x_buf.as_ref(), y_con.as_ref(), nt, .None)?
+            let _ = cc.commit_and_wait()?
+            assert scratch.offset == 0u64
+
+            let os = Vec.filled<u16>(count, 0u16)
+            let oc = Vec.filled<u16>(count, 0u16)
+            y_ser.read_u16_slice(0u64, mut os)?
+            y_con.read_u16_slice(0u64, mut oc)?
+            for i in 0u64..count { assert os[i] == oc[i] }
         }
     }
 }
