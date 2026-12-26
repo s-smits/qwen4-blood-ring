@@ -1064,6 +1064,7 @@ pub struct CoordinatorHealth {
     pub ane_prefill_overlap_ms: f64 = 0.0
     pub embed_hits: u64 = 0u64
     pub embed_misses: u64 = 0u64
+    pub joined_coda_calls: u64 = 0u64
     pub ane_vocab_completed: u64 = 0u64
     pub ane_vocab_failed: u64 = 0u64
     pub coda_during_vocab: u64 = 0u64
@@ -2457,6 +2458,7 @@ priv fn coord_live_forward_coda(
     is_verify: bool,
     skip_head: bool,
     greedy: bool,
+    joined_pairs: bool,
 ) -> (Vec<CoordReqCache>, Option<qwen4_model.CodaOutput>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
@@ -2487,6 +2489,7 @@ priv fn coord_live_forward_coda(
                 is_verify,
                 skip_head,
                 greedy,
+                joined_pairs,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2520,12 +2523,13 @@ priv fn coord_backend_forward_coda(
     skip_head: bool,
     greedy: bool,
     gen_offsets: [u64],
+    joined_pairs: bool = false,
 ) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
 {
     let (caches_after, live_out) = coord_live_forward_coda(
-        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy,
+        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy, joined_pairs,
     )?
     if live_out is .Some(out) {
         return (move caches_after, move out)
@@ -2746,7 +2750,6 @@ priv struct CoordInFlightBatch {
     priv steps: Vec<CoordInFlightStep>
     priv t_send_ns: u64
     priv is_verify: bool
-    priv plan: Option<qwen4_sampler.RaggedBatchPlan>
 }
 
 priv struct CoordRamPrefixEntry {
@@ -2953,6 +2956,7 @@ priv linear struct CoordEngine {
     priv net_ms_ema: f64
     priv r0_q_ms_ema: f64
     priv batch_cnt: u64
+    priv joined_coda_calls: u64 = 0u64
     priv rank_peak_rss_gb: Map<str, f64>
     priv rank_swap_used_mb: Map<str, f64>
     priv ple_hits: u64
@@ -2994,36 +2998,14 @@ priv fn coord_find_active_idx(active: [CoordActiveReq], req_id: u64) -> Option<u
 priv fn coord_remove_active_at(mut active: Vec<CoordActiveReq>, idx: u64) -> Option<CoordActiveReq>
     needs { qwen4_metal.MetalSys }
 {
-    let n: u64 = active.len()
-    if idx >= n {
-        return .None
+    if idx >= active.len() { return .None }
+    let .Ok(taken) = try active.pop_linear() else { return .None }
+    let pos = active.len()
+    while pos > idx {
+        pos -= 1u64
+        taken = std.mem.replace(mut active[pos], move taken)
     }
-    // Preserve FIFO/round-robin order by shifting tail down via temporary linear vec.
-    let out: Option<CoordActiveReq> = .None
-    let kept: Vec<CoordActiveReq> = Vec.new_linear<CoordActiveReq>()
-    let cur_i: u64 = 0u64
-    let taken: Vec<CoordActiveReq> = std.mem.replace(mut active, Vec.new_linear<CoordActiveReq>())
-    let rev: Vec<CoordActiveReq> = Vec.new_linear<CoordActiveReq>()
-    while (try taken.pop_linear()) is .Ok(item) {
-        rev.push_linear(move item)
-    }
-    taken.drain_with { move x => coord_drop_active_req(move x) }
-    while (try rev.pop_linear()) is .Ok(item) {
-        if cur_i == idx {
-            let prev = std.mem.replace(mut out, .Some(move item))
-            match move prev {
-                .Some(p) => coord_drop_active_req(move p),
-                .None => {},
-            }
-        } else {
-            kept.push_linear(move item)
-        }
-        cur_i += 1u64
-    }
-    rev.drain_with { move x => coord_drop_active_req(move x) }
-    let old = std.mem.replace(mut active, move kept)
-    old.drain_with { move x => coord_drop_active_req(move x) }
-    out
+    .Some(move taken)
 }
 
 priv fn coord_rotate_active_to_back(mut active: Vec<CoordActiveReq>, req_id: u64)
@@ -3232,22 +3214,7 @@ priv fn coord_active_reserved_tokens(eng: CoordEngine) -> u64 {
 }
 
 priv fn coord_pop_ram_prefix_at(mut eng: CoordEngine, idx: u64) -> Option<CoordRamPrefixEntry> {
-    let n: u64 = eng.ram_prefixes.len()
-    if idx >= n {
-        return .None
-    }
-    let old = std.mem.replace(mut eng.ram_prefixes, [])
-    let found: Option<CoordRamPrefixEntry> = .None
-    let cur: u64 = 0u64
-    for item in move old {
-        if cur == idx {
-            found = .Some(move item)
-        } else {
-            eng.ram_prefixes.push(move item)
-        }
-        cur += 1u64
-    }
-    found
+    coord_take_at(mut eng.ram_prefixes, idx)
 }
 
 priv fn coord_remove_disk_prefix_by_rid(mut eng: CoordEngine, rid: u64) {
@@ -3803,7 +3770,6 @@ priv fn coord_dispatch_batch_step(
     is_verify: bool,
     wire_mode: str,
     fast_verify: bool,
-    move plan: Option<qwen4_sampler.RaggedBatchPlan>,
 ) -> CoordInFlightBatch
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys }
     fails { RuntimeError }
@@ -3915,7 +3881,6 @@ priv fn coord_dispatch_batch_step(
         steps: move steps,
         t_send_ns,
         is_verify,
-        plan,
     }
 }
 
@@ -5002,10 +4967,24 @@ priv fn coord_handle_completed_batch(
     mut eng: CoordEngine,
     bstep: CoordInFlightBatch,
     ret: CoordInboundReturn,
+    extra: Option<CoordInboundReturn>,
 ) needs { std.Unsafe, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     let t_now_ns: u64 = std.sys.Clock.now()
     let r0_q_ms: f64 = coord_elapsed_ms(ret.recv_ns, t_now_ns)
-    let h_in = coord_extract_h_bf16(ret.frame.tensors.view_of())?
+    // Each frame keeps its own timing. Only join the activation rows when both
+    // pairs are already available, preserving their order through the coda.
+    let first = coord_extract_h_bf16(ret.frame.tensors.view_of())?
+    let both: Vec<u16> = []
+    if extra is .Some(second) {
+        let more = coord_extract_h_bf16(second.frame.tensors.view_of())?
+        if first.len() != more.len() || bstep.steps.len() != 4u64 {
+            fail RuntimeError.InvalidState { msg: "mismatched decode pairs" }
+        }
+        both = Vec.filled<u16>(first.len() * 2u64, 0u16)
+        let _ = std.slice.copy_from(mut both[0u64..first.len()], first)
+        let _ = std.slice.copy_from(mut both[first.len()..both.len()], more)
+    }
+    let h_in = if both.is_empty() { first } else { both.view_of() }
 
     let b_cnt: u64 = bstep.steps.len()
     if b_cnt == 0u64 {
@@ -5029,7 +5008,9 @@ priv fn coord_handle_completed_batch(
         let rid: u64 = bstep.steps[bi].req_id
         if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
             eng.active[ai].busy = false
-            if !eng.active[ai].cancel.is_cancelled() && !eng.active[ai].finished {
+            // If cancellation raced the join, finish the paired arithmetic and
+            // discard the cancelled lane below. Never repack its siblings.
+            if (extra.is_some() || !eng.active[ai].cancel.is_cancelled()) && !eng.active[ai].finished {
                 if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
                     live_rids.push(rid)
                     greedy = greedy && coord_req_is_pure_greedy(eng.active[ai])
@@ -5072,15 +5053,12 @@ priv fn coord_handle_completed_batch(
         false,
         greedy,
         goffs.view_of(),
+        extra.is_some(),
     )?
 
-    // Return each cache to its ActiveReq in order.
-    let rev_c: Vec<CoordReqCache> = []
-    while (try restored.pop()) is .Ok(c_item) {
-        rev_c.push(move c_item)
-    }
+    // Route the returned caches in their original lane order.
     let ci: u64 = 0u64
-    while (try rev_c.pop()) is .Ok(c_item) {
+    for c_item in move restored {
         let rid: u64 = live_rids[ci]
         if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
             eng.active[ai].cache = .Some(move c_item)
@@ -5099,8 +5077,18 @@ priv fn coord_handle_completed_batch(
         ret.frame.meta.view_of(),
         r0_q_ms,
     )
-    eng.net_ms_ema = if eng.net_ms_ema <= 0.0f64 { base_st.net_ms } else { 0.8f64 * eng.net_ms_ema + 0.2f64 * base_st.net_ms }
-    eng.r0_q_ms_ema = if eng.batch_cnt == 0u64 { r0_q_ms } else { 0.8f64 * eng.r0_q_ms_ema + 0.2f64 * r0_q_ms }
+    let second_st = if extra is .Some(second) {
+        eng.joined_coda_calls += 1u64
+        coord_update_rank_telemetry(mut eng, second.frame.meta.view_of())
+        coord_build_step_timing(
+            coord_elapsed_ms(bstep.steps[2u64].t_send_ns, t_c1_ns), r0_ms,
+            second.frame.meta.view_of(), coord_elapsed_ms(second.recv_ns, t_now_ns),
+        )
+    } else { base_st }
+    let queue_ms = (r0_q_ms + second_st.r0_q_ms) * 0.5f64
+    let net = (base_st.net_ms + second_st.net_ms) * 0.5f64
+    eng.net_ms_ema = if eng.net_ms_ema <= 0.0f64 { net } else { 0.8f64 * eng.net_ms_ema + 0.2f64 * net }
+    eng.r0_q_ms_ema = if eng.batch_cnt == 0u64 { queue_ms } else { 0.8f64 * eng.r0_q_ms_ema + 0.2f64 * queue_ms }
     eng.batch_cnt += 1u64
 
     let l_u64: u64 = seq_len.to_u64()
@@ -5120,7 +5108,7 @@ priv fn coord_handle_completed_batch(
             continue
         }
         eng.active[ai].rounds += 1u64
-        eng.active[ai].step_stats.push(base_st)
+        eng.active[ai].step_stats.push(if orig_si < 2u64 { base_st } else { second_st })
 
         let rh_base: u64 = bi * l_u64 * sw
         if !bstep.is_verify || l_u64 <= 1u64 {
@@ -5225,15 +5213,13 @@ priv fn coord_handle_completed_batch(
                 use_ane,
                 b_mtp_goffs.view_of(),
             )
-            let rev_m: Vec<CoordReqCache> = []
-            while (try rest_m.pop()) is .Ok(cm) { rev_m.push(move cm) }
             let draft_ms: f64 = coord_elapsed_ms(td0, std.sys.Clock.now())
             let ok_toks_opt: Option<Vec<i32>> = match move mtp_res {
                 .Ok(mtp_out) => .Some(move mtp_out.draft_tokens),
                 .Err(_) => .None,
             }
             let mi: u64 = 0u64
-            while (try rev_m.pop()) is .Ok(cm) {
+            for cm in move rest_m {
                 let rid: u64 = b_mtp_rids[mi]
                 if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
                     eng.active[ai].cache = .Some(move cm)
@@ -5258,26 +5244,40 @@ priv fn coord_handle_completed_batch(
 
 // ---- Inbox Lookup, Pruner, Stall Watchdog, Health Builder ----
 
-priv fn coord_pop_ready_batch(mut eng: CoordEngine) -> Option<(CoordInFlightBatch, CoordInboundReturn)> {
+// Replace from the end so order and the backing allocation both survive.
+priv fn coord_take_at<T: std.Storable>(mut queue: Vec<T>, index: u64) -> Option<T> {
+    if index >= queue.len() { return .None }
+    let .Ok(taken) = try queue.pop() else { return .None }
+    let pos = queue.len()
+    while pos > index {
+        pos -= 1u64
+        taken = std.mem.replace(mut queue[pos], move taken)
+    }
+    .Some(move taken)
+}
+
+priv fn coord_is_decode_pair(eng: CoordEngine, bs: CoordInFlightBatch, ret: CoordInboundReturn) -> bool {
+    if bs.is_verify || bs.steps.len() != 2u64 { return false }
+    // A malformed frame must fail only its own requests. Validate before
+    // removing another batch from the inbox or allocating a joined tensor.
+    let .Ok(h) = try coord_extract_h_bf16(ret.frame.tensors.view_of()) else { return false }
+    if h.len() != 2u64 * coord_backend_stream_width(eng.backend) { return false }
+    for st in bs.steps {
+        if st.tokens.len() != 1u64 || !(st.kind is .Decode) { return false }
+        let .Some(ai) = coord_find_active_idx(eng.active.view_of(), st.req_id) else { return false }
+        if eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished || eng.active[ai].use_mtp || !coord_req_is_pure_greedy(eng.active[ai]) { return false }
+    }
+    true
+}
+
+priv fn coord_pop_ready_batch(mut eng: CoordEngine, pairs_only: bool = false) -> Option<(CoordInFlightBatch, CoordInboundReturn)> {
     for bi in 0u64..eng.in_flight_batches.len() {
         let bid: u32 = eng.in_flight_batches[bi].batch_id
         for ri in 0u64..eng.r3_batch_inbox.len() {
             if eng.r3_batch_inbox[ri].frame.header.step_id == bid {
-                // Remove bi from in_flight_batches and ri from r3_batch_inbox preserving order.
-                let old_b = std.mem.replace(mut eng.in_flight_batches, [])
-                let b_found: Option<CoordInFlightBatch> = .None
-                let i0: u64 = 0u64
-                for item in move old_b {
-                    if i0 == bi { b_found = .Some(move item) } else { eng.in_flight_batches.push(move item) }
-                    i0 += 1u64
-                }
-                let old_r = std.mem.replace(mut eng.r3_batch_inbox, [])
-                let r_found: Option<CoordInboundReturn> = .None
-                let i1: u64 = 0u64
-                for item in move old_r {
-                    if i1 == ri { r_found = .Some(move item) } else { eng.r3_batch_inbox.push(move item) }
-                    i1 += 1u64
-                }
+                if pairs_only && !coord_is_decode_pair(eng, eng.in_flight_batches[bi], eng.r3_batch_inbox[ri]) { return .None }
+                let b_found = coord_take_at(mut eng.in_flight_batches, bi)
+                let r_found = coord_take_at(mut eng.r3_batch_inbox, ri)
                 match (move b_found, move r_found) {
                     (.Some(bs), .Some(ret)) => return .Some((move bs, move ret)),
                     _ => return .None,
@@ -5290,33 +5290,19 @@ priv fn coord_pop_ready_batch(mut eng: CoordEngine) -> Option<(CoordInFlightBatc
 
 priv fn coord_pop_ready_step(mut eng: CoordEngine) -> Option<(CoordInFlightStep, CoordInboundReturn)> {
     // Strict per-request FIFO: only inspect the earliest in-flight step per `req_id`.
-    let seen_rids: Vec<u64> = []
     for si in 0u64..eng.in_flight.len() {
-        let rid: u64 = eng.in_flight[si].req_id
-        let already: bool = false
-        for s in seen_rids {
-            if s == rid { already = true; break }
+        let rid = eng.in_flight[si].req_id
+        let already = false
+        for prev in 0u64..si {
+            if eng.in_flight[prev].req_id == rid { already = true; break }
         }
         if already { continue }
-        seen_rids.push(rid)
         let sid: u32 = eng.in_flight[si].step_id
         for ri in 0u64..eng.r3_inbox.len() {
             let hdr = eng.r3_inbox[ri].frame.header
             if hdr.req_id == rid.to_u32() && hdr.step_id == sid {
-                let old_s = std.mem.replace(mut eng.in_flight, [])
-                let s_found: Option<CoordInFlightStep> = .None
-                let i0: u64 = 0u64
-                for item in move old_s {
-                    if i0 == si { s_found = .Some(move item) } else { eng.in_flight.push(move item) }
-                    i0 += 1u64
-                }
-                let old_r = std.mem.replace(mut eng.r3_inbox, [])
-                let r_found: Option<CoordInboundReturn> = .None
-                let i1: u64 = 0u64
-                for item in move old_r {
-                    if i1 == ri { r_found = .Some(move item) } else { eng.r3_inbox.push(move item) }
-                    i1 += 1u64
-                }
+                let s_found = coord_take_at(mut eng.in_flight, si)
+                let r_found = coord_take_at(mut eng.r3_inbox, ri)
                 match (move s_found, move r_found) {
                     (.Some(st), .Some(ret)) => return .Some((move st, move ret)),
                     _ => return .None,
@@ -5454,6 +5440,7 @@ priv fn coord_build_health(mut eng: CoordEngine, do_ping: bool) -> CoordinatorHe
         ane_prefill_overlap_ms,
         embed_hits,
         embed_misses,
+        joined_coda_calls: eng.joined_coda_calls,
         ane_vocab_completed: eng.vocab_completed,
         ane_vocab_failed: eng.vocab_failed,
         coda_during_vocab: eng.coda_during_vocab,
@@ -5995,21 +5982,11 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 }
                 let chunk_rids: Vec<u64> = Vec.with_capacity<u64>(take)
                 let chunk_toks: Vec<Vec<i32>> = Vec.with_capacity<Vec<i32>>(take)
-                let chunk_lanes: Vec<qwen4_sampler.LaneSpecState> = Vec.with_capacity<qwen4_sampler.LaneSpecState>(take)
                 for j in 0u64..take {
                     let m_rid: u64 = groups[gi].ready_rids[cursor + j]
                     chunk_rids.push(m_rid)
                     chunk_toks.push(groups[gi].ready_toks[cursor + j].clone())
-                    if coord_find_active_idx(eng.active.view_of(), m_rid) is .Some(mai) {
-                        chunk_lanes.push(eng.active[mai].spec_lane)
-                    }
                 }
-                let batch_plan = plan_decode_microbatch(
-                    chunk_lanes.view_of(),
-                    eng.live_cfg.micro_batch_max,
-                    if groups[gi].seq_len > 1u32 { groups[gi].seq_len - 1u32 } else { 0u32 },
-                )
-                let plan_opt: Option<qwen4_sampler.RaggedBatchPlan> = .Some(move batch_plan)
                 cursor += take
                 match (try coord_dispatch_batch_step(
                     mut eng,
@@ -6019,7 +5996,6 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                     groups[gi].is_verify,
                     groups[gi].wire_mode,
                     groups[gi].fast_verify,
-                    move plan_opt,
                 )) {
                     .Ok(bstep) => {
                         eng.in_flight_batches.push(move bstep)
@@ -6117,9 +6093,20 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         let (bstep, ret) = move pair
         eng.last_activity_ns = std.sys.Clock.now()
         eng.ring_stalled = false
+        let extra: Option<CoordInboundReturn> = .None
+        // Coalesce completed K=0 pairs at R0. The worker batch size and the
+        // order of requests within each pair stay unchanged.
+        if eng.live_cfg.micro_batch_max >= 4u32 && eng.cfg.topology_mode.is_three_air()
+            && !eng.r3_batch_inbox.is_empty() && coord_is_decode_pair(eng, bstep, ret) {
+            if coord_pop_ready_batch(mut eng, true) is .Some(pair2) {
+                let (bs2, ret2) = move pair2
+                for st in move bs2.steps { bstep.steps.push(move st) }
+                extra = .Some(move ret2)
+            }
+        }
         let rids_done: Vec<u64> = Vec.with_capacity<u64>(bstep.steps.len())
         for s in bstep.steps { rids_done.push(s.req_id) }
-        match (try coord_handle_completed_batch(mut eng, bstep, ret)) {
+        match (try coord_handle_completed_batch(mut eng, bstep, ret, extra)) {
             .Ok(()) => {
                 for rid in rids_done {
                     coord_finalize_if_done(mut eng, rid)
@@ -7648,6 +7635,17 @@ priv fn coord_test_ring_worker_loop(move st: CoordMockRingWorkerStart)
     }
     Shared.release_atomic<bool>(move stop)
     Shared.release_mutex(move audit)
+}
+
+test "taking a ready return preserves FIFO order and leaves invalid indices alone" {
+    let ids: Vec<u64> = [2u64, 3u64, 5u64, 7u64, 11u64]
+    assert coord_take_at(mut ids, 5u64).is_none()
+    assert coord_take_at(mut ids, 1u64) == .Some(3u64)
+    assert coord_take_at(mut ids, 3u64) == .Some(11u64)
+    for id in [2u64, 5u64, 7u64] {
+        assert coord_take_at(mut ids, 0u64) == .Some(id)
+    }
+    assert coord_take_at(mut ids, 0u64).is_none()
 }
 
 test "decode batches include imminent lanes and keep ready pairs while draining" {

@@ -786,7 +786,8 @@ priv fn stage_init_ple(
 ///   3. Maps `rank<rank>_weights.safetensors` 100% zero-copy (`PROT_READ` `mmap` +
 ///      `newBufferWithBytesNoCopy:`)
 ///   4. Allocates the scratch arena. On 8 GB workers the default starts at
-///      32 MiB and grows to 64 MiB for large prefills. Explicit sizes stay fixed.
+///      25 MiB for standard workers (32 MiB with ANE linear projections)
+///      and grows to 64 MiB for large prefills. Explicit sizes stay fixed.
 ///   5. Initializes optional SSD `PleStore` (if `has_ple`) and optional `AneStageOffload`
 ///      (honoring the 8 GB wired-RAM policy under `ane_mode == "auto"`)
 pub fn StageModel.load(
@@ -850,7 +851,17 @@ pub fn StageModel.load(
 
     let initial_bytes = if is_8gb_host && scratch_mb == 0u64 && !weights.manifest.has_embed
         && !weights.manifest.has_head && !weights.manifest.has_ple && !weights.manifest.has_mtp {
-        scratch_bytes / 2u64
+        let mode = ane_mode.lower()
+        let cfg = weights.config
+        // The standard 256-token prefill peaks below 24 MiB including
+        // the 64-row QSA scores at 131072 + 2048 past tokens. Leave an
+        // extra MiB. Full ANE also keeps packed QKV projections alive.
+        if (mode == "off" || mode == "auto" || mode == "se")
+            && cfg.hidden_size == 2048u32 && cfg.hc_count == 4u32
+            && cfg.num_attention_heads == 16u32 && cfg.num_key_value_heads == 2u32
+            && cfg.indexer_compress_ratio == 4u32 && cfg.indexer_budget == 2048u32 {
+            25u64 * 1_048_576u64
+        } else { scratch_bytes / 2u64 }
     } else { scratch_bytes }
     let scratch = match (try qwen4_metal.ScratchArena.new(ctx, initial_bytes)) {
         .Ok(sa) => sa,
@@ -995,7 +1006,7 @@ priv fn stage_prepare_caches(
             }
         } else if !is_verify && seq_len == 1u32 && caches[b].spec_tx.is_none() {
             for g in mut caches[b].gdn_states {
-                try { g.ensure_conv_target(ctx)? } catch { err => fail ModelError.Cache { err } }
+                try { g.prepare_decode(ctx)? } catch { err => fail ModelError.Cache { err } }
             }
         }
         for qi in 0u64..caches[b].qsa_caches.len() {
@@ -1263,6 +1274,7 @@ priv fn stage_run_layers(
     leave_deferred: bool,
     layer_start: u64,
     layer_end: u64,
+    joined_pairs: bool = false,
 ) -> (
     qwen4_metal.CmdBatch,
     Option<qwen4_metal.BufferRef>,
@@ -1347,7 +1359,7 @@ priv fn stage_run_layers(
         cmd.phase("hc.attn")
         let hc_a_res = try encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, lw.attn_hc, h_buf,
-            pending_branch, pending_inj, total_rows, ones_centered,
+            pending_branch, pending_inj, total_rows, ones_centered, joined_pairs,
         )
         let (mixed_a, inj_a) = match hc_a_res {
             .Ok(pair) => pair,
@@ -1561,7 +1573,7 @@ priv fn stage_run_layers(
         cmd.phase("hc.moe")
         let hc_m_res = try encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, h_buf,
-            .Some(persistent_branch), inj_a, total_rows, ones_centered,
+            .Some(persistent_branch), inj_a, total_rows, ones_centered, joined_pairs,
         )
         let (mixed_m, inj_m) = match hc_m_res {
             .Ok(pair) => pair,
@@ -1877,6 +1889,7 @@ pub fn StageModel.forward_coda_sampled(
     is_verify: bool,
     skip_head: bool,
     greedy: bool,
+    joined_pairs: bool = false,
 ) -> CodaOutput
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { ModelError }
@@ -1933,7 +1946,7 @@ pub fn StageModel.forward_coda_sampled(
     let coda_end: u64 = m.weights.layers.len()
     let (cmd, pending_branch, pending_inj, prior_ms) = stage_run_layers(
         mut m, mut caches, move cmd0, h_buf, pos_ids_buf, .None,
-        batch, seq_len, is_verify, true, coda_start, coda_end,
+        batch, seq_len, is_verify, true, coda_start, coda_end, joined_pairs,
     )?
 
     // Final hyper_connection_mixer fuses the last Coda layer's deferred residual write into
@@ -1941,7 +1954,7 @@ pub fn StageModel.forward_coda_sampled(
     cmd.phase("hc.final")
     let mix_res = try encode_hc_forward_ex(
         mut cmd, m.ctx, mut m.scratch, final_mixer, h_buf,
-        pending_branch, pending_inj, total_rows, ones_centered,
+        pending_branch, pending_inj, total_rows, ones_centered, joined_pairs,
     )
     let (mixed_all, _) = match mix_res {
         .Ok(pair) => pair,
@@ -3398,32 +3411,35 @@ priv fn stage_test_f32_to_bf16(v: f32) -> u16 {
     ((bits + 0x7FFFu32 + lsb) >> 16u32).to_u16()
 }
 
+// The synthetic model has a short nonzero embedding followed by zero
+// weights. Track tensor extents independently of the bytes we must write.
+priv struct StageTestWeights {
+    priv header: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    priv size: u64
+}
+
 priv fn stage_test_append_raw(
-    mut hdr: std.bytes.Bytes,
-    mut payload: std.bytes.Bytes,
-    mut first: bool,
+    mut w: StageTestWeights,
     name: str,
     dtype: str,
     shape_json: str,
     bytes_len: u64,
     fill: u8,
 ) {
-    if !first {
-        hdr.push_byte(',')
+    if w.size != 0u64 { w.header.push_byte(',') }
+    let start = w.size
+    let end = start + bytes_len
+    w.header.push_str("\"$name\":{\"dtype\":\"$dtype\",\"shape\":$shape_json,\"data_offsets\":[$start,$end]}")
+    if fill != 0u8 {
+        w.data.resize(start, 0u8)
+        w.data.resize(end, fill)
     }
-    first = false
-    let start: u64 = payload.len()
-    let end: u64 = start + bytes_len
-    hdr.push_str("\"$name\":{\"dtype\":\"$dtype\",\"shape\":$shape_json,\"data_offsets\":[$start,$end]}")
-    for _ in 0u64..bytes_len {
-        payload.push_byte(fill)
-    }
+    w.size = end
 }
 
 priv fn stage_test_append_ql(
-    mut hdr: std.bytes.Bytes,
-    mut payload: std.bytes.Bytes,
-    mut first: bool,
+    mut w: StageTestWeights,
     prefix: str,
     outer: u32,
     n: u32,
@@ -3440,57 +3456,51 @@ priv fn stage_test_append_ql(
     let sb_bytes: u64 = outer_u64 * n.to_u64() * g_cols * 2u64
     let w_shape: str = if outer > 0u32 { "[$outer,$n,$w_cols]" } else { "[$n,$w_cols]" }
     let sb_shape: str = if outer > 0u32 { "[$outer,$n,$g_cols]" } else { "[$n,$g_cols]" }
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.weight", "U32", w_shape, w_bytes, w_fill)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.scales", "BF16", sb_shape, sb_bytes, s_fill)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.biases", "BF16", sb_shape, sb_bytes, 0u8)
+    stage_test_append_raw(mut w, "$prefix.weight", "U32", w_shape, w_bytes, w_fill)
+    stage_test_append_raw(mut w, "$prefix.scales", "BF16", sb_shape, sb_bytes, s_fill)
+    stage_test_append_raw(mut w, "$prefix.biases", "BF16", sb_shape, sb_bytes, 0u8)
 }
 
 priv fn stage_test_append_hc(
-    mut hdr: std.bytes.Bytes,
-    mut payload: std.bytes.Bytes,
-    mut first: bool,
+    mut w: StageTestWeights,
     prefix: str,
     has_inject: bool,
 ) {
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.hc_norm.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.input_mix_weight_down", 0u32, 256u32, 8192u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.input_mix_weight_up", 0u32, 8192u32, 256u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_raw(mut w, "$prefix.hc_norm.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
+    stage_test_append_ql(mut w, "$prefix.input_mix_weight_down", 0u32, 256u32, 8192u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.input_mix_weight_up", 0u32, 8192u32, 256u32, 8u32, 64u32, 0u8, 0u8)
     if has_inject {
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.block_inject_weight", 0u32, 4u32, 8192u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$prefix.block_inject_weight", 0u32, 4u32, 8192u32, 8u32, 64u32, 0u8, 0u8)
     }
 }
 
 priv fn stage_test_append_qsa(
-    mut hdr: std.bytes.Bytes,
-    mut payload: std.bytes.Bytes,
-    mut first: bool,
+    mut w: StageTestWeights,
     prefix: str,
 ) {
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.q_proj", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.k_proj", 0u32, 512u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.v_proj", 0u32, 512u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.indexer.index_qk_proj", 0u32, 640u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.o_proj", 0u32, 2048u32, 4096u32, 8u32, 64u32, 0u8, 0u8)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.q_norm.weight", "BF16", "[256]", 512u64, 0u8)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.k_norm.weight", "BF16", "[256]", 512u64, 0u8)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.indexer.q_layernorm.weight", "BF16", "[128]", 256u64, 0u8)
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.indexer.k_layernorm.weight", "BF16", "[128]", 256u64, 0u8)
+    stage_test_append_ql(mut w, "$prefix.q_proj", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.k_proj", 0u32, 512u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.v_proj", 0u32, 512u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.indexer.index_qk_proj", 0u32, 640u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.o_proj", 0u32, 2048u32, 4096u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_raw(mut w, "$prefix.q_norm.weight", "BF16", "[256]", 512u64, 0u8)
+    stage_test_append_raw(mut w, "$prefix.k_norm.weight", "BF16", "[256]", 512u64, 0u8)
+    stage_test_append_raw(mut w, "$prefix.indexer.q_layernorm.weight", "BF16", "[128]", 256u64, 0u8)
+    stage_test_append_raw(mut w, "$prefix.indexer.k_layernorm.weight", "BF16", "[128]", 256u64, 0u8)
 }
 
 priv fn stage_test_append_moe(
-    mut hdr: std.bytes.Bytes,
-    mut payload: std.bytes.Bytes,
-    mut first: bool,
+    mut w: StageTestWeights,
     prefix: str,
 ) {
-    stage_test_append_raw(mut hdr, mut payload, mut first, "$prefix.gate.weight", "BF16", "[256,2048]", 256u64 * 2048u64 * 2u64, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.switch_mlp.gate_proj", 256u32, 512u32, 2048u32, 4u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.switch_mlp.up_proj", 256u32, 512u32, 2048u32, 4u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.switch_mlp.down_proj", 256u32, 2048u32, 512u32, 4u32, 64u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.shared_expert.gate_proj", 0u32, 512u32, 2048u32, 8u32, 128u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.shared_expert.up_proj", 0u32, 512u32, 2048u32, 8u32, 128u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.shared_expert.down_proj", 0u32, 2048u32, 512u32, 8u32, 128u32, 0u8, 0u8)
-    stage_test_append_ql(mut hdr, mut payload, mut first, "$prefix.shared_expert_gate", 0u32, 1u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+    stage_test_append_raw(mut w, "$prefix.gate.weight", "BF16", "[256,2048]", 256u64 * 2048u64 * 2u64, 0u8)
+    stage_test_append_ql(mut w, "$prefix.switch_mlp.gate_proj", 256u32, 512u32, 2048u32, 4u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.switch_mlp.up_proj", 256u32, 512u32, 2048u32, 4u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.switch_mlp.down_proj", 256u32, 2048u32, 512u32, 4u32, 64u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.shared_expert.gate_proj", 0u32, 512u32, 2048u32, 8u32, 128u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.shared_expert.up_proj", 0u32, 512u32, 2048u32, 8u32, 128u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.shared_expert.down_proj", 0u32, 2048u32, 512u32, 8u32, 128u32, 0u8, 0u8)
+    stage_test_append_ql(mut w, "$prefix.shared_expert_gate", 0u32, 1u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
 }
 
 priv fn stage_test_shader_dir() -> str needs { std.sys.Fs } {
@@ -3510,6 +3520,7 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + commit_speculative + 
     provide {
         std.Unsafe,
         std.sys.Host,
+        std.os.Libc,
         std.sys.Threads.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
         qwen4_safetensors.SafetensorsSys,
@@ -3567,64 +3578,69 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + commit_speculative + 
         std.sys.Fs.write(td.join("config.json")?, std.bytes.of_str(cfg_json))?
         std.sys.Fs.write(td.join("stage_manifest.json")?, std.bytes.of_str(manifest_json))?
 
-        let hdr = std.bytes.Bytes.new()
-        let payload = std.bytes.Bytes.new()
-        hdr.push_byte('{')
-        let first: bool = true
+        let w = StageTestWeights { header: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), size: 0u64 }
+        w.header.push_byte('{')
 
         // Embed [64, 2048] Q8 g64, final_mixer, lm_head [64, 2048] Q6 g64
-        stage_test_append_ql(mut hdr, mut payload, mut first, "language_model.model.embed_tokens", 0u32, 64u32, 2048u32, 8u32, 64u32, 1u8, 0x3Eu8)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "language_model.model.hyper_connection_mixer", false)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "language_model.lm_head", 0u32, 64u32, 2048u32, 6u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "language_model.model.embed_tokens", 0u32, 64u32, 2048u32, 8u32, 64u32, 1u8, 0x3Eu8)
+        stage_test_append_hc(mut w, "language_model.model.hyper_connection_mixer", false)
+        stage_test_append_ql(mut w, "language_model.lm_head", 0u32, 64u32, 2048u32, 6u32, 64u32, 0u8, 0u8)
 
         // Layer 0: GDN + MoE + PLE
         let l0: str = "language_model.model.layers.0"
-        stage_test_append_hc(mut hdr, mut payload, mut first, "$l0.attn_hyper_connection", true)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "$l0.mlp_hyper_connection", true)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_qkv", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_z", 0u32, 4096u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_b", 0u32, 32u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_a", 0u32, 32u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.linear_attn.out_proj", 0u32, 2048u32, 4096u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.linear_attn.conv1d.weight", "BF16", "[8192,4,1]", 8192u64 * 8u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.linear_attn.A_log", "BF16", "[32]", 64u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.linear_attn.dt_bias", "BF16", "[32]", 64u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.linear_attn.norm.weight", "BF16", "[128]", 256u64, 0u8)
-        stage_test_append_moe(mut hdr, mut payload, mut first, "$l0.mlp")
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.ple.key_proj", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "$l0.ple.value_proj", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.ple.norm_key.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.ple.norm_query.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.ple.norm_conv.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "$l0.ple.conv1d.weight", "BF16", "[8192,1,4]", 8192u64 * 8u64, 0u8)
+        stage_test_append_hc(mut w, "$l0.attn_hyper_connection", true)
+        stage_test_append_hc(mut w, "$l0.mlp_hyper_connection", true)
+        stage_test_append_ql(mut w, "$l0.linear_attn.in_proj_qkv", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$l0.linear_attn.in_proj_z", 0u32, 4096u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$l0.linear_attn.in_proj_b", 0u32, 32u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$l0.linear_attn.in_proj_a", 0u32, 32u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$l0.linear_attn.out_proj", 0u32, 2048u32, 4096u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_raw(mut w, "$l0.linear_attn.conv1d.weight", "BF16", "[8192,4,1]", 8192u64 * 8u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.linear_attn.A_log", "BF16", "[32]", 64u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.linear_attn.dt_bias", "BF16", "[32]", 64u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.linear_attn.norm.weight", "BF16", "[128]", 256u64, 0u8)
+        stage_test_append_moe(mut w, "$l0.mlp")
+        stage_test_append_ql(mut w, "$l0.ple.key_proj", 0u32, 8192u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "$l0.ple.value_proj", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_raw(mut w, "$l0.ple.norm_key.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.ple.norm_query.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.ple.norm_conv.weight", "BF16", "[8192]", 8192u64 * 2u64, 0u8)
+        stage_test_append_raw(mut w, "$l0.ple.conv1d.weight", "BF16", "[8192,1,4]", 8192u64 * 8u64, 0u8)
 
         // Layer 1: QSA + MoE
         let l1: str = "language_model.model.layers.1"
-        stage_test_append_hc(mut hdr, mut payload, mut first, "$l1.attn_hyper_connection", true)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "$l1.mlp_hyper_connection", true)
-        stage_test_append_qsa(mut hdr, mut payload, mut first, "$l1.self_attn")
-        stage_test_append_moe(mut hdr, mut payload, mut first, "$l1.mlp")
+        stage_test_append_hc(mut w, "$l1.attn_hyper_connection", true)
+        stage_test_append_hc(mut w, "$l1.mlp_hyper_connection", true)
+        stage_test_append_qsa(mut w, "$l1.self_attn")
+        stage_test_append_moe(mut w, "$l1.mlp")
 
         // MTP
-        stage_test_append_raw(mut hdr, mut payload, mut first, "mtp.pre_fc_norm_embedding.weight", "BF16", "[2048]", 4096u64, 0u8)
-        stage_test_append_raw(mut hdr, mut payload, mut first, "mtp.pre_fc_norm_hidden.weight", "BF16", "[8192]", 16384u64, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "mtp.fc_embedding", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_ql(mut hdr, mut payload, mut first, "mtp.fc_hidden", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "mtp.layers.0.attn_hyper_connection", true)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "mtp.layers.0.mlp_hyper_connection", true)
-        stage_test_append_hc(mut hdr, mut payload, mut first, "mtp.hyper_connection_mixer", false)
-        stage_test_append_qsa(mut hdr, mut payload, mut first, "mtp.layers.0.self_attn")
-        stage_test_append_moe(mut hdr, mut payload, mut first, "mtp.layers.0.mlp")
+        stage_test_append_raw(mut w, "mtp.pre_fc_norm_embedding.weight", "BF16", "[2048]", 4096u64, 0u8)
+        stage_test_append_raw(mut w, "mtp.pre_fc_norm_hidden.weight", "BF16", "[8192]", 16384u64, 0u8)
+        stage_test_append_ql(mut w, "mtp.fc_embedding", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_ql(mut w, "mtp.fc_hidden", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0u8, 0u8)
+        stage_test_append_hc(mut w, "mtp.layers.0.attn_hyper_connection", true)
+        stage_test_append_hc(mut w, "mtp.layers.0.mlp_hyper_connection", true)
+        stage_test_append_hc(mut w, "mtp.hyper_connection_mixer", false)
+        stage_test_append_qsa(mut w, "mtp.layers.0.self_attn")
+        stage_test_append_moe(mut w, "mtp.layers.0.mlp")
 
-        hdr.push_byte('}')
-        while hdr.len() % 8u64 != 0u64 {
-            hdr.push_byte(' ')
+        w.header.push_byte('}')
+        while w.header.len() % 8u64 != 0u64 { w.header.push_byte(' ') }
+        let file = std.sys.Fs.open(td.join("rank0_weights.safetensors")?, .ReadWriteCreateNew)?
+        let length = 8u64 + w.header.len() + w.size
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_u64_le(w.header.len())
+        prefix.push_bytes(w.header)
+        prefix.push_bytes(w.data)
+        // ftruncate supplies the remaining zero bytes without constructing
+        // or writing a second copy of the full expert banks.
+        let saved = try {
+            std.os.write_all(file, prefix)?
+            std.os.ftruncate(mut file, length)?
         }
-        let st_file = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + payload.len())
-        st_file.push_u64_le(hdr.len())
-        st_file.push_bytes(hdr)
-        st_file.push_bytes(payload)
-        std.sys.Fs.write(td.join("rank0_weights.safetensors")?, std.bytes.Bytes.into_vec(move st_file))?
+        std.sys.Fs.close(move file)?
+        if saved is .Err(err) { fail err }
 
         let m = StageModel.load(td.path(), stage_test_shader_dir(), 0u32, KV_MODE_Q8, "off", 32u64)?
         errdefer { StageModel.close(move m) }

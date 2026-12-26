@@ -443,14 +443,19 @@ static inline void ql_qmv_dispatch(
         return;
     }
 
-    // Paired decode can retain both rows in registers without the four-row tail checks.
-    if (BITS == 8u && M == 2u && valid_r == 4u) {
+    // Skip inactive-row checks for complete pairs and quads.
+    if (BITS == 8u && (M == 2u || M == 4u) && valid_r == 4u) {
+        #pragma unroll
         for (uint rb = 0u; rb < 4u; rb += 2u) {
             const ulong row = ulong(out_row + rb);
-            ql_qmv_d2_pair<BITS, GS, 2u>(
-                x, w + row * Kw + ulong(simd_lid) * WORDS, scales + row * Kg, biases + row * Kg,
-                y_base, 2u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid
-            );
+            const device uint* wp = w + row * Kw + ulong(simd_lid) * WORDS;
+            if (M == 2u) {
+                ql_qmv_d2_pair<BITS, GS, 2u>(x, wp, scales + row * Kg, biases + row * Kg,
+                    y_base, 2u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid);
+            } else {
+                ql_qmv_d2_pair<BITS, GS, 4u>(x, wp, scales + row * Kg, biases + row * Kg,
+                    y_base, 4u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid);
+            }
         }
         return;
     }
@@ -575,6 +580,18 @@ kernel void qwen4_qmv_q6_g64(
     uint simd_lid [[thread_index_in_simdgroup]]
 ) {
     const uint out_row = tgid.x * 8u + simd_gid * 4u;
+    // At the four-row vocabulary head all 248,320 outputs are complete.
+    // Constant strides let the compiler unroll the four K tiles per lane.
+    if (p.M == 4u && p.K == 2048u && p.N == 248320u && p.w_stride == 384u && p.g_stride == 32u && p.flags == 0u) {
+        #pragma unroll
+        for (uint rb = 0u; rb < 4u; rb += 2u) {
+            const uint row = out_row + rb;
+            ql_qmv_d2_pair<6u, 64u, 4u>(x, w + row * 384u + simd_lid * 3u,
+                scales + row * 32u, biases + row * 32u,
+                y, 4u, 2048u, 384ul, 32ul, 248320u, 0u, row, true, 0u, simd_lid);
+        }
+        return;
+    }
     ql_qmv_dispatch<6u, 64u>(
         x, w, scales, biases, y,
         p.M, p.K, p.N, p.w_stride, p.g_stride, p.N, 0u, out_row, p.flags, simd_lid

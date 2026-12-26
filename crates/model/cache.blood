@@ -246,6 +246,17 @@ pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalCont
     }
 }
 
+// Only called outside a speculative transaction, after previous GPU work
+// has completed. Verification reallocates its own buffers on demand.
+pub fn GdnState.prepare_decode(mut gdn: GdnState, ctx: qwen4_metal.MetalContext)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
+{
+    if gdn.snap_ssm.is_some() && gdn.pending_replay_keep == 0u32 && !gdn.awaiting_candidate {
+        gdn.release_verify_storage()
+    }
+    gdn.ensure_conv_target(ctx)?
+}
+
 /// Lazily allocates speculative rollback buffers (`snap_conv`, `snap_ssm`, `last_window`,
 /// `last_proj`) on first use. No-op once allocated.
 pub fn GdnState.ensure_rollback_buffers(
@@ -358,13 +369,19 @@ pub fn GdnState.reset(mut gdn: GdnState) needs { qwen4_metal.MetalSys, std.Unsaf
 pub fn GdnState.release_rollback_buffers(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
     let prev_sc = std.mem.replace(mut gdn.snap_conv, .None)
     free_opt_buf(move prev_sc)
+    gdn.release_verify_storage()
+    gdn.pending_replay_keep = 0u32
+}
+
+// Single-token decode still ping-pongs the convolution destination.
+// The other three buffers are private to verification and partial replay.
+priv fn GdnState.release_verify_storage(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
     let prev_ss = std.mem.replace(mut gdn.snap_ssm, .None)
     free_opt_buf(move prev_ss)
     let prev_lw = std.mem.replace(mut gdn.last_window, .None)
     free_opt_buf(move prev_lw)
     let prev_lp = std.mem.replace(mut gdn.last_proj, .None)
     free_opt_buf(move prev_lp)
-    gdn.pending_replay_keep = 0u32
 }
 
 /// Total unified-memory bytes currently allocated by this `GdnState`.
@@ -707,7 +724,15 @@ pub fn RingTailQsaCache.ensure_pooled_capacity(
     if needed_blocks <= cache.pooled_capacity {
         return
     }
-    let new_cap: u32 = round_up_step(needed_blocks, cache.pooled_step)
+    // A long reservation already tells us the size of the index. Grow
+    // directly to that width so the last decode never copies a full index
+    // just to append a few blocks. Preserve independent index growth.
+    let kv_blocks = cache.kv_capacity / cache.compress_ratio
+    let new_cap: u32 = if kv_blocks >= needed_blocks && kv_blocks > cache.pooled_step {
+        kv_blocks
+    } else {
+        round_up_step(needed_blocks, cache.pooled_step)
+    }
     let row_bytes: u64 = cache.idx_head_dim.to_u64() * 2u64
     let total_bytes: u64 = new_cap.to_u64() * row_bytes
     let new_buf = alloc_shared_buf(ctx, total_bytes)?
@@ -2108,6 +2133,11 @@ test "RingTailQsaCache all 4 KV modes linear growth, per-head copy, wrap, trim, 
             c.ensure_kv_capacity(ctx, 6160u32)?
             c.reserve_kv_capacity(ctx, 1u32)?
             assert c.kv_capacity == 6160u32
+            c.ensure_pooled_capacity(ctx, 513u32)?
+            assert c.pooled_capacity == 1540u32
+            let reserved_index = c.pooled_index_keys.handle
+            c.ensure_pooled_capacity(ctx, 1540u32)?
+            assert c.pooled_index_keys.handle == reserved_index
             if c.k_w is .Some(kw3) {
                 qwen4_metal.read_u8_slice(kw3, 6160u64 * k_rb, mut readback)?
                 for j in 0u64..4u64 { assert readback[j] == sentinel[j] }
@@ -2291,6 +2321,8 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         seq.commit_spec_tx(2u32)?
         assert seq.offset == 12u32
         assert seq.has_pending_gdn_replay()
+        seq.gdn_states[0].prepare_decode(ctx)?
+        assert seq.gdn_states[0].snap_ssm.is_some()
         assert seq.gdn_states[0].pending_replay_keep == 2u32
         let check: [u16; 2] = [0u16, 0u16]
         qwen4_metal.read_u16_slice(seq.gdn_states[0].conv_state, 0u64, mut check)?
@@ -2363,6 +2395,16 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         seq.abort_spec_tx()?
         seq.gdn_states[0].conv_state.read_u16_slice(0u64, mut snap_check)?
         assert snap_check == conv_marker
+
+        let decode_bytes = seq.gdn_states[0].total_bytes()
+        seq.gdn_states[0].prepare_decode(ctx)?
+        assert seq.gdn_states[0].snap_conv.is_some()
+        assert seq.gdn_states[0].snap_ssm.is_none()
+        assert seq.gdn_states[0].last_window.is_none()
+        assert seq.gdn_states[0].last_proj.is_none()
+        assert seq.gdn_states[0].total_bytes() < decode_bytes
+        seq.begin_spec_tx(ctx, 2u32)?
+        seq.abort_spec_tx()?
 
         // Verify SequenceCache.reset releases GDN & PLE rollback buffers back to .None
         let bytes_with_rollback: u64 = seq.total_bytes()

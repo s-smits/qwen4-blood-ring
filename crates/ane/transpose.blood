@@ -271,6 +271,61 @@ priv fn zero_row_tail_ptr(dst: std.ffi.MutPtr<u16>, row_base: u64, t_eff: u64, s
 
 // ---------------- Public 8x8 Tiled BF16 <-> FP16 Transposes (Single-Pass Zero-Pad) ----------------
 
+// Each tile callback receives the [T, C] base and column, then the [C, S]
+// base and column. A zero length marks a raw pointer. All non-empty slices
+// have already passed the dimension checks at the public entry points.
+@inline(always)
+@overflow(wrap)
+priv fn transpose_bands<D>(
+    t_eff: u64,
+    c_len: u64,
+    seq: u64,
+    mut dst: D,
+    tc_len: u64,
+    cs_len: u64,
+    tile: (mut D, u64, u64, u64, u64) -> (),
+    tail: (mut D, u64, u64) -> (),
+    pad: (mut D, u64) -> (),
+    last_channel: (mut D, u64, u64) -> (),
+) {
+    let c0 = 0u64
+    while c_len - c0 >= 8u64 {
+        let base = c0 * seq
+        if cs_len != 0u64 && (base > cs_len || cs_len - base < 8u64 * seq) {
+            return
+        }
+        let t0 = 0u64
+        while t_eff - t0 >= 8u64 {
+            let row = t0 * c_len
+            if tc_len != 0u64 && (row > tc_len || tc_len - row < 8u64 * c_len) {
+                return
+            }
+            tile(mut dst, row, c0, base, t0)
+            t0 += 8u64
+        }
+        for t in t0..t_eff {
+            let row = t * c_len + c0
+            if tc_len != 0u64 && (row > tc_len || tc_len - row < 8u64) {
+                return
+            }
+            tail(mut dst, row, base + t)
+        }
+        if t_eff < seq {
+            for dc in 0u64..8u64 {
+                pad(mut dst, base + dc * seq)
+            }
+        }
+        c0 += 8u64
+    }
+    for c in c0..c_len {
+        let base = c * seq
+        if cs_len != 0u64 && (base > cs_len || cs_len - base < seq) {
+            return
+        }
+        last_channel(mut dst, c, base)
+    }
+}
+
 /// Pure Blood SIMD 8x8 tiled BF16 `[T, C]` -> FP16 `[C, S]` transpose.
 /// Cleanly zero-pads `T..S` in-place while each output channel band is L1-hot.
 @overflow(wrap)
@@ -282,61 +337,28 @@ pub fn bf16_to_fp16_transpose_8x8(in_bf16: [u16], t_len: u64, c_len: u64, seq: u
     if in_bf16.len() / c_len < t_eff || out_fp16.len() / seq < c_len {
         return
     }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-    let pad_tail = t_eff < seq
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let out_base = c0 * seq
-        if out_base > out_fp16.len() || out_fp16.len() - out_base < 8u64 * seq {
-            return
-        }
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let in_base = t0 * c_len
-            if in_base > in_bf16.len() || in_bf16.len() - in_base < 8u64 * c_len {
-                return
+    transpose_bands(
+        t_eff, c_len, seq, mut out_fp16, in_bf16.len(), out_fp16.len(),
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_slice(in_bf16, t_base, c_len, c)
+            store_tile_slice(mut d, c_base, seq, t, tile_bf16_to_f16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = bf16x8_to_f16x8(load_u16x8_slice(in_bf16, row))
+            for dc in 0u64..8u64 { d[col + dc * seq] = v[dc] }
+        },
+        { d, base => zero_row_tail_slice(mut d, base, t_eff, seq) },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d[base + t] = bf16_to_f16_bits(in_bf16[t * c_len + c])
             }
-            let tile = tile_bf16_to_f16_8x8(load_tile_slice(in_bf16, in_base, c_len, c0))
-            store_tile_slice(mut out_fp16, out_base, seq, t0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let in_off = t * c_len + c0
-            if in_off > in_bf16.len() || in_bf16.len() - in_off < 8u64 {
-                return
-            }
-            let row = bf16x8_to_f16x8(load_u16x8_slice(in_bf16, in_off))
-            for dc in 0u64..8u64 {
-                out_fp16[out_base + dc * seq + t] = row[dc]
-            }
-        }
-        if pad_tail {
-            for dc in 0u64..8u64 {
-                zero_row_tail_slice(mut out_fp16, out_base + dc * seq, t_eff, seq)
-            }
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let out_row = c * seq
-        if out_row > out_fp16.len() || out_fp16.len() - out_row < seq {
-            return
-        }
-        for t in 0u64..t_eff {
-            let in_idx = t * c_len + c
-            if in_idx < in_bf16.len() {
-                out_fp16[out_row + t] = bf16_to_f16_bits(in_bf16[in_idx])
-            }
-        }
-        if pad_tail {
-            zero_row_tail_slice(mut out_fp16, out_row, t_eff, seq)
-        }
-    }
+            if t_eff < seq { zero_row_tail_slice(mut d, base, t_eff, seq) }
+        },
+    )
 }
 
+// Keep the slice-only reverse loop specialised. Routing both slices through
+// transpose_bands slowed this path in release builds with Blood v0.0.23.
 /// Pure Blood SIMD 8x8 tiled FP16 `[C, S]` -> BF16 `[T, C]` transpose with RNE rounding.
 @overflow(wrap)
 pub fn fp16_to_bf16_transpose_8x8(in_fp16: [u16], t_len: u64, c_len: u64, seq: u64, mut out_bf16: [u16]) {
@@ -412,48 +434,24 @@ pub fn bf16_ptr_to_fp16_slice_8x8(
     if out_fp16.len() / seq < c_len {
         return
     }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-    let pad_tail = t_eff < seq
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let out_base = c0 * seq
-        if out_base > out_fp16.len() || out_fp16.len() - out_base < 8u64 * seq {
-            return
-        }
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let tile = tile_bf16_to_f16_8x8(load_tile_ptr(in_ptr, t0 * c_len, c_len, c0))
-            store_tile_slice(mut out_fp16, out_base, seq, t0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let row = bf16x8_to_f16x8(load_u16x8_ptr(in_ptr, t * c_len + c0))
-            for dc in 0u64..8u64 {
-                out_fp16[out_base + dc * seq + t] = row[dc]
+    transpose_bands(
+        t_eff, c_len, seq, mut out_fp16, 0u64, out_fp16.len(),
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_ptr(in_ptr, t_base, c_len, c)
+            store_tile_slice(mut d, c_base, seq, t, tile_bf16_to_f16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = bf16x8_to_f16x8(load_u16x8_ptr(in_ptr, row))
+            for dc in 0u64..8u64 { d[col + dc * seq] = v[dc] }
+        },
+        { d, base => zero_row_tail_slice(mut d, base, t_eff, seq) },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d[base + t] = bf16_to_f16_bits(in_ptr.read_at(t * c_len + c))
             }
-        }
-        if pad_tail {
-            for dc in 0u64..8u64 {
-                zero_row_tail_slice(mut out_fp16, out_base + dc * seq, t_eff, seq)
-            }
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let out_row = c * seq
-        if out_row > out_fp16.len() || out_fp16.len() - out_row < seq {
-            return
-        }
-        for t in 0u64..t_eff {
-            out_fp16[out_row + t] = bf16_to_f16_bits(in_ptr.read_at(t * c_len + c))
-        }
-        if pad_tail {
-            zero_row_tail_slice(mut out_fp16, out_row, t_eff, seq)
-        }
-    }
+            if t_eff < seq { zero_row_tail_slice(mut d, base, t_eff, seq) }
+        },
+    )
 }
 
 /// Direct zero-copy 8x8 tiled BF16 `[T, C]` -> FP16 `[C, S]` into a locked IOSurface pointer.
@@ -470,42 +468,25 @@ pub fn bf16_ptr_to_fp16_iosurface_8x8(
         return
     }
     let t_eff = if t_len > seq { seq } else { t_len }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-    let pad_tail = t_eff < seq
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let out_base = c0 * seq
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let tile = tile_bf16_to_f16_8x8(load_tile_ptr(in_ptr, t0 * c_len, c_len, c0))
-            store_tile_ptr(dst_ptr, out_base, seq, t0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let row = bf16x8_to_f16x8(load_u16x8_ptr(in_ptr, t * c_len + c0))
-            for dc in 0u64..8u64 {
-                dst_ptr.write_at(out_base + dc * seq + t, row[dc])
+    let ptr = dst_ptr
+    transpose_bands(
+        t_eff, c_len, seq, mut ptr, 0u64, 0u64,
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_ptr(in_ptr, t_base, c_len, c)
+            store_tile_ptr(d, c_base, seq, t, tile_bf16_to_f16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = bf16x8_to_f16x8(load_u16x8_ptr(in_ptr, row))
+            for dc in 0u64..8u64 { d.write_at(col + dc * seq, v[dc]) }
+        },
+        { d, base => zero_row_tail_ptr(d, base, t_eff, seq) },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d.write_at(base + t, bf16_to_f16_bits(in_ptr.read_at(t * c_len + c)))
             }
-        }
-        if pad_tail {
-            for dc in 0u64..8u64 {
-                zero_row_tail_ptr(dst_ptr, out_base + dc * seq, t_eff, seq)
-            }
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let out_row = c * seq
-        for t in 0u64..t_eff {
-            dst_ptr.write_at(out_row + t, bf16_to_f16_bits(in_ptr.read_at(t * c_len + c)))
-        }
-        if pad_tail {
-            zero_row_tail_ptr(dst_ptr, out_row, t_eff, seq)
-        }
-    }
+            if t_eff < seq { zero_row_tail_ptr(d, base, t_eff, seq) }
+        },
+    )
 }
 
 /// Direct zero-copy 8x8 tiled FP16 `[C, S]` from a locked IOSurface pointer -> BF16 `[T, C]`.
@@ -521,36 +502,25 @@ pub fn fp16_iosurface_to_bf16_ptr_8x8(
         return
     }
     let t_eff = if t_len > seq { seq } else { t_len }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let in_base = c0 * seq
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let tile = tile_f16_to_bf16_8x8(load_tile_ptr(src_ptr, in_base, seq, t0))
-            store_tile_ptr(out_ptr, t0 * c_len, c_len, c0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let col = [
-                src_ptr.read_at(in_base + t), src_ptr.read_at(in_base + seq + t),
-                src_ptr.read_at(in_base + seq * 2u64 + t), src_ptr.read_at(in_base + seq * 3u64 + t),
-                src_ptr.read_at(in_base + seq * 4u64 + t), src_ptr.read_at(in_base + seq * 5u64 + t),
-                src_ptr.read_at(in_base + seq * 6u64 + t), src_ptr.read_at(in_base + seq * 7u64 + t),
-            ]
-            store_u16x8_ptr(out_ptr, t * c_len + c0, f16x8_to_bf16x8(col))
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let in_row = c * seq
-        for t in 0u64..t_eff {
-            out_ptr.write_at(t * c_len + c, f16_bits_to_bf16(src_ptr.read_at(in_row + t)))
-        }
-    }
+    let ptr = out_ptr
+    transpose_bands(
+        t_eff, c_len, seq, mut ptr, 0u64, 0u64,
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_ptr(src_ptr, c_base, seq, t)
+            store_tile_ptr(d, t_base, c_len, c, tile_f16_to_bf16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = [0u16; 8]
+            for dc in 0u64..8u64 { v[dc] = src_ptr.read_at(col + dc * seq) }
+            store_u16x8_ptr(d, row, f16x8_to_bf16x8(v))
+        },
+        { _, _ => },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d.write_at(t * c_len + c, f16_bits_to_bf16(src_ptr.read_at(base + t)))
+            }
+        },
+    )
 }
 
 /// Direct BF16 slice -> locked IOSurface FP16 pointer (avoids extra copy when caller holds `[u16]`).
@@ -569,53 +539,25 @@ pub fn bf16_slice_to_fp16_iosurface_8x8(
     if in_bf16.len() / c_len < t_eff {
         return
     }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-    let pad_tail = t_eff < seq
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let out_base = c0 * seq
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let in_base = t0 * c_len
-            if in_base > in_bf16.len() || in_bf16.len() - in_base < 8u64 * c_len {
-                return
+    let ptr = dst_ptr
+    transpose_bands(
+        t_eff, c_len, seq, mut ptr, in_bf16.len(), 0u64,
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_slice(in_bf16, t_base, c_len, c)
+            store_tile_ptr(d, c_base, seq, t, tile_bf16_to_f16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = bf16x8_to_f16x8(load_u16x8_slice(in_bf16, row))
+            for dc in 0u64..8u64 { d.write_at(col + dc * seq, v[dc]) }
+        },
+        { d, base => zero_row_tail_ptr(d, base, t_eff, seq) },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d.write_at(base + t, bf16_to_f16_bits(in_bf16[t * c_len + c]))
             }
-            let tile = tile_bf16_to_f16_8x8(load_tile_slice(in_bf16, in_base, c_len, c0))
-            store_tile_ptr(dst_ptr, out_base, seq, t0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let in_off = t * c_len + c0
-            if in_off > in_bf16.len() || in_bf16.len() - in_off < 8u64 {
-                return
-            }
-            let row = bf16x8_to_f16x8(load_u16x8_slice(in_bf16, in_off))
-            for dc in 0u64..8u64 {
-                dst_ptr.write_at(out_base + dc * seq + t, row[dc])
-            }
-        }
-        if pad_tail {
-            for dc in 0u64..8u64 {
-                zero_row_tail_ptr(dst_ptr, out_base + dc * seq, t_eff, seq)
-            }
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let out_row = c * seq
-        for t in 0u64..t_eff {
-            let in_idx = t * c_len + c
-            if in_idx < in_bf16.len() {
-                dst_ptr.write_at(out_row + t, bf16_to_f16_bits(in_bf16[in_idx]))
-            }
-        }
-        if pad_tail {
-            zero_row_tail_ptr(dst_ptr, out_row, t_eff, seq)
-        }
-    }
+            if t_eff < seq { zero_row_tail_ptr(d, base, t_eff, seq) }
+        },
+    )
 }
 
 /// Direct locked IOSurface FP16 pointer -> BF16 slice.
@@ -634,47 +576,24 @@ pub fn fp16_iosurface_to_bf16_slice_8x8(
     if out_bf16.len() / c_len < t_eff {
         return
     }
-    let t_tiled = t_eff & 0xFFFF_FFFF_FFFF_FFF8u64
-    let c_tiled = c_len & 0xFFFF_FFFF_FFFF_FFF8u64
-
-    let c0: u64 = 0u64
-    while c_len - c0 >= 8u64 {
-        let in_base = c0 * seq
-        let t0: u64 = 0u64
-        while t_eff - t0 >= 8u64 {
-            let out_base = t0 * c_len
-            if out_base > out_bf16.len() || out_bf16.len() - out_base < 8u64 * c_len {
-                return
+    transpose_bands(
+        t_eff, c_len, seq, mut out_bf16, out_bf16.len(), 0u64,
+        { d, t_base, c, c_base, t =>
+            let tile = load_tile_ptr(src_ptr, c_base, seq, t)
+            store_tile_slice(mut d, t_base, c_len, c, tile_f16_to_bf16_8x8(tile))
+        },
+        { d, row, col =>
+            let v = [0u16; 8]
+            for dc in 0u64..8u64 { v[dc] = src_ptr.read_at(col + dc * seq) }
+            store_u16x8_slice(mut d, row, f16x8_to_bf16x8(v))
+        },
+        { _, _ => },
+        { d, c, base =>
+            for t in 0u64..t_eff {
+                d[t * c_len + c] = f16_bits_to_bf16(src_ptr.read_at(base + t))
             }
-            let tile = tile_f16_to_bf16_8x8(load_tile_ptr(src_ptr, in_base, seq, t0))
-            store_tile_slice(mut out_bf16, out_base, c_len, c0, tile)
-            t0 += 8u64
-        }
-        for t in t_tiled..t_eff {
-            let out_off = t * c_len + c0
-            if out_off > out_bf16.len() || out_bf16.len() - out_off < 8u64 {
-                return
-            }
-            let col = [
-                src_ptr.read_at(in_base + t), src_ptr.read_at(in_base + seq + t),
-                src_ptr.read_at(in_base + seq * 2u64 + t), src_ptr.read_at(in_base + seq * 3u64 + t),
-                src_ptr.read_at(in_base + seq * 4u64 + t), src_ptr.read_at(in_base + seq * 5u64 + t),
-                src_ptr.read_at(in_base + seq * 6u64 + t), src_ptr.read_at(in_base + seq * 7u64 + t),
-            ]
-            store_u16x8_slice(mut out_bf16, out_off, f16x8_to_bf16x8(col))
-        }
-        c0 += 8u64
-    }
-
-    for c in c_tiled..c_len {
-        let in_row = c * seq
-        for t in 0u64..t_eff {
-            let out_idx = t * c_len + c
-            if out_idx < out_bf16.len() {
-                out_bf16[out_idx] = f16_bits_to_bf16(src_ptr.read_at(in_row + t))
-            }
-        }
-    }
+        },
+    )
 }
 
 // ---------------- 1D 16-Centroid K-Means LUT4 Quantizer & Cache ----------------
@@ -1039,24 +958,13 @@ priv fn load_f16x8_pair_slice(src: [u16], at: u64) -> (simd<f16, 8>, simd<f16, 8
 
 @inline(always)
 @overflow(wrap)
-priv fn load_f16x8_from_u16_slice(src: [u16], at: u64) -> simd<f16, 8>
-    requires at <= src.len && src.len - at >= 8u64
-{
-    std.simd.f16x8.from_array([
-        std.f16.from_bits(src[at]),
-        std.f16.from_bits(src[at + 1u64]),
-        std.f16.from_bits(src[at + 2u64]),
-        std.f16.from_bits(src[at + 3u64]),
-        std.f16.from_bits(src[at + 4u64]),
-        std.f16.from_bits(src[at + 5u64]),
-        std.f16.from_bits(src[at + 6u64]),
-        std.f16.from_bits(src[at + 7u64]),
-    ])
-}
-
-@inline(always)
-@overflow(wrap)
 priv fn load_f16x8_from_u16_ptr(p: std.ffi.Ptr<u16>, at: u64) -> simd<f16, 8> needs { std.Unsafe } {
+    // Load eight adjacent logits at once on aligned IOSurface rows.
+    // Odd strides can leave later rows only two-byte aligned.
+    let addr = p.raw() + at * 2u64
+    if (addr & 15u64) == 0u64 {
+        return std.ffi.Ptr.from_raw<simd<f16, 8>>(addr).read_at(0u64)
+    }
     std.simd.f16x8.from_array([
         std.f16.from_bits(p.read_at(at)),
         std.f16.from_bits(p.read_at(at + 1u64)),
@@ -1069,10 +977,117 @@ priv fn load_f16x8_from_u16_ptr(p: std.ffi.Ptr<u16>, at: u64) -> simd<f16, 8> ne
     ])
 }
 
+@inline(always)
+priv fn argmax_batch(batch: u64, values: u64, indices: u64) -> u64 {
+    let n = if batch > 32u64 { 32u64 } else { batch }
+    if n > values { n = values }
+    if n > indices { n = indices }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn merge_argmax_block(
+    start: u64,
+    n: u64,
+    values: simd<f16, 8>,
+    indices: simd<i32, 8>,
+    mut best_val: [f32],
+    mut best_idx: [i32],
+) {
+    if start >= n { return }
+    let v = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(values))
+    let i = std.simd.i32x8.to_array(indices)
+    let count = if n - start < 8u64 { n - start } else { 8u64 }
+    for k in 0u64..count {
+        if v[k] > best_val[start + k] {
+            best_val[start + k] = v[k]
+            best_idx[start + k] = i[k]
+        }
+    }
+}
+
+// Finish a partial pack, or scan a short stride that cannot use a SIMD load.
+@inline(always)
+@overflow(wrap)
+priv fn merge_scalar_rows(
+    first: u64,
+    rows: u64,
+    seq: u64,
+    n: u64,
+    row_base: i32,
+    mut best_val: [f32],
+    mut best_idx: [i32],
+    read: u64 -> u16,
+) {
+    let count = if n > seq { seq } else { n }
+    for r in first..rows {
+        let off = r * seq
+        let rid = row_base + r.to_i32()
+        for t in 0u64..count {
+            let v = f16_bits_to_f32(read(off + t))
+            if v > best_val[t] {
+                best_val[t] = v
+                best_idx[t] = rid
+            }
+        }
+    }
+}
+
+// Decode compares eight logits at a time. Width 1 packs eight rows, width 2
+// packs four, and width 4 packs two (masking the unused lane for batch 3).
+// Walk winners in row order, so equal logits always retain the earlier index.
+@inline(always)
+@overflow(wrap)
+priv fn merge_decode_rows(
+    rows: u64,
+    seq: u64,
+    n: u64,
+    width: u64,
+    row_base: i32,
+    mut best_val: [f32],
+    mut best_idx: [i32],
+    read: u64 -> u16,
+) -> u64 {
+    // Literal widths let the compiler unroll the gather and fold the divisions.
+    let count = 8u64 / width
+    let threshold = [std.f16.from_bits(0x7C00u16); 8]
+    for k in 0u64..8u64 {
+        let t = k % width
+        if t < n { threshold[k] = f32_to_f16_lower_thresh(best_val[t]) }
+    }
+    let limit = std.simd.f16x8.from_array(threshold)
+    let r = 0u64
+    while rows - r >= count {
+        let packed = [std.f16.from_bits(0u16); 8]
+        for k in 0u64..8u64 {
+            let at = (r + k / width) * seq + k % width
+            packed[k] = std.f16.from_bits(read(at))
+        }
+        let v = std.simd.f16x8.from_array(packed)
+        if (v > limit).bitmask() != 0u32 {
+            for k in 0u64..8u64 {
+                let t = k % width
+                if t < n && packed[k].to_f32() > best_val[t] {
+                    best_val[t] = packed[k].to_f32()
+                    best_idx[t] = row_base + (r + k / width).to_i32()
+                    threshold[t] = packed[k]
+                }
+            }
+            for k in width..8u64 {
+                threshold[k] = threshold[k % width]
+            }
+            limit = std.simd.f16x8.from_array(threshold)
+        }
+        r += count
+    }
+    r
+}
+
 /// Merges SIMD FP16 vocab argmax over `[rows, seq]` slice into running `best_val`/`best_idx`.
 /// Specialized Rank-0 Decode fast paths for `batch == 1` (8 rows/NEON op), `batch == 2`
 /// (4 rows/NEON op), and `batch <= 4` (2 rows/NEON op), plus vectorized `u16x16.load_slice`
-/// for `batch <= 32`. Zero unused lanes on decode; 100% NaN-safe; exact tie-breaking.
+/// for `batch <= 32`. NaNs never win and ties keep the earlier row.
 @overflow(wrap)
 pub fn fp16_vocab_argmax_rows_merge(
     src_fp16: [u16],
@@ -1083,9 +1098,7 @@ pub fn fp16_vocab_argmax_rows_merge(
     mut best_val: [f32],
     mut best_idx: [i32],
 ) {
-    let n = if batch > 32u64 { 32u64 } else { batch }
-    if n > best_val.len() { n = best_val.len() }
-    if n > best_idx.len() { n = best_idx.len() }
+    let n = argmax_batch(batch, best_val.len(), best_idx.len())
     if rows == 0u64 || n == 0u64 || seq == 0u64 {
         return
     }
@@ -1093,187 +1106,17 @@ pub fn fp16_vocab_argmax_rows_merge(
         return
     }
 
-    // Fast path 1: Rank-0 Decode B=1 — pack 8 rows into 1x f16x8 (0 unused lanes, 1 branch/8 rows!)
+    let first = 0u64
     if n == 1u64 {
-        let bf = best_val[0u64]
-        let bi = best_idx[0u64]
-        let bh = f32_to_f16_lower_thresh(bf)
-        let bv8 = std.simd.f16x8.splat(bh)
-        let r: u64 = 0u64
-        let s1 = seq
-        let s2 = s1 + seq
-        let s3 = s2 + seq
-        let s4 = s3 + seq
-        let s5 = s4 + seq
-        let s6 = s5 + seq
-        let s7 = s6 + seq
-        let stride8 = s7 + seq
-        while rows - r >= 8u64 {
-            let off = r * seq
-            if off > src_fp16.len() || src_fp16.len() - off < stride8 {
-                break
-            }
-            let h0 = std.f16.from_bits(src_fp16[off])
-            let h1 = std.f16.from_bits(src_fp16[off + s1])
-            let h2 = std.f16.from_bits(src_fp16[off + s2])
-            let h3 = std.f16.from_bits(src_fp16[off + s3])
-            let h4 = std.f16.from_bits(src_fp16[off + s4])
-            let h5 = std.f16.from_bits(src_fp16[off + s5])
-            let h6 = std.f16.from_bits(src_fp16[off + s6])
-            let h7 = std.f16.from_bits(src_fp16[off + s7])
-            let v8 = std.simd.f16x8.from_array([h0, h1, h2, h3, h4, h5, h6, h7])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let hs: [f16; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
-                for k in 0u64..8u64 {
-                    let vf = hs[k].to_f32()
-                    if vf > bf {
-                        bf = vf
-                        bi = row_base + (r + k).to_i32()
-                        bh = hs[k]
-                    }
-                }
-                bv8 = std.simd.f16x8.splat(bh)
-            }
-            r += 8u64
-        }
-        while r < rows {
-            let off = r * seq
-            if off < src_fp16.len() {
-                let vf = f16_bits_to_f32(src_fp16[off])
-                if vf > bf {
-                    bf = vf
-                    bi = row_base + r.to_i32()
-                }
-            }
-            r += 1u64
-        }
-        best_val[0u64] = bf
-        best_idx[0u64] = bi
-        return
-    }
-
-    // Fast path 2: Rank-0 Decode B=2 — pack 4 rows x 2 lanes into 1x f16x8 (0 unused lanes!)
-    if n == 2u64 && seq >= 2u64 {
-        let bf0 = best_val[0u64]
-        let bf1 = best_val[1u64]
-        let bi0 = best_idx[0u64]
-        let bi1 = best_idx[1u64]
-        let bh0 = f32_to_f16_lower_thresh(bf0)
-        let bh1 = f32_to_f16_lower_thresh(bf1)
-        let bv8 = std.simd.f16x8.from_array([bh0, bh1, bh0, bh1, bh0, bh1, bh0, bh1])
-        let s1 = seq
-        let s2 = s1 + seq
-        let s3 = s2 + seq
-        let stride4 = s3 + seq
-        let r: u64 = 0u64
-        while rows - r >= 4u64 {
-            let off = r * seq
-            if off > src_fp16.len() || src_fp16.len() - off < stride4 {
-                break
-            }
-            let a0 = std.f16.from_bits(src_fp16[off])
-            let a1 = std.f16.from_bits(src_fp16[off + 1u64])
-            let b0 = std.f16.from_bits(src_fp16[off + s1])
-            let b1 = std.f16.from_bits(src_fp16[off + s1 + 1u64])
-            let c0 = std.f16.from_bits(src_fp16[off + s2])
-            let c1 = std.f16.from_bits(src_fp16[off + s2 + 1u64])
-            let d0 = std.f16.from_bits(src_fp16[off + s3])
-            let d1 = std.f16.from_bits(src_fp16[off + s3 + 1u64])
-            let v8 = std.simd.f16x8.from_array([a0, a1, b0, b1, c0, c1, d0, d1])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let l0: [f16; 4] = [a0, b0, c0, d0]
-                let l1: [f16; 4] = [a1, b1, c1, d1]
-                for k in 0u64..4u64 {
-                    let rid = row_base + (r + k).to_i32()
-                    let v0f = l0[k].to_f32()
-                    if v0f > bf0 { bf0 = v0f; bi0 = rid; bh0 = l0[k] }
-                    let v1f = l1[k].to_f32()
-                    if v1f > bf1 { bf1 = v1f; bi1 = rid; bh1 = l1[k] }
-                }
-                bv8 = std.simd.f16x8.from_array([bh0, bh1, bh0, bh1, bh0, bh1, bh0, bh1])
-            }
-            r += 4u64
-        }
-        while r < rows {
-            let off = r * seq
-            if off <= src_fp16.len() && src_fp16.len() - off >= 2u64 {
-                let rid = row_base + r.to_i32()
-                let v0f = f16_bits_to_f32(src_fp16[off])
-                if v0f > bf0 { bf0 = v0f; bi0 = rid }
-                let v1f = f16_bits_to_f32(src_fp16[off + 1u64])
-                if v1f > bf1 { bf1 = v1f; bi1 = rid }
-            }
-            r += 1u64
-        }
-        best_val[0u64] = bf0
-        best_val[1u64] = bf1
-        best_idx[0u64] = bi0
-        best_idx[1u64] = bi1
-        return
-    }
-
-    // Fast path 3: Rank-0 Decode B=3..4 — pack 2 rows x 4 lanes into 1x f16x8!
-    if n <= 4u64 && seq >= 4u64 {
-        let bf: [f32; 4] = [-1e30f32; 4]
-        let bi: [i32; 4] = [row_base; 4]
-        let bh: [f16; 4] = [std.f16.from_bits(0x7C00u16); 4]
-        for t in 0u64..n {
-            bf[t] = best_val[t]
-            bi[t] = best_idx[t]
-            bh[t] = f32_to_f16_lower_thresh(bf[t])
-        }
-        let bv8 = std.simd.f16x8.from_array([bh[0u64], bh[1u64], bh[2u64], bh[3u64], bh[0u64], bh[1u64], bh[2u64], bh[3u64]])
-        let stride2 = seq + seq
-        let r: u64 = 0u64
-        while rows - r >= 2u64 {
-            let off = r * seq
-            if off > src_fp16.len() || src_fp16.len() - off < stride2 {
-                break
-            }
-            let r0_0 = std.f16.from_bits(src_fp16[off])
-            let r0_1 = std.f16.from_bits(src_fp16[off + 1u64])
-            let r0_2 = std.f16.from_bits(src_fp16[off + 2u64])
-            let r0_3 = std.f16.from_bits(src_fp16[off + 3u64])
-            let r1_0 = std.f16.from_bits(src_fp16[off + seq])
-            let r1_1 = std.f16.from_bits(src_fp16[off + seq + 1u64])
-            let r1_2 = std.f16.from_bits(src_fp16[off + seq + 2u64])
-            let r1_3 = std.f16.from_bits(src_fp16[off + seq + 3u64])
-            let v8 = std.simd.f16x8.from_array([r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let row0: [f16; 4] = [r0_0, r0_1, r0_2, r0_3]
-                let row1: [f16; 4] = [r1_0, r1_1, r1_2, r1_3]
-                let rid0 = row_base + r.to_i32()
-                let rid1 = row_base + (r + 1u64).to_i32()
-                for t in 0u64..n {
-                    let vf0 = row0[t].to_f32()
-                    if vf0 > bf[t] { bf[t] = vf0; bi[t] = rid0; bh[t] = row0[t] }
-                    let vf1 = row1[t].to_f32()
-                    if vf1 > bf[t] { bf[t] = vf1; bi[t] = rid1; bh[t] = row1[t] }
-                }
-                bv8 = std.simd.f16x8.from_array([bh[0u64], bh[1u64], bh[2u64], bh[3u64], bh[0u64], bh[1u64], bh[2u64], bh[3u64]])
-            }
-            r += 2u64
-        }
-        while r < rows {
-            let off = r * seq
-            if off <= src_fp16.len() && src_fp16.len() - off >= n {
-                let rid = row_base + r.to_i32()
-                for t in 0u64..n {
-                    let vf = f16_bits_to_f32(src_fp16[off + t])
-                    if vf > bf[t] { bf[t] = vf; bi[t] = rid }
-                }
-            }
-            r += 1u64
-        }
-        for t in 0u64..n {
-            best_val[t] = bf[t]
-            best_idx[t] = bi[t]
-        }
-        return
+        first = merge_decode_rows(rows, seq, n, 1u64, row_base, mut best_val, mut best_idx) { at => src_fp16[at] }
+    } else if n == 2u64 && seq >= 2u64 {
+        first = merge_decode_rows(rows, seq, n, 2u64, row_base, mut best_val, mut best_idx) { at => src_fp16[at] }
+    } else if n <= 4u64 && seq >= 4u64 {
+        first = merge_decode_rows(rows, seq, n, 4u64, row_base, mut best_val, mut best_idx) { at => src_fp16[at] }
     }
 
     // Vectorized B=5..32 paths using single-load `u16x16.load_slice` + rare-update branch skip
-    if seq >= 32u64 {
+    if n > 4u64 && seq >= 32u64 {
         let neg_inf = std.f16.from_bits(0xFC00u16)
         let bv0 = std.simd.f16x8.splat(neg_inf)
         let bv1 = std.simd.f16x8.splat(neg_inf)
@@ -1341,57 +1184,15 @@ pub fn fp16_vocab_argmax_rows_merge(
             }
         }
 
-        let a_v0 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv0))
-        let a_i0 = std.simd.i32x8.to_array(bi0)
-        let a_v1 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv1))
-        let a_i1 = std.simd.i32x8.to_array(bi1)
-        let a_v2 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv2))
-        let a_i2 = std.simd.i32x8.to_array(bi2)
-        let a_v3 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv3))
-        let a_i3 = std.simd.i32x8.to_array(bi3)
-
-        for t in 0u64..n {
-            let v: f32 = if t < 8u64 {
-                a_v0[t]
-            } else if t < 16u64 {
-                a_v1[t - 8u64]
-            } else if t < 24u64 {
-                a_v2[t - 16u64]
-            } else {
-                a_v3[t - 24u64]
-            }
-            let idx: i32 = if t < 8u64 {
-                a_i0[t]
-            } else if t < 16u64 {
-                a_i1[t - 8u64]
-            } else if t < 24u64 {
-                a_i2[t - 16u64]
-            } else {
-                a_i3[t - 24u64]
-            }
-            if v > best_val[t] {
-                best_val[t] = v
-                best_idx[t] = idx
-            }
-        }
+        merge_argmax_block(0u64, n, bv0, bi0, mut best_val, mut best_idx)
+        merge_argmax_block(8u64, n, bv1, bi1, mut best_val, mut best_idx)
+        merge_argmax_block(16u64, n, bv2, bi2, mut best_val, mut best_idx)
+        merge_argmax_block(24u64, n, bv3, bi3, mut best_val, mut best_idx)
         return
     }
 
-    // Scalar fallback when seq < 32 and n > 4
-    let eff_n = if n > seq { seq } else { n }
-    for r in 0u64..rows {
-        let off = r * seq
-        if off > src_fp16.len() || src_fp16.len() - off < eff_n {
-            break
-        }
-        let rid = row_base + r.to_i32()
-        for t in 0u64..eff_n {
-            let v = f16_bits_to_f32(src_fp16[off + t])
-            if v > best_val[t] {
-                best_val[t] = v
-                best_idx[t] = rid
-            }
-        }
+    merge_scalar_rows(first, rows, seq, n, row_base, mut best_val, mut best_idx) { at =>
+        src_fp16[at]
     }
 }
 
@@ -1408,9 +1209,7 @@ pub fn fp16_vocab_argmax_rows(
     mut out_best_val: [f32],
     mut out_best_idx: [i32],
 ) {
-    let n = if batch > 32u64 { 32u64 } else { batch }
-    if n > out_best_val.len() { n = out_best_val.len() }
-    if n > out_best_idx.len() { n = out_best_idx.len() }
+    let n = argmax_batch(batch, out_best_val.len(), out_best_idx.len())
     for t in 0u64..n {
         out_best_val[t] = -1e30f32
         out_best_idx[t] = row_base
@@ -1419,7 +1218,7 @@ pub fn fp16_vocab_argmax_rows(
 }
 
 /// Direct locked IOSurface FP16 pointer SIMD vocab argmax (merges into running best arrays).
-/// Specialized Rank-0 Decode fast paths for `batch == 1, 2, 3..4` avoiding all unused lanes.
+/// The locked surface must hold at least `rows * seq` aligned FP16 values.
 @overflow(wrap)
 pub fn fp16_vocab_argmax_ptr_merge(
     src_ptr: std.ffi.Ptr<u16>,
@@ -1430,176 +1229,27 @@ pub fn fp16_vocab_argmax_ptr_merge(
     mut best_val: [f32],
     mut best_idx: [i32],
 ) needs { std.Unsafe } {
-    let n = if batch > 32u64 { 32u64 } else { batch }
-    if n > best_val.len() { n = best_val.len() }
-    if n > best_idx.len() { n = best_idx.len() }
+    let n = argmax_batch(batch, best_val.len(), best_idx.len())
     if rows == 0u64 || n == 0u64 || seq == 0u64 {
         return
     }
 
-    // Fast path 1: Rank-0 Decode B=1 — 8 rows per 1x f16x8 NEON compare (0 unused lanes!)
+    // The caller owns the locked surface. Reject null, misaligned or overflowing ranges.
+    if src_ptr.is_null() || (src_ptr.raw() & 1u64) != 0u64 || rows > (std.u64.MAX - src_ptr.raw()) / 2u64 / seq {
+        return
+    }
+    let first = 0u64
     if n == 1u64 {
-        let bf = best_val[0u64]
-        let bi = best_idx[0u64]
-        let bh = f32_to_f16_lower_thresh(bf)
-        let bv8 = std.simd.f16x8.splat(bh)
-        let s1 = seq
-        let s2 = s1 + seq
-        let s3 = s2 + seq
-        let s4 = s3 + seq
-        let s5 = s4 + seq
-        let s6 = s5 + seq
-        let s7 = s6 + seq
-        let r: u64 = 0u64
-        while rows - r >= 8u64 {
-            let off = r * seq
-            let h0 = std.f16.from_bits(src_ptr.read_at(off))
-            let h1 = std.f16.from_bits(src_ptr.read_at(off + s1))
-            let h2 = std.f16.from_bits(src_ptr.read_at(off + s2))
-            let h3 = std.f16.from_bits(src_ptr.read_at(off + s3))
-            let h4 = std.f16.from_bits(src_ptr.read_at(off + s4))
-            let h5 = std.f16.from_bits(src_ptr.read_at(off + s5))
-            let h6 = std.f16.from_bits(src_ptr.read_at(off + s6))
-            let h7 = std.f16.from_bits(src_ptr.read_at(off + s7))
-            let v8 = std.simd.f16x8.from_array([h0, h1, h2, h3, h4, h5, h6, h7])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let hs: [f16; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
-                for k in 0u64..8u64 {
-                    let vf = hs[k].to_f32()
-                    if vf > bf {
-                        bf = vf
-                        bi = row_base + (r + k).to_i32()
-                        bh = hs[k]
-                    }
-                }
-                bv8 = std.simd.f16x8.splat(bh)
-            }
-            r += 8u64
-        }
-        while r < rows {
-            let vf = f16_bits_to_f32(src_ptr.read_at(r * seq))
-            if vf > bf {
-                bf = vf
-                bi = row_base + r.to_i32()
-            }
-            r += 1u64
-        }
-        best_val[0u64] = bf
-        best_idx[0u64] = bi
-        return
-    }
-
-    // Fast path 2: Rank-0 Decode B=2 — 4 rows x 2 lanes into 1x f16x8 (0 unused lanes!)
-    if n == 2u64 && seq >= 2u64 {
-        let bf0 = best_val[0u64]
-        let bf1 = best_val[1u64]
-        let bi0 = best_idx[0u64]
-        let bi1 = best_idx[1u64]
-        let bh0 = f32_to_f16_lower_thresh(bf0)
-        let bh1 = f32_to_f16_lower_thresh(bf1)
-        let bv8 = std.simd.f16x8.from_array([bh0, bh1, bh0, bh1, bh0, bh1, bh0, bh1])
-        let s1 = seq
-        let s2 = s1 + seq
-        let s3 = s2 + seq
-        let r: u64 = 0u64
-        while rows - r >= 4u64 {
-            let off = r * seq
-            let a0 = std.f16.from_bits(src_ptr.read_at(off))
-            let a1 = std.f16.from_bits(src_ptr.read_at(off + 1u64))
-            let b0 = std.f16.from_bits(src_ptr.read_at(off + s1))
-            let b1 = std.f16.from_bits(src_ptr.read_at(off + s1 + 1u64))
-            let c0 = std.f16.from_bits(src_ptr.read_at(off + s2))
-            let c1 = std.f16.from_bits(src_ptr.read_at(off + s2 + 1u64))
-            let d0 = std.f16.from_bits(src_ptr.read_at(off + s3))
-            let d1 = std.f16.from_bits(src_ptr.read_at(off + s3 + 1u64))
-            let v8 = std.simd.f16x8.from_array([a0, a1, b0, b1, c0, c1, d0, d1])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let l0: [f16; 4] = [a0, b0, c0, d0]
-                let l1: [f16; 4] = [a1, b1, c1, d1]
-                for k in 0u64..4u64 {
-                    let rid = row_base + (r + k).to_i32()
-                    let v0f = l0[k].to_f32()
-                    if v0f > bf0 { bf0 = v0f; bi0 = rid; bh0 = l0[k] }
-                    let v1f = l1[k].to_f32()
-                    if v1f > bf1 { bf1 = v1f; bi1 = rid; bh1 = l1[k] }
-                }
-                bv8 = std.simd.f16x8.from_array([bh0, bh1, bh0, bh1, bh0, bh1, bh0, bh1])
-            }
-            r += 4u64
-        }
-        while r < rows {
-            let off = r * seq
-            let rid = row_base + r.to_i32()
-            let v0f = f16_bits_to_f32(src_ptr.read_at(off))
-            if v0f > bf0 { bf0 = v0f; bi0 = rid }
-            let v1f = f16_bits_to_f32(src_ptr.read_at(off + 1u64))
-            if v1f > bf1 { bf1 = v1f; bi1 = rid }
-            r += 1u64
-        }
-        best_val[0u64] = bf0
-        best_val[1u64] = bf1
-        best_idx[0u64] = bi0
-        best_idx[1u64] = bi1
-        return
-    }
-
-    // Fast path 3: Rank-0 Decode B=3..4 — 2 rows x 4 lanes into 1x f16x8!
-    if n <= 4u64 && seq >= 4u64 {
-        let bf: [f32; 4] = [-1e30f32; 4]
-        let bi: [i32; 4] = [row_base; 4]
-        let bh: [f16; 4] = [std.f16.from_bits(0x7C00u16); 4]
-        for t in 0u64..n {
-            bf[t] = best_val[t]
-            bi[t] = best_idx[t]
-            bh[t] = f32_to_f16_lower_thresh(bf[t])
-        }
-        let bv8 = std.simd.f16x8.from_array([bh[0u64], bh[1u64], bh[2u64], bh[3u64], bh[0u64], bh[1u64], bh[2u64], bh[3u64]])
-        let r: u64 = 0u64
-        while rows - r >= 2u64 {
-            let off = r * seq
-            let r0_0 = std.f16.from_bits(src_ptr.read_at(off))
-            let r0_1 = std.f16.from_bits(src_ptr.read_at(off + 1u64))
-            let r0_2 = std.f16.from_bits(src_ptr.read_at(off + 2u64))
-            let r0_3 = std.f16.from_bits(src_ptr.read_at(off + 3u64))
-            let r1_0 = std.f16.from_bits(src_ptr.read_at(off + seq))
-            let r1_1 = std.f16.from_bits(src_ptr.read_at(off + seq + 1u64))
-            let r1_2 = std.f16.from_bits(src_ptr.read_at(off + seq + 2u64))
-            let r1_3 = std.f16.from_bits(src_ptr.read_at(off + seq + 3u64))
-            let v8 = std.simd.f16x8.from_array([r0_0, r0_1, r0_2, r0_3, r1_0, r1_1, r1_2, r1_3])
-            if (v8 > bv8).bitmask() != 0u32 {
-                let row0: [f16; 4] = [r0_0, r0_1, r0_2, r0_3]
-                let row1: [f16; 4] = [r1_0, r1_1, r1_2, r1_3]
-                let rid0 = row_base + r.to_i32()
-                let rid1 = row_base + (r + 1u64).to_i32()
-                for t in 0u64..n {
-                    let vf0 = row0[t].to_f32()
-                    if vf0 > bf[t] { bf[t] = vf0; bi[t] = rid0; bh[t] = row0[t] }
-                    let vf1 = row1[t].to_f32()
-                    if vf1 > bf[t] { bf[t] = vf1; bi[t] = rid1; bh[t] = row1[t] }
-                }
-                bv8 = std.simd.f16x8.from_array([bh[0u64], bh[1u64], bh[2u64], bh[3u64], bh[0u64], bh[1u64], bh[2u64], bh[3u64]])
-            }
-            r += 2u64
-        }
-        while r < rows {
-            let off = r * seq
-            let rid = row_base + r.to_i32()
-            for t in 0u64..n {
-                let vf = f16_bits_to_f32(src_ptr.read_at(off + t))
-                if vf > bf[t] { bf[t] = vf; bi[t] = rid }
-            }
-            r += 1u64
-        }
-        for t in 0u64..n {
-            best_val[t] = bf[t]
-            best_idx[t] = bi[t]
-        }
-        return
+        first = merge_decode_rows(rows, seq, n, 1u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
+    } else if n == 2u64 && seq >= 2u64 {
+        first = merge_decode_rows(rows, seq, n, 2u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
+    } else if n <= 4u64 && seq >= 4u64 {
+        first = merge_decode_rows(rows, seq, n, 4u64, row_base, mut best_val, mut best_idx) { at => src_ptr.read_at(at) }
     }
 
     // Vectorized B=5..32 pointer paths with rare-update branch skip
-    let neg_inf = std.f16.from_bits(0xFC00u16)
-    if seq >= 32u64 {
+    if n > 4u64 && seq >= 32u64 {
+        let neg_inf = std.f16.from_bits(0xFC00u16)
         let bv0 = std.simd.f16x8.splat(neg_inf)
         let bv1 = std.simd.f16x8.splat(neg_inf)
         let bv2 = std.simd.f16x8.splat(neg_inf)
@@ -1659,51 +1309,14 @@ pub fn fp16_vocab_argmax_ptr_merge(
             }
         }
 
-        let a_v0 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv0))
-        let a_i0 = std.simd.i32x8.to_array(bi0)
-        let a_v1 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv1))
-        let a_i1 = std.simd.i32x8.to_array(bi1)
-        let a_v2 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv2))
-        let a_i2 = std.simd.i32x8.to_array(bi2)
-        let a_v3 = std.simd.f32x8.to_array(std.simd.f16x8.to_f32(bv3))
-        let a_i3 = std.simd.i32x8.to_array(bi3)
-
-        for t in 0u64..n {
-            let v: f32 = if t < 8u64 {
-                a_v0[t]
-            } else if t < 16u64 {
-                a_v1[t - 8u64]
-            } else if t < 24u64 {
-                a_v2[t - 16u64]
-            } else {
-                a_v3[t - 24u64]
-            }
-            let idx: i32 = if t < 8u64 {
-                a_i0[t]
-            } else if t < 16u64 {
-                a_i1[t - 8u64]
-            } else if t < 24u64 {
-                a_i2[t - 16u64]
-            } else {
-                a_i3[t - 24u64]
-            }
-            if v > best_val[t] {
-                best_val[t] = v
-                best_idx[t] = idx
-            }
-        }
+        merge_argmax_block(0u64, n, bv0, bi0, mut best_val, mut best_idx)
+        merge_argmax_block(8u64, n, bv1, bi1, mut best_val, mut best_idx)
+        merge_argmax_block(16u64, n, bv2, bi2, mut best_val, mut best_idx)
+        merge_argmax_block(24u64, n, bv3, bi3, mut best_val, mut best_idx)
         return
     }
 
-    for r in 0u64..rows {
-        let off = r * seq
-        let rid = row_base + r.to_i32()
-        for t in 0u64..n {
-            let v = f16_bits_to_f32(src_ptr.read_at(off + t))
-            if v > best_val[t] {
-                best_val[t] = v
-                best_idx[t] = rid
-            }
-        }
+    merge_scalar_rows(first, rows, seq, n, row_base, mut best_val, mut best_idx) { at =>
+        src_ptr.read_at(at)
     }
 }

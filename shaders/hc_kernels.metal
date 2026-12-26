@@ -24,6 +24,7 @@
 constant constexpr uint HC_FLAG_ZERO_CENTERED = 1u;
 constant constexpr uint HC_FLAG_PRECISE_RSQRT = 2u;
 constant constexpr uint HC_FLAG_INJ_RAW       = 4u;
+constant constexpr uint HC_FLAG_JOINED_PAIRS  = 8u;
 
 constant constexpr uint HC_H        = Q4_HIDDEN_SIZE;   // 2048
 constant constexpr uint HC_S        = Q4_HC_COUNT;      // 4
@@ -819,11 +820,12 @@ kernel void qwen4_hc_up_v5_q8(
     if (rows == 0u || rows > 8u || tg >= 128u) return;
 
     // 16-byte aligned 16384 B shared TG workspace (EXACTLY 16 KB -> 2 TGs/core on Apple7/9):
-    //   R <= 2: uses first 144 float4s as stride-9 acts4[2][8][9] (2304 B)
+    //   Paired reductions use stride-9 acts4[rows][8][9]. Two joined pairs
+    //   need the same accumulation order as two independent two-row calls.
     //   R >= 3: uses [0..2047] as act_s[8][256] and [2048..4095] as w_s[4][16][32]
     threadgroup float4 tg_buf4[1024];
 
-    if (rows <= 2u) {
+    if (rows <= 2u || (rows == 4u && (params.flags & HC_FLAG_JOINED_PAIRS))) {
         const uint tid    = sg * 32u + lane;
         const uint tot_v4 = rows * 64u;
         for (uint i = tid; i < tot_v4; i += 128u) {
@@ -836,6 +838,8 @@ kernel void qwen4_hc_up_v5_q8(
 
         if (rows == 1u) {
             hc_up_v5_impl<1u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
+        } else if (rows == 4u) {
+            hc_up_v5_impl<4u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
         } else {
             hc_up_v5_impl<2u>(tg_buf4, xn, up_w, up_s, up_b, mixed, tg, sg, lane);
         }
