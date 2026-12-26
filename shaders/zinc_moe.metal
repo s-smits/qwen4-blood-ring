@@ -320,82 +320,6 @@ static inline float zn_prefill_dot16(uint2 p, const thread float* xt, float2 sb,
 // PART 1: Zinc v3_pairs Decode / Verify Kernels (T <= 16)
 // ============================================================================
 
-// Fast 4-SG (128-thread) split-K single-row Q8/BF16 shared_expert_gate [n_tok] (1 uint4 weight load/thread).
-// Uses caller's existing TG scratch (`stage`, >= 32 floats) so TG mem stays unchanged.
-static inline void zn_shgate_4sg(
-    const device bfloat* x_tile,
-    const device uint32_t* w0, const device bfloat* s0, const device bfloat* b0,
-    device float* out_shgate, threadgroup float* stage,
-    uint t_base, uint n_tok, bool is_q8, uint tid, uint sg, uint lane
-) {
-    float4 d0, d1, d2, d3;
-    if (is_q8) {
-        const uint4 wv = reinterpret_cast<const device uint4*>(w0)[tid];
-        const uint g = tid >> 2u;
-        const float sc = float(s0[g]), bi = float(b0[g]);
-        d0 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.x), sc, bi)));
-        d1 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.y), sc, bi)));
-        d2 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.z), sc, bi)));
-        d3 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.w), sc, bi)));
-    } else {
-        const device uint4* wb = reinterpret_cast<const device uint4*>(w0) + tid * 2u;
-        q4_uint4_to_f32x2(wb[0], d0, d1);
-        q4_uint4_to_f32x2(wb[1], d2, d3);
-    }
-    const uint x_col = tid * 16u;
-    for (uint t = 0u; t < n_tok; ++t) {
-        const device bfloat* xp = x_tile + ulong(t) * Q4_HIDDEN_SIZE + x_col;
-        float4 x0, x1, x2, x3;
-        q4_ld_bf16x8(xp + 0u, x0, x1);
-        q4_ld_bf16x8(xp + 8u, x2, x3);
-        const float s = simd_sum((dot(d0, x0) + dot(d1, x1)) + (dot(d2, x2) + dot(d3, x3)));
-        if (lane == 0u) stage[t * 4u + sg] = s;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < n_tok) {
-        const uint o = tid * 4u;
-        const float tot = (stage[o + 0u] + stage[o + 1u]) + (stage[o + 2u] + stage[o + 3u]);
-        out_shgate[t_base + tid] = float(q4_sigmoid_bf16(bfloat(tot)));
-    }
-}
-
-// Fast 8-SG (256-thread) split-K single-row Q8/BF16 shared_expert_gate [T] (1 uint2 weight load/thread).
-static inline void zn_shgate_8sg(
-    const device bfloat* X,
-    const device uint32_t* w0, const device bfloat* s0, const device bfloat* b0,
-    device float* out_shgate, threadgroup float* stage,
-    uint T, bool is_q8, uint tid, uint sg, uint lane
-) {
-    float4 d0, d1;
-    if (is_q8) {
-        const uint2 wv = reinterpret_cast<const device uint2*>(w0)[tid];
-        const uint g = tid >> 3u;
-        const float sc = float(s0[g]), bi = float(b0[g]);
-        d0 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.x), sc, bi)));
-        d1 = float4(bfloat4(fma(q4_q8_unpack_swar(wv.y), sc, bi)));
-    } else {
-        q4_ld_bf16x8(reinterpret_cast<const device bfloat*>(w0) + tid * 8u, d0, d1);
-    }
-    const uint x_col = tid * 8u;
-    for (uint tb = 0u; tb < T; tb += 16u) {
-        const uint n_tok = min(16u, T - tb);
-        for (uint t = 0u; t < n_tok; ++t) {
-            float4 x0, x1;
-            q4_ld_bf16x8(X + ulong(tb + t) * Q4_HIDDEN_SIZE + x_col, x0, x1);
-            const float s = simd_sum(dot(d0, x0) + dot(d1, x1));
-            if (lane == 0u) stage[t * 8u + sg] = s;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < n_tok) {
-            const uint o = tid * 8u;
-            const float tot = ((stage[o + 0u] + stage[o + 1u]) + (stage[o + 2u] + stage[o + 3u]))
-                            + ((stage[o + 4u] + stage[o + 5u]) + (stage[o + 6u] + stage[o + 7u]));
-            out_shgate[tb + tid] = float(q4_sigmoid_bf16(bfloat(tot)));
-        }
-        if (tb + 16u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
 #pragma clang fp contract(fast)
 kernel void qwen4_zinc_v3_rtr_multi(
     const device bfloat*   X          [[buffer(0)]],
@@ -411,18 +335,18 @@ kernel void qwen4_zinc_v3_rtr_multi(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint T = params.num_tokens, gy = tgpig.y;
-    if (T == 0u || gy >= 32u) return;
+    if (T == 0u || gy > 32u) return;
     const device ushort4* X4 = reinterpret_cast<const device ushort4*>(X);
 
+    if (gy == 32u) {
+        if (sg != 0u || ((params.flags & ZN_FLAG_SKIP_SHGATE) != 0u)) return;
+        zn_rtr_dispatch_t<true>(X4, nullptr, W_shgate, W_shgate_s, W_shgate_b, logits, out_shgate,
+                                0u, lane, T, (params.flags & ZN_FLAG_SHGATE_Q8) != 0u);
+        return;
+    }
     const uint expert = gy * 8u + sg;
     const device ushort4* Wr4 = reinterpret_cast<const device ushort4*>(W_router) + ulong(expert) * 512ul;
     zn_rtr_dispatch_t<false>(X4, Wr4, nullptr, nullptr, nullptr, logits, out_shgate, expert, lane, T, false);
-
-    threadgroup float shg_stage[128];
-    if (gy == 0u && ((params.flags & ZN_FLAG_SKIP_SHGATE) == 0u)) {
-        zn_shgate_8sg(X, W_shgate, W_shgate_s, W_shgate_b, out_shgate, shg_stage,
-                      T, (params.flags & ZN_FLAG_SHGATE_Q8) != 0u, sg * 32u + lane, sg, lane);
-    }
 }
 
 static inline void zn_topk_pair(
@@ -521,10 +445,9 @@ kernel void qwen4_zinc_route_gu(
     if (id < 256u) {
         if (n <= 4u) zn_rtr_row_block<4u, false>(x4, router + id * 512u, nullptr, nullptr, nullptr, logits, shgate, id, lane, 0u, n, false);
         else         zn_rtr_row_block<8u, false>(x4, router + id * 512u, nullptr, nullptr, nullptr, logits, shgate, id, lane, 0u, n, false);
-        if (id == 0u && ((params.flags & ZN_FLAG_SKIP_SHGATE) == 0u)) {
-            if (n <= 4u) zn_rtr_row_block<4u, true>(x4, nullptr, w0, s0, b0, logits, shgate, 0u, lane, 0u, n, true);
-            else         zn_rtr_row_block<8u, true>(x4, nullptr, w0, s0, b0, logits, shgate, 0u, lane, 0u, n, true);
-        }
+    } else if (id == 512u) {
+        if (n <= 4u) zn_rtr_row_block<4u, true>(x4, nullptr, w0, s0, b0, logits, shgate, 0u, lane, 0u, n, true);
+        else         zn_rtr_row_block<8u, true>(x4, nullptr, w0, s0, b0, logits, shgate, 0u, lane, 0u, n, true);
     } else if (id < 512u) {
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
@@ -547,8 +470,14 @@ kernel void qwen4_zinc_route_gu_mma(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint t_base = group.y * 8u;
-    if (t_base >= params.num_tokens || group.x >= 40u) return;
+    if (t_base >= params.num_tokens) return;
     const uint n = min(8u, params.num_tokens - t_base);
+
+    if (group.x == 40u) {
+        if (sg == 0u)
+            zn_rtr_row_block<8u, true>(reinterpret_cast<const device ushort4*>(x), nullptr, w0, s0, b0, logits, shgate, 0u, lane, t_base, n, true);
+        return;
+    }
 
     const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
     device bfloat* logits_tile  = logits + ulong(t_base) * Q4_MOE_EXPERTS;
@@ -564,18 +493,15 @@ kernel void qwen4_zinc_route_gu_mma(
         const uint col0 = group.x * 32u;
         threadgroup half* Ws = smem_h + 8u * BK_PAD;
         const uint wr = tid >> 2u, wc = (tid & 3u) << 4u;
-        const device uint4* wr_row4 = reinterpret_cast<const device uint4*>(router + ulong(col0 + wr) * 512ul);
+        const device ushort4* wr_row = router + ulong(col0 + wr) * 512ul;
         simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
             *reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc) =
                 (xr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
-            const device uint4* wsrc = wr_row4 + ((k + wc) >> 3u);
+            const device ushort4* wsrc = wr_row + ((k + wc) >> 2u);
             threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
-            float4 f0, f1, f2, f3;
-            q4_uint4_to_f32x2(wsrc[0], f0, f1);
-            q4_uint4_to_f32x2(wsrc[1], f2, f3);
-            wdst[0] = q4_clamp_h4(f0); wdst[1] = q4_clamp_h4(f1);
-            wdst[2] = q4_clamp_h4(f2); wdst[3] = q4_clamp_h4(f3);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) wdst[j] = q4_clamp_h4(q4_u16x4_to_f4(wsrc[j]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint kk = 0u; kk < BK; kk += 8u) {
@@ -597,12 +523,14 @@ kernel void qwen4_zinc_route_gu_mma(
         return;
     }
 
+    if (group.x >= 40u) return;
+
     const uint col0 = (group.x - 8u) * 16u;
     threadgroup half* Wgs = smem_h + 8u * BK_PAD;
     threadgroup half* Wus = Wgs + 16u * BK_PAD;
     const bool is_up = (tid >= 64u);
     const uint lt = tid & 63u, wr = lt >> 2u, wc = (lt & 3u) << 4u, gn = col0 + wr;
-    const device uint4* w_src4 = reinterpret_cast<const device uint4*>((is_up ? wu : wg) + ulong(gn) * 512ul);
+    const device uint* w_src = (is_up ? wu : wg) + ulong(gn) * 512ul;
     const device bfloat* s_src = (is_up ? us : gs) + ulong(gn) * 16ul;
     const device bfloat* b_src = (is_up ? ub : gb) + ulong(gn) * 16ul;
     threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>((is_up ? Wus : Wgs) + wr * BK_PAD + wc);
@@ -616,11 +544,9 @@ kernel void qwen4_zinc_route_gu_mma(
             (xr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
         const uint g_idx = k >> 7u;
         const float sc = float(s_src[g_idx]), bi = float(b_src[g_idx]);
-        const uint4 wv = w_src4[(k + wc) >> 4u];
-        wdst[0] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.x), sc, bi))));
-        wdst[1] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.y), sc, bi))));
-        wdst[2] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.z), sc, bi))));
-        wdst[3] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.w), sc, bi))));
+        const device uint* wp = w_src + ((k + wc) >> 2u);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) wdst[j] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wp[j]), sc, bi))));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < BK; kk += 8u) {
@@ -641,12 +567,6 @@ kernel void qwen4_zinc_route_gu_mma(
     if (r < n) {
         const uint off = r * 16u + c;
         h_tile[ulong(r) * Q4_MOE_INTER + col0 + c] = zn_prefill_swiglu(stage_g[off], stage_u[off]);
-    }
-    // Fold single-row Q8 shgate (2 KB) across all 4 SGs of GU TG #8 (1 uint4 weight load/thread)
-    // so grid is exact 40 TGs = 1 Apple7 wave (5 TGs/core x 8 cores, zero 41st straggler).
-    if (group.x == 8u && ((params.flags & ZN_FLAG_SKIP_SHGATE) == 0u)) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        zn_shgate_4sg(x_tile, w0, s0, b0, shgate, stage_g, t_base, n, true, tid, sg, lane);
     }
 }
 
