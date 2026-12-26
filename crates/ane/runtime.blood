@@ -25,22 +25,36 @@ priv struct SurfacePoolState {
 priv struct VocabPartData {
     mdl: ObjcHandle
     req: ObjcHandle
-    io_in: IoSurfaceHandle
     io_outs: [IoSurfaceHandle; 32]
     n_outs: u64
     n_chunks: u64
     chunk_cout: u64
     row_offset: u64
     in_mil_argmax: bool
+    chunk_h: [u64; 16]
+    chunk_w: [u64; 16]
 }
 
 priv linear enum WorkerJob {
     VocabArgmax {
+        io_in: IoSurfaceHandle
         parts: Vec<VocabPartData>
         cin: u64
+        vocab_rows: u64
         seq: u64
-        x_fp16: Vec<u16>
-        reply: std.sync.Sink<Result<(), AneError>>
+        batch: u64
+        x_bf16: Vec<u16>
+        reply: std.sync.Sink<Result<Vec<i32>, AneError>>
+    }
+    LinearPacked {
+        mdl: ObjcHandle
+        req: ObjcHandle
+        surfaces: SurfacePair
+        ib: u64
+        ob: u64
+        src_ptrs: Vec<std.ffi.Ptr<u8>>
+        dst_ptrs: Vec<std.ffi.MutPtr<u8>>
+        reply: std.sync.Sink<Result<u64, AneError>>
     }
     Barrier {
         reply: std.sync.Sink<()>
@@ -51,6 +65,7 @@ priv linear enum WorkerJob {
 priv fn drop_worker_job(move job: WorkerJob) {
     match move job {
         .VocabArgmax { reply, .. } => std.sync.Sink.release(move reply),
+        .LinearPacked { reply, .. } => std.sync.Sink.release(move reply),
         .Barrier { reply } => std.sync.Sink.release(move reply),
         .Shutdown => (),
     }
@@ -70,11 +85,7 @@ priv fn send_worker_job(tx: std.sync.Sink<WorkerJob>, move job: WorkerJob) -> bo
 }
 
 pub linear struct AneVocabWaitHandle {
-    priv rx: std.sync.Channel<Result<(), AneError>>
-    priv parts: Vec<VocabPartData>
-    priv vocab_rows: u64
-    priv seq: u64
-    priv batch: u64
+    priv rx: std.sync.Channel<Result<Vec<i32>, AneError>>
 }
 
 pub fn AneVocabWaitHandle.poll(h: AneVocabWaitHandle) -> bool {
@@ -82,7 +93,7 @@ pub fn AneVocabWaitHandle.poll(h: AneVocabWaitHandle) -> bool {
 }
 
 pub fn AneVocabWaitHandle.wait(move h: AneVocabWaitHandle) -> Vec<i32> needs { AneSys, std.Unsafe } fails { AneError } {
-    let AneVocabWaitHandle { rx, parts, vocab_rows, seq, batch } = move h
+    let AneVocabWaitHandle { rx } = move h
     let res = rx.recv() catch {
         std.sync.ChannelClosed {} => {
             std.sync.Channel.release(move rx)
@@ -91,95 +102,109 @@ pub fn AneVocabWaitHandle.wait(move h: AneVocabWaitHandle) -> Vec<i32> needs { A
     }
     std.sync.Channel.release(move rx)
     match move res {
-        .Ok(_) => {},
+        .Ok(ids) => move ids,
         .Err(e) => fail e,
     }
-    let best_val: [f32; 32] = [-1e30f32; 32]
-    let best_idx: [i32; 32] = [0i32; 32]
-    for p in 0u64..parts.len() {
-        scan_vocab_part_direct(parts[p], vocab_rows, seq, batch, mut best_val, mut best_idx)
+}
+
+/// Async completion handle for offloaded `AneLinear` / `AneSharedExpert` packed evaluation.
+pub linear struct AneEvalWaitHandle {
+    priv rx: std.sync.Channel<Result<u64, AneError>>
+}
+
+pub fn AneEvalWaitHandle.wait(move h: AneEvalWaitHandle) -> u64 fails { AneError } {
+    let AneEvalWaitHandle { rx } = move h
+    let res = rx.recv() catch {
+        std.sync.ChannelClosed {} => {
+            std.sync.Channel.release(move rx)
+            fail .WorkerFailed { detail: "ANE eval worker channel closed before reply" }
+        }
     }
-    let ids = Vec.with_capacity<i32>(batch)
-    for t in 0u64..batch {
-        ids.push(best_idx[t])
+    std.sync.Channel.release(move rx)
+    match move res {
+        .Ok(eval_ns) => eval_ns,
+        .Err(e) => fail e,
     }
-    ids
 }
 
 /// Primary Apple Neural Engine context owning dlopen'd private classes, the shared
 /// refcounted IOSurface pool, and the dedicated serial OS worker thread.
 pub linear struct AneContext {
     pub classes: AneClasses
+    priv empty_opts: ObjcHandle
     priv pool: Shared<Mutex<SurfacePoolState>>
     priv inflight: Shared<std.sync.Atomic<u64>>
     priv worker_tx: std.sync.Sink<WorkerJob>
     priv worker_thread: std.sys.Thread<()>
 }
 
-priv fn write_fp16_slice_to_surface(
-    surf: IoSurfaceHandle,
-    in_fp16: [u16],
-    elems: u64,
-) needs { AneSys } {
-    let _ = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_RW, .None)
-    let base = AneSys.iosurface_get_base_address(surf)
-    let _ = AneSys.mem_copy_to_raw(base, in_fp16, elems * 2u64)
-    let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_RW, .None)
-}
-
-priv fn scan_vocab_part_direct(
-    pt: VocabPartData,
-    vocab_rows: u64,
-    seq: u64,
-    batch: u64,
-    mut best_val: [f32],
-    mut best_idx: [i32],
-) needs { AneSys, std.Unsafe } {
-    if pt.in_mil_argmax {
-        // 2 concatenated compact surfaces: io_outs[0] = [n_chunks, seq] int32, io_outs[1] = [n_chunks, seq] fp16.
-        let surf_idx = pt.io_outs[0u64]
-        let surf_val = pt.io_outs[1u64]
-        let _ = AneSys.iosurface_lock(surf_idx, IOSURFACE_LOCK_READ_ONLY, .None)
-        let _ = AneSys.iosurface_lock(surf_val, IOSURFACE_LOCK_READ_ONLY, .None)
-        let ip = std.ffi.Ptr.from_raw<i32>(AneSys.iosurface_get_base_address(surf_idx).raw())
-        let vp = std.ffi.Ptr.from_raw<u16>(AneSys.iosurface_get_base_address(surf_val).raw())
-        for k in 0u64..pt.n_chunks {
-            let r_base = pt.row_offset + k * pt.chunk_cout
-            if r_base >= vocab_rows {
-                break
-            }
-            let row_off = k * seq
-            for t in 0u64..batch {
-                let v = std.f16.to_f32(std.f16.from_bits(vp.read_at(row_off + t)))
-                let idx = r_base.to_i32() + ip.read_at(row_off + t)
-                if v > best_val[t] || (v == best_val[t] && idx < best_idx[t]) {
-                    best_val[t] = v
-                    best_idx[t] = idx
-                }
+priv fn merge_in_mil_argmax_buf(
+    pt: VocabPartData, vocab_rows: u64, seq: u64, batch: u64, buf: [u16],
+    mut best_val: [f32], mut best_idx: [i32],
+) {
+    let stride_ch = pt.n_chunks * seq
+    for k in 0u64..pt.n_chunks {
+        let r_base = pt.row_offset + k * pt.chunk_cout
+        if r_base >= vocab_rows { break }
+        let hd = pt.chunk_h[k]
+        let wd = pt.chunk_w[k]
+        let v_off = k * seq
+        let h_off = stride_ch + v_off
+        let w_off = 2u64 * stride_ch + v_off
+        for t in 0u64..batch {
+            let v = std.f16.to_f32(std.f16.from_bits(buf[v_off + t]))
+            if v.is_nan() { continue }
+            let hr_u = std.f16.to_f32(std.f16.from_bits(buf[h_off + t])).to_u64()
+            let wr_u = std.f16.to_f32(std.f16.from_bits(buf[w_off + t])).to_u64()
+            let h_best = if hr_u >= 1u64 && hr_u <= hd { hd - hr_u } else { 0u64 }
+            let w_best = if wr_u >= 1u64 && wr_u <= wd { wd - wr_u } else { 0u64 }
+            let idx = (r_base + h_best * wd + w_best).to_i32()
+            if v > best_val[t] || (v == best_val[t] && idx < best_idx[t]) {
+                best_val[t] = v
+                best_idx[t] = idx
             }
         }
-        let _ = AneSys.iosurface_unlock(surf_val, IOSURFACE_LOCK_READ_ONLY, .None)
-        let _ = AneSys.iosurface_unlock(surf_idx, IOSURFACE_LOCK_READ_ONLY, .None)
+    }
+}
+
+priv fn scan_vocab_part_worker(
+    pt: VocabPartData, vocab_rows: u64, seq: u64, batch: u64,
+    mut raw_scratch: Vec<u16>, mut best_val: [f32], mut best_idx: [i32],
+) needs { AneSys } {
+    if pt.in_mil_argmax {
+        let n_elems = 3u64 * pt.n_chunks * seq
+        let surf = pt.io_outs[0u64]
+        let _ = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+        let base = AneSys.iosurface_get_base_address(surf)
+        if n_elems <= 1536u64 {
+            let stack_buf: [u16; 1536] = [0u16; 1536]
+            let _ = AneSys.mem_copy_from_raw(mut stack_buf, base, n_elems * 2u64)
+            let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+            merge_in_mil_argmax_buf(pt, vocab_rows, seq, batch, stack_buf, mut best_val, mut best_idx)
+        } else {
+            if raw_scratch.len() < n_elems { raw_scratch = Vec.filled<u16>(n_elems, 0u16) }
+            let _ = AneSys.mem_copy_from_raw(mut raw_scratch, base, n_elems * 2u64)
+            let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+            merge_in_mil_argmax_buf(pt, vocab_rows, seq, batch, raw_scratch, mut best_val, mut best_idx)
+        }
         return
     }
     for k in 0u64..pt.n_chunks {
         let r_base = pt.row_offset + k * pt.chunk_cout
-        if r_base >= vocab_rows {
-            break
-        }
+        if r_base >= vocab_rows { break }
         let rem = vocab_rows - r_base
         let rows = if rem > pt.chunk_cout { pt.chunk_cout } else { rem }
-
+        let need = rows * seq
+        if raw_scratch.len() < need { raw_scratch = Vec.filled<u16>(need, 0u16) }
         let surf = pt.io_outs[k]
         let _ = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
-        let base = std.ffi.Ptr.from_raw<u16>(AneSys.iosurface_get_base_address(surf).raw())
-        fp16_vocab_argmax_ptr_merge(base, rows, seq, batch, r_base.to_i32(), mut best_val, mut best_idx)
+        let _ = AneSys.mem_copy_from_raw(mut raw_scratch, AneSys.iosurface_get_base_address(surf), need * 2u64)
         let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+        fp16_vocab_argmax_slice_merge(raw_scratch, rows, seq, batch, r_base.to_i32(), mut best_val, mut best_idx)
     }
 }
 
-priv fn eval_ane_once(mdl: ObjcHandle, req: ObjcHandle) needs { AneSys } fails { AneError } {
-    let opts = make_empty_nsdict()?
+priv fn eval_ane_once(mdl: ObjcHandle, req: ObjcHandle, opts: ObjcHandle) needs { AneSys } fails { AneError } {
     let err: Option<ObjcHandle> = .None
     let ok = AneSys.ane_model_eval(mdl, QOS_USER_INTERACTIVE, opts, req, mut err)
     if ok == 0u8 {
@@ -187,35 +212,137 @@ priv fn eval_ane_once(mdl: ObjcHandle, req: ObjcHandle) needs { AneSys } fails {
     }
 }
 
+priv fn eval_linear_chunks_impl(
+    mdl: ObjcHandle,
+    req: ObjcHandle,
+    surfaces: SurfacePair,
+    opts: ObjcHandle,
+    ib: u64,
+    ob: u64,
+    src_ptrs: [std.ffi.Ptr<u8>],
+    dst_ptrs: [std.ffi.MutPtr<u8>],
+) -> u64 needs { AneSys } fails { AneError } {
+    with_autorelease_pool() {
+        let eval_ns = 0u64
+        let ins = surfaces.in_0
+        let outs = surfaces.out_0
+        for i in 0u64..src_ptrs.len() {
+            if AneSys.iosurface_lock(ins, IOSURFACE_LOCK_RW, .None) != 0i32 {
+                fail AneError.StageIoFailed { detail: "cannot lock ANE input" }
+            }
+            let in_base = AneSys.iosurface_get_base_address(ins)
+            if in_base.is_null() {
+                let _ = AneSys.iosurface_unlock(ins, IOSURFACE_LOCK_RW, .None)
+                fail AneError.StageIoFailed { detail: "unmapped ANE input" }
+            }
+            let _ = AneSys.copy_bytes(in_base, src_ptrs[i], ib)
+            if AneSys.iosurface_unlock(ins, IOSURFACE_LOCK_RW, .None) != 0i32 {
+                fail AneError.StageIoFailed { detail: "cannot unlock ANE input" }
+            }
+            let start = std.perf.now_ns()
+            eval_ane_once(mdl, req, opts)?
+            eval_ns += std.perf.now_ns() - start
+            if AneSys.iosurface_lock(outs, IOSURFACE_LOCK_READ_ONLY, .None) != 0i32 {
+                fail AneError.StageIoFailed { detail: "cannot lock ANE output" }
+            }
+            let out_base = AneSys.iosurface_get_base_address(outs)
+            if out_base.is_null() {
+                let _ = AneSys.iosurface_unlock(outs, IOSURFACE_LOCK_READ_ONLY, .None)
+                fail AneError.StageIoFailed { detail: "unmapped ANE output" }
+            }
+            let _ = AneSys.copy_from_mut(dst_ptrs[i], out_base, ob)
+            if AneSys.iosurface_unlock(outs, IOSURFACE_LOCK_READ_ONLY, .None) != 0i32 {
+                fail AneError.StageIoFailed { detail: "cannot unlock ANE output" }
+            }
+        }
+        eval_ns
+    }?
+}
+
+/// Runs ONE shared-input write + per-part ANE eval + immediate per-part CPU argmax reduction
+/// entirely on the ANE worker thread, returning the final `Vec<i32>` token IDs!
 priv fn run_vocab_argmax(
+    io_in: IoSurfaceHandle,
     parts: [VocabPartData],
+    opts: ObjcHandle,
     cin: u64,
+    vocab_rows: u64,
     seq: u64,
-    x_fp16: [u16],
-) needs { AneSys } fails { AneError } {
+    batch: u64,
+    prev_batch: u64,
+    x_bf16: [u16],
+    mut work_in_fp16: Vec<u16>,
+    mut raw_scratch: Vec<u16>,
+) -> Vec<i32> needs { AneSys } fails { AneError } {
     with_autorelease_pool() {
         let in_elems = cin * seq
-        for p in 0u64..parts.len() {
-            write_fp16_slice_to_surface(parts[p].io_in, x_fp16, in_elems)
+        let eff_prev = if work_in_fp16.len() != in_elems {
+            work_in_fp16 = Vec.filled<u16>(in_elems, 0u16)
+            0u64
+        } else {
+            prev_batch
         }
+        bf16_to_fp16_norm_transpose_slice(x_bf16, batch, cin, seq, eff_prev, mut work_in_fp16)
+
+        // 1. Copy normalized FP16 ONCE into the shared io_in surface across all parts.
+        if AneSys.iosurface_lock(io_in, IOSURFACE_LOCK_RW, .None) != 0i32 {
+            fail AneError.StageIoFailed { detail: "cannot lock shared ANE vocab input" }
+        }
+        let base = AneSys.iosurface_get_base_address(io_in)
+        if base.is_null() {
+            let _ = AneSys.iosurface_unlock(io_in, IOSURFACE_LOCK_RW, .None)
+            fail AneError.StageIoFailed { detail: "unmapped shared ANE vocab input" }
+        }
+        let _ = AneSys.mem_copy_to_raw(base, work_in_fp16, in_elems * 2u64)
+        if AneSys.iosurface_unlock(io_in, IOSURFACE_LOCK_RW, .None) != 0i32 {
+            fail AneError.StageIoFailed { detail: "cannot unlock shared ANE vocab input" }
+        }
+
+        // 2. Evaluate each part and scan its hot output immediately on the ANE worker thread!
+        let best_val: [f32; 32] = [-1e30f32; 32]
+        let best_idx: [i32; 32] = [0i32; 32]
         for p in 0u64..parts.len() {
             let pt = parts[p]
-            eval_ane_once(pt.mdl, pt.req)?
+            eval_ane_once(pt.mdl, pt.req, opts)?
+            scan_vocab_part_worker(pt, vocab_rows, seq, batch, mut raw_scratch, mut best_val, mut best_idx)
         }
+        let ids = Vec.with_capacity<i32>(batch)
+        for t in 0u64..batch {
+            ids.push(best_idx[t])
+        }
+        move ids
     }?
 }
 
 priv fn ane_worker_loop(
     move rx: std.sync.Channel<WorkerJob>,
     move inflight: Shared<std.sync.Atomic<u64>>,
+    opts: ObjcHandle,
 ) needs { AneSys } {
+    let last_vocab_surf: u64 = 0u64
+    let last_vocab_batch: u64 = 0u64
+    let work_in_fp16: Vec<u16> = []
+    let raw_scratch: Vec<u16> = []
     loop {
         let job = rx.recv() catch {
             std.sync.ChannelClosed {} => break
         }
         match move job {
-            .VocabArgmax { parts, cin, seq, x_fp16, reply } => {
-                let res = try run_vocab_argmax(parts, cin, seq, x_fp16)
+            .VocabArgmax { io_in, parts, cin, vocab_rows, seq, batch, x_bf16, reply } => {
+                let surf_id = io_in.raw_addr()
+                let prev_batch = if surf_id == last_vocab_surf { last_vocab_batch } else { seq }
+                let res = try run_vocab_argmax(
+                    io_in, parts, opts, cin, vocab_rows, seq, batch, prev_batch, x_bf16,
+                    mut work_in_fp16, mut raw_scratch,
+                )
+                last_vocab_surf = surf_id
+                last_vocab_batch = batch
+                let _ = Shared.with(inflight) { a => a.fetch_sub(1u64, .Release) }
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            },
+            .LinearPacked { mdl, req, surfaces, ib, ob, src_ptrs, dst_ptrs, reply } => {
+                let res = try eval_linear_chunks_impl(mdl, req, surfaces, opts, ib, ob, src_ptrs, dst_ptrs)
                 let _ = Shared.with(inflight) { a => a.fetch_sub(1u64, .Release) }
                 let _ = reply.send(move res)
                 std.sync.Sink.release(move reply)
@@ -234,37 +361,46 @@ priv fn ane_worker_loop(
 priv linear struct WorkerStart {
     rx: std.sync.Channel<WorkerJob>
     inflight: Shared<std.sync.Atomic<u64>>
+    opts: ObjcHandle
+}
+
+priv fn ane_worker_entry(move st: WorkerStart) needs { AneSys } {
+    let WorkerStart { rx, inflight, opts } = move st
+    ane_worker_loop(move rx, move inflight, opts)
 }
 
 pub fn AneContext.init() -> AneContext needs { AneSys, std.sys.Threads } fails { AneError } {
     let classes = load_ane_classes()?
+    let empty_opts = with_autorelease_pool() {
+        let d = make_empty_nsdict()?
+        AneSys.objc_retain(d)
+    }?
     let pool = Shared.new_mutex(SurfacePoolState { slots: Vec.with_capacity<PoolSlot>(ANE_SURFACE_POOL_MAX) })
     let inflight = Shared.new_atomic<u64>(0u64)
     let inflight_worker = Shared.share(inflight)
 
     let work_ch = std.sync.Channel.unbounded<WorkerJob>()
     let worker_tx = work_ch.sink()
-    let start = WorkerStart { rx: move work_ch, inflight: move inflight_worker }
+    let start = WorkerStart { rx: move work_ch, inflight: move inflight_worker, opts: empty_opts }
     let work_opts = std.sys.Thread.Options { name: .Some("qwen4.ane.exec") }
-    let worker_thread = match std.sys.Thread.spawn(move start, work_opts, { move st =>
-        let WorkerStart { rx, inflight } = move st
-        ane_worker_loop(move rx, move inflight)
-    }) {
+    let worker_thread = match std.sys.Thread.spawn(move start, work_opts, { move st => ane_worker_entry(move st) }) {
         .Ok(th) => th,
         .Err(err) => {
             let std.sys.Thread.SpawnError { arg, error } = move err
-            let WorkerStart { rx, inflight: inf_w } = move arg
+            let WorkerStart { rx, inflight: inf_w, opts: _ } = move arg
             std.sync.Channel.close_drain(move rx) { move item => drop_worker_job(move item) }
             Shared.release_atomic(move inf_w)
             std.sync.Sink.release(move worker_tx)
             Shared.release_atomic(move inflight)
             Shared.release_mutex(move pool)
+            AneSys.objc_release(empty_opts)
             fail .WorkerFailed { detail: "failed to spawn ANE worker thread: ${error.kind}" }
         },
     }
 
     AneContext {
         classes,
+        empty_opts,
         pool,
         inflight,
         worker_tx,
@@ -299,12 +435,13 @@ pub fn AneContext.pool_stats(ctx: AneContext) -> (u64, u64) {
 }
 
 pub fn AneContext.close(move ctx: AneContext) needs { AneSys } {
-    let AneContext { classes: _, pool, inflight, worker_tx, worker_thread } = move ctx
+    let AneContext { classes: _, empty_opts, pool, inflight, worker_tx, worker_thread } = move ctx
     let _ = send_worker_job(worker_tx, WorkerJob.Shutdown)
     std.sync.Sink.release(move worker_tx)
     std.sys.Thread.join(move worker_thread)
 
     Shared.release_atomic(move inflight)
+    AneSys.objc_release(empty_opts)
 
     Shared.with_mutex(pool) { mut st =>
         for i in 0u64..st.slots.len() {
@@ -593,13 +730,10 @@ pub fn AneLinear.build(
     build_pooled_linear_from_mil(ctx, cin, cout, seq, mil, blob)?
 }
 
-/// Evaluate complete, zero-padded [chunks, C, S] FP16 blocks. The caller
-/// owns both buffers until this synchronous call finishes. The stage has
-/// already submitted the independent GPU work on a disjoint buffer range.
-pub fn AneLinear.eval_packed(
-    mut ctx: AneContext, lin: AneLinear, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>,
+priv fn validate_packed_args(
+    lin: AneLinear, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>,
     chunks: u64, input_bytes: u64, output_bytes: u64,
-) -> u64 needs { std.Unsafe, AneSys } fails { AneError } {
+) needs { AneSys } fails { AneError } {
     let ib = lin.cin * lin.seq * 2u64
     let ob = lin.cout * lin.seq * 2u64
     if src.is_null() || dst.is_null() || chunks == 0u64 || input_bytes / chunks != ib || output_bytes / chunks != ob
@@ -608,43 +742,45 @@ pub fn AneLinear.eval_packed(
         || iosurface_alloc_size(lin.surfaces.in_0) < ib || iosurface_alloc_size(lin.surfaces.out_0) < ob {
         fail .InvalidArgs { detail: "invalid ANE packed buffer sizes" }
     }
-    let busy = Shared.with(ctx.inflight) { a => a.load(.Acquire) }
-    if busy != 0u64 { AneContext.barrier(ctx) }
-    with_autorelease_pool() {
-        let eval_ns = 0u64
-        for i in 0u64..chunks {
-            let ins = lin.surfaces.in_0
-            let outs = lin.surfaces.out_0
-            if AneSys.iosurface_lock(ins, IOSURFACE_LOCK_RW, .None) != 0i32 {
-                fail AneError.StageIoFailed { detail: "cannot lock ANE input" }
-            }
-            let in_base = AneSys.iosurface_get_base_address(ins)
-            if in_base.is_null() {
-                let _ = AneSys.iosurface_unlock(ins, IOSURFACE_LOCK_RW, .None)
-                fail AneError.StageIoFailed { detail: "unmapped ANE input" }
-            }
-            let _ = AneSys.copy_bytes(in_base, src.byte_add(i * ib), ib)
-            if AneSys.iosurface_unlock(ins, IOSURFACE_LOCK_RW, .None) != 0i32 {
-                fail AneError.StageIoFailed { detail: "cannot unlock ANE input" }
-            }
-            let start = std.perf.now_ns()
-            eval_ane_once(lin.mdl, lin.req_0)?
-            eval_ns += std.perf.now_ns() - start
-            if AneSys.iosurface_lock(outs, IOSURFACE_LOCK_READ_ONLY, .None) != 0i32 {
-                fail AneError.StageIoFailed { detail: "cannot lock ANE output" }
-            }
-            let out_base = AneSys.iosurface_get_base_address(outs)
-            if out_base.is_null() {
-                let _ = AneSys.iosurface_unlock(outs, IOSURFACE_LOCK_READ_ONLY, .None)
-                fail AneError.StageIoFailed { detail: "unmapped ANE output" }
-            }
-            let _ = AneSys.copy_bytes(dst.byte_add(i * ob), std.ffi.Ptr.as_const(out_base), ob)
-            if AneSys.iosurface_unlock(outs, IOSURFACE_LOCK_READ_ONLY, .None) != 0i32 {
-                fail AneError.StageIoFailed { detail: "cannot unlock ANE output" }
-            }
-        }
-        eval_ns
-    }?
+}
+
+/// Synchronous packed evaluation (delegates to the single async worker path).
+pub fn AneLinear.eval_packed(
+    mut ctx: AneContext, lin: AneLinear, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>,
+    chunks: u64, input_bytes: u64, output_bytes: u64,
+) -> u64 needs { std.Unsafe, AneSys } fails { AneError } {
+    let h = AneLinear.eval_packed_async(ctx, lin, src, dst, chunks, input_bytes, output_bytes)?
+    AneEvalWaitHandle.wait(move h)?
+}
+
+/// Asynchronous packed evaluation on the dedicated ANE worker thread.
+/// Caller MUST keep `src` and `dst` alive and disjoint from GPU writes until `AneEvalWaitHandle.wait` returns.
+pub fn AneLinear.eval_packed_async(
+    ctx: AneContext, lin: AneLinear, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>,
+    chunks: u64, input_bytes: u64, output_bytes: u64,
+) -> AneEvalWaitHandle needs { std.Unsafe, AneSys } fails { AneError } {
+    validate_packed_args(lin, src, dst, chunks, input_bytes, output_bytes)?
+    let ib = lin.cin * lin.seq * 2u64
+    let ob = lin.cout * lin.seq * 2u64
+    let src_ptrs = Vec.with_capacity<std.ffi.Ptr<u8>>(chunks)
+    let dst_ptrs = Vec.with_capacity<std.ffi.MutPtr<u8>>(chunks)
+    for i in 0u64..chunks {
+        src_ptrs.push(src.byte_add(i * ib))
+        dst_ptrs.push(dst.byte_add(i * ob))
+    }
+    let ch = std.sync.Channel.new<Result<u64, AneError>>(1u64)
+    let tx = ch.sink()
+    let _ = Shared.with(ctx.inflight) { a => a.fetch_add(1u64, .AcqRel) }
+    let sent = send_worker_job(ctx.worker_tx, WorkerJob.LinearPacked {
+        mdl: lin.mdl, req: lin.req_0, surfaces: lin.surfaces, ib, ob,
+        src_ptrs: move src_ptrs, dst_ptrs: move dst_ptrs, reply: move tx,
+    })
+    if !sent {
+        let _ = Shared.with(ctx.inflight) { a => a.fetch_sub(1u64, .Release) }
+        std.sync.Channel.release(move ch)
+        fail .WorkerFailed { detail: "failed to enqueue AneLinear async job" }
+    }
+    AneEvalWaitHandle { rx: move ch }
 }
 
 pub fn AneLinear.close(ctx: AneContext, move lin: AneLinear) needs { AneSys } {
@@ -689,6 +825,13 @@ pub fn AneSharedExpert.eval_packed(
     AneLinear.eval_packed(mut ctx, se.inner, src, dst, chunks, input_bytes, output_bytes)?
 }
 
+pub fn AneSharedExpert.eval_packed_async(
+    ctx: AneContext, se: AneSharedExpert, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>,
+    chunks: u64, input_bytes: u64, output_bytes: u64,
+) -> AneEvalWaitHandle needs { std.Unsafe, AneSys } fails { AneError } {
+    AneLinear.eval_packed_async(ctx, se.inner, src, dst, chunks, input_bytes, output_bytes)?
+}
+
 pub fn AneSharedExpert.close(ctx: AneContext, move se: AneSharedExpert) needs { AneSys } {
     AneLinear.close(ctx, move se.inner)
 }
@@ -698,7 +841,6 @@ pub fn AneSharedExpert.close(ctx: AneContext, move se: AneSharedExpert) needs { 
 priv fn free_vocab_part_data(pt: VocabPartData) needs { AneSys } {
     unload_and_release_model(pt.mdl)
     AneSys.objc_release(pt.req)
-    release_iosurface(pt.io_in)
     for k in 0u64..pt.n_outs {
         release_iosurface(pt.io_outs[k])
     }
@@ -706,6 +848,7 @@ priv fn free_vocab_part_data(pt: VocabPartData) needs { AneSys } {
 
 priv fn compile_vocab_part(
     classes: AneClasses,
+    shared_io_in: IoSurfaceHandle,
     cin: u64,
     spec: VocabPartSpec,
     seq: u64,
@@ -715,6 +858,25 @@ priv fn compile_vocab_part(
     sc_f16: [u16],
     in_mil_argmax: bool,
 ) -> VocabPartData needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
+    let chunk_h: [u64; 16] = [1u64; 16]
+    let chunk_w: [u64; 16] = [1u64; 16]
+    if in_mil_argmax {
+        for k in 0u64..spec.n_chunks {
+            let r0: u64 = spec.row_offset + k * spec.chunk_cout
+            let valid_rows: u64 = if r0 >= vocab_rows {
+                1u64
+            } else {
+                let rem = vocab_rows - r0
+                if rem > spec.chunk_cout { spec.chunk_cout } else { rem }
+            }
+            let .Some((hd, wd)) = factor_argmax_hw(valid_rows) else {
+                fail .InvalidArgs { detail: "cannot factor valid_rows=${valid_rows} for pure-FP16 in-MIL argmax" }
+            }
+            chunk_h[k] = hd
+            chunk_w[k] = wd
+        }
+    }
+
     let pb = build_vocab_lut4_part_blob(
         cin, spec.chunk_cout, spec.n_chunks, spec.row_offset, vocab_rows, idx_packed, lut16_f16, sc_f16,
     )?
@@ -728,23 +890,14 @@ priv fn compile_vocab_part(
     }
     let mdl = compile_and_load_ane_model(classes, mil, pb.blob)?
 
-    // Dedicated IOSurfaces — NEVER shared with AneSurfacePool!
-    let in_bytes = cin * seq * 2u64
-    let io_in = make_iosurface(in_bytes) catch {
-        e => {
-            unload_and_release_model(mdl)
-            fail e
-        }
-    }
-    zero_iosurface(io_in, in_bytes)
-
-    let dummy_surf = io_in
+    // Dedicated output IOSurfaces — NEVER shared with AneSurfacePool!
+    let dummy_surf = shared_io_in
     let io_outs: [IoSurfaceHandle; 32] = [dummy_surf; 32]
-    let n_outs: u64 = if in_mil_argmax { 2u64 } else { spec.n_chunks }
+    let n_outs: u64 = if in_mil_argmax { 1u64 } else { spec.n_chunks }
     let allocated_outs: u64 = 0u64
     for k in 0u64..n_outs {
         let out_bytes: u64 = if in_mil_argmax {
-            if k == 0u64 { spec.n_chunks * seq * 4u64 } else { spec.n_chunks * seq * 2u64 }
+            3u64 * spec.n_chunks * seq * 2u64
         } else {
             spec.chunk_cout * seq * 2u64
         }
@@ -753,7 +906,6 @@ priv fn compile_vocab_part(
                 for j in 0u64..allocated_outs {
                     release_iosurface(io_outs[j])
                 }
-                release_iosurface(io_in)
                 unload_and_release_model(mdl)
                 fail e
             }
@@ -763,7 +915,7 @@ priv fn compile_vocab_part(
     }
 
     let req = with_autorelease_pool() {
-        let .Some(w_in) = AneSys.ane_io_with_surface(classes.cls_io, io_in) else {
+        let .Some(w_in) = AneSys.ane_io_with_surface(classes.cls_io, shared_io_in) else {
             fail .ObjcAllocFailed { detail: "_ANEIOSurfaceObject vocab input" }
         }
         let w_outs_vec = Vec.with_capacity<ObjcHandle>(n_outs)
@@ -793,7 +945,6 @@ priv fn compile_vocab_part(
             for j in 0u64..allocated_outs {
                 release_iosurface(io_outs[j])
             }
-            release_iosurface(io_in)
             unload_and_release_model(mdl)
             fail e
         }
@@ -802,17 +953,19 @@ priv fn compile_vocab_part(
     VocabPartData {
         mdl,
         req,
-        io_in,
         io_outs,
         n_outs,
         n_chunks: spec.n_chunks,
         chunk_cout: spec.chunk_cout,
         row_offset: spec.row_offset,
         in_mil_argmax,
+        chunk_h,
+        chunk_w,
     }
 }
 
 pub struct AneVocabLut4 {
+    priv io_in: IoSurfaceHandle
     priv parts: Vec<VocabPartData>
     pub cin: u64
     pub vocab_rows: u64
@@ -823,7 +976,8 @@ pub struct AneVocabLut4 {
 }
 
 /// Builds `AneVocabLut4` using the 4-tier OS probe (`1x248320`, `2x124160`, `1x(16x16384)`, `Nx(8x16384)`),
-/// preferring in-MIL `reduce_argmax + reduce_max` (3 KiB output vs 15.89 MiB) with clean fallback.
+/// sharing ONE dedicated `io_in` IOSurface across all parts and preferring pure-FP16 in-MIL argmax
+/// (1 output IOSurface = 3 KiB vs 15.89 MiB) with clean raw-FP16 fallback.
 pub fn AneVocabLut4.build(
     ctx: AneContext,
     cin: u64,
@@ -839,13 +993,18 @@ pub fn AneVocabLut4.build(
     let last_err: str = "no valid LUT4 vocab layout tier"
     let argmax_modes: [bool; 2] = [true, false]
 
+    // ONE shared dedicated input IOSurface across ALL parts — NEVER shared with AneSurfacePool!
+    let in_bytes = cin * ANE_VOCAB_SEQ * 2u64
+    let shared_io_in = make_iosurface(in_bytes)?
+    zero_iosurface(shared_io_in, in_bytes)
+
     for ci in 0u64..candidates.len() {
         let cand = candidates[ci]
         for use_mil_am in argmax_modes {
             let built = Vec.with_capacity<VocabPartData>(cand.parts.len())
             let tier_ok = for pi in 0u64..cand.parts.len() {
                 let res = try compile_vocab_part(
-                    ctx.classes, cin, cand.parts[pi], ANE_VOCAB_SEQ, vocab_rows,
+                    ctx.classes, shared_io_in, cin, cand.parts[pi], ANE_VOCAB_SEQ, vocab_rows,
                     idx_packed, lut16_f16, sc_f16, use_mil_am,
                 )
                 match move res {
@@ -861,6 +1020,7 @@ pub fn AneVocabLut4.build(
             if tier_ok {
                 let lbl: str = if use_mil_am { "${cand.mode_label}-argmax" } else { cand.mode_label }
                 return AneVocabLut4 {
+                    io_in: shared_io_in,
                     parts: built,
                     cin,
                     vocab_rows,
@@ -876,6 +1036,7 @@ pub fn AneVocabLut4.build(
         }
     }
 
+    release_iosurface(shared_io_in)
     fail .CompileFailed { detail: "all 4 LUT4 vocab tiers failed: ${last_err}" }
 }
 
@@ -923,35 +1084,39 @@ pub fn AneVocabLut4.argmax_ptr_async(
     if batch == 0u64 || batch > vocab.seq || x_ptr.is_null() {
         fail .InvalidArgs { detail: "AneVocabLut4.argmax_ptr_async invalid args" }
     }
-    let x_fp16 = Vec.filled<u16>(vocab.cin * vocab.seq, 0u16)
-    // Scale-invariant per-row max-abs normalization prevents FP16 overflow/NaN inside
-    // ANE `conv(W/sc, x)` (10-17x amplified logits) and maximizes FP16 mantissa precision.
-    let cin = vocab.cin
-    let seq = vocab.seq
-    for t in 0u64..batch {
-        let row_base = t * cin
-        let max_a: f32 = 0.0f32
-        for c in 0u64..cin {
-            let v = std.f32.from_bits(x_ptr.read_at(row_base + c).to_u32() << 16u32)
-            let av = if v < 0.0f32 { -v } else { v }
-            if av > max_a { max_a = av }
-        }
-        let inv: f32 = if max_a > 1e-12f32 && max_a < 1e35f32 { 1.0f32 / max_a } else { 1.0f32 }
-        for c in 0u64..cin {
-            let v = std.f32.from_bits(x_ptr.read_at(row_base + c).to_u32() << 16u32) * inv
-            x_fp16[c * seq + t] = f32_to_f16_bits(v)
-        }
+    // Copy ONLY active `[batch * cin]` BF16 values (4-16 KiB instead of 131 KiB!) so the caller
+    // can reuse Metal scratch immediately, while normalization, transpose, ANE eval, and argmax
+    // reduction all execute off the coordinator thread on the dedicated ANE worker.
+    let n_elems = batch * vocab.cin
+    let x_bf16 = Vec.filled<u16>(n_elems, 0u16)
+    let i: u64 = 0u64
+    while n_elems - i >= 8u64 {
+        x_bf16[i] = x_ptr.read_at(i)
+        x_bf16[i + 1u64] = x_ptr.read_at(i + 1u64)
+        x_bf16[i + 2u64] = x_ptr.read_at(i + 2u64)
+        x_bf16[i + 3u64] = x_ptr.read_at(i + 3u64)
+        x_bf16[i + 4u64] = x_ptr.read_at(i + 4u64)
+        x_bf16[i + 5u64] = x_ptr.read_at(i + 5u64)
+        x_bf16[i + 6u64] = x_ptr.read_at(i + 6u64)
+        x_bf16[i + 7u64] = x_ptr.read_at(i + 7u64)
+        i += 8u64
+    }
+    while i < n_elems {
+        x_bf16[i] = x_ptr.read_at(i)
+        i += 1u64
     }
     let parts_worker = std.slice.to_vec(vocab.parts)
-    let parts_wait = std.slice.to_vec(vocab.parts)
-    let ch = std.sync.Channel.new<Result<(), AneError>>(1u64)
+    let ch = std.sync.Channel.new<Result<Vec<i32>, AneError>>(1u64)
     let tx = ch.sink()
     let _ = Shared.with(ctx.inflight) { a => a.fetch_add(1u64, .AcqRel) }
     let sent = send_worker_job(ctx.worker_tx, WorkerJob.VocabArgmax {
+        io_in: vocab.io_in,
         parts: move parts_worker,
         cin: vocab.cin,
+        vocab_rows: vocab.vocab_rows,
         seq: vocab.seq,
-        x_fp16: move x_fp16,
+        batch,
+        x_bf16: move x_bf16,
         reply: move tx,
     })
     if !sent {
@@ -959,13 +1124,7 @@ pub fn AneVocabLut4.argmax_ptr_async(
         std.sync.Channel.release(move ch)
         fail .WorkerFailed { detail: "failed to enqueue AneVocabLut4 job" }
     }
-    AneVocabWaitHandle {
-        rx: move ch,
-        parts: move parts_wait,
-        vocab_rows: vocab.vocab_rows,
-        seq: vocab.seq,
-        batch,
-    }
+    AneVocabWaitHandle { rx: move ch }
 }
 
 pub fn AneVocabLut4.close(ctx: AneContext, move vocab: AneVocabLut4) needs { AneSys } {
@@ -973,4 +1132,5 @@ pub fn AneVocabLut4.close(ctx: AneContext, move vocab: AneVocabLut4) needs { Ane
     for p in 0u64..vocab.parts.len() {
         free_vocab_part_data(vocab.parts[p])
     }
+    release_iosurface(vocab.io_in)
 }

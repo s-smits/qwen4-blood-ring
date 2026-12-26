@@ -114,45 +114,25 @@ test "weight.bin vocab LUT4 uint4 dtype=8 and 4-tier OS probe candidates" {
     assert tiers[3u64].tier == 4u32 && !tiers[3u64].fast_path && tiers[3u64].parts.len() == 2u64 && tiers[3u64].parts[0u64].n_chunks == 8u64
 }
 
-test "SIMD 8x8 BF16 -> FP16 transpose (slice & ptr) and T..S zero padding" {
-    provide { AneSys, std.Unsafe } {
-        // Test both 8-aligned (T=24, C=32, S=32) and non-multiple-of-8 tail (T=19, C=21, S=32)
-        let cases: [(u64, u64, u64); 2] = [(24u64, 32u64, 32u64), (19u64, 21u64, 32u64)]
-        for ci in 0u64..2u64 {
-            let (t_len, c_len, seq) = cases[ci]
-            let in_bf16 = Vec.with_capacity<u16>(t_len * c_len)
-            for t in 0u64..t_len {
-                for c in 0u64..c_len {
-                    let sign = if ((t + c) & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
-                    let mag = ((t * 7u64 + c * 3u64) % 64u64).to_f32() * 0.25f32
-                    in_bf16.push(f32_to_bf16_rne(sign * mag))
-                }
-            }
-            // Pre-fill out_fp16 with sentinel non-zero bits to prove T..S zero-padding works
-            let mid_fp16 = Vec.filled<u16>(c_len * seq, 0x3C00u16)
-            bf16_to_fp16_transpose_8x8(in_bf16, t_len, c_len, seq, mut mid_fp16)
-
-            let surf = make_iosurface(t_len * c_len * 2u64)?
-            defer release_iosurface(surf)
-            assert AneSys.iosurface_lock(surf, IOSURFACE_LOCK_RW, .None) == 0i32
-            let p16 = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(surf).raw())
-            for i in 0u64..(t_len * c_len) { p16.write_at(i, in_bf16[i]) }
-            let ptr_fp16 = Vec.filled<u16>(c_len * seq, 0x3C00u16)
-            bf16_ptr_to_fp16_slice_8x8(std.ffi.Ptr.as_const(p16), t_len, c_len, seq, mut ptr_fp16)
-            let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_RW, .None)
-
+test "SIMD 8x8 BF16 -> FP16 transpose and T..S zero padding" {
+    let cases: [(u64, u64, u64); 2] = [(24u64, 32u64, 32u64), (19u64, 21u64, 32u64)]
+    for ci in 0u64..2u64 {
+        let (t_len, c_len, seq) = cases[ci]
+        let in_bf16 = Vec.with_capacity<u16>(t_len * c_len)
+        for t in 0u64..t_len {
             for c in 0u64..c_len {
-                for t in 0u64..t_len {
-                    let got = f16_bits_to_f32(mid_fp16[c * seq + t])
-                    let want = bf16_to_f32(in_bf16[t * c_len + c])
-                    assert got == want
-                    assert ptr_fp16[c * seq + t] == mid_fp16[c * seq + t]
-                }
-                for t in t_len..seq {
-                    assert mid_fp16[c * seq + t] == 0u16
-                    assert ptr_fp16[c * seq + t] == 0u16
-                }
+                let sign = if ((t + c) & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+                let mag = ((t * 7u64 + c * 3u64) % 64u64).to_f32() * 0.25f32
+                in_bf16.push(f32_to_bf16_rne(sign * mag))
             }
+        }
+        let mid_fp16 = Vec.filled<u16>(c_len * seq, 0x3C00u16)
+        bf16_to_fp16_transpose_8x8(in_bf16, t_len, c_len, seq, mut mid_fp16)
+        for c in 0u64..c_len {
+            for t in 0u64..t_len {
+                assert f16_bits_to_f32(mid_fp16[c * seq + t]) == bf16_to_f32(in_bf16[t * c_len + c])
+            }
+            for t in t_len..seq { assert mid_fp16[c * seq + t] == 0u16 }
         }
     }
 }
@@ -197,60 +177,45 @@ test "LUT4 k-means-16 quantizer and cache roundtrip" {
     }
 }
 
-test "FP16 vocab pointer merge matches scalar argmax for partial rows, ties, NaNs and short strides" {
-    provide { AneSys, std.Unsafe } {
-        let surface = make_iosurface(4096u64)?
-        defer release_iosurface(surface)
-        assert AneSys.iosurface_lock(surface, IOSURFACE_LOCK_RW, .None) == 0i32
-        let p = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(surface).raw())
-        let source = Vec.filled<u16>(2048u64, 0u16)
-        for k in 0u64..2048u64 {
-            let v = f32_to_f16_bits(((k * 73u64 + k / 23u64) % 17u64).to_f32() - 8.0f32)
-            if k % 9u64 == 0u64 { v = 0x7e02u16 }
-            if k % 89u64 == 3u64 { v = 0xfc00u16 }
-            if k % 151u64 == 7u64 { v = 0x7c00u16 }
-            source[k] = v
-            p.write_at(k, v)
-        }
-        let ptr = std.ffi.Ptr.from_raw<u16>(p.raw())
-        let strides = [1u64, 2u64, 3u64, 4u64, 5u64, 13u64, 31u64, 32u64, 39u64]
-        for seq in strides {
-            for rows in 0u64..27u64 {
-                for n in 0u64..36u64 {
-                    let ref_v: [f32; 35] = [-90.0f32; 35]
-                    let ref_i: [i32; 35] = [-7i32; 35]
-                    for t in 0u64..35u64 {
-                        if t % 4u64 == 1u64 { ref_v[t] = 4.9999f32 }
-                        if t % 4u64 == 2u64 { ref_v[t] = 8.0f32 }
-                        if t % 4u64 == 3u64 { ref_v[t] = 71000.0f32 }
-                    }
-                    let c = ref_v
-                    let d = ref_i
-                    for r in 0u64..rows {
-                        for t in 0u64..n {
-                            if t < seq && t < 32u64 {
-                                let val = f16_bits_to_f32(source[r * seq + t])
-                                if val > ref_v[t] {
-                                    ref_v[t] = val
-                                    ref_i[t] = 307i32 + r.to_i32()
-                                }
-                            }
+test "FP16 vocab slice merge matches scalar argmax for partial rows, ties, NaNs and short strides" {
+    let source = Vec.filled<u16>(2048u64, 0u16)
+    for k in 0u64..2048u64 {
+        let v = f32_to_f16_bits(((k * 73u64 + k / 23u64) % 17u64).to_f32() - 8.0f32)
+        if k % 9u64 == 0u64 { v = 0x7e02u16 }
+        if k % 89u64 == 3u64 { v = 0xfc00u16 }
+        if k % 151u64 == 7u64 { v = 0x7c00u16 }
+        source[k] = v
+    }
+    let strides = [1u64, 2u64, 3u64, 4u64, 5u64, 13u64, 31u64, 32u64, 39u64]
+    for seq in strides {
+        for rows in 0u64..27u64 {
+            for n in 0u64..36u64 {
+                let ref_v: [f32; 35] = [-90.0f32; 35]
+                let ref_i: [i32; 35] = [-7i32; 35]
+                for t in 0u64..35u64 {
+                    if t % 4u64 == 1u64 { ref_v[t] = 4.9999f32 }
+                    if t % 4u64 == 2u64 { ref_v[t] = 8.0f32 }
+                    if t % 4u64 == 3u64 { ref_v[t] = 71000.0f32 }
+                }
+                let c = ref_v
+                let d = ref_i
+                for r in 0u64..rows {
+                    for t in 0u64..n {
+                        if t < seq && t < 32u64 {
+                            let val = f16_bits_to_f32(source[r * seq + t])
+                            if val > ref_v[t] { ref_v[t] = val; ref_i[t] = 307i32 + r.to_i32() }
                         }
                     }
-                    fp16_vocab_argmax_ptr_merge(ptr, rows, seq, n, 307i32, mut c, mut d)
-                    for t in 0u64..35u64 {
-                        assert c[t] == ref_v[t] && d[t] == ref_i[t]
-                    }
                 }
+                fp16_vocab_argmax_slice_merge(source, rows, seq, n, 307i32, mut c, mut d)
+                for t in 0u64..35u64 { assert c[t] == ref_v[t] && d[t] == ref_i[t] }
             }
         }
-        let v = [3.0f32; 2]
-        let i = [1i32; 1]
-        fp16_vocab_argmax_ptr_merge(std.ffi.Ptr.null<u16>(), 32u64, 32u64, 32u64, 0i32, mut v, mut i)
-        fp16_vocab_argmax_ptr_merge(ptr, 32u64, std.u64.MAX, 32u64, 0i32, mut v, mut i)
-        assert v[0u64] == 3.0f32 && i[0u64] == 1i32
-        assert AneSys.iosurface_unlock(surface, IOSURFACE_LOCK_RW, .None) == 0i32
     }
+    let v = [3.0f32; 2]
+    let i = [1i32; 1]
+    fp16_vocab_argmax_slice_merge([], 32u64, 32u64, 32u64, 0i32, mut v, mut i)
+    assert v[0u64] == 3.0f32 && i[0u64] == 1i32
 }
 
 test "IOSurface create, lock, write, read, unlock, and release" {
@@ -363,6 +328,17 @@ test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, poo
                     let expected = ((i % 13u64).to_f32() - 6.0f32) * 0.5f32
                     assert (f16_bits_to_f32(in_raw.read_at(i)) - expected).abs() <= 0.05f32
                 }
+                // 1b) Async eval_packed_async on dedicated ANE worker thread
+                for i in 0u64..(t_ptr * cin) {
+                    in_raw.write_at(i, f32_to_f16_bits(((i % 13u64).to_f32() - 6.0f32) * 0.25f32))
+                    out_raw.write_at(i, 0u16)
+                }
+                let lin_h = AneLinear.eval_packed_async(ctx, lin, std.ffi.Ptr.as_const(in_base), out_base, 3u64, bytes, bytes)?
+                let _ = AneEvalWaitHandle.wait(move lin_h)?
+                for i in 0u64..(t_ptr * cout) {
+                    let expected = ((i % 13u64).to_f32() - 6.0f32) * 0.5f32
+                    assert (f16_bits_to_f32(out_raw.read_at(i)) - expected).abs() <= 0.05f32
+                }
                 let _ = AneSys.iosurface_unlock(out_surf, IOSURFACE_LOCK_RW, .None)
                 let _ = AneSys.iosurface_unlock(in_surf, IOSURFACE_LOCK_RW, .None)
                 release_iosurface(out_surf)
@@ -392,6 +368,14 @@ test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, poo
         for i in 0u64..(se_cin * se_seq) { se_raw.write_at(i, one_f16) }
         let _ = AneSharedExpert.eval_packed(mut ctx, se, std.ffi.Ptr.as_const(se_base), se_base, 1u64, se_bytes, se_bytes)?
         let expected_se = 2.0f32 * (cpu_silu(4.0f32) * 2.0f32) * cpu_sigmoid(2.0f32)
+        for i in 0u64..(se_cin * se_seq) {
+            let got = f16_bits_to_f32(se_raw.read_at(i))
+            assert (got - expected_se).abs() <= 0.25f32
+        }
+        // 2b) Async AneSharedExpert.eval_packed_async
+        for i in 0u64..(se_cin * se_seq) { se_raw.write_at(i, one_f16) }
+        let se_h = AneSharedExpert.eval_packed_async(ctx, se, std.ffi.Ptr.as_const(se_base), se_base, 1u64, se_bytes, se_bytes)?
+        let _ = AneEvalWaitHandle.wait(move se_h)?
         for i in 0u64..(se_cin * se_seq) {
             let got = f16_bits_to_f32(se_raw.read_at(i))
             assert (got - expected_se).abs() <= 0.25f32
@@ -435,15 +419,70 @@ test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, poo
         }
         let vh = AneVocabLut4.argmax_ptr_async(ctx, vocab, std.ffi.Ptr.as_const(vx_raw), batch_n)?
         let ids = AneVocabWaitHandle.wait(move vh)?
-        let _ = AneSys.iosurface_unlock(vx_surf, IOSURFACE_LOCK_RW, .None)
-        release_iosurface(vx_surf)
         assert ids.len() == batch_n
         for b in 0u64..batch_n {
             assert ids[b] == (b * 13u64 + 5u64).to_i32()
         }
+        // Shrink batch B=8 -> B=2 -> B=5 to verify shared io_in prev_batch clearing & zero stale leaks!
+        let vh2 = AneVocabLut4.argmax_ptr_async(ctx, vocab, std.ffi.Ptr.as_const(vx_raw), 2u64)?
+        let ids2 = AneVocabWaitHandle.wait(move vh2)?
+        assert ids2.len() == 2u64 && ids2[0u64] == 5i32 && ids2[1u64] == 18i32
+        let vh5 = AneVocabLut4.argmax_ptr_async(ctx, vocab, std.ffi.Ptr.as_const(vx_raw), 5u64)?
+        let ids5 = AneVocabWaitHandle.wait(move vh5)?
+        assert ids5.len() == 5u64
+        for b in 0u64..5u64 {
+            assert ids5[b] == (b * 13u64 + 5u64).to_i32()
+        }
+        let _ = AneSys.iosurface_unlock(vx_surf, IOSURFACE_LOCK_RW, .None)
+        release_iosurface(vx_surf)
         let vocab_mode = vocab.mode_label.clone()
         let vocab_tier = vocab.tier
+        assert vocab.fast_path
         AneVocabLut4.close(ctx, move vocab)
+
+        // 3b) Multi-chunk partial tail (`vocab_rows = 40`, `chunk_cout = 32`, `n_chunks = 2`,
+        // chunk 1 has `valid_rows = 8 < 32`) + deterministic lowest-index tie-break on real ANE!
+        let pt_rows = 40u64
+        let pt_w = Vec.filled<u16>(pt_rows * v_cin, f32_to_f16_bits(-0.25f32))
+        // Row 35 and Row 38 tie identically for batch 0 -> lowest index 35 MUST win!
+        // Row 39 (last valid row before zero-padded rows 40..63) wins for batch 1!
+        for dc in 0u64..8u64 {
+            pt_w[35u64 * v_cin + dc] = f32_to_f16_bits(2.0f32)
+            pt_w[38u64 * v_cin + dc] = f32_to_f16_bits(2.0f32)
+            pt_w[39u64 * v_cin + 8u64 + dc] = f32_to_f16_bits(2.0f32)
+        }
+        let pt_lut = build_lut4_vocab_from_f16(pt_w, pt_rows, v_cin)?
+        let pt_io_in = make_iosurface(v_cin * ANE_VOCAB_SEQ * 2u64)?
+        zero_iosurface(pt_io_in, v_cin * ANE_VOCAB_SEQ * 2u64)
+        let pt_part = compile_vocab_part(
+            ctx.classes, pt_io_in, v_cin,
+            VocabPartSpec { chunk_cout: 32u64, n_chunks: 2u64, row_offset: 0u64 },
+            ANE_VOCAB_SEQ, pt_rows, pt_lut.idx_packed, pt_lut.lut16_f16, pt_lut.sc_f16, true,
+        )?
+        let pt_vocab = AneVocabLut4 {
+            io_in: pt_io_in,
+            parts: [move pt_part],
+            cin: v_cin,
+            vocab_rows: pt_rows,
+            seq: ANE_VOCAB_SEQ,
+            fast_path: true,
+            tier: 3u32,
+            mode_label: "2x32-argmax",
+        }
+        let ptx_surf = make_iosurface(2u64 * v_cin * 2u64)?
+        let _ = AneSys.iosurface_lock(ptx_surf, IOSURFACE_LOCK_RW, .None)
+        let ptx = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(ptx_surf).raw())
+        for i in 0u64..(2u64 * v_cin) { ptx.write_at(i, 0u16) }
+        for dc in 0u64..8u64 {
+            ptx.write_at(dc, one_bf16)
+            ptx.write_at(v_cin + 8u64 + dc, one_bf16)
+        }
+        let pt_h = AneVocabLut4.argmax_ptr_async(ctx, pt_vocab, std.ffi.Ptr.as_const(ptx), 2u64)?
+        let pt_ids = AneVocabWaitHandle.wait(move pt_h)?
+        let _ = AneSys.iosurface_unlock(ptx_surf, IOSURFACE_LOCK_RW, .None)
+        release_iosurface(ptx_surf)
+        assert pt_ids.len() == 2u64 && pt_ids[0u64] == 35i32 && pt_ids[1u64] == 39i32
+        AneVocabLut4.close(ctx, move pt_vocab)
 
         // 4) Verify staging directory /tmp/qwen4_blood_ane has no leftover temp dirs
         let leftover = try std.sys.Fs.list("/tmp/qwen4_blood_ane")
@@ -451,6 +490,16 @@ test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, poo
             assert entries.is_empty()
         }
 
-        std.sys.Stdio.eprintln("[ane-live] PASS: real Apple Neural Engine verified AneLinear(64,64,32) [packed+pool refcount], AneSharedExpert(64,32,32), and AneVocabLut4(64,128) [tier=${vocab_tier} ${vocab_mode}, B=8 zero-copy argmax, isolated surfaces]!")
+        std.sys.Stdio.eprintln("[ane-live] PASS: real Apple Neural Engine verified AneLinear(64,64,32) [packed+async+pool refcount], AneSharedExpert(64,32,32) [packed+async], and AneVocabLut4(64,128) [tier=${vocab_tier} ${vocab_mode}, B=8/2/5 zero-copy worker-scanned argmax, shared io_in, isolated surfaces]!")
     }
+}
+
+test "factor_argmax_hw covers Qwen4 chunk sizes and small prime fallbacks" {
+    assert factor_argmax_hw(16384u64) == .Some((128u64, 128u64))
+    assert factor_argmax_hw(2560u64) == .Some((20u64, 128u64))
+    assert factor_argmax_hw(248320u64) == .Some((1940u64, 128u64))
+    assert factor_argmax_hw(124160u64) == .Some((970u64, 128u64))
+    assert factor_argmax_hw(128u64) == .Some((2u64, 64u64))
+    assert factor_argmax_hw(17u64) == .Some((1u64, 17u64))
+    assert factor_argmax_hw(0u64) == .None
 }
