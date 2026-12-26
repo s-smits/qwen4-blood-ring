@@ -4,14 +4,11 @@ namespace qwen4_runtime
 // - vm.swapusage via sysctlbyname (XswUsage 32-byte Darwin struct)
 // - iogpu.wired_limit_mb and hw.memsize via sysctlbyname
 // - vm.memory_pressure via sysctlbyname
-// - thermal pressure level via sysctlbyname / bounded notifyutil with safe fallback 0
+// - thermal pressure level via Foundation NSProcessInfo.thermalState
 // - current & peak process RSS in MiB via std.perf (Darwin proc_pid_rusage / getrusage)
 
 pub const BYTES_PER_MIB_U64: u64 = 1_048_576u64
 pub const BYTES_PER_MIB_F64: f64 = 1048576.0
-
-/// Bound on `notifyutil -g` subprocess wait (250 ms) so telemetry never blocks.
-pub const THERMAL_NOTIFYUTIL_TIMEOUT_NS: u64 = 250_000_000u64
 
 /// Darwin `<sys/sysctl.h>` `struct xsw_usage` (exact 32 bytes).
 @derive(Copy, Eq, Show)
@@ -30,6 +27,16 @@ pub struct XswUsage {
 pub struct SysctlSize {
     pub len: u64,
 }
+
+/// Opaque Objective-C class pointer used by the Foundation thermal probe.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct ObjcClass { priv raw: u64 }
+
+/// Opaque Objective-C object pointer used by the Foundation thermal probe.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct ObjcHandle { priv raw: u64 }
 
 /// Decoded macOS swap usage in MiB (1 MiB = 1,048,576 bytes).
 @derive(Copy, Show)
@@ -56,6 +63,12 @@ pub struct SysSnapshot {
 /// Low-level Darwin `sysctlbyname` FFI service.
 /// Symbol `"sysctlbyname"` is declared in `crates/runtime/package.blood` `ffi.symbols`.
 pub shareable extern service SysmonSys {
+    // Foundation NSProcessInfo.thermalState is a non-allocating, thread-safe
+    // system probe. Values are Nominal=0, Fair=1, Serious=2, Critical=3.
+    @objc_class("NSProcessInfo") fn nsprocessinfo_cls() -> ObjcClass
+    @objc("processInfo") fn nsprocessinfo_shared(cls: ObjcClass) -> Option<ObjcHandle>
+    @objc("thermalState") fn nsprocessinfo_thermal_state(info: ObjcHandle) -> u64
+
     fn sysctlbyname_xsw(
         name: std.ffi.CStr,
         mut oldp: XswUsage,
@@ -208,102 +221,20 @@ pub fn read_memory_pressure() -> i32 needs { SysmonSys } {
     sysmon_read_i32_sysctl(c"vm.memory_pressure") ?? 0i32
 }
 
-/// Parse trailing integer value from `notifyutil -g <key>` output
-/// (e.g. `"com.apple.system.thermalpressurelevel 0\n"` -> `.Some(0)`).
-priv fn sysmon_parse_trailing_i32(bytes: [u8]) -> Option<i32> {
-    let end: u64 = bytes.len()
-    while end > 0u64 {
-        let c: u8 = bytes[end - 1u64]
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            end -= 1u64
-        } else {
-            break
-        }
-    }
-    if end == 0u64 {
-        return .None
-    }
-    let start: u64 = end
-    while start > 0u64 {
-        let c: u8 = bytes[start - 1u64]
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            break
-        }
-        start -= 1u64
-    }
-    if start >= end {
-        return .None
-    }
-    let neg: bool = false
-    let pos: u64 = start
-    if bytes[pos] == '-' {
-        neg = true
-        pos += 1u64
-    } else if bytes[pos] == '+' {
-        pos += 1u64
-    }
-    if pos >= end {
-        return .None
-    }
-    let acc: i64 = 0i64
-    while pos < end {
-        let c: u8 = bytes[pos]
-        if c < '0' || c > '9' {
-            return .None
-        }
-        let digit: i64 = (c - '0').to_i64()
-        if acc > 214_748_364i64 {
-            return .None
-        }
-        acc = acc * 10i64 + digit
-        pos += 1u64
-    }
-    let signed: i64 = if neg { -acc } else { acc }
-    if signed < -2_147_483_648i64 || signed > 2_147_483_647i64 {
-        return .None
-    }
-    .Some(signed.to_i32())
-}
-
-/// Parse the thermal pressure integer from `notifyutil -g com.apple.system.thermalpressurelevel` stdout.
-pub fn parse_notifyutil_level(stdout: str) -> Option<i32> {
-    sysmon_parse_trailing_i32(stdout)
-}
-
-/// Non-blocking `sysctlbyname`-only thermal level probe (zero subprocesses; ~5 us).
-/// Reads `machdep.xcpm.cpu_thermal_level` where supported, otherwise returns `0`.
+/// Non-blocking Foundation thermal probe. `machdep.xcpm.cpu_thermal_level`
+/// is absent on Apple Silicon and therefore cannot be used as a fallback.
 pub fn read_thermal_level_fast() -> i32 needs { SysmonSys } {
-    sysmon_read_i32_sysctl(c"machdep.xcpm.cpu_thermal_level") ?? 0i32
+    match SysmonSys.nsprocessinfo_shared(SysmonSys.nsprocessinfo_cls()) {
+        .Some(info) => SysmonSys.nsprocessinfo_thermal_state(info).to_i32(),
+        .None => 0i32,
+    }
 }
 
-/// Read macOS thermal pressure level (`0` = nominal, `1` = moderate, `2` = heavy, `3` = trapping, `4` = sleeping).
-/// Probes `sysctlbyname("machdep.xcpm.cpu_thermal_level")` first, then runs bounded
-/// `/usr/bin/notifyutil -g com.apple.system.thermalpressurelevel` (250 ms cap) on macOS,
-/// falling back safely to `0` on any error or timeout without blocking.
-pub fn read_thermal_level() -> i32 needs { SysmonSys, std.sys.Process } {
-    if sysmon_read_i32_sysctl(c"machdep.xcpm.cpu_thermal_level") is .Some(lvl) {
-        return lvl
-    }
-    if !std.os.macos() {
-        return 0i32
-    }
-    let cmd: std.sys.Command = std.sys.command("/usr/bin/notifyutil")
-    std.sys.arg(mut cmd, "-g")
-    std.sys.arg(mut cmd, "com.apple.system.thermalpressurelevel")
-    std.sys.timeout(mut cmd, THERMAL_NOTIFYUTIL_TIMEOUT_NS)
-    let out_opt: Option<std.sys.Output> = try {
-        .Some(std.sys.Process.run_status(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if out_opt is .Some(out) {
-        if !out.timed_out && out.status is .Code { code: 0u8 } {
-            if parse_notifyutil_level(out.stdout) is .Some(lvl) {
-                return lvl
-            }
-        }
-    }
-    0i32
+/// Read macOS thermal pressure level (`0` = nominal, `1` = fair,
+/// `2` = serious, `3` = critical). Kept as the non-fast API for callers that
+/// collect a complete snapshot. The probe itself performs no subprocess or IO.
+pub fn read_thermal_level() -> i32 needs { SysmonSys } {
+    read_thermal_level_fast()
 }
 
 /// Read current resident set size (RSS) of this process in MiB.
@@ -327,8 +258,8 @@ pub fn read_peak_rss_mb() -> f64 {
     }
 }
 
-/// Collect a full host & process telemetry snapshot (including `notifyutil` thermal level).
-pub fn read_sys_snapshot() -> SysSnapshot needs { SysmonSys, std.sys.Process } {
+/// Collect a full host & process telemetry snapshot.
+pub fn read_sys_snapshot() -> SysSnapshot needs { SysmonSys } {
     SysSnapshot {
         swap: read_swap_usage(),
         rss_mb: read_rss_mb(),

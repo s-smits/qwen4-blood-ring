@@ -357,32 +357,26 @@ pub fn prepare_qsa_layer_seqs(
     }
 }
 
+priv fn prepare_mtp_qsa_lane(ctx: qwen4_metal.MetalContext, mut seq: SequenceCache, lane: u64, len: u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    if len == 0u32 { return }
+    let .Some(c) = std.mem.replace(mut seq.mtp_qsa_cache, .None) else {
+        fail ModelError.MissingComponent { what: "SequenceCache[$lane].mtp_qsa_cache" }
+    }
+    let res = try c.prepare_append(ctx, len)
+    seq.mtp_qsa_cache = .Some(move c)
+    if res is .Err(err) { fail ModelError.Cache { err } }
+}
+
 /// Pre-grows `mtp_qsa_cache` across every `SequenceCache` in a micro-batch before `begin_batch`.
 pub fn prepare_mtp_qsa_seqs(
     ctx: qwen4_metal.MetalContext,
     mut seqs: [SequenceCache],
     seq_len: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    if seq_len == 0u32 {
-        return
-    }
     for i in 0u64..seqs.len() {
-        let opt = std.mem.replace(mut seqs[i].mtp_qsa_cache, .None)
-        match move opt {
-            .Some(c) => {
-                let res = try c.prepare_append(ctx, seq_len)
-                seqs[i].mtp_qsa_cache = .Some(move c)
-                match res {
-                    .Ok(_) => {},
-                    .Err(err) => fail ModelError.Cache { err },
-                }
-            },
-            .None => {
-                fail ModelError.MissingComponent {
-                    what: "SequenceCache[$i].mtp_qsa_cache",
-                }
-            },
-        }
+        prepare_mtp_qsa_lane(ctx, mut seqs[i], i, seq_len)?
     }
 }
 
@@ -398,26 +392,7 @@ pub fn prepare_mtp_qsa_seqs_ragged(
         }
     }
     for i in 0u64..seqs.len() {
-        let sl: u32 = seq_lens[i]
-        if sl == 0u32 {
-            continue
-        }
-        let opt = std.mem.replace(mut seqs[i].mtp_qsa_cache, .None)
-        match move opt {
-            .Some(c) => {
-                let res = try c.prepare_append(ctx, sl)
-                seqs[i].mtp_qsa_cache = .Some(move c)
-                match res {
-                    .Ok(_) => {},
-                    .Err(err) => fail ModelError.Cache { err },
-                }
-            },
-            .None => {
-                fail ModelError.MissingComponent {
-                    what: "SequenceCache[$i].mtp_qsa_cache",
-                }
-            },
-        }
+        prepare_mtp_qsa_lane(ctx, mut seqs[i], i, seq_lens[i])?
     }
 }
 
@@ -1571,23 +1546,47 @@ pub fn encode_qsa_layer_single(
         let (q_proj, k_raw, v_raw, idx_qk) = qsa_encode_qkvi_projections(
             mut cmd, ctx, mut scratch, w, x, ane_q_proj, seq_len,
         )?
-        let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
-        let attn_out = qsa_alloc_scratch(mut scratch, l_u64 * q_out_cols * 2u64)?
-
-        qsa_encode_seq_core(
-            mut cmd, ctx, mut scratch, w, mut cache,
-            q_proj, k_raw, v_raw, idx_qk, pos_ids, attn_out, seq_len, cfg,
+        qsa_encode_projected_single(
+            mut cmd, ctx, mut scratch, w, mut cache, q_proj, k_raw, v_raw, idx_qk,
+            pos_ids, y, seq_len, cfg,
         )?
-
-        try {
-            encode_qlinear(mut cmd, ctx, w.o_proj, attn_out, y, seq_len)?
-        } catch {
-            err => fail ModelError.Metal { err },
-        }
     }
 
     scratch.offset = saved_off
     res?
+}
+
+/// Same attention and output path for the fused GPU projection and the
+/// independent ANE query + GPU key/value/index projections.
+priv fn qsa_encode_projected_single(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    w: QsaLayerWeights,
+    mut cache: RingTailQsaCache,
+    q_proj: qwen4_metal.BufferRef,
+    k_raw: qwen4_metal.BufferRef,
+    v_raw: qwen4_metal.BufferRef,
+    idx_qk: qwen4_metal.BufferRef,
+    pos_ids: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef,
+    seq_len: u32,
+    cfg: QsaConfig,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let l_u64 = seq_len.to_u64()
+    let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
+    let attn_out = qsa_alloc_scratch(mut scratch, l_u64 * q_out_cols * 2u64)?
+
+    qsa_encode_seq_core(
+        mut cmd, ctx, mut scratch, w, mut cache,
+        q_proj, k_raw, v_raw, idx_qk, pos_ids, attn_out, seq_len, cfg,
+    )?
+
+    try {
+        encode_qlinear(mut cmd, ctx, w.o_proj, attn_out, y, seq_len)?
+    } catch {
+        err => fail ModelError.Metal { err },
+    }
 }
 
 /// Batched QSA layer entry point operating directly on `seqs[b].qsa_caches[qsa_slot]` for each
@@ -1665,6 +1664,45 @@ pub fn encode_qsa_layer_seqs(
 // Public Rank-0 MTP `last_only` QSA Entry Points
 // ============================================================================
 
+/// Uniform lanes use a stride. Ragged lanes supply explicit offsets and
+/// lengths. Only a multi-lane gather needs an intermediate buffer.
+priv fn qsa_mtp_last_projections(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, w: QsaLayerWeights,
+    x: qwen4_metal.BufferRef, batch: u64, total: u64,
+    stride: u32, offsets: [u32], lengths: [u32],
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    if total > 4294967295u64 { fail ModelError.InvalidInput { msg: "too many MTP rows" } }
+    if stride == 1u32 {
+        return qsa_encode_qkvi_projections(mut cmd, ctx, mut scratch, w, x, .None, total.to_u32())?
+    }
+    let bytes = w.q_proj.k.to_u64() * 2u64
+    let last = if batch == 1u64 {
+        x.slice((total - 1u64) * bytes, bytes)
+    } else {
+        let dst = qsa_alloc_scratch(mut scratch, batch * bytes)?
+        for b in 0u64..batch {
+            let end = if stride != 0u32 { (b + 1u64) * stride.to_u64() }
+                else { offsets[b].to_u64() + lengths[b].to_u64() }
+            try {
+                cmd.blit_copy(x.slice((end - 1u64) * bytes, bytes), dst.slice(b * bytes, bytes), bytes)?
+            } catch { err => fail ModelError.Metal { err } }
+        }
+        dst
+    }
+    let k = qsa_alloc_scratch(mut scratch, total * w.k_proj.n.to_u64() * 2u64)?
+    let v = qsa_alloc_scratch(mut scratch, total * w.v_proj.n.to_u64() * 2u64)?
+    let idx = qsa_alloc_scratch(mut scratch, total * w.index_qk_proj.n.to_u64() * 2u64)?
+    let q = qsa_alloc_scratch(mut scratch, batch * w.q_proj.n.to_u64() * 2u64)?
+    qsa_encode_kvi_projections(mut cmd, ctx, w, x, k, v, idx, total.to_u32())?
+    try {
+        encode_qlinear(mut cmd, ctx, w.q_proj, last, q, batch.to_u32())?
+    } catch { err => fail ModelError.Metal { err } }
+    (q, k, v, idx)
+}
+
 /// Encodes Rank-0 MTP's `last_only` QSA optimization across `B = caches.len()` sequences:
 /// - Computes K/V/Idx projections, K prep, KV cache append, and indexer append+pooling for
 ///   ALL `L` tokens per batch row (keeping KV cache and indexer state 100% exact).
@@ -1698,7 +1736,6 @@ pub fn encode_mtp_qsa_slice_last(
 
     let l_u64: u64 = seq_len.to_u64()
     let total_tokens_u64: u64 = b_u64 * l_u64
-    let total_tokens: u32 = total_tokens_u64.to_u32()
     let batch_u32: u32 = b_u64.to_u32()
     let row_bytes: u64 = w.q_proj.k.to_u64() * 2u64
 
@@ -1710,39 +1747,9 @@ pub fn encode_mtp_qsa_slice_last(
 
     let saved_off: u64 = scratch.offset
     let res = try {
-        // 1. Gather ONLY the last token of each batch row (0-copy slice when B == 1; 1 blit pass when B > 1).
-        let x_last: qwen4_metal.BufferRef = if b_u64 == 1u64 {
-            x.slice((l_u64 - 1u64) * row_bytes, row_bytes)
-        } else {
-            let xl = qsa_alloc_scratch(mut scratch, b_u64 * row_bytes)?
-            try {
-                for b in 0u64..b_u64 {
-                    let src_row: u64 = b * l_u64 + (l_u64 - 1u64)
-                    cmd.blit_copy(
-                        x.slice(src_row * row_bytes, row_bytes),
-                        xl.slice(b * row_bytes, row_bytes),
-                        row_bytes,
-                    )?
-                }
-            } catch {
-                err => fail ModelError.Metal { err },
-            }
-            xl
-        }
-
-        // 2. Fused 3-way k[512]+v[512]+idx[640] on ALL B * L tokens + q_proj[8192] ONLY on B last tokens.
-        let k_raw = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.k_proj.n.to_u64() * 2u64)?
-        let v_raw = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.v_proj.n.to_u64() * 2u64)?
-        let idx_qk = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.index_qk_proj.n.to_u64() * 2u64)?
-        let q_proj_last = qsa_alloc_scratch(mut scratch, b_u64 * w.q_proj.n.to_u64() * 2u64)?
-
-        qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, total_tokens)?
-        try {
-            encode_qlinear(mut cmd, ctx, w.q_proj, x_last, q_proj_last, batch_u32)?
-        } catch {
-            err => fail ModelError.Metal { err },
-        }
-
+        let (q_proj_last, k_raw, v_raw, idx_qk) = qsa_mtp_last_projections(
+            mut cmd, ctx, mut scratch, w, x, b_u64, total_tokens_u64, seq_len, [], [],
+        )?
         let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
         let attn_out_last = qsa_alloc_scratch(mut scratch, b_u64 * q_out_cols * 2u64)?
 
@@ -1818,20 +1825,11 @@ pub fn encode_mtp_qsa_slice_last_single(
 
     let saved_off: u64 = scratch.offset
     let res = try {
-        let x_last = x.slice((l_u64 - 1u64) * row_bytes, row_bytes)
-        let k_raw = qsa_alloc_scratch(mut scratch, l_u64 * w.k_proj.n.to_u64() * 2u64)?
-        let v_raw = qsa_alloc_scratch(mut scratch, l_u64 * w.v_proj.n.to_u64() * 2u64)?
-        let idx_qk = qsa_alloc_scratch(mut scratch, l_u64 * w.index_qk_proj.n.to_u64() * 2u64)?
-        let q_proj_last = qsa_alloc_scratch(mut scratch, w.q_proj.n.to_u64() * 2u64)?
+        let (q_proj_last, k_raw, v_raw, idx_qk) = qsa_mtp_last_projections(
+            mut cmd, ctx, mut scratch, w, x, 1u64, l_u64, seq_len, [], [],
+        )?
         let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
         let attn_out_last = qsa_alloc_scratch(mut scratch, q_out_cols * 2u64)?
-
-        qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, seq_len)?
-        try {
-            encode_qlinear(mut cmd, ctx, w.q_proj, x_last, q_proj_last, 1u32)?
-        } catch {
-            err => fail ModelError.Metal { err },
-        }
 
         qsa_encode_mtp_seq_last_core(
             mut cmd, ctx, mut scratch, w, mut cache,
@@ -1867,124 +1865,8 @@ pub fn encode_mtp_qsa_slice_last_seqs(
     if b_u64 == 0u64 || seq_len == 0u32 {
         return
     }
-    qsa_validate_config(cfg, w)?
-
-    let l_u64: u64 = seq_len.to_u64()
-    let total_tokens_u64: u64 = b_u64 * l_u64
-    let total_tokens: u32 = total_tokens_u64.to_u32()
-    let batch_u32: u32 = b_u64.to_u32()
-    let row_bytes: u64 = w.q_proj.k.to_u64() * 2u64
-
-    qsa_check_buf_len(x, total_tokens_u64 * row_bytes, "MTP QSA x")?
-    qsa_check_buf_len(pos_ids, total_tokens_u64 * 4u64, "MTP QSA pos_ids")?
-    qsa_check_buf_len(y_last, b_u64 * w.o_proj.n.to_u64() * 2u64, "MTP QSA y_last")?
-
-    prepare_mtp_qsa_seqs(ctx, mut seqs, seq_len)?
-
-    let saved_off: u64 = scratch.offset
-    let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
-    let q_proj_row_bytes: u64 = w.q_proj.n.to_u64() * 2u64
-    let k_seq_bytes: u64 = l_u64 * w.k_proj.n.to_u64() * 2u64
-    let v_seq_bytes: u64 = l_u64 * w.v_proj.n.to_u64() * 2u64
-    let idx_seq_bytes: u64 = l_u64 * w.index_qk_proj.n.to_u64() * 2u64
-    let pos_seq_bytes: u64 = l_u64 * 4u64
-    let attn_row_bytes: u64 = q_out_cols * 2u64
-
-    let res = try {
-        if seq_len == 1u32 {
-            let (q_proj, k_raw, v_raw, idx_qk) = qsa_encode_qkvi_projections(
-                mut cmd, ctx, mut scratch, w, x, .None, total_tokens,
-            )?
-            let attn_out = qsa_alloc_scratch(mut scratch, b_u64 * attn_row_bytes)?
-            for b in 0u64..b_u64 {
-                let opt = std.mem.replace(mut seqs[b].mtp_qsa_cache, .None)
-                match move opt {
-                    .Some(c) => {
-                        let sres = try qsa_encode_seq_core(
-                            mut cmd, ctx, mut scratch, w, mut c,
-                            q_proj.slice(b * q_proj_row_bytes, q_proj_row_bytes),
-                            k_raw.slice(b * k_seq_bytes, k_seq_bytes),
-                            v_raw.slice(b * v_seq_bytes, v_seq_bytes),
-                            idx_qk.slice(b * idx_seq_bytes, idx_seq_bytes),
-                            pos_ids.slice(b * pos_seq_bytes, pos_seq_bytes),
-                            attn_out.slice(b * attn_row_bytes, attn_row_bytes),
-                            1u32, cfg,
-                        )
-                        seqs[b].mtp_qsa_cache = .Some(move c)
-                        sres?
-                    },
-                    .None => fail ModelError.MissingComponent { what: "SequenceCache[$b].mtp_qsa_cache" },
-                }
-            }
-            try {
-                encode_qlinear(mut cmd, ctx, w.o_proj, attn_out, y_last, batch_u32)?
-            } catch {
-                err => fail ModelError.Metal { err },
-            }
-        } else {
-            let x_last: qwen4_metal.BufferRef = if b_u64 == 1u64 {
-                x.slice((l_u64 - 1u64) * row_bytes, row_bytes)
-            } else {
-                let xl = qsa_alloc_scratch(mut scratch, b_u64 * row_bytes)?
-                try {
-                    for b in 0u64..b_u64 {
-                        let src_row: u64 = b * l_u64 + (l_u64 - 1u64)
-                        cmd.blit_copy(
-                            x.slice(src_row * row_bytes, row_bytes),
-                            xl.slice(b * row_bytes, row_bytes),
-                            row_bytes,
-                        )?
-                    }
-                } catch {
-                    err => fail ModelError.Metal { err },
-                }
-                xl
-            }
-
-            let k_raw = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.k_proj.n.to_u64() * 2u64)?
-            let v_raw = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.v_proj.n.to_u64() * 2u64)?
-            let idx_qk = qsa_alloc_scratch(mut scratch, total_tokens_u64 * w.index_qk_proj.n.to_u64() * 2u64)?
-            let q_proj_last = qsa_alloc_scratch(mut scratch, b_u64 * q_proj_row_bytes)?
-            let attn_out_last = qsa_alloc_scratch(mut scratch, b_u64 * attn_row_bytes)?
-
-            qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, total_tokens)?
-            try {
-                encode_qlinear(mut cmd, ctx, w.q_proj, x_last, q_proj_last, batch_u32)?
-            } catch {
-                err => fail ModelError.Metal { err },
-            }
-
-            for b in 0u64..b_u64 {
-                let opt = std.mem.replace(mut seqs[b].mtp_qsa_cache, .None)
-                match move opt {
-                    .Some(c) => {
-                        let sres = try qsa_encode_mtp_seq_last_core(
-                            mut cmd, ctx, mut scratch, w, mut c,
-                            q_proj_last.slice(b * q_proj_row_bytes, q_proj_row_bytes),
-                            k_raw.slice(b * k_seq_bytes, k_seq_bytes),
-                            v_raw.slice(b * v_seq_bytes, v_seq_bytes),
-                            idx_qk.slice(b * idx_seq_bytes, idx_seq_bytes),
-                            pos_ids.slice(b * pos_seq_bytes, pos_seq_bytes),
-                            attn_out_last.slice(b * attn_row_bytes, attn_row_bytes),
-                            seq_len, cfg,
-                        )
-                        seqs[b].mtp_qsa_cache = .Some(move c)
-                        sres?
-                    },
-                    .None => fail ModelError.MissingComponent { what: "SequenceCache[$b].mtp_qsa_cache" },
-                }
-            }
-
-            try {
-                encode_qlinear(mut cmd, ctx, w.o_proj, attn_out_last, y_last, batch_u32)?
-            } catch {
-                err => fail ModelError.Metal { err },
-            }
-        }
-    }
-
-    scratch.offset = saved_off
-    res?
+    qsa_mtp_encode_lanes(mut cmd, ctx, mut scratch, w, mut seqs, x, pos_ids, y_last,
+        b_u64 * seq_len.to_u64(), seq_len, [], [], cfg)?
 }
 
 /// Batched ragged MTP `last_only` QSA entry point operating directly on each sequence's
@@ -2019,10 +1901,8 @@ pub fn encode_mtp_qsa_slice_last_ragged(
     if b_u64 == 0u64 {
         return
     }
-    qsa_validate_config(cfg, w)?
 
     let m_tot_u64: u64 = 0u64
-    let all_len_one: bool = true
     let is_packed_ones: bool = true
     for b in 0u64..b_u64 {
         let sl: u32 = seq_lens[b]
@@ -2036,36 +1916,32 @@ pub fn encode_mtp_qsa_slice_last_ragged(
         if end_u64 > m_tot_u64 {
             m_tot_u64 = end_u64
         }
-        if sl != 1u32 {
-            all_len_one = false
-            is_packed_ones = false
-        } else if off_u64 != b {
-            is_packed_ones = false
-        }
+        if sl != 1u32 || off_u64 != b { is_packed_ones = false }
     }
-    if m_tot_u64 > 4294967295u64 {
-        fail ModelError.InvalidInput {
-            msg: "MTP QSA ragged total rows $m_tot_u64 exceeds u32::MAX",
-        }
-    }
+    let stride = if is_packed_ones { 1u32 } else { 0u32 }
+    qsa_mtp_encode_lanes(mut cmd, ctx, mut scratch, w, mut seqs, x, pos_ids, y_last,
+        m_tot_u64, stride, row_offs, seq_lens, cfg)?
+}
 
-    // Tightly packed all-1 micro-batch: delegate to fused 4-way q+k+v+idx fast path (0 blit copies).
-    if all_len_one && is_packed_ones {
-        encode_mtp_qsa_slice_last_seqs(
-            mut cmd, ctx, mut scratch, w, mut seqs, x, pos_ids, y_last, 1u32, cfg,
-        )?
-        return
-    }
-
-    let total_tokens: u32 = m_tot_u64.to_u32()
+priv fn qsa_mtp_encode_lanes(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, w: QsaLayerWeights,
+    mut seqs: [SequenceCache], x: qwen4_metal.BufferRef,
+    pos_ids: qwen4_metal.BufferRef, y_last: qwen4_metal.BufferRef,
+    m_tot_u64: u64, stride: u32, row_offs: [u32], seq_lens: [u32], cfg: QsaConfig,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    qsa_validate_config(cfg, w)?
+    let b_u64 = seqs.len()
+    if m_tot_u64 > 4294967295u64 { fail ModelError.InvalidInput { msg: "too many MTP rows" } }
     let batch_u32: u32 = b_u64.to_u32()
     let row_bytes: u64 = w.q_proj.k.to_u64() * 2u64
 
-    qsa_check_buf_len(x, m_tot_u64 * row_bytes, "MTP QSA ragged x")?
-    qsa_check_buf_len(pos_ids, m_tot_u64 * 4u64, "MTP QSA ragged pos_ids")?
-    qsa_check_buf_len(y_last, b_u64 * w.o_proj.n.to_u64() * 2u64, "MTP QSA ragged y_last")?
+    qsa_check_buf_len(x, m_tot_u64 * row_bytes, "MTP QSA x")?
+    qsa_check_buf_len(pos_ids, m_tot_u64 * 4u64, "MTP QSA pos_ids")?
+    qsa_check_buf_len(y_last, b_u64 * w.o_proj.n.to_u64() * 2u64, "MTP QSA y_last")?
 
-    prepare_mtp_qsa_seqs_ragged(ctx, mut seqs, seq_lens)?
+    if stride == 0u32 { prepare_mtp_qsa_seqs_ragged(ctx, mut seqs, seq_lens)? }
+    else { prepare_mtp_qsa_seqs(ctx, mut seqs, stride)? }
 
     let saved_off: u64 = scratch.offset
     let q_out_cols: u64 = cfg.hq.to_u64() * cfg.head_dim.to_u64()
@@ -2076,45 +1952,15 @@ pub fn encode_mtp_qsa_slice_last_ragged(
     let attn_row_bytes: u64 = q_out_cols * 2u64
 
     let res = try {
-        // 1. Gather ONLY the last token of each ragged sequence at `row_offs[b] + seq_lens[b] - 1`.
-        let x_last: qwen4_metal.BufferRef = if b_u64 == 1u64 {
-            let last_row: u64 = row_offs[0u64].to_u64() + seq_lens[0u64].to_u64() - 1u64
-            x.slice(last_row * row_bytes, row_bytes)
-        } else {
-            let xl = qsa_alloc_scratch(mut scratch, b_u64 * row_bytes)?
-            try {
-                for b in 0u64..b_u64 {
-                    let src_row: u64 = row_offs[b].to_u64() + seq_lens[b].to_u64() - 1u64
-                    cmd.blit_copy(
-                        x.slice(src_row * row_bytes, row_bytes),
-                        xl.slice(b * row_bytes, row_bytes),
-                        row_bytes,
-                    )?
-                }
-            } catch {
-                err => fail ModelError.Metal { err },
-            }
-            xl
-        }
-
-        // 2. Flat fused 3-way k/v/idx projections ONCE across M_tot + q_proj ONCE on B last rows.
-        let k_raw = qsa_alloc_scratch(mut scratch, m_tot_u64 * k_row_bytes)?
-        let v_raw = qsa_alloc_scratch(mut scratch, m_tot_u64 * v_row_bytes)?
-        let idx_qk = qsa_alloc_scratch(mut scratch, m_tot_u64 * idx_row_bytes)?
-        let q_proj_last = qsa_alloc_scratch(mut scratch, b_u64 * q_proj_row_bytes)?
+        let (q_proj_last, k_raw, v_raw, idx_qk) = qsa_mtp_last_projections(
+            mut cmd, ctx, mut scratch, w, x, b_u64, m_tot_u64, stride, row_offs, seq_lens,
+        )?
         let attn_out_last = qsa_alloc_scratch(mut scratch, b_u64 * attn_row_bytes)?
-
-        qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, total_tokens)?
-        try {
-            encode_qlinear(mut cmd, ctx, w.q_proj, x_last, q_proj_last, batch_u32)?
-        } catch {
-            err => fail ModelError.Metal { err },
-        }
 
         // 3. Per-sequence KV/indexer update (seq_lens[b] tokens at row_offs[b]) + last-token SDPA.
         for b in 0u64..b_u64 {
-            let off_u64: u64 = row_offs[b].to_u64()
-            let sl: u32 = seq_lens[b]
+            let off_u64 = if stride == 0u32 { row_offs[b].to_u64() } else { b * stride.to_u64() }
+            let sl = if stride == 0u32 { seq_lens[b] } else { stride }
             let sl_u64: u64 = sl.to_u64()
 
             let q_proj_b = q_proj_last.slice(b * q_proj_row_bytes, q_proj_row_bytes)

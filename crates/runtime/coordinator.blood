@@ -107,6 +107,7 @@ pub fn RingTopologyMode.uses_usb4(m: RingTopologyMode) -> bool {
 /// Complete configuration for the Rank-0 `Coordinator`.
 @derive(Show)
 pub struct CoordinatorConfig {
+    pub compact_embed: bool = false
     pub profile: qwen4_config.ClusterProfile
     pub topology_mode: RingTopologyMode
     pub stage_dir: str
@@ -384,10 +385,8 @@ pub fn should_hold_partial_batch(
     in_flight >= pipeline_slots || held_ns < COORD_BATCH_HOLD_MAX_NS
 }
 
-/// Anti-oscillation ANE `AneVocabLut4` overlap decision (Carbon e803ac99):
-/// never gates solely on instantaneous `!r3_inbox.is_empty()`. Enables zero-copy
-/// `argmax_ptr_async` overlap whenever `has_r3_inbox || (vocab_fast_path && inflight >= 1)
-/// || (net_ms_ema < 5.0 && inflight + 1 >= pipeline_slots)` (or queue-bound R0).
+/// Stateless entry for admission checks. The live scheduler also remembers
+/// the last decision to avoid alternating between processors.
 pub fn should_overlap_ane_vocab(
     ane_decode_mode: str,
     has_ane_vocab: bool,
@@ -399,16 +398,26 @@ pub fn should_overlap_ane_vocab(
     r0_q_ms_ema: f64,
     ane_cfg: qwen4_config.AneConfig,
 ) -> bool {
-    if ane_decode_mode == "off" || !has_ane_vocab {
-        return false
+    if ane_decode_mode == "off" || !has_ane_vocab { return false }
+    let query = coord_vocab_query(ane_decode_mode, has_r3_inbox, inflight, pipeline_slots, net_ms_ema, r0_q_ms_ema, ane_cfg)
+    query.select(vocab_fast_path, false)
+}
+
+priv fn coord_vocab_query(
+    mode: str, queued: bool, inflight: u64, slots: u64, net: f64, queue: f64,
+    cfg: qwen4_config.AneConfig,
+) -> qwen4_ane.VocabOverlapQuery {
+    let threshold = cfg.decode_min_inflight_batches.to_u64()
+    qwen4_ane.VocabOverlapQuery {
+        force: mode == "on",
+        has_queued_batch: queued,
+        inflight_batches: inflight,
+        net_ms_ema: net,
+        r0_q_ms_ema: queue,
+        net_threshold_ms: cfg.decode_net_threshold_ms,
+        min_inflight_batches: if slots > 1u64 && threshold >= slots { slots - 1u64 } else { threshold },
+        r0_q_threshold_ms: cfg.decode_r0_q_threshold_ms,
     }
-    if ane_decode_mode == "on" {
-        return true
-    }
-    has_r3_inbox
-        || (vocab_fast_path && inflight >= 1u64)
-        || (net_ms_ema > 0.0f64 && net_ms_ema < 5.0f64 && inflight + 1u64 >= pipeline_slots)
-        || (inflight >= 1u64 && r0_q_ms_ema >= ane_cfg.decode_r0_q_threshold_ms)
 }
 
 /// Selects the outgoing R0 -> R2 activation codec for 3-Air live Wi-Fi mode:
@@ -607,7 +616,7 @@ pub fn IoActivationRing.write_bf16(
     mut ring: IoActivationRing,
     slot_idx: u64,
     vals: [u16],
-) needs { std.Unsafe } fails { RuntimeError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     let n_bytes: u64 = vals.len() * 2u64
     if slot_idx >= ring.len() || n_bytes > ring.slot_bytes {
         fail RuntimeError.InvalidState { msg: "IoActivationRing.write_bf16 overflow" }
@@ -632,7 +641,7 @@ pub fn IoActivationRing.read_bf16(
     ring: IoActivationRing,
     slot_idx: u64,
     n_u16: u64,
-) -> Vec<u16> needs { std.Unsafe } fails { RuntimeError } {
+) -> Vec<u16> needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     let n_bytes: u64 = n_u16 * 2u64
     if slot_idx >= ring.len() || n_bytes > ring.slot_bytes {
         fail RuntimeError.InvalidState { msg: "IoActivationRing.read_bf16 overflow" }
@@ -804,7 +813,7 @@ pub struct StepTiming {
     pub wire_ms: f64 = 0.0f64
 }
 
-@derive(Show)
+@derive(Eq, Show)
 pub struct RequestMetrics {
     pub prompt_tokens: u64 = 0u64
     pub cached_prefix_tokens: u64 = 0u64
@@ -879,6 +888,7 @@ pub enum GenerateInput {
 @derive(Show)
 pub struct GenerateParams {
     pub max_tokens: u32 = 256u32
+    pub ignore_eos: bool = false
     pub temperature: Option<f32> = .None
     pub top_p: Option<f32> = .None
     pub top_k: Option<i32> = .None
@@ -915,7 +925,7 @@ pub fn GenerateParams.greedy(max_tokens: u32) -> GenerateParams {
     }
 }
 
-/// Hot-mutable runtime configuration exposed over `/config` (mirrors `qwen4_server.RuntimeConfig`).
+/// Runtime settings shared with the HTTP server and exposed over `/config`.
 @derive(Eq, Show)
 pub struct LiveConfig {
     pub draft_k: u32 = 2u32
@@ -1046,6 +1056,9 @@ pub fn LiveConfig.apply_patch(mut cfg: LiveConfig, patch: LiveConfigPatch) {
 /// Live coordinator `/health` telemetry snapshot.
 @derive(Show)
 pub struct CoordinatorHealth {
+    pub ane_vocab_completed: u64 = 0u64
+    pub ane_vocab_failed: u64 = 0u64
+    pub coda_during_vocab: u64 = 0u64
     pub status: str = "ok"
     pub ready: bool = true
     pub engine: str = "qwen4-blood"
@@ -1844,6 +1857,7 @@ priv enum CoordPrefixSnap {
 }
 
 priv linear struct CoordBackend {
+    priv vocab_job: Option<qwen4_ane.AneVocabWaitHandle>
     priv live: Option<qwen4_model.StageModel>
     priv mock: Option<CoordMockStage>
     priv vocab_size: u64
@@ -1867,6 +1881,7 @@ priv fn coord_backend_live(move m: qwen4_model.StageModel) -> CoordBackend {
         .None => (false, false),
     }
     CoordBackend {
+        vocab_job: .None,
         live: .Some(move m),
         mock: .None,
         vocab_size,
@@ -1884,6 +1899,7 @@ priv fn coord_backend_mock(move ms: CoordMockStage) -> CoordBackend {
     let has_ane_vocab: bool = ms.cfg.enable_ane_vocab
     let ane_vocab_fast_path: bool = ms.cfg.ane_fast_path
     CoordBackend {
+        vocab_job: .None,
         live: .None,
         mock: .Some(move ms),
         vocab_size,
@@ -1911,27 +1927,18 @@ priv fn coord_backend_has_mtp(b: CoordBackend) -> bool {
     b.has_mtp
 }
 
-priv fn coord_backend_should_use_ane_vocab(
-    b: CoordBackend,
-    ane_decode_mode: str,
-    has_r3_inbox: bool,
-    inflight: u64,
-    pipeline_slots: u64,
-    net_ms_ema: f64,
-    r0_q_ms_ema: f64,
-    ane_cfg: qwen4_config.AneConfig,
-) -> bool {
-    should_overlap_ane_vocab(
-        ane_decode_mode,
-        b.has_ane_vocab,
-        b.ane_vocab_fast_path,
-        has_r3_inbox,
-        inflight,
-        pipeline_slots,
-        net_ms_ema,
-        r0_q_ms_ema,
-        ane_cfg,
+priv fn coord_use_vocab(mut eng: CoordEngine, queued: bool) -> bool {
+    if eng.backend.vocab_job.is_some() { return false }
+    if eng.live_cfg.ane_decode == "off" || !eng.backend.has_ane_vocab {
+        eng.vocab_active = false
+        return false
+    }
+    let q = coord_vocab_query(
+        eng.live_cfg.ane_decode, queued, eng.in_flight.len() + eng.in_flight_batches.len(),
+        eng.live_cfg.pipeline_slots.to_u64(), eng.net_ms_ema, eng.r0_q_ms_ema, eng.cfg.profile.ane,
     )
+    eng.vocab_active = q.select(eng.backend.ane_vocab_fast_path, eng.vocab_active)
+    eng.vocab_active
 }
 
 priv fn coord_live_make_cache(mut opt: Option<qwen4_model.StageModel>) -> Option<qwen4_model.SequenceCache>
@@ -2008,7 +2015,7 @@ priv fn coord_cache_trim_mtp_to(mut c: CoordReqCache, target_offset: u32) {
     }
 }
 
-priv fn coord_cache_abort_spec(mut c: CoordReqCache) needs { std.Unsafe } {
+priv fn coord_cache_abort_spec(mut c: CoordReqCache) needs { qwen4_metal.MetalSys, std.Unsafe } {
     if std.mem.replace(mut c.live, .None) is .Some(sc) {
         if sc.spec_tx.is_some() {
             let _ = try sc.abort_spec_tx()
@@ -2091,7 +2098,7 @@ priv fn coord_backend_commit_speculative(
 }
 
 priv fn coord_backend_snapshot_prefix_ram(c: CoordReqCache) -> CoordPrefixSnap
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { RuntimeError }
 {
     match c.live {
@@ -2117,7 +2124,7 @@ priv fn coord_backend_snapshot_prefix_ram(c: CoordReqCache) -> CoordPrefixSnap
 priv fn coord_backend_restore_prefix_ram(
     mut c: CoordReqCache,
     snap: CoordPrefixSnap,
-) needs { std.Unsafe } fails { RuntimeError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     match snap {
         .Live(ls) => {
             if std.mem.replace(mut c.live, .None) is .Some(sc) {
@@ -2151,7 +2158,7 @@ priv fn coord_live_snapshot_prefix_disk(
     c: CoordReqCache,
     mtp_pending_hidden: [u16],
 ) -> Option<(qwen4_prefix_disk.PrefixMeta, Vec<u8>)>
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { RuntimeError }
 {
     let taken = move opt
@@ -2201,7 +2208,7 @@ priv fn coord_backend_snapshot_prefix_disk(
     mtp_pending_hidden: [u16],
     kv_bits: u32,
 ) -> (qwen4_prefix_disk.PrefixMeta, Vec<u8>)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { RuntimeError }
 {
     if coord_live_snapshot_prefix_disk(mut b.live, c, mtp_pending_hidden)? is .Some(pair) {
@@ -2308,20 +2315,21 @@ priv fn coord_backend_restore_prefix_disk(
     fail RuntimeError.InvalidState { msg: "backend/cache variant mismatch in restore_prefix_disk" }
 }
 
-/// Standalone / 3-Air R0 local token embedding helper (`embed_tokens` with `tile4 = true`).
+/// Standalone R0 needs all streams. A three-node peer can restore them after decode.
 /// Fails closed if `embed_tokens` is missing (never emits silent all-zero activations).
 priv fn coord_standalone_embed_live(
     mut m: qwen4_model.StageModel,
     tokens: [i32],
     batch: u32,
     seq_len: u32,
+    tile: bool,
 ) -> (Vec<u16>, f64)
     needs { std.Unsafe, qwen4_metal.MetalSys }
     fails { RuntimeError }
 {
     let total_rows: u32 = batch * seq_len
     let rows_u64: u64 = total_rows.to_u64()
-    let stream_w: u64 = m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64()
+    let stream_w: u64 = m.weights.config.hidden_size.to_u64() * (if tile { m.weights.config.hc_count.to_u64() } else { 1u64 })
     let h_elems: u64 = rows_u64 * stream_w
     let .Some(embed_w) = m.weights.embed_tokens else {
         fail RuntimeError.Model { err: qwen4_model.ModelError.MissingComponent { what: "StageWeights.embed_tokens" } }
@@ -2347,7 +2355,7 @@ priv fn coord_standalone_embed_live(
     } catch {
         me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
     }
-    let enc_res = try qwen4_model.encode_embed(mut cmd, m.ctx, embed_w, tok_buf, h_buf, total_rows, true)
+    let enc_res = try qwen4_model.encode_embed(mut cmd, m.ctx, embed_w, tok_buf, h_buf, total_rows, tile)
     match enc_res {
         .Ok(()) => {},
         .Err(me) => {
@@ -2374,6 +2382,7 @@ priv fn coord_live_embed(
     tokens: [i32],
     batch: u32,
     seq_len: u32,
+    tile: bool,
 ) -> Option<(Vec<u16>, f64)>
     needs { std.Unsafe, qwen4_metal.MetalSys }
     fails { RuntimeError }
@@ -2381,7 +2390,7 @@ priv fn coord_live_embed(
     let taken = move opt
     match move taken {
         .Some(m) => {
-            let res = try coord_standalone_embed_live(mut m, tokens, batch, seq_len)
+            let res = try coord_standalone_embed_live(mut m, tokens, batch, seq_len, tile)
             opt = .Some(move m)
             match move res {
                 .Ok(pair) => .Some(move pair),
@@ -2401,16 +2410,44 @@ priv fn coord_backend_embed(
     tokens: [i32],
     batch: u32,
     seq_len: u32,
+    tile: bool,
     mock_fill_bf16: u16,
 ) -> (Vec<u16>, f64)
     needs { std.Unsafe, qwen4_metal.MetalSys }
     fails { RuntimeError }
 {
-    if coord_live_embed(mut b.live, tokens, batch, seq_len)? is .Some(pair) {
+    if coord_live_embed(mut b.live, tokens, batch, seq_len, tile)? is .Some(pair) {
         return pair
     }
     let sw: u64 = coord_backend_stream_width(b)
     (Vec.filled<u16>(batch.to_u64() * seq_len.to_u64() * sw, mock_fill_bf16), 0.0f64)
+}
+
+/// In the three-node topology R0 has no prelude before transmission.
+/// WHT operates on independent 64-value groups. Sending one embedding per
+/// token preserves each group and the first worker restores the HC streams.
+priv fn coord_pack_embeddings(
+    mut b: CoordBackend, tokens: [i32], batch: u32, len: u32, items: [qwen4_wire.BatchItem],
+    mode: str, flags: u8, compact: bool,
+) -> (Vec<u8>, u8) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let width = coord_backend_stream_width(b)
+    let codec = three_air_r0_wire_codec(mode)
+    let single = compact && width == 8192u64 && b.live.is_some() && codec == qwen4_wire.WireMode.Wht6
+    let (h, ms) = coord_backend_embed(mut b, tokens, batch, len, !single, qwen4_sampler.f32_to_bf16_rne(0.25f32))?
+    let shape: [u32; 3] = [batch, len, if single { 2048u32 } else { width.to_u32() }]
+    let meta: Vec<qwen4_wire.WireMeta> = []
+    if ms > 0.0f64 { meta.push(qwen4_wire.WireMeta { key: "r0_embed_ms", value: ms }) }
+    if single { meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 }) }
+    let payload = try {
+        if items.is_empty() {
+            qwen4_wire.pack_step_payload(h.view_of(), shape, codec, meta.view_of())?
+        } else {
+            qwen4_wire.pack_batch_payload(items, h.view_of(), shape, codec, meta.view_of())?
+        }
+    } catch { e => fail RuntimeError.Wire { err: e } }
+    // Preserve the tail hop's codec flag.
+    let bits = if (flags & qwen4_wire.FLAG_WIRE_ANY) == 0u8 { flags | codec.to_flag_bits() } else { flags }
+    (move payload, bits)
 }
 
 priv fn coord_live_forward_coda(
@@ -2422,6 +2459,7 @@ priv fn coord_live_forward_coda(
     last_only_logits: bool,
     is_verify: bool,
     skip_head: bool,
+    greedy: bool,
 ) -> (Vec<CoordReqCache>, Option<qwen4_model.CodaOutput>)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
@@ -2443,7 +2481,7 @@ priv fn coord_live_forward_coda(
                 opt = .Some(move m)
                 fail RuntimeError.InvalidState { msg: "mock cache passed to live backend" }
             }
-            let res = try m.forward_coda_and_head_ex(
+            let res = try m.forward_coda_sampled(
                 mut live_caches.view_of_mut(),
                 h_in,
                 batch,
@@ -2451,6 +2489,7 @@ priv fn coord_live_forward_coda(
                 last_only_logits,
                 is_verify,
                 skip_head,
+                greedy,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2482,13 +2521,14 @@ priv fn coord_backend_forward_coda(
     last_only_logits: bool,
     is_verify: bool,
     skip_head: bool,
+    greedy: bool,
     gen_offsets: [u64],
 ) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput)
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { RuntimeError }
 {
     let (caches_after, live_out) = coord_live_forward_coda(
-        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head,
+        mut b.live, move caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy,
     )?
     if live_out is .Some(out) {
         return (move caches_after, move out)
@@ -2542,6 +2582,7 @@ priv fn coord_backend_forward_coda(
 }
 
 priv fn coord_live_forward_mtp(
+    mut job: Option<qwen4_ane.AneVocabWaitHandle>,
     mut opt: Option<qwen4_model.StageModel>,
     move caches: Vec<CoordReqCache>,
     next_tokens: [i32],
@@ -2573,7 +2614,7 @@ priv fn coord_live_forward_mtp(
                 opt = .Some(move m)
                 return (move restored, .Some(.Err(RuntimeError.InvalidState { msg: "mock cache passed to live MTP" })))
             }
-            let res = try m.forward_mtp(
+            let res = try m.launch_mtp(
                 mut live_caches.view_of_mut(),
                 next_tokens,
                 raw_hidden,
@@ -2581,6 +2622,8 @@ priv fn coord_live_forward_mtp(
                 seq_len,
                 last_only,
                 use_ane_vocab,
+                false,
+                mut job,
             )
             opt = .Some(move m)
             let restored: Vec<CoordReqCache> = Vec.with_capacity<CoordReqCache>(live_caches.len())
@@ -2616,7 +2659,7 @@ priv fn coord_backend_forward_mtp(
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
     let (caches_after, live_opt) = coord_live_forward_mtp(
-        mut b.live, move caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab,
+        mut b.vocab_job, mut b.live, move caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab,
     )
     if live_opt is .Some(res) {
         return (move caches_after, move res)
@@ -2673,7 +2716,8 @@ priv fn coord_backend_forward_mtp(
 priv fn coord_backend_close(move b: CoordBackend)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let CoordBackend { live, mock: _ } = move b
+    let CoordBackend { live, vocab_job, .. } = move b
+    if move vocab_job is .Some(h) { let _ = try h.wait() }
     match move live {
         .Some(m) => m.close(),
         .None => {},
@@ -2745,6 +2789,7 @@ priv linear struct CoordActiveReq {
     priv req_id: u64
     priv prompt_tokens: Vec<i32>
     priv max_tokens: u32
+    priv ignore_eos: bool
     priv temperature: f32
     priv top_p: f32
     priv top_k: i32
@@ -2873,6 +2918,11 @@ priv linear struct CoordEngine {
     priv backend: CoordBackend
     priv tokenizer: qwen4_tokenizer.Tokenizer
     priv dry_breakers: Vec<u8>
+    priv vocab_active: bool
+    priv vocab_completed: u64
+    priv vocab_failed: u64
+    priv coda_during_vocab: u64
+    priv vocab_rids: Vec<u64>
     priv sampler_scratch: qwen4_sampler.SamplerScratch
     priv eos_ids: Vec<i32>
     priv loop_nudge_toks: Vec<i32>
@@ -3675,7 +3725,7 @@ priv fn coord_dispatch_single_step(
         let l_u32: u32 = token_ids.len().to_u32()
         let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
         let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, token_ids.view_of(), 1u32, l_u32, 0u16,
+            mut eng.backend, token_ids.view_of(), 1u32, l_u32, true, 0u16,
         )?
         let shape: Vec<u32> = [1u32, l_u32, sw_u32]
         let tensor = qwen4_wire.WireTensor {
@@ -3705,32 +3755,9 @@ priv fn coord_dispatch_single_step(
         }
         eng.r3_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {
-        // Carbon e803ac99 #4: 3-Air live ring (`R0 -> R2 -> R3 -> R0`):
-        // R1 is offline so R0 runs `embed_tokens` locally and sends `.Wht6` (NEVER `.Raw`!)
-        // compressed BF16 activations directly to R2 over Wi-Fi.
-        let l_u32: u32 = token_ids.len().to_u32()
-        let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
-        let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, token_ids.view_of(), 1u32, l_u32, qwen4_sampler.f32_to_bf16_rne(0.25f32),
+        let (payload, eff_flags) = coord_pack_embeddings(
+            mut eng.backend, token_ids.view_of(), 1u32, token_ids.len().to_u32(), [], wmode, flags, eng.cfg.compact_embed,
         )?
-        let shape: [u32; 3] = [1u32, l_u32, sw_u32]
-        let codec: qwen4_wire.WireMode = three_air_r0_wire_codec(wmode)
-        let meta_v: Vec<qwen4_wire.WireMeta> = if embed_ms > 0.0f64 {
-            [qwen4_wire.WireMeta { key: "r0_embed_ms", value: embed_ms }]
-        } else {
-            []
-        }
-        let payload: Vec<u8> = try {
-            qwen4_wire.pack_step_payload(h_bf16.view_of(), shape, codec, meta_v.view_of())?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-        // Preserve WHT665/WHT668 header policy bits so R3->R0 uses WHT5/INT8; only upgrade Raw -> Wht6!
-        let eff_flags: u8 = if (flags & qwen4_wire.FLAG_WIRE_ANY) == 0u8 {
-            flags | codec.to_flag_bits()
-        } else {
-            flags
-        }
         let hdr = qwen4_wire.FrameHeader {
             msg_type: qwen4_wire.MSG_STEP,
             flags: eff_flags,
@@ -3839,7 +3866,7 @@ priv fn coord_dispatch_batch_step(
     if eng.cfg.topology_mode.is_standalone() {
         let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
         let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, 0u16,
+            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, true, 0u16,
         )?
         let shape: Vec<u32> = [b_cnt.to_u32(), seq_len, sw_u32]
         let tensor = qwen4_wire.WireTensor {
@@ -3869,30 +3896,9 @@ priv fn coord_dispatch_batch_step(
         }
         eng.r3_batch_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {
-        // Carbon e803ac99 #4: 3-Air live ring (`R0 -> R2 -> R3 -> R0`):
-        // R0 embeds micro-batch tokens locally and transmits `.Wht6` activations to R2!
-        let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
-        let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, qwen4_sampler.f32_to_bf16_rne(0.25f32),
+        let (payload, eff_flags) = coord_pack_embeddings(
+            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, items.view_of(), wire_mode, flags, eng.cfg.compact_embed,
         )?
-        let shape: [u32; 3] = [b_cnt.to_u32(), seq_len, sw_u32]
-        let codec: qwen4_wire.WireMode = three_air_r0_wire_codec(wire_mode)
-        let meta_v: Vec<qwen4_wire.WireMeta> = if embed_ms > 0.0f64 {
-            [qwen4_wire.WireMeta { key: "r0_embed_ms", value: embed_ms }]
-        } else {
-            []
-        }
-        let payload = try {
-            qwen4_wire.pack_batch_payload(items.view_of(), h_bf16.view_of(), shape, codec, meta_v.view_of())?
-        } catch {
-            we => fail RuntimeError.Wire { err: we },
-        }
-        // Preserve WHT665/WHT668 header policy bits so R3->R0 uses WHT5/INT8; only upgrade Raw -> Wht6!
-        let eff_flags: u8 = if (flags & qwen4_wire.FLAG_WIRE_ANY) == 0u8 {
-            flags | codec.to_flag_bits()
-        } else {
-            flags
-        }
         let hdr = qwen4_wire.FrameHeader {
             msg_type: qwen4_wire.MSG_STEP_BATCH,
             flags: eff_flags,
@@ -4092,18 +4098,7 @@ priv fn coord_mtp_fold_and_draft_single(
     }
 
     // 3. Lossless MTP autoregressive draft (`eff_k` steps, anti-oscillation ANE `AneVocabLut4` overlap!).
-    let cur_inflight: u64 = eng.in_flight.len() + eng.in_flight_batches.len()
-    let use_ane: bool = eff_k == 1u64
-        && coord_backend_should_use_ane_vocab(
-            eng.backend,
-            eng.live_cfg.ane_decode,
-            has_other_queued_batch,
-            cur_inflight,
-            eng.live_cfg.pipeline_slots.to_u64(),
-            eng.net_ms_ema,
-            eng.r0_q_ms_ema,
-            eng.cfg.profile.ane,
-        )
+    let use_ane: bool = eff_k == 1u64 && coord_use_vocab(mut eng, has_other_queued_batch)
 
     let drafts: Vec<i32> = Vec.with_capacity<i32>(eff_k)
     let cur_h: Vec<u16> = std.slice.to_vec(acc_h)
@@ -4133,6 +4128,10 @@ priv fn coord_mtp_fold_and_draft_single(
                 if step_i == 0u64 {
                     eng.active[active_idx].mtp_hist_offset += acc_toks.len().to_u32()
                 }
+                if mtp_out.used_ane_vocab && mtp_out.draft_tokens.is_empty() {
+                    eng.active[active_idx].busy = true
+                    eng.vocab_rids.push(eng.active[active_idx].req_id)
+                }
                 if mtp_out.draft_tokens.is_empty() {
                     break
                 }
@@ -4151,29 +4150,47 @@ priv fn coord_mtp_fold_and_draft_single(
 
 // ---- Sampling, Streaming (`StreamDecoder` + `Qwen4StreamParser`), Loop Breaker ----
 
-priv fn coord_sample_one(
+/// Sample one contiguous sequence of rows. A mixed batch uses the reference
+/// sampler for every lane. History advances by the proposed tokens, not by
+/// the predictions, until speculative acceptance has been decided.
+priv fn coord_sample_rows(
     mut eng: CoordEngine,
-    active_idx: u64,
-    logits_row: [u16],
-    history: [i32],
-) -> i32 {
-    let sp: qwen4_sampler.SampleParams = coord_req_sample_params(mut eng.active[active_idx])
-    if sp.is_pure_greedy() {
-        return qwen4_sampler.argmax_bf16_simd(logits_row)
+    ai: u64,
+    out: qwen4_model.CodaOutput,
+    start: u64,
+    proposals: [i32],
+) -> Vec<i32> {
+    let count = proposals.len() + 1u64
+    let ids = Vec.with_capacity<i32>(count)
+    let vocab = coord_backend_vocab_size(eng.backend)
+    let greedy = coord_req_is_pure_greedy(eng.active[ai])
+    let last_n = eng.active[ai].dry_penalty_last_n.to_u64()
+    let hist: Vec<i32> = []
+    if !greedy && count > 1u64 {
+        let n = eng.active[ai].generated.len()
+        let off = if last_n > 0u64 && n > last_n { n - last_n } else { 0u64 }
+        hist = std.slice.to_vec(eng.active[ai].generated.view_of()[off..n])
     }
-    let last_n: u64 = eng.active[active_idx].dry_penalty_last_n.to_u64()
-    let tail: [i32] = if last_n > 0u64 && history.len() > last_n {
-        history[(history.len() - last_n)..history.len()]
-    } else {
-        history
+    for i in 0u64..count {
+        let sp = coord_req_sample_params(mut eng.active[ai])
+        if !out.greedy_tokens.is_empty() {
+            ids.push(out.greedy_tokens[start + i])
+            continue
+        }
+        let base = (start + i) * vocab
+        let row = out.logits_bf16.view_of()[base..(base + vocab)]
+        if greedy {
+            ids.push(qwen4_sampler.argmax_bf16_simd(row))
+            continue
+        }
+        if i > 0u64 { hist.push(proposals[i - 1u64]) }
+        let history: [i32] = if count == 1u64 { eng.active[ai].generated.view_of() } else { hist.view_of() }
+        let off = if last_n > 0u64 && history.len() > last_n { history.len() - last_n } else { 0u64 }
+        ids.push(qwen4_sampler.sample_logits_bf16(
+            row, history[off..history.len()], eng.dry_breakers.view_of(), sp, mut eng.sampler_scratch,
+        ))
     }
-    qwen4_sampler.sample_logits_bf16(
-        logits_row,
-        tail,
-        eng.dry_breakers.view_of(),
-        sp,
-        mut eng.sampler_scratch,
-    )
+    move ids
 }
 
 priv fn coord_push_token_text(mut eng: CoordEngine, active_idx: u64, tok: i32) {
@@ -4265,7 +4282,7 @@ priv fn coord_emit_single_token(
         .Some(ft) => eng.active[active_idx].generated.len() >= ft.len(),
         .None => false,
     }
-    let is_eos: bool = eng.active[active_idx].force_tokens.is_none() && coord_is_eos(eng.eos_ids.view_of(), tok)
+    let is_eos: bool = !eng.active[active_idx].ignore_eos && coord_is_eos(eng.eos_ids.view_of(), tok)
     let is_stop: bool = coord_check_stop_seqs(eng.active[active_idx])
     let hit_len: bool = eng.active[active_idx].generated.len() >= eng.active[active_idx].max_tokens.to_u64()
     let done: bool = is_eos || is_stop || hit_len || is_force_done
@@ -4504,7 +4521,7 @@ priv fn coord_accept_verify_tokens(
         }
         added += 1u64
         coord_push_token_text(mut eng, active_idx, t)
-        let is_eos: bool = coord_is_eos(eng.eos_ids.view_of(), t)
+        let is_eos: bool = !eng.active[active_idx].ignore_eos && coord_is_eos(eng.eos_ids.view_of(), t)
         let is_stop: bool = coord_check_stop_seqs(eng.active[active_idx])
         if is_eos || is_stop || eng.active[active_idx].generated.len() >= eng.active[active_idx].max_tokens.to_u64() {
             if is_eos { eng.active[active_idx].hit_eos = true }
@@ -4797,11 +4814,11 @@ priv fn coord_finalize_if_done(mut eng: CoordEngine, req_id: u64)
 
 // ---- Handling Completed Single Step & Micro-Batch ----
 
-priv fn coord_extract_h_bf16(tensors: [qwen4_wire.WireTensor]) -> Vec<u16> fails { RuntimeError } {
-    for t in tensors {
-        if t.name == "h" {
-            match t.data {
-                .Bf16 { values } => return values.clone(),
+priv fn coord_extract_h_bf16(tensors: [qwen4_wire.WireTensor]) -> [u16] from { tensors } fails { RuntimeError } {
+    for i in 0u64..tensors.len() {
+        if tensors[i].name == "h" {
+            match tensors[i].data {
+                .Bf16 { values } => return values.view_of(),
                 _ => fail RuntimeError.InvalidState { msg: "wire tensor 'h' is not BF16" },
             }
         }
@@ -4842,15 +4859,20 @@ priv fn coord_handle_completed_step(
     let .Some(c) = std.mem.replace(mut eng.active[ai].cache, .None) else { return }
     let cvec: Vec<CoordReqCache> = [move c]
     let goff: [u64; 1] = [eng.active[ai].generated.len()]
+    let greedy = coord_req_is_pure_greedy(eng.active[ai])
+    if eng.backend.vocab_job is .Some(job) {
+        if !job.poll() { eng.coda_during_vocab += 1u64 }
+    }
     let (restored, coda_out) = coord_backend_forward_coda(
         mut eng.backend,
         move cvec,
-        h_in.view_of(),
+        h_in,
         1u32,
         seq_len,
         last_only_logits,
         is_verify,
         skip_head,
+        greedy,
         goff,
     )?
     if (try restored.pop()) is .Ok(c_back) {
@@ -4867,7 +4889,6 @@ priv fn coord_handle_completed_step(
         coord_elapsed_ms(ret.recv_ns, t_c0_ns),
     )
 
-    let vocab: u64 = coord_backend_vocab_size(eng.backend)
     let sw: u64 = coord_backend_stream_width(eng.backend)
     let has_other_q: bool = !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty()
 
@@ -4908,9 +4929,7 @@ priv fn coord_handle_completed_step(
                 }
             }
         }
-        let hist_copy = eng.active[ai].generated.clone()
-        let first_logits = coda_out.logits_bf16.view_of()[0u64..vocab]
-        let raw_first: i32 = coord_sample_one(mut eng, ai, first_logits, hist_copy.view_of())
+        let raw_first: i32 = coord_sample_rows(mut eng, ai, coda_out, 0u64, [])[0u64]
         let (first_tok, done) = coord_emit_single_token(mut eng, ai, raw_first)
         if done {
             return
@@ -4948,9 +4967,7 @@ priv fn coord_handle_completed_step(
                 }
             }
         }
-        let hist_copy = eng.active[ai].generated.clone()
-        let last_logits = coda_out.logits_bf16.view_of()[0u64..vocab]
-        let raw_nxt: i32 = coord_sample_one(mut eng, ai, last_logits, hist_copy.view_of())
+        let raw_nxt: i32 = coord_sample_rows(mut eng, ai, coda_out, 0u64, [])[0u64]
         let (nxt, done) = coord_emit_single_token(mut eng, ai, raw_nxt)
         if !done {
             eng.active[ai].pending_anchor = .Some(nxt)
@@ -4971,9 +4988,7 @@ priv fn coord_handle_completed_step(
     eng.active[ai].step_stats.push(st_timing)
 
     if !is_verify {
-        let hist_copy = eng.active[ai].generated.clone()
-        let row_logits = coda_out.logits_bf16.view_of()[0u64..vocab]
-        let raw_nxt: i32 = coord_sample_one(mut eng, ai, row_logits, hist_copy.view_of())
+        let raw_nxt: i32 = coord_sample_rows(mut eng, ai, coda_out, 0u64, [])[0u64]
         let (nxt, done) = coord_emit_single_token(mut eng, ai, raw_nxt)
         if !done {
             let last_h_start: u64 = (step.tokens.len() - 1u64) * sw
@@ -4986,17 +5001,7 @@ priv fn coord_handle_completed_step(
 
     // Speculative verify: sample all `seq_len` positions sequentially with evolving history.
     let v_len: u64 = step.tokens.len()
-    let preds: Vec<i32> = Vec.with_capacity<i32>(v_len)
-    let running_hist: Vec<i32> = eng.active[ai].generated.clone()
-    for pos in 0u64..v_len {
-        let row_l = coda_out.logits_bf16.view_of()[(pos * vocab)..((pos + 1u64) * vocab)]
-        let p_tok: i32 = coord_sample_one(mut eng, ai, row_l, running_hist.view_of())
-        preds.push(p_tok)
-        if pos + 1u64 < v_len {
-            running_hist.push(step.tokens[pos + 1u64])
-        }
-    }
-
+    let preds = coord_sample_rows(mut eng, ai, coda_out, 0u64, step.tokens.view_of()[1u64..v_len])
     let vo = coord_accept_verify_tokens(mut eng, ai, step.tokens.view_of(), preds.view_of())?
     if vo.stopped {
         eng.active[ai].finished = true
@@ -5030,7 +5035,10 @@ priv fn coord_handle_completed_batch(
     let goffs: Vec<u64> = Vec.with_capacity<u64>(b_cnt)
     let sw: u64 = coord_backend_stream_width(eng.backend)
     let row_elems_per_seq: u64 = seq_len.to_u64() * sw
-    let h_filtered: Vec<u16> = Vec.with_capacity<u16>(b_cnt * row_elems_per_seq)
+    let greedy: bool = true
+    if h_in.len() != b_cnt * row_elems_per_seq {
+        fail RuntimeError.InvalidState { msg: "invalid batch activation length" }
+    }
 
     for bi in 0u64..b_cnt {
         let rid: u64 = bstep.steps[bi].req_id
@@ -5039,13 +5047,10 @@ priv fn coord_handle_completed_batch(
             if !eng.active[ai].cancel.is_cancelled() && !eng.active[ai].finished {
                 if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) {
                     live_rids.push(rid)
+                    greedy = greedy && coord_req_is_pure_greedy(eng.active[ai])
                     step_indices.push(bi)
                     caches.push(move c)
                     goffs.push(eng.active[ai].generated.len())
-                    let h_off: u64 = bi * row_elems_per_seq
-                    for k in 0u64..row_elems_per_seq {
-                        h_filtered.push(h_in[h_off + k])
-                    }
                 }
             }
         }
@@ -5056,17 +5061,31 @@ priv fn coord_handle_completed_batch(
     }
 
     let eff_b: u32 = caches.len().to_u32()
+    // The returned frame already has the right layout unless a lane left.
+    let filtered: Vec<u16> = []
+    if live_rids.len() < b_cnt {
+        filtered = Vec.filled<u16>(live_rids.len() * row_elems_per_seq, 0u16)
+        for i in 0u64..live_rids.len() {
+            let src = step_indices[i] * row_elems_per_seq
+            let dst = i * row_elems_per_seq
+            let _ = std.slice.copy_from(mut filtered[dst..dst + row_elems_per_seq], h_in[src..src + row_elems_per_seq])
+        }
+    }
     let last_only_logits: bool = !bstep.is_verify
     let t_c0_ns: u64 = std.sys.Clock.now()
+    if eng.backend.vocab_job is .Some(job) {
+        if !job.poll() { eng.coda_during_vocab += 1u64 }
+    }
     let (restored, coda_out) = coord_backend_forward_coda(
         mut eng.backend,
         move caches,
-        h_filtered.view_of(),
+        if filtered.is_empty() { h_in } else { filtered.view_of() },
         eff_b,
         seq_len,
         last_only_logits,
         bstep.is_verify,
         false,
+        greedy,
         goffs.view_of(),
     )?
 
@@ -5099,7 +5118,6 @@ priv fn coord_handle_completed_batch(
     eng.r0_q_ms_ema = if eng.batch_cnt == 0u64 { r0_q_ms } else { 0.8f64 * eng.r0_q_ms_ema + 0.2f64 * r0_q_ms }
     eng.batch_cnt += 1u64
 
-    let vocab: u64 = coord_backend_vocab_size(eng.backend)
     let l_u64: u64 = seq_len.to_u64()
     let has_other_q: bool = !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty()
 
@@ -5121,9 +5139,7 @@ priv fn coord_handle_completed_batch(
 
         let rh_base: u64 = bi * l_u64 * sw
         if !bstep.is_verify || l_u64 <= 1u64 {
-            let l_row = coda_out.logits_bf16.view_of()[(bi * vocab)..((bi + 1u64) * vocab)]
-            let hist_copy = eng.active[ai].generated.clone()
-            let raw_nxt: i32 = coord_sample_one(mut eng, ai, l_row, hist_copy.view_of())
+            let raw_nxt = coord_sample_rows(mut eng, ai, coda_out, bi, [])[0u64]
             let (nxt, done) = coord_emit_single_token(mut eng, ai, raw_nxt)
             if !done {
                 let last_h = coda_out.raw_hidden_bf16.view_of()[(rh_base + (l_u64 - 1u64) * sw)..(rh_base + l_u64 * sw)]
@@ -5147,18 +5163,9 @@ priv fn coord_handle_completed_batch(
             continue
         }
 
-        let preds: Vec<i32> = Vec.with_capacity<i32>(l_u64)
-        let running_hist: Vec<i32> = eng.active[ai].generated.clone()
-        for pos in 0u64..l_u64 {
-            let l_idx: u64 = (bi * l_u64 + pos) * vocab
-            let l_row = coda_out.logits_bf16.view_of()[l_idx..(l_idx + vocab)]
-            let p_tok: i32 = coord_sample_one(mut eng, ai, l_row, running_hist.view_of())
-            preds.push(p_tok)
-            if pos + 1u64 < l_u64 {
-                running_hist.push(bstep.steps[orig_si].tokens[pos + 1u64])
-            }
-        }
-
+        let preds = coord_sample_rows(
+            mut eng, ai, coda_out, bi * l_u64, bstep.steps[orig_si].tokens.view_of()[1u64..l_u64],
+        )
         let vo = coord_accept_verify_tokens(
             mut eng, ai, bstep.steps[orig_si].tokens.view_of(), preds.view_of(),
         )?
@@ -5220,17 +5227,7 @@ priv fn coord_handle_completed_batch(
             }
         }
         if !b_mtp_caches.is_empty() {
-            let cur_inflight: u64 = eng.in_flight.len() + eng.in_flight_batches.len()
-            let use_ane: bool = coord_backend_should_use_ane_vocab(
-                eng.backend,
-                eng.live_cfg.ane_decode,
-                has_other_q,
-                cur_inflight,
-                eng.live_cfg.pipeline_slots.to_u64(),
-                eng.net_ms_ema,
-                eng.r0_q_ms_ema,
-                eng.cfg.profile.ane,
-            )
+            let use_ane = coord_use_vocab(mut eng, has_other_q)
             let b_n: u32 = b_mtp_caches.len().to_u32()
             let (rest_m, mtp_res) = coord_backend_forward_mtp(
                 mut eng.backend,
@@ -5258,7 +5255,10 @@ priv fn coord_handle_completed_batch(
                     if ok_toks_opt is .Some(dtoks) {
                         eng.active[ai].mtp_hist_offset += 1u32
                         eng.active[ai].mtp_draft_ms_total += draft_ms / b_n.to_f64()
-                        if mi < dtoks.len() {
+                        if dtoks.is_empty() && eng.backend.vocab_job.is_some() {
+                            eng.active[ai].busy = true
+                            eng.vocab_rids.push(rid)
+                        } else if mi < dtoks.len() {
                             eng.active[ai].pending_drafts = [dtoks[mi]]
                         }
                     }
@@ -5461,6 +5461,9 @@ priv fn coord_build_health(mut eng: CoordEngine, do_ping: bool) -> CoordinatorHe
         kv_tokens: kv_toks,
         cached_prefixes: eng.ram_prefixes.len(),
         disk_prefixes: eng.disk_prefixes.len(),
+        ane_vocab_completed: eng.vocab_completed,
+        ane_vocab_failed: eng.vocab_failed,
+        coda_during_vocab: eng.coda_during_vocab,
         prompt_lookup_hits: eng.pl_hits_total,
         swap_mb: if snap.swap.valid { snap.swap.used_mb } else { 0.0f64 },
         peak_rss_mb: snap.peak_rss_mb,
@@ -5524,6 +5527,7 @@ priv fn coord_materialize_submitted(
         req_id,
         prompt_tokens: move prompt_ids,
         max_tokens: eff_max,
+        ignore_eos: params.ignore_eos || params.force_tokens.is_some(),
         temperature: params.temperature ?? eng.live_cfg.default_temperature,
         top_p: params.top_p ?? eng.live_cfg.default_top_p,
         top_k: params.top_k ?? eng.live_cfg.default_top_k,
@@ -5682,6 +5686,15 @@ priv struct CoordBatchGroup {
     priv ready_toks: Vec<Vec<i32>>
 }
 
+// Size the group from compatible lanes, including final prefills already
+// on the ring. Keep ready pairs together when a wave starts to drain.
+priv fn coord_target_batch(total: u64, ready: u64, slots: u64, limit: u64) -> u64 {
+    let b = (total + slots - 1u64) / slots
+    if limit <= 1u64 { return 1u64 }
+    if b <= 1u64 { return if ready >= 2u64 { 2u64 } else { 1u64 } }
+    if b < limit { b } else { limit }
+}
+
 priv fn coord_find_or_add_group(
     mut groups: Vec<CoordBatchGroup>,
     seq_len: u32,
@@ -5717,6 +5730,37 @@ priv fn coord_contains_u64(xs: [u64], v: u64) -> bool {
 
 // ---- Main Single-Thread Continuous-Batching Engine Step & Loop ----
 
+/// A submitted draft only suspends its own lanes. Resolve by request ID
+/// because other slots may finish and reorder the active list meanwhile.
+/// A failed draft leaves its verified anchor ready for ordinary decoding.
+priv fn coord_collect_vocab(mut eng: CoordEngine) {
+    let ready = match eng.backend.vocab_job {
+        .Some(h) => h.poll(),
+        .None => false,
+    }
+    if !ready { return }
+    let job = std.mem.replace(mut eng.backend.vocab_job, .None)
+    let ids: Vec<i32> = match move job {
+        .Some(h) => match (try h.wait()) {
+            .Ok(v) => move v,
+            .Err(_) => [],
+        },
+        .None => [],
+    }
+    if ids.len() == eng.vocab_rids.len() { eng.vocab_completed += 1u64 }
+    else { eng.vocab_failed += 1u64 }
+    for i in 0u64..eng.vocab_rids.len() {
+        let rid = eng.vocab_rids[i]
+        if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
+            eng.active[ai].busy = false
+            if !eng.active[ai].cancel.is_cancelled() && i < ids.len() {
+                eng.active[ai].pending_drafts = [ids[i]]
+            }
+        }
+    }
+    eng.vocab_rids.clear()
+}
+
 priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bool
     needs {
         std.Unsafe,
@@ -5746,6 +5790,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
             },
         }
     }
+
+    coord_collect_vocab(mut eng)
 
     // 1. Admit requests from `waiting` into `active` within concurrency & KV token budgets.
     while !eng.waiting.is_empty() && eng.active.len() < eng.live_cfg.max_concurrency.to_u64() {
@@ -5809,20 +5855,15 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     let was_empty: bool = eng.in_flight.is_empty() && eng.in_flight_batches.is_empty()
     let p_slots: u64 = eng.live_cfg.pipeline_slots.to_u64()
     let cfg_inf: u64 = eng.live_cfg.max_ring_inflight.to_u64()
-    let max_inf: u64 = if cfg_inf < p_slots { cfg_inf } else { p_slots }
+    let max_inf: u64 = if cfg_inf == 0u64 || p_slots == 0u64 { 1u64 } else if cfg_inf < p_slots { cfg_inf } else { p_slots }
 
     // 3. Dispatch chunked prefill steps.
-    let pcap: u64 = if max_inf < p_slots { max_inf } else { p_slots }
-    let pinf: u64 = 0u64
-    for st in eng.in_flight {
-        if st.kind is .Prefill { pinf += 1u64 }
-    }
     let prefill_order: Vec<u64> = Vec.with_capacity<u64>(eng.active.len())
     for i in 0u64..eng.active.len() {
         prefill_order.push(eng.active[i].req_id)
     }
     for rid in prefill_order {
-        if eng.in_flight.len() + eng.in_flight_batches.len() >= max_inf || pinf >= pcap {
+        if eng.in_flight.len() + eng.in_flight_batches.len() >= max_inf {
             break
         }
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
@@ -5830,7 +5871,7 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
             || eng.active[ai].cancel.is_cancelled()
             || eng.active[ai].prefill_done
             || eng.active[ai].prefill_pos >= eng.active[ai].prompt_tokens.len()
-            || eng.active[ai].prefill_inflight.to_u64() >= pcap
+            || eng.active[ai].prefill_inflight.to_u64() >= max_inf
         {
             continue
         }
@@ -5854,7 +5895,6 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
             .Ok(inf_st) => {
                 eng.in_flight.push(move inf_st)
                 eng.active[ai].prefill_inflight += 1u32
-                pinf += 1u64
                 dispatched = true
                 coord_rotate_active_to_back(mut eng.active, rid)
             },
@@ -5876,18 +5916,26 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
         let groups: Vec<CoordBatchGroup> = []
         for i in 0u64..eng.active.len() {
             let r = eng.active[i]
-            if !r.prefill_done
-                || r.finished
+            if r.finished
                 || r.cancel.is_cancelled()
                 || !r.pending_inject.is_empty()
                 || (r.use_mtp && !r.fast_verify)
             {
                 continue
             }
+            if !r.prefill_done {
+                if !r.use_mtp && r.prefill_inflight > 0u32 && r.prefill_pos == r.prompt_tokens.len() {
+                    let gi = coord_find_or_add_group(mut groups, 1u32, false, r.effective_wire_mode, r.fast_verify)
+                    groups[gi].total_in_group += 1u64
+                }
+                continue
+            }
             let elen: u32 = if r.pending_anchor.is_some() {
                 (1u64 + r.pending_drafts.len()).to_u32()
-            } else if r.use_mtp {
-                1u32 + (if r.draft_k > 0u32 { r.draft_k } else { 1u32 })
+            } else if r.use_mtp && r.spec_lane.is_eligible() {
+                // In-flight lanes that stopped drafting still contribute to
+                // the one-token group when choosing its target batch size.
+                1u32 + r.draft_k
             } else {
                 1u32
             }
@@ -5914,9 +5962,7 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
                 let _ = eng.group_hold_since_ns.remove(gkey)
                 continue
             }
-            let tot_n: u64 = if groups[gi].total_in_group > ready_n { groups[gi].total_in_group } else { ready_n }
-            let ceil_b: u64 = (tot_n + p_slots - 1u64) / p_slots
-            let target_b: u64 = if ceil_b < 1u64 { 1u64 } else if ceil_b > mb_max { mb_max } else { ceil_b }
+            let target_b = coord_target_batch(groups[gi].total_in_group, ready_n, max_inf, mb_max)
             if target_b < 2u64 {
                 let _ = eng.group_hold_since_ns.remove(gkey)
                 continue
@@ -6129,7 +6175,10 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
 
     // 8. Sleep reactively on `event_rx` when no immediate work was dispatched.
     if !dispatched && wait_timeout_ns > 0u64 {
-        let eff_wait: u64 = if any_holding && wait_timeout_ns > COORD_HOLD_POLL_NS {
+        // ANE replies arrive on a separate channel, independent of ring events.
+        let eff_wait: u64 = if eng.backend.vocab_job.is_some() && wait_timeout_ns > 200_000u64 {
+            200_000u64
+        } else if any_holding && wait_timeout_ns > COORD_HOLD_POLL_NS {
             COORD_HOLD_POLL_NS
         } else {
             wait_timeout_ns
@@ -6342,6 +6391,11 @@ priv fn coord_init_engine(
         backend: move backend,
         tokenizer: move tokenizer,
         dry_breakers: move dry_breakers,
+        vocab_active: false,
+        vocab_completed: 0u64,
+        vocab_failed: 0u64,
+        coda_during_vocab: 0u64,
+        vocab_rids: [],
         sampler_scratch: qwen4_sampler.SamplerScratch.new(),
         eos_ids: move eos_ids,
         loop_nudge_toks: move loop_nudge,
@@ -7602,6 +7656,15 @@ priv fn coord_test_ring_worker_loop(move st: CoordMockRingWorkerStart)
     Shared.release_mutex(move audit)
 }
 
+test "decode batches include imminent lanes and keep ready pairs while draining" {
+    assert coord_target_batch(8u64, 4u64, 5u64, 4u64) == 2u64
+    assert coord_target_batch(8u64, 2u64, 3u64, 4u64) == 3u64
+    assert coord_target_batch(4u64, 2u64, 5u64, 4u64) == 2u64
+    assert coord_target_batch(4u64, 1u64, 5u64, 4u64) == 1u64
+    assert coord_target_batch(8u64, 8u64, 1u64, 4u64) == 4u64
+    assert coord_target_batch(8u64, 8u64, 4u64, 1u64) == 1u64
+}
+
 test "CoordinatorConfig dual-topology presets + Carbon e803ac99 invariants (slots=4 wired, 5 only 5-Air, 1.5ms hold, ANE anti-oscillation, 3-Air Wht6, RaggedBatchPlan)" {
     let c3 = CoordinatorConfig.three_air_live("/tmp/w", "/tmp/s")
     assert (try c3.validate()).is_ok()
@@ -7869,6 +7932,20 @@ test "Standalone R0 streaming with <think>, <tool_call>, WakeHook, /config hot-u
         assert tap_connected
         assert tap_done
         coord.unsubscribe_tap(tap.sub_id)
+
+        // The script ends in EOS. Continue evaluating real steps for a
+        // fixed-length benchmark, on both ordinary and speculative paths.
+        for dk in [0u32, 1u32] {
+            let fixed = coord.generate(.Text { prompt: "hello world", allow_special: false },
+                GenerateParams {
+                    max_tokens: 96u32, ignore_eos: true, draft_k: .Some(dk),
+                    temperature: .Some(0.0f32), dry_multiplier: .Some(0.0f32),
+                    parse_channels: false, loop_breaker: .Some(false),
+                    ..GenerateParams {}
+                })?
+            assert fixed.tokens.len() == 96u64 && fixed.usage.completion_tokens == 96u64
+            assert fixed.tokens[95u64] == 130i32
+        }
     }
 }
 

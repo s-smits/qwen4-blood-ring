@@ -4,9 +4,8 @@ namespace qwen4_model
 // Gated DeltaNet (GDN) Metal GPU Dispatchers (`shaders/gdn_kernels.metal`)
 //
 // 100% pure Blood, zero MLX, zero per-launch heap allocations:
-//   1. `encode_gdn_decode_batch`   — 1-launch batched decode (B >= 1, S = 1)
-//   2. `encode_gdn_verify_batch`   — 1-launch batched verify (B >= 1, S = 1..=8)
-//                                    with optional GPU blit snapshot + conv window
+//   1. `encode_gdn_decode_batch`   — batched projections, per-lane decode (S = 1)
+//   2. `encode_gdn_verify_batch`   — batched verify (S = 1..=8) with replay windows
 //   3. `encode_gdn_rollback_replay`— lazy deferred rollback for commit_speculative(keep)
 //                                    (keep = 0 blit restore, 1 <= keep <= 8 single-seq replay)
 //   4. `encode_gdn_prefill`        — single-sequence prefill (B = 1, L >= 1, up to 512+):
@@ -382,12 +381,8 @@ pub fn encode_gdn_decode_batch_raw(
     scratch.offset = temp_mark
 }
 
-/// 1-launch batched GDN decode (`B >= 1, S = 1`) over per-sequence `GdnStateView`s:
-///   - `encode_qlinear_fused4` (`qkv[8192] + z[4096] + b[32] + a[32] = 12352`)
-///   - `qwen4_gdn_batch_decode_step` (in-place FP32 `ssm_state`, non-aliasing `conv_next`)
-///   - `encode_qlinear(out_proj: 4096 -> 2048)`
-///   - `blit_copy` updated state back into each `states[i]`.
-/// For `B == 1`, zero gather copies occur and all 3 compute kernels share one compute encoder.
+/// Keep both large projections batched. Dispatch each recurrence on its own
+/// persistent state so no FP32 state crosses the scratch arena.
 pub fn encode_gdn_decode_batch(
     mut cmd: qwen4_metal.CmdBatch,
     ctx: qwen4_metal.MetalContext,
@@ -396,6 +391,19 @@ pub fn encode_gdn_decode_batch(
     states: [GdnStateView],
     x: qwen4_metal.BufferRef,
     out: qwen4_metal.BufferRef,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    gdn_decode_lanes(mut cmd, ctx, mut scratch, lw, states, x, out, false)?
+}
+
+priv fn gdn_decode_lanes(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    lw: GdnLayerWeights,
+    states: [GdnStateView],
+    x: qwen4_metal.BufferRef,
+    out: qwen4_metal.BufferRef,
+    exchange: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let b_u64: u64 = states.len()
     if b_u64 == 0u64 {
@@ -412,83 +420,37 @@ pub fn encode_gdn_decode_batch(
     let temp_mark: u64 = scratch.offset
     let proj = scratch.alloc(b_u64 * GDN_TOTAL_PROJ * 2u64)?
     let y_norm = scratch.alloc(b_u64 * GDN_Z_DIM * 2u64)?
-    let conv_next = scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?
-
-    if b_u64 == 1u64 {
-        let s0 = states[0u64]
-        // Single compute encoder: fused4 -> batch_decode_step -> out_proj
-        encode_qlinear_fused4(
-            mut cmd,
-            ctx,
-            lw.in_proj_qkv,
-            lw.in_proj_z,
-            lw.in_proj_b,
-            lw.in_proj_a,
-            x,
-            proj,
-            1u32,
-        )?
-        gdn_dispatch_batch_decode_step(
-            mut cmd,
-            ctx,
-            lw,
-            proj,
-            s0.conv_state,
-            s0.ssm_state,
-            conv_next,
-            s0.ssm_state,
-            y_norm,
-            1u32,
-        )?
-        encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, 1u32)?
-        // Single 48 KiB blit writeback for conv_state (ssm_state already updated in-place).
-        cmd.blit_copy(conv_next, s0.conv_state, GDN_CONV_STATE_BYTES)?
-        scratch.offset = temp_mark
-        return
-    }
-
-    // B > 1: gather per-sequence states -> 1-launch batched decode -> scatter updated states.
-    let conv_batch = scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?
-    let ssm_batch = scratch.alloc(b_u64 * GDN_SSM_STATE_BYTES)?
-    for i in 0u64..b_u64 {
-        let c_dst = conv_batch.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
-        let s_dst = ssm_batch.try_slice(i * GDN_SSM_STATE_BYTES, GDN_SSM_STATE_BYTES)?
-        cmd.blit_copy(states[i].conv_state, c_dst, GDN_CONV_STATE_BYTES)?
-        cmd.blit_copy(states[i].ssm_state, s_dst, GDN_SSM_STATE_BYTES)?
-    }
+    let conv_next: Option<qwen4_metal.BufferRef> = if exchange { .None } else { .Some(scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?) }
 
     encode_qlinear_fused4(
-        mut cmd,
-        ctx,
-        lw.in_proj_qkv,
-        lw.in_proj_z,
-        lw.in_proj_b,
-        lw.in_proj_a,
-        x,
-        proj,
-        b_u32,
+        mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, b_u32,
     )?
-    gdn_dispatch_batch_decode_step(
-        mut cmd,
-        ctx,
-        lw,
-        proj,
-        conv_batch,
-        ssm_batch,
-        conv_next,
-        ssm_batch,
-        y_norm,
-        b_u32,
-    )?
-    encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, b_u32)?
-
     for i in 0u64..b_u64 {
-        let c_src = conv_next.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
-        let s_src = ssm_batch.try_slice(i * GDN_SSM_STATE_BYTES, GDN_SSM_STATE_BYTES)?
-        cmd.blit_copy(c_src, states[i].conv_state, GDN_CONV_STATE_BYTES)?
-        cmd.blit_copy(s_src, states[i].ssm_state, GDN_SSM_STATE_BYTES)?
+        let st = states[i]
+        let target = match conv_next {
+            .Some(tmp) => tmp.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?,
+            .None => {
+                let .Some(buf) = st.snap_conv else {
+                    fail qwen4_metal.MetalError.InvalidArgument { detail: "missing GDN decode destination" }
+                }
+                buf
+            }
+        }
+        gdn_dispatch_batch_decode_step(
+            mut cmd, ctx, lw,
+            proj.try_slice(i * GDN_TOTAL_PROJ * 2u64, GDN_TOTAL_PROJ * 2u64)?,
+            st.conv_state, st.ssm_state,
+            target,
+            st.ssm_state, y_norm.try_slice(i * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64)?, 1u32,
+        )?
     }
-
+    encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, b_u32)?
+    if conv_next is .Some(tmp) {
+        for i in 0u64..b_u64 {
+            let src = tmp.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
+            cmd.blit_copy(src, states[i].conv_state, GDN_CONV_STATE_BYTES)?
+        }
+    }
     scratch.offset = temp_mark
 }
 
@@ -510,14 +472,7 @@ pub fn encode_gdn_decode(
 // 2. Batched GDN Verify (`B >= 1, S = 1..=8`, typically `2..=8`)
 // ============================================================================
 
-/// 1-launch batched GDN speculative verify (`B >= 1, S = 1..=8`) over per-sequence `GdnStateView`s:
-///   - When `spec_tx_active == true`, snapshots `(conv_state, ssm_state)` via fast GPU `blit_copy`
-///     into each state's `(snap_conv, snap_ssm)` slots and persists `last_proj [S, 12352]` and
-///     `last_window [3 + S, 8192]` for zero-recompute lazy rollback.
-///   - Runs `encode_qlinear_fused4(M = B * S)` -> `qwen4_gdn_batch_verify_step` ->
-///     `encode_qlinear(out_proj, M = B * S)`.
-///   - For `B == 1 && spec_tx_active`, reads `snap_conv` as `conv_in` and writes directly into
-///     `conv_state`, `last_proj`, and `last_window` with ZERO post-verify blits!
+/// For borrowed views, preserve the identity of the caller's state buffers.
 pub fn encode_gdn_verify_batch(
     mut cmd: qwen4_metal.CmdBatch,
     ctx: qwen4_metal.MetalContext,
@@ -529,6 +484,24 @@ pub fn encode_gdn_verify_batch(
     steps: u32,
     spec_tx_active: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    gdn_verify_lanes(mut cmd, ctx, mut scratch, lw, states, x, out, steps, spec_tx_active, false)?
+}
+
+/// StageModel owns the buffers, so verify can write candidates into the
+/// rollback slots. The original state becomes the snapshot by exchanging
+/// handles after GPU completion. Each lane keeps its own replay window.
+priv fn gdn_verify_lanes(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    lw: GdnLayerWeights,
+    states: [GdnStateView],
+    x: qwen4_metal.BufferRef,
+    out: qwen4_metal.BufferRef,
+    steps: u32,
+    spec_tx_active: bool,
+    exchange: bool,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let b_u64: u64 = states.len()
     if b_u64 == 0u64 {
         return
@@ -538,7 +511,6 @@ pub fn encode_gdn_verify_batch(
             detail: "encode_gdn_verify_batch requires 1 <= steps <= $GDN_MAX_VERIFY_STEPS, got $steps",
         }
     }
-    let b_u32: u32 = b_u64.to_u32()
     let s_u64: u64 = steps.to_u64()
     let m_u64: u64 = b_u64 * s_u64
     let m_u32: u32 = m_u64.to_u32()
@@ -559,155 +531,58 @@ pub fn encode_gdn_verify_batch(
     let temp_mark: u64 = scratch.offset
     let y_norm = scratch.alloc(m_u64 * GDN_Z_DIM * 2u64)?
 
-    // Fast path B == 1
-    if b_u64 == 1u64 {
-        let s0 = states[0u64]
-        if spec_tx_active {
-            let (snap_conv, snap_ssm, last_window, last_proj) = gdn_require_rollback_view(s0, steps)?
-            if gdn_buf_aliases(s0.conv_state, snap_conv) {
-                fail qwen4_metal.MetalError.InvalidArgument {
-                    detail: "encode_gdn_verify_batch: snap_conv must not alias conv_state",
-                }
-            }
-            let proj_ref = last_proj.try_slice(0u64, proj_seq_bytes)?
-            let win_ref = last_window.try_slice(0u64, win_seq_bytes)?
-
-            // GPU blit snapshot of pre-verify (conv_state, ssm_state)
-            cmd.blit_copy(s0.conv_state, snap_conv, GDN_CONV_STATE_BYTES)?
-            cmd.blit_copy(s0.ssm_state, snap_ssm, GDN_SSM_STATE_BYTES)?
-
-            // Compute directly into last_proj, last_window, conv_state (reading distinct snap_conv!),
-            // and ssm_state (in-place race-free) — zero post-verify blits required.
-            encode_qlinear_fused4(
-                mut cmd,
-                ctx,
-                lw.in_proj_qkv,
-                lw.in_proj_z,
-                lw.in_proj_b,
-                lw.in_proj_a,
-                x,
-                proj_ref,
-                steps,
-            )?
-            gdn_dispatch_batch_verify_step(
-                mut cmd,
-                ctx,
-                lw,
-                proj_ref,
-                snap_conv,
-                s0.ssm_state,
-                s0.conv_state,
-                win_ref,
-                s0.ssm_state,
-                y_norm,
-                1u32,
-                steps,
-            )?
-            encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, steps)?
-            scratch.offset = temp_mark
-            return
-        }
-
-        // B == 1 without spec_tx: use scratch for proj, window, and conv_next.
-        let proj = scratch.alloc(proj_seq_bytes)?
-        let win_tmp = scratch.alloc(win_seq_bytes)?
-        let conv_next = scratch.alloc(GDN_CONV_STATE_BYTES)?
-
-        encode_qlinear_fused4(
-            mut cmd,
-            ctx,
-            lw.in_proj_qkv,
-            lw.in_proj_z,
-            lw.in_proj_b,
-            lw.in_proj_a,
-            x,
-            proj,
-            steps,
-        )?
-        gdn_dispatch_batch_verify_step(
-            mut cmd,
-            ctx,
-            lw,
-            proj,
-            s0.conv_state,
-            s0.ssm_state,
-            conv_next,
-            win_tmp,
-            s0.ssm_state,
-            y_norm,
-            1u32,
-            steps,
-        )?
-        encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, steps)?
-        cmd.blit_copy(conv_next, s0.conv_state, GDN_CONV_STATE_BYTES)?
-        scratch.offset = temp_mark
-        return
+    let y_bytes: u64 = s_u64 * GDN_Z_DIM * 2u64
+    let direct_proj: bool = spec_tx_active && b_u64 == 1u64
+    let proj = if direct_proj {
+        let (_, _, _, saved) = gdn_require_rollback_view(states[0u64], steps)?
+        saved.try_slice(0u64, proj_seq_bytes)?
+    } else {
+        scratch.alloc(b_u64 * proj_seq_bytes)?
     }
-
-    // B > 1: batched gather (+ optional GPU blit snapshot) -> 1-launch verify -> scatter.
-    let proj_batch = scratch.alloc(b_u64 * proj_seq_bytes)?
-    let win_batch = scratch.alloc(b_u64 * win_seq_bytes)?
-    let conv_in_batch = scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?
-    let conv_out_batch = scratch.alloc(b_u64 * GDN_CONV_STATE_BYTES)?
-    let ssm_batch = scratch.alloc(b_u64 * GDN_SSM_STATE_BYTES)?
-
-    for i in 0u64..b_u64 {
-        let st = states[i]
-        if spec_tx_active {
-            let (snap_conv, snap_ssm, _, _) = gdn_require_rollback_view(st, steps)?
-            cmd.blit_copy(st.conv_state, snap_conv, GDN_CONV_STATE_BYTES)?
-            cmd.blit_copy(st.ssm_state, snap_ssm, GDN_SSM_STATE_BYTES)?
-        }
-        let c_dst = conv_in_batch.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
-        let s_dst = ssm_batch.try_slice(i * GDN_SSM_STATE_BYTES, GDN_SSM_STATE_BYTES)?
-        cmd.blit_copy(st.conv_state, c_dst, GDN_CONV_STATE_BYTES)?
-        cmd.blit_copy(st.ssm_state, s_dst, GDN_SSM_STATE_BYTES)?
-    }
-
     encode_qlinear_fused4(
-        mut cmd,
-        ctx,
-        lw.in_proj_qkv,
-        lw.in_proj_z,
-        lw.in_proj_b,
-        lw.in_proj_a,
-        x,
-        proj_batch,
-        m_u32,
+        mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32,
     )?
-    gdn_dispatch_batch_verify_step(
-        mut cmd,
-        ctx,
-        lw,
-        proj_batch,
-        conv_in_batch,
-        ssm_batch,
-        conv_out_batch,
-        win_batch,
-        ssm_batch,
-        y_norm,
-        b_u32,
-        steps,
-    )?
-    encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
 
+    // In the non-speculative case the next lane may reuse both temporaries
+    // after its predecessor's convolution writeback.
+    let mark = scratch.offset
     for i in 0u64..b_u64 {
         let st = states[i]
-        let c_src = conv_out_batch.try_slice(i * GDN_CONV_STATE_BYTES, GDN_CONV_STATE_BYTES)?
-        let s_src = ssm_batch.try_slice(i * GDN_SSM_STATE_BYTES, GDN_SSM_STATE_BYTES)?
-        cmd.blit_copy(c_src, st.conv_state, GDN_CONV_STATE_BYTES)?
-        cmd.blit_copy(s_src, st.ssm_state, GDN_SSM_STATE_BYTES)?
+        let lane_proj = proj.try_slice(i * proj_seq_bytes, proj_seq_bytes)?
+        let lane_y = y_norm.try_slice(i * y_bytes, y_bytes)?
         if spec_tx_active {
-            let (_, _, last_window, last_proj) = gdn_require_rollback_view(st, steps)?
-            let w_src = win_batch.try_slice(i * win_seq_bytes, win_seq_bytes)?
-            let p_src = proj_batch.try_slice(i * proj_seq_bytes, proj_seq_bytes)?
-            let w_dst = last_window.try_slice(0u64, win_seq_bytes)?
-            let p_dst = last_proj.try_slice(0u64, proj_seq_bytes)?
-            cmd.blit_copy(w_src, w_dst, win_seq_bytes)?
-            cmd.blit_copy(p_src, p_dst, proj_seq_bytes)?
+            let (sc, ss, win, _) = gdn_require_rollback_view(st, steps)?
+            if gdn_buf_aliases(st.conv_state, sc) || gdn_buf_aliases(st.ssm_state, ss) {
+                fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN snapshot aliases current state" }
+            }
+            if !exchange {
+                cmd.blit_copy(st.conv_state, sc, GDN_CONV_STATE_BYTES)?
+                cmd.blit_copy(st.ssm_state, ss, GDN_SSM_STATE_BYTES)?
+            }
+            gdn_dispatch_batch_verify_step(
+                mut cmd, ctx, lw, lane_proj,
+                if exchange { st.conv_state } else { sc }, st.ssm_state,
+                if exchange { sc } else { st.conv_state }, win,
+                if exchange { ss } else { st.ssm_state }, lane_y, 1u32, steps,
+            )?
+        } else {
+            let conv = scratch.alloc(GDN_CONV_STATE_BYTES)?
+            let win = scratch.alloc(win_seq_bytes)?
+            gdn_dispatch_batch_verify_step(
+                mut cmd, ctx, lw, lane_proj, st.conv_state, st.ssm_state, conv, win,
+                st.ssm_state, lane_y, 1u32, steps,
+            )?
+            cmd.blit_copy(conv, st.conv_state, GDN_CONV_STATE_BYTES)?
+            scratch.offset = mark
         }
     }
-
+    encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
+    if spec_tx_active && !direct_proj {
+        for i in 0u64..b_u64 {
+            let (_, _, _, saved) = gdn_require_rollback_view(states[i], steps)?
+            cmd.blit_copy(proj.try_slice(i * proj_seq_bytes, proj_seq_bytes)?, saved, proj_seq_bytes)?
+        }
+    }
     scratch.offset = temp_mark
 }
 
@@ -1692,6 +1567,37 @@ test "live metal GPU: GDN decode_batch (B=1,2) vs verify_batch (S=4) & rollback_
             let diff = gdn_abs_f32(gdn_bf16_to_f32(host_d5_ref[i]) - gdn_bf16_to_f32(host_d5_bat[i]))
             assert diff <= 0.02f32
         }
+
+        // Verify two distinct non-zero states using the stage-owned path.
+        // Reject both and compare all FP32 bits and convolution rows.
+        let before0 = Vec.filled<f32>(ssm_v.len(), 0.0f32)
+        let before1 = Vec.filled<f32>(ssm_v.len(), 0.0f32)
+        st_b2_0.ssm_state.read_f32_slice(0u64, mut before0)?
+        st_b2_1.ssm_state.read_f32_slice(0u64, mut before1)?
+        st_b2_0.conv_state.read_u16_slice(0u64, mut conv_d)?
+        st_b2_1.conv_state.read_u16_slice(0u64, mut conv_r2)?
+        let verify = ctx.begin_batch()?
+        gdn_verify_lanes(mut verify, ctx, mut scratch, lw, views_b2,
+            x_ab.as_ref(), out_ab.as_ref(), 4u32, true, true)?
+        let _ = verify.commit_and_wait()?
+        st_b2_0.exchange_candidate()
+        st_b2_1.exchange_candidate()
+        st_b2_0.ssm_state.read_f32_slice(0u64, mut ssm_d)?
+        st_b2_1.ssm_state.read_f32_slice(0u64, mut ssm_v)?
+        assert before0 != ssm_d && before1 != ssm_v
+        st_b2_0.commit_spec(0u32, 4u32)?
+        st_b2_1.commit_spec(0u32, 4u32)?
+        st_b2_0.ssm_state.read_f32_slice(0u64, mut ssm_d)?
+        st_b2_1.ssm_state.read_f32_slice(0u64, mut ssm_v)?
+        for i in 0u64..ssm_v.len() {
+            assert std.f32.to_bits(before0[i]) == std.f32.to_bits(ssm_d[i])
+            assert std.f32.to_bits(before1[i]) == std.f32.to_bits(ssm_v[i])
+        }
+        let after = Vec.filled<u16>(conv_d.len(), 0u16)
+        st_b2_0.conv_state.read_u16_slice(0u64, mut after)?
+        assert after == conv_d
+        st_b2_1.conv_state.read_u16_slice(0u64, mut after)?
+        assert after == conv_r2
     }
 }
 

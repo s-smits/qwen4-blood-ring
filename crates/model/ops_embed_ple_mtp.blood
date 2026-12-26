@@ -552,6 +552,22 @@ pub fn encode_argmax_248k(
     batch: u32,
     vocab_size: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    encode_greedy_head(mut cmd, ctx, mut scratch, logits_buf, out_idxs_buf, out_vals_opt, batch, vocab_size, .None)?
+}
+
+/// Optionally fold Q6 projection into the first reduction for one or two
+/// greedy rows. Both routes use the same second-stage tie breaking.
+priv fn encode_greedy_head(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    logits_buf: qwen4_metal.BufferRef,
+    out_idxs_buf: qwen4_metal.BufferRef,
+    out_vals_opt: Option<qwen4_metal.BufferRef>,
+    batch: u32,
+    vocab_size: u32,
+    projection: Option<QLinearWeights>,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if batch == 0u32 || vocab_size == 0u32 {
         return
     }
@@ -561,7 +577,7 @@ pub fn encode_argmax_248k(
         .None => out_idxs_buf,
     }
 
-    if vocab_size < 8192u32 {
+    if vocab_size < 8192u32 && projection.is_none() {
         let params = pack_epm_argmax_params(batch, vocab_size, 1u32, write_vals)
         cmd.set_pso(ctx, "qwen4_argmax_bf16_248k")?
         cmd.set_buf(0u64, logits_buf)?
@@ -572,22 +588,34 @@ pub fn encode_argmax_248k(
         return
     }
 
-    let num_blocks: u32 = 128u32
+    let num_blocks: u32 = if projection.is_some() { (vocab_size + 7u32) / 8u32 } else { 128u32 }
     let saved_off: u64 = scratch.offset
     let partial_count: u64 = batch.to_u64() * num_blocks.to_u64()
     let partial_vals = scratch.alloc(partial_count * 4u64)?
     let partial_idxs = scratch.alloc(partial_count * 4u64)?
     let params = pack_epm_argmax_params(batch, vocab_size, num_blocks, write_vals)
 
-    // Stage 1: 128 threadgroups/row scan 248,320 BF16 logits in coalesced ushort4 quads.
-    cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage1")?
-    cmd.set_buf(0u64, logits_buf)?
-    cmd.set_buf(1u64, partial_vals)?
-    cmd.set_buf(2u64, partial_idxs)?
-    cmd.set_bytes(3u64, params)?
-    cmd.dispatch_tg(num_blocks.to_u64(), batch.to_u64(), 1u64, 256u64, 1u64, 1u64)?
+    if projection is .Some(w) {
+        let q = pack_qlinear_params(batch, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
+        cmd.set_pso(ctx, if batch == 2u32 { "qwen4_q6_greedy_pair" } else { "qwen4_q6_greedy" })?
+        cmd.set_buf(0u64, logits_buf)?
+        cmd.set_buf(1u64, w.w)?
+        cmd.set_buf(2u64, w.s)?
+        cmd.set_buf(3u64, w.b)?
+        cmd.set_buf(4u64, partial_vals)?
+        cmd.set_buf(5u64, partial_idxs)?
+        cmd.set_bytes(6u64, q)?
+        cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 32u64, 2u64, 1u64)?
+    } else {
+        cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage1")?
+        cmd.set_buf(0u64, logits_buf)?
+        cmd.set_buf(1u64, partial_vals)?
+        cmd.set_buf(2u64, partial_idxs)?
+        cmd.set_bytes(3u64, params)?
+        cmd.dispatch_tg(num_blocks.to_u64(), batch.to_u64(), 1u64, 256u64, 1u64, 1u64)?
+    }
 
-    // Stage 2: 1 threadgroup/row reduces the 128 partial winners with lowest-index tie-breaking.
+    // One threadgroup per row reduces the partial winners.
     cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage2")?
     cmd.set_buf(0u64, partial_vals)?
     cmd.set_buf(1u64, partial_idxs)?

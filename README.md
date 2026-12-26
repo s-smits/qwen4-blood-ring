@@ -6,31 +6,57 @@ Serves an OpenAI-compatible `/v1/chat/completions` API with streaming `<think>` 
 
 ![Throughput progression and network ceiling](assets/01_throughput_and_network_ceiling.png)
 
-## Pure Blood (`v0.0.23`) + Direct Metal 3.1 + Direct ANE Runtime (`crates/`, `shaders/`)
+## Pure Blood on three M1 MacBook Airs
 
-This repository now includes the complete **Pure-Blood + Direct Metal + Direct ANE** rewrite (`13` crates in `workspace.blood`, `7` `.metal` shader libraries / `84` kernels in `shaders/`, zero Python/MLX/C/Objective-C at runtime), proven live across **3 Apple M1 MacBook Airs** (one 16 GB Rank 0 + two 8 GB Rank 2/3 nodes running `28/40` live layers in `configs/three_air_live.json` while Rank 1 is offline, and ready for 4-Air 2.5 GbE + 2×2 40 Gb/s USB4 Pairing 1 in `configs/ethernet.json`).
+The Blood v0.0.23 runtime in [crates/](crates/) uses Metal 3.1 and the ANE directly. The live Wi-Fi ring runs **28 of 40 layers**. R0 embeds tokens and runs layers 30–39 plus the language head. R2 runs layers 12–20 and R3 runs layers 21–29. R1 was offline, so these runs measure the pipeline with real weights and cannot establish full-model response quality. The four-Mac MLX results below use a different model path.
 
-### Verified Live M1 MacBook Air Receipts (Pure-Blood `bin/qwen4-blood`)
+### Eight concurrent requests over Wi-Fi
 
-- **Workspace Gate:** `blood check --all-errors` clean; **`170/170`** `--release` tests passing (including live Metal GPU parity and reverse-dial ring tests); native `BLOOD_CPU=apple-m1 --opt 3 --lto thin` binary (`~4.1 MB`).
-- **Numerical Parity vs Stock MLX (Real `rank0_weights.safetensors` on 16 GB M1 Air):**
-  - All 13 CPU checks (`tokenizer`, `wht6`/`wht5`/`int8` serial+parallel wire codecs, 12/12 `sample_logits_bf16`, 7/7 `detect_thinking_loop`, 6/6 `prompt_lookup_draft`, `ple` Q4→BF16 dequant+LRU) and `gpu.r0_embed_tokens`: **0-ULP bit-exact (`cos = 1.000000`, `max_abs = 0.0`)**.
-  - Single-layer GPU: `L30 GDN cold` `cos = 0.999969` (`max_abs = 0.01563`), `L30 GDN prefill64` `cos = 0.999533`, `L30 GDN warm` `cos = 0.999929` (`1.45 ms`), `L31 QSA cold` `cos = 0.999996` (`max_abs = 0.01563`, 1 BF16 ULP), `coda B=1 L=2 verify` `cos = 0.996830` (exact `pos0=59176`, `pos1=220`, exact MTP `4960` at `cos = 0.989942`).
-  - Real-prompt 10-layer R0 check (`embed_tokens` → `L30..L39` → `lm_head`): `L=1` **exact top-1 (`5205`)** with `logits_cos = 0.991730`; `P64` `logits_cos = 0.871070` vs stock MLX (tighter than stock MLX vs itself under `1e-3` perturbation, `0.695433`, due to 256-expert MoE top-8 boundary ties).
-- **Per-Rank `bench-stage` (Real Weights, `10/12/9/9` Split, `+0.0 MiB` Swap Delta on All 3 Airs):**
+The target is **60 aggregate tokens/s across eight simultaneous requests**. The HTTP client starts one thread per request and times the entire wave, including prefill and the last stream to finish. A fixed-length wave requires eight explicit usage counts of 64 tokens, 512 in total, within 8.533 seconds.
 
-| Rank / Node | Cold Load | Peak RSS | `B=1 L=1` GPU (`ctx=256`) | `B=4 L=2` GPU (`ctx=4096`) | `Prefill L=512` | `MTP B=1/B=4` GPU |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **R0 (16 GB Air, 10L+Head+MTP, Q8)** | `11.39 s` | `1.89 GiB` | `20.40 ms` (`45.6 tok/s/rank`) | `64.03 ms` (`112.2 tok/s/rank`) | `612.2 tok/s/rank` | `8.44 ms` / `14.30 ms` |
-| **R2 (8 GB Air, 9L, Q4 KV)** | `5.10 s` | `0.18 GiB` | `12.21 ms` (`76.7 tok/s/rank`) | `42.93 ms` (`179.2 tok/s/rank`) | `618.7 tok/s/rank` | — |
-| **R3 (8 GB Air, 9L, K8/V4 KV)** | `4.94 s` | `0.19 GiB` | `12.24 ms` (`76.6 tok/s/rank`) | `43.23 ms` (`177.9 tok/s/rank`) | `620.2 tok/s/rank` | — |
+| Workload | Whole-wave throughput | Interpretation |
+| --- | ---: | --- |
+| Earlier three-Mac run, natural stopping | 34.6 tok/s | Historical reference with AWDL enabled |
+| Fixed length, four tuning runs | 60.47, 60.96, 60.70, 60.39 tok/s | Median 60.58, 512 tokens each |
+| Fixed length, final build | 61.68, 58.91, 60.81 tok/s | **Median 60.81**, 512 tokens each |
+| Natural stopping, final build | 55.69, 56.57, 55.75 tok/s | **Median 55.75**, 443 tokens per wave. Three streams ended early |
 
-- **Live 3-Air Ring (`R0 → R2 → R3 → R0`, Wi-Fi `wht665`, `--tcp-conns 1 --tcp-qos vo`, `max_tokens=64`, zero `awdl-killer`):**
-  - **`15/15` concurrent streaming requests passed** (`conc=1`: `9.8 tok/s`, `conc=2`: `22.6 tok/s`, `conc=4`: `29.1 tok/s`, `conc=8`: `34.6 tok/s` with `gpu = 20.4–22.4 ms` and `net = 58.7–71.4 ms` single-socket Wi-Fi overhead), `+0.0 MiB` swap delta.
-  - **Live Cancel-Preserve mid-stream abort:** aborted mid-stream at `2.0 s`, `/health` immediately returned `active_requests=0, kv_tokens=0, swap_mb` unchanged, and follow-up streaming request completed cleanly.
-  - Note: register `bin/qwen4-blood` in macOS Application Firewall (`socketfilterfw --add` / `--unblockapp`) if the firewall is enabled on your Macs.
+The fixed-length run continues ordinary greedy evaluation past EOS. It uses no forced token sequence. A separate earlier sweep reached 62.5 tok/s with **16** requests. The change from 34.6 includes differences in scheduling, sampling and Wi-Fi settings. Wi-Fi varied enough that individual runs fell below the target. These measurements do not establish a speedup over full-model MLX.
 
-See [docs/BLOOD_ARCHITECTURE.md](docs/BLOOD_ARCHITECTURE.md) and [docs/backlog/blood-decode-optimization.md](docs/backlog/blood-decode-optimization.md) for the full 13-crate architecture, build commands, and post-gate decode optimization roadmap.
+Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-conns 1 --tcp-qos vo` on all ranks and suppress AWDL during the run. R0 used `--compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
+
+```sh
+bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --conc 8 --max-tokens 64 --ignore-eos
+bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --conc 8 --max-tokens 64
+```
+
+`--require-full` checks the reported completion counts without changing EOS behaviour. `--ignore-eos` implies that check. The default server still stops at EOS. A live client disconnect after 26 streaming events released the request and its KV allocation. The next stream completed.
+
+### Stage timings and memory
+
+Medians in milliseconds on the same M1 Airs with real weights, synthetic activations, six warm-ups and 25 timed steps. The baseline is the Blood runtime at `87a489d`. The two pinned cases roll the cache back to 256 tokens after each step. `--single --live-decode` advances the context. The new greedy path returns token IDs from the GPU. The baseline copied the logits to the host.
+
+| Rank | Pinned B1 L1 wall, before → after | Pinned B4 L2 wall, before → after | B4 L2 GPU, before → after | Advancing B1 L1 wall |
+| --- | ---: | ---: | ---: | ---: |
+| R0, 16 GB | 22.782 → 20.426 | 67.899 → 54.987 | 60.934 → 53.541 | 20.548 |
+| R2, 8 GB | 13.123 → 11.718 | 42.796 → 35.750 | 41.118 → 34.810 | 11.805 |
+| R3, 8 GB | 13.666 → 12.137 | 43.681 → 36.580 | 41.511 → 35.306 | 12.009 |
+
+R0's B4 L2 wall time above GPU time fell from 6.965 to 1.446 ms. No rank added swap during the paired stage runs. `--profile-ops` uses separate command buffers for diagnostic timings. Their sum includes extra submission overhead.
+
+On R0, a 512-token prefill took 890.675 ms with the GPU alone and 807.819 ms with `--ane auto` (two warm-ups and five timed steps). The latter recorded 701.368 ms of GPU work. Its 106.451 ms gap includes the ANE path and host synchronisation.
+
+The eight-request throughput run had drafting disabled. A separate eight-request K=1 run reached 48.30 tok/s. The ANE completed 31 vocabulary jobs with zero failures. R0 started 38 coda passes while a job was pending. These counters measure scheduling overlap. Hardware utilisation, the 95% bandwidth target and the wired Ethernet/USB4 configuration still need direct measurements.
+
+Both 8 GB workers completed 524,288 tokens of stage prefill plus 16 decode steps with other jobs left running. The repeat used per-slot KV reservation on an intermediate build, before subsequent Metal and scheduler changes. R2 (4 × 131,072, Q4) peaked at 4.954 GiB Metal and 0 MiB extra swap. R3 (8 × 65,536, K8/V4) peaked at 5.278 GiB and 9.3 MiB extra swap. The first runs exceeded the 100 MiB swap limit. Swap is measured across the host.
+
+### Verification
+
+The release suite passed 178/178 tests. In a separate real-weight comparison, all 29 recorded cosine scores matched the previous inference implementation. The one-token embedded prompt matched MLX's top token 5205 at cosine 0.991289. The 64-token prompt failed at 0.871070 with different top tokens. The synthetic and component suite passed 30/36 checks. The outstanding failures are coda and end-to-end MTP on L1, prefill 64 and the following decode step. The rank latency targets of 15/9/9 ms and the full parity target remain open.
+
+[Generate prompt references with MLX](benchmarks/gen_real_prompt_golden.py) outside the serving process. Run `verify-golden --verbose` on each reference set and pass the previous log for the same set to `--cos-baseline`. The numerical floor is 99.9% of each original threshold. Each paired cosine must also retain at least 99.99% of its previous value. Exact token checks, finite-value checks and memory limits remain independent.
+
+See [the architecture and build guide](docs/BLOOD_ARCHITECTURE.md) and [the optimisation backlog](docs/backlog/blood-decode-optimization.md).
 
 ## Headline Measured Results (4 M1 MacBook Airs, 2.4 GHz `20 MHz` Wi-Fi)
 

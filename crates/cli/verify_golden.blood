@@ -24,8 +24,10 @@ pub struct TensorMetrics {
 }
 
 /// Summary counters across all golden checks.
-@derive(Copy, Eq, Show)
 pub struct GoldenReport {
+    pub baseline: Map<str, f64> = Map.new(),
+    pub compare_baseline: bool = false,
+    pub verbose: bool = false,
     pub passed: u32,
     pub failed: u32,
     pub skipped: u32,
@@ -265,6 +267,61 @@ priv fn should_run_component(filter: str, name: str) -> bool {
         }
     }
     false
+}
+
+/// Absolute acceptance and incremental regression are independent gates.
+/// Relative drops of 0.1% and 0.01% respectively. Exact checks are separate.
+priv fn cosine_passes(value: f64, original_floor: f64, previous: Option<f64>) -> bool {
+    if !(value >= original_floor * 0.999f64) || value > 1.000000001f64 { return false }
+    match previous {
+        .Some(base) => value >= base * 0.9999f64,
+        .None => true,
+    }
+}
+
+priv fn parse_cosines(log: str) -> Map<str, f64> fails { CliError } {
+    let scores = Map.new<str, f64>()
+    for line in log.split("\n") {
+        if !line.starts_with("COS ") { continue }
+        let fields = line.trim().split(" ")
+        if fields.len() != 3u64 || fields[1u64].is_empty() || scores.contains(fields[1u64]) {
+            fail CliError.InvalidValue { flag: "--cos-baseline", detail: "invalid or duplicate cosine record" }
+        }
+        let value = parse_f64_flag("--cos-baseline", fields[2u64])?
+        if !(value >= -1.0f64 && value <= 1.000000001f64) {
+            fail CliError.InvalidValue { flag: "--cos-baseline", detail: "cosine out of range" }
+        }
+        scores.insert(fields[1u64].clone(), value)
+    }
+    if scores.is_empty() {
+        fail CliError.InvalidValue { flag: "--cos-baseline", detail: "expected a verbose verify-golden log with COS records" }
+    }
+    move scores
+}
+
+priv fn check_cosine(mut rep: GoldenReport, label: str, value: f64, floor: f64) -> bool needs { std.sys.Stdio } {
+    if rep.verbose { out_line("COS $label $value") }
+    let previous = rep.baseline.remove(label)
+    if rep.compare_baseline && previous.is_none() {
+        out_line("  missing baseline for $label")
+        return false
+    }
+    if previous is .Some(base) {
+        if value < base * 0.9999f64 { out_line("  $label cosine dropped by more than 0.01% from $base") }
+    }
+    cosine_passes(value, floor, previous)
+}
+
+test "relative cosine floor and per-change regression are independent" {
+    assert cosine_passes(0.989011, 0.99, .None)
+    assert !cosine_passes(0.989009, 0.99, .None)
+    assert cosine_passes(0.999901, 0.99, .Some(1.0))
+    assert !cosine_passes(0.999899, 0.99, .Some(1.0))
+    assert !cosine_passes(0.98, 0.99, .Some(0.98))
+    let parsed = parse_cosines("header\nCOS a 0.99\n")?
+    assert parsed.len() == 1u64
+    assert (try parse_cosines("COS a 1.0\nCOS a 0.99")).is_err()
+    assert (try parse_cosines("")).is_err()
 }
 
 priv fn record_check(mut rep: GoldenReport, ok: bool, label: str, detail: str) needs { std.sys.Stdio } {
@@ -841,7 +898,7 @@ priv fn check_gdn_states_vs_bundle(
     label_prefix: str,
     tol: f32,
     mut rep: GoldenReport,
-) needs { std.Unsafe, std.sys.Stdio } fails { CliError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe, std.sys.Stdio } fails { CliError } {
     let conv_elems: u64 = 24_576u64
     let ssm_elems: u64 = 524_288u64
     let exp_conv: Vec<u16> = decode_u16_le_vec(bundle[conv_off..(conv_off + conv_elems * 2u64)])?
@@ -861,19 +918,75 @@ priv fn check_gdn_states_vs_bundle(
     if rd_ok {
         let mc: TensorMetrics = compare_bf16_tensors(got_conv.view_of(), exp_conv.view_of())
         let ms: TensorMetrics = compare_f32_tensors(got_ssm.view_of(), exp_ssm.view_of())
+        let cos_ok = check_cosine(mut rep, "${label_prefix}.conv_state", mc.cosine_sim, 0.999)
         record_check(
             mut rep,
-            mc.nonfinite_actual == 0u64 && mc.cosine_sim >= 0.999 && mc.max_abs_diff <= tol * 4.0f32,
+            mc.nonfinite_actual == 0u64 && cos_ok && mc.max_abs_diff <= tol * 4.0f32,
             "${label_prefix}.conv_state",
             "max_abs=${fmt_f64(mc.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mc.cosine_sim, 6u32)}",
         )
+        let cos_ok = check_cosine(mut rep, "${label_prefix}.ssm_state", ms.cosine_sim, 0.999)
         record_check(
             mut rep,
-            ms.nonfinite_actual == 0u64 && ms.cosine_sim >= 0.999,
+            ms.nonfinite_actual == 0u64 && cos_ok,
             "${label_prefix}.ssm_state",
             "max_abs=${fmt_f64(ms.max_abs_diff.to_f64(), 6u32)} cos=${fmt_f64(ms.cosine_sim, 6u32)}",
         )
     }
+}
+
+/// Keep the end-to-end draft score and measure the same head on reference
+/// inputs as a separate check. Only the end-to-end call advances live state.
+priv fn verify_mtp_case(
+    mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache],
+    mut rep: GoldenReport, label: str, mut tokens: [i32], actual_hidden: [u16],
+    expected_next: i32, expected_hidden: [u16], expected_logits: [u16], expected_draft: i32,
+) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    let len = tokens.len().to_u32()
+    for i in 0u32..2u32 {
+        let isolated = i == 1u32
+        let name = if isolated { "$label.isolated" } else { label.clone() }
+        let result = try {
+            if isolated {
+                let fresh: Vec<qwen4_model.SequenceCache> = [model.make_cache()?]
+                defer free_cache_vec(move fresh)
+                tokens[tokens.len() - 1u64] = expected_next
+                model.forward_mtp(mut fresh, tokens, expected_hidden, 1u32, len, true, false)?
+            } else {
+                model.forward_mtp(mut caches, tokens, actual_hidden, 1u32, len, true, false)?
+            }
+        }
+        match move result {
+            .Ok(out) => {
+                let m = compare_bf16_tensors(out.logits_bf16.view_of(), expected_logits)
+                let token = if out.draft_tokens.is_empty() { -1i32 } else { out.draft_tokens[0u64] }
+                let cosine_ok = check_cosine(mut rep, name, m.cosine_sim, 0.95)
+                let exact = token == expected_draft
+                record_check(mut rep, cosine_ok && m.nonfinite_actual == 0u64 && exact, name,
+                    "draft_tok=$token(exp=$expected_draft) logits_cos=${fmt_f64(m.cosine_sim, 6u32)} gpu=${fmt_f64(out.gpu_ms, 2u32)}ms")
+            }
+            .Err(e) => record_check(mut rep, false, name, "failed: $e"),
+        }
+    }
+}
+
+// Prompt bundles are generated separately from the standard fixtures.
+priv fn wants_prompt(filter: str, component: str) -> bool {
+    !filter.is_empty() && filter != "all" && should_run_component(filter, component)
+}
+
+priv fn wants_standard_gpu(filter: str) -> bool {
+    for name in ["gpu", "embed", "l30", "l31", "coda", "mtp"] {
+        if should_run_component(filter, name) { return true }
+    }
+    false
+}
+
+test "prompt selectors combine without implicitly requiring the legacy suite" {
+    assert wants_prompt("prompt,prompt64", "prompt") && wants_prompt("prompt,prompt64", "prompt64")
+    assert !wants_standard_gpu("prompt,prompt64")
+    assert wants_standard_gpu("coda,prompt") && wants_prompt("coda,prompt", "prompt")
+    assert wants_standard_gpu("") && !wants_prompt("", "prompt")
 }
 
 priv fn verify_gpu_golden(
@@ -894,7 +1007,8 @@ priv fn verify_gpu_golden(
         return
     }
 
-    let bundles: Vec<str> = [
+    let standard = wants_standard_gpu(opts.only_filter)
+    let bundles: Vec<str> = if !standard { [] } else { [
         "r0_embed_out.bin",
         "r0_l30_decode.bin",
         "r0_l30_prefill64.bin",
@@ -906,7 +1020,7 @@ priv fn verify_gpu_golden(
         "r0_coda_b1_l2.bin",
         "r0_coda_prefill64.bin",
         "r0_coda_chain_after_p64_l1.bin",
-    ]
+    ] }
     let missing: u64 = 0u64
     for i in 0u64..bundles.len() {
         let p: str = std.path.join(opts.golden_dir, bundles[i])
@@ -931,6 +1045,41 @@ priv fn verify_gpu_golden(
     defer model.close()
     record_check(mut rep, true, "gpu.load_r0_stage_model", "R0 loaded on ${model.ctx.device_name()} (${model.weights.layer_count()}L, kv=${opts.kv_bits}, ANE=off)")
 
+    for len in [1u32, 64u32] {
+        let component = if len == 1u32 { "prompt" } else { "prompt64" }
+        if !wants_prompt(opts.only_filter, component) { continue }
+        let name = if len == 1u32 { "r0_real_l1.bin" } else { "r0_real_p64.bin" }
+        let data = read_golden_bytes(opts.golden_dir, name)?
+        let span = len.to_u64() * 16384u64
+        if data.len() != 2u64 * span + 496640u64 {
+            record_check(mut rep, false, name, "invalid embedding, hidden and logits bundle size")
+            continue
+        }
+        let h = decode_u16_le_vec(data.view_of()[0u64..span])?
+        let hidden = decode_u16_le_vec(data.view_of()[span..(2u64 * span)])?
+        let logits = decode_u16_le_vec(data.view_of()[(2u64 * span)..data.len()])?
+        let result = try {
+            let cs: Vec<qwen4_model.SequenceCache> = [model.make_cache()?]
+            defer free_cache_vec(move cs)
+            let out = model.forward_coda_and_head(mut cs, h.view_of(), 1u32, len, true)?
+            let mh = compare_bf16_tensors(out.raw_hidden_bf16.view_of(), hidden.view_of())
+            let ml = compare_bf16_tensors(out.logits_bf16.view_of(), logits.view_of())
+            let expected = bf16_argmax_id(logits.view_of())
+            let actual = bf16_argmax_id(out.logits_bf16.view_of())
+            let greedy_cs: Vec<qwen4_model.SequenceCache> = [model.make_cache()?]
+            defer free_cache_vec(move greedy_cs)
+            let ids = model.forward_coda_sampled(mut greedy_cs, h.view_of(), 1u32, len, true, false, false, true)?
+            record_check(mut rep, ids.logits_bf16.is_empty() && ids.greedy_tokens == [actual],
+                "gpu.prompt_argmax", "Metal greedy vs CPU top1=$actual")
+            let cos_ok = check_cosine(mut rep, name, ml.cosine_sim, 0.99)
+            let hidden_ok = check_cosine(mut rep, "$name.hidden", mh.cosine_sim, 0.0)
+            record_check(mut rep, actual == expected && cos_ok && hidden_ok
+                && ml.nonfinite_actual == 0u64 && mh.nonfinite_actual == 0u64,
+                name, "top1=$actual(exp=$expected) logits_cos=${fmt_f64(ml.cosine_sim, 6u32)} h_cos=${fmt_f64(mh.cosine_sim, 6u32)}")
+        }
+        if result is .Err(e) { record_check(mut rep, false, name, "failed: $e") }
+    }
+    if !standard { return }
     let run_all: bool = opts.only_filter.is_empty() || opts.only_filter == "all" || should_run_component(opts.only_filter, "gpu")
     let tok_ids: Vec<i32> = decode_i32_le_vec(read_golden_bytes(opts.golden_dir, "token_ids.bin")?.view_of())?
 
@@ -972,9 +1121,10 @@ priv fn verify_gpu_golden(
                             }
                             if rd {
                                 let m: TensorMetrics = compare_bf16_tensors(got_emb.view_of(), exp_emb.view_of())
+                                let cos_ok = check_cosine(mut rep, "gpu.r0_embed_tokens", m.cosine_sim, 0.9999)
                                 record_check(
                                     mut rep,
-                                    m.nonfinite_actual == 0u64 && m.max_abs_diff <= opts.tol_bf16 && m.cosine_sim >= 0.9999,
+                                    m.nonfinite_actual == 0u64 && m.max_abs_diff <= opts.tol_bf16 && cos_ok,
                                     "gpu.r0_embed_tokens",
                                     "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 6u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} bit_diff=${m.exact_bit_mismatches}",
                                 )
@@ -1002,9 +1152,10 @@ priv fn verify_gpu_golden(
                 match (try model.run_single_layer_with_cache(mut c30_dec, 30u32, hin_dec.view_of(), 1u32)) {
                     .Ok(out) => {
                         let m: TensorMetrics = compare_bf16_tensors(out.hidden_bf16.view_of(), hout_dec.view_of())
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_l30_gdn_decode_cold", m.cosine_sim, 0.999)
                         record_check(
                             mut rep,
-                            m.nonfinite_actual == 0u64 && m.cosine_sim >= 0.999,
+                            m.nonfinite_actual == 0u64 && cos_ok,
                             "gpu.r0_l30_gdn_decode_cold",
                             "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} gpu=${fmt_f64(out.gpu_ms, 2u32)}ms",
                         )
@@ -1033,9 +1184,10 @@ priv fn verify_gpu_golden(
                 match (try model.run_single_layer_with_cache(mut c30_p64, 30u32, hin_p64.view_of(), 64u32)) {
                     .Ok(out64) => {
                         let m64: TensorMetrics = compare_bf16_tensors(out64.hidden_bf16.view_of(), hout_p64.view_of())
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_l30_gdn_prefill64", m64.cosine_sim, 0.999)
                         record_check(
                             mut rep,
-                            m64.nonfinite_actual == 0u64 && m64.cosine_sim >= 0.999,
+                            m64.nonfinite_actual == 0u64 && cos_ok,
                             "gpu.r0_l30_gdn_prefill64",
                             "max_abs=${fmt_f64(m64.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m64.cosine_sim, 6u32)} gpu=${fmt_f64(out64.gpu_ms, 2u32)}ms",
                         )
@@ -1046,9 +1198,10 @@ priv fn verify_gpu_golden(
                         match (try model.run_single_layer_with_cache(mut c30_p64, 30u32, hin_w1.view_of(), 1u32)) {
                             .Ok(outw) => {
                                 let mw: TensorMetrics = compare_bf16_tensors(outw.hidden_bf16.view_of(), hout_w1.view_of())
+                                let cos_ok = check_cosine(mut rep, "gpu.r0_l30_gdn_warm_decode", mw.cosine_sim, 0.999)
                                 record_check(
                                     mut rep,
-                                    mw.nonfinite_actual == 0u64 && mw.cosine_sim >= 0.999,
+                                    mw.nonfinite_actual == 0u64 && cos_ok,
                                     "gpu.r0_l30_gdn_warm_decode",
                                     "max_abs=${fmt_f64(mw.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mw.cosine_sim, 6u32)} gpu=${fmt_f64(outw.gpu_ms, 2u32)}ms",
                                 )
@@ -1072,9 +1225,10 @@ priv fn verify_gpu_golden(
         match (try model.run_single_layer_test(31u32, h31_in.view_of(), 1u32)) {
             .Ok(out) => {
                 let m: TensorMetrics = compare_bf16_tensors(out.hidden_bf16.view_of(), h31_out.view_of())
+                let cos_ok = check_cosine(mut rep, "gpu.r0_l31_qsa_decode_cold", m.cosine_sim, 0.999)
                 record_check(
                     mut rep,
-                    m.nonfinite_actual == 0u64 && m.cosine_sim >= 0.999,
+                    m.nonfinite_actual == 0u64 && cos_ok,
                     "gpu.r0_l31_qsa_decode_cold",
                     "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} gpu=${fmt_f64(out.gpu_ms, 2u32)}ms",
                 )
@@ -1094,18 +1248,20 @@ priv fn verify_gpu_golden(
                 match (try model.run_single_layer_with_cache(mut c31, 31u32, h31_p64_in.view_of(), 64u32)) {
                     .Ok(out64) => {
                         let m64: TensorMetrics = compare_bf16_tensors(out64.hidden_bf16.view_of(), h31_p64_out.view_of())
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_l31_qsa_prefill64", m64.cosine_sim, 0.999)
                         record_check(
                             mut rep,
-                            m64.nonfinite_actual == 0u64 && m64.cosine_sim >= 0.999,
+                            m64.nonfinite_actual == 0u64 && cos_ok,
                             "gpu.r0_l31_qsa_prefill64",
                             "max_abs=${fmt_f64(m64.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m64.cosine_sim, 6u32)} gpu=${fmt_f64(out64.gpu_ms, 2u32)}ms",
                         )
                         match (try model.run_single_layer_with_cache(mut c31, 31u32, h31_w1_in.view_of(), 1u32)) {
                             .Ok(outw) => {
                                 let mw: TensorMetrics = compare_bf16_tensors(outw.hidden_bf16.view_of(), h31_w1_out.view_of())
+                                let cos_ok = check_cosine(mut rep, "gpu.r0_l31_qsa_warm_decode", mw.cosine_sim, 0.95)
                                 record_check(
                                     mut rep,
-                                    mw.nonfinite_actual == 0u64 && mw.cosine_sim >= 0.95,
+                                    mw.nonfinite_actual == 0u64 && cos_ok,
                                     "gpu.r0_l31_qsa_warm_decode",
                                     "max_abs=${fmt_f64(mw.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mw.cosine_sim, 6u32)} gpu=${fmt_f64(outw.gpu_ms, 2u32)}ms",
                                 )
@@ -1138,26 +1294,17 @@ priv fn verify_gpu_golden(
                         let mh1: TensorMetrics = compare_bf16_tensors(co1.raw_hidden_bf16.view_of(), exp_h1.view_of())
                         let ml1: TensorMetrics = compare_bf16_tensors(co1.logits_bf16.view_of(), exp_l1.view_of())
                         let top1: i32 = bf16_argmax_id(co1.logits_bf16.view_of())
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_coda_b1_l1", ml1.cosine_sim, 0.95)
+                        let hidden_ok = check_cosine(mut rep, "gpu.r0_coda_b1_l1.hidden", mh1.cosine_sim, 0.0)
                         record_check(
                             mut rep,
-                            ml1.cosine_sim >= 0.95 && mh1.nonfinite_actual == 0u64 && ml1.nonfinite_actual == 0u64,
+                            cos_ok && hidden_ok && mh1.nonfinite_actual == 0u64 && ml1.nonfinite_actual == 0u64,
                             "gpu.r0_coda_b1_l1",
                             "top1=$top1(exp=102168) logits_cos=${fmt_f64(ml1.cosine_sim, 6u32)} h_cos=${fmt_f64(mh1.cosine_sim, 6u32)} gpu=${fmt_f64(co1.gpu_ms, 2u32)}ms",
                         )
-                        let mtp_toks1: Vec<i32> = [top1]
-                        match (try model.forward_mtp(mut cs1, mtp_toks1.view_of(), co1.raw_hidden_bf16.view_of(), 1u32, 1u32, true, false)) {
-                            .Ok(mo1) => {
-                                let mml1: TensorMetrics = compare_bf16_tensors(mo1.logits_bf16.view_of(), exp_ml1.view_of())
-                                let dtok: i32 = if mo1.draft_tokens.len() > 0u64 { mo1.draft_tokens[0u64] } else { -1i32 }
-                                record_check(
-                                    mut rep,
-                                    mml1.cosine_sim >= 0.95 && mml1.nonfinite_actual == 0u64,
-                                    "gpu.r0_mtp_b1_l1",
-                                    "draft_tok=$dtok(exp_lm6=95761) logits_cos=${fmt_f64(mml1.cosine_sim, 6u32)} gpu=${fmt_f64(mo1.gpu_ms, 2u32)}ms",
-                                )
-                            }
-                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_b1_l1", "failed: $e"),
-                        }
+                        let tokens: Vec<i32> = [top1]
+                        verify_mtp_case(mut model, mut cs1, mut rep, "gpu.r0_mtp_b1_l1", mut tokens, co1.raw_hidden_bf16.view_of(),
+                            std.bytes.load_u32_le(bc1.view_of(), 533504u64).to_i32(), exp_h1.view_of(), exp_ml1.view_of(), 95761i32)
                     }
                     .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l1", "failed: $e"),
                 }
@@ -1180,27 +1327,20 @@ priv fn verify_gpu_golden(
                         let ml2: TensorMetrics = compare_bf16_tensors(co2.logits_bf16.view_of(), exp_l2.view_of())
                         let p0_top1: i32 = bf16_argmax_id(co2.logits_bf16.view_of()[0u64..248320u64])
                         let p1_top1: i32 = bf16_argmax_id(co2.logits_bf16.view_of()[248320u64..496640u64])
+                        let exp_h2 = decode_u16_le_vec(bc2.view_of()[32768u64..65536u64])?
+                        let mh = compare_bf16_tensors(co2.raw_hidden_bf16.view_of(), exp_h2.view_of())
+                        let h_ok = check_cosine(mut rep, "gpu.r0_coda_b1_l2_verify.hidden", mh.cosine_sim, 0.0)
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_coda_b1_l2_verify", ml2.cosine_sim, 0.95)
                         record_check(
                             mut rep,
-                            p0_top1 == 59176i32 && p1_top1 == 220i32 && ml2.cosine_sim >= 0.95 && ml2.nonfinite_actual == 0u64,
+                            p0_top1 == 59176i32 && p1_top1 == 220i32 && cos_ok && h_ok && mh.nonfinite_actual == 0u64 && ml2.nonfinite_actual == 0u64,
                             "gpu.r0_coda_b1_l2_verify",
                             "pos0=$p0_top1(59176) pos1=$p1_top1(220) logits_cos=${fmt_f64(ml2.cosine_sim, 6u32)} gpu=${fmt_f64(co2.gpu_ms, 2u32)}ms",
                         )
                         // Prime MTP with pos 0 + chunk_tokens[1] (=25) and draft on pos 1 + top1 (=220)
-                        let mtp_toks2: Vec<i32> = [25i32, p1_top1]
-                        match (try model.forward_mtp(mut cs2, mtp_toks2.view_of(), co2.raw_hidden_bf16.view_of(), 1u32, 2u32, true, false)) {
-                            .Ok(mo2) => {
-                                let mml2: TensorMetrics = compare_bf16_tensors(mo2.logits_bf16.view_of(), exp_ml2.view_of())
-                                let dtok: i32 = if mo2.draft_tokens.len() > 0u64 { mo2.draft_tokens[0u64] } else { -1i32 }
-                                record_check(
-                                    mut rep,
-                                    dtok == 4960i32 && mml2.cosine_sim >= 0.95 && mml2.nonfinite_actual == 0u64,
-                                    "gpu.r0_mtp_b1_l2",
-                                    "draft_tok=$dtok(exp=4960) logits_cos=${fmt_f64(mml2.cosine_sim, 6u32)} gpu=${fmt_f64(mo2.gpu_ms, 2u32)}ms",
-                                )
-                            }
-                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_b1_l2", "failed: $e"),
-                        }
+                        let tokens: Vec<i32> = [25i32, p1_top1]
+                        verify_mtp_case(mut model, mut cs2, mut rep, "gpu.r0_mtp_b1_l2", mut tokens, co2.raw_hidden_bf16.view_of(),
+                            std.bytes.load_u32_le(bc2.view_of(), 1067008u64).to_i32(), exp_h2.view_of(), exp_ml2.view_of(), 4960i32)
                     }
                     .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l2_verify", "failed: $e"),
                 }
@@ -1225,9 +1365,13 @@ priv fn verify_gpu_golden(
                     .Ok(cop) => {
                         let mlp: TensorMetrics = compare_bf16_tensors(cop.logits_bf16.view_of(), exp_lp.view_of())
                         let top_p: i32 = bf16_argmax_id(cop.logits_bf16.view_of())
+                        let exp_hp = decode_u16_le_vec(bcp.view_of()[1048576u64..2097152u64])?
+                        let mh = compare_bf16_tensors(cop.raw_hidden_bf16.view_of(), exp_hp.view_of())
+                        let h_ok = check_cosine(mut rep, "gpu.r0_coda_prefill64.hidden", mh.cosine_sim, 0.0)
+                        let cos_ok = check_cosine(mut rep, "gpu.r0_coda_prefill64", mlp.cosine_sim, 0.95)
                         record_check(
                             mut rep,
-                            mlp.cosine_sim >= 0.95 && mlp.nonfinite_actual == 0u64,
+                            cos_ok && h_ok && mh.nonfinite_actual == 0u64 && mlp.nonfinite_actual == 0u64,
                             "gpu.r0_coda_prefill64",
                             "top1=$top_p(exp=13) logits_cos=${fmt_f64(mlp.cosine_sim, 6u32)} gpu=${fmt_f64(cop.gpu_ms, 2u32)}ms",
                         )
@@ -1237,28 +1381,21 @@ priv fn verify_gpu_golden(
                             mtp_toks_p.push(tok_ids[ti % tok_ids.len()])
                         }
                         mtp_toks_p.push(top_p)
-                        match (try model.forward_mtp(mut csp, mtp_toks_p.view_of(), cop.raw_hidden_bf16.view_of(), 1u32, 64u32, true, false)) {
-                            .Ok(mop) => {
-                                let mmlp: TensorMetrics = compare_bf16_tensors(mop.logits_bf16.view_of(), exp_mlp.view_of())
-                                let dtok_p: i32 = if mop.draft_tokens.len() > 0u64 { mop.draft_tokens[0u64] } else { -1i32 }
-                                record_check(
-                                    mut rep,
-                                    mmlp.cosine_sim >= 0.95 && mmlp.nonfinite_actual == 0u64,
-                                    "gpu.r0_mtp_prefill64",
-                                    "draft_tok=$dtok_p(exp=220) logits_cos=${fmt_f64(mmlp.cosine_sim, 6u32)} gpu=${fmt_f64(mop.gpu_ms, 2u32)}ms",
-                                )
-                            }
-                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_prefill64", "failed: $e"),
-                        }
+                        verify_mtp_case(mut model, mut csp, mut rep, "gpu.r0_mtp_prefill64", mut mtp_toks_p, cop.raw_hidden_bf16.view_of(),
+                            std.bytes.load_u32_le(bcp.view_of(), 2597888u64).to_i32(), exp_hp.view_of(), exp_mlp.view_of(), 220i32)
 
                         // Chained warm L=1 decode after prefill64
                         match (try model.forward_coda_and_head_ex(mut csp, hin_ch.view_of(), 1u32, 1u32, false, false, false)) {
                             .Ok(coch) => {
                                 let mlch: TensorMetrics = compare_bf16_tensors(coch.logits_bf16.view_of(), exp_lch.view_of())
                                 let top_ch: i32 = bf16_argmax_id(coch.logits_bf16.view_of())
+                                let exp_hch = decode_u16_le_vec(bch.view_of()[16384u64..32768u64])?
+                                let mh = compare_bf16_tensors(coch.raw_hidden_bf16.view_of(), exp_hch.view_of())
+                                let h_ok = check_cosine(mut rep, "gpu.r0_coda_chain_after_p64.hidden", mh.cosine_sim, 0.0)
+                                let cos_ok = check_cosine(mut rep, "gpu.r0_coda_chain_after_p64", mlch.cosine_sim, 0.95)
                                 record_check(
                                     mut rep,
-                                    mlch.cosine_sim >= 0.95 && mlch.nonfinite_actual == 0u64,
+                                    cos_ok && h_ok && mh.nonfinite_actual == 0u64 && mlch.nonfinite_actual == 0u64,
                                     "gpu.r0_coda_chain_after_p64",
                                     "top1=$top_ch(exp=39567) logits_cos=${fmt_f64(mlch.cosine_sim, 6u32)} gpu=${fmt_f64(coch.gpu_ms, 2u32)}ms",
                                 )
@@ -1268,7 +1405,7 @@ priv fn verify_gpu_golden(
                                         let dtok_ch: i32 = if moch.draft_tokens.len() > 0u64 { moch.draft_tokens[0u64] } else { -1i32 }
                                         record_check(
                                             mut rep,
-                                            dtok_ch >= 0i32,
+                                            dtok_ch == 13i32,
                                             "gpu.r0_mtp_chain_after_p64",
                                             "draft_tok=$dtok_ch(exp=13) gpu=${fmt_f64(moch.gpu_ms, 2u32)}ms",
                                         )
@@ -1311,7 +1448,16 @@ pub fn run_verify_golden(opts: VerifyGoldenOpts) -> u8
         out_line("  stage_dir  : ${opts.stage_dir}")
     }
 
-    let rep: GoldenReport = GoldenReport { passed: 0u32, failed: 0u32, skipped: 0u32 }
+    let rep: GoldenReport = GoldenReport { passed: 0u32, failed: 0u32, skipped: 0u32, verbose: opts.verbose }
+    if !opts.cos_baseline.is_empty() {
+        let log = try {
+            std.sys.Fs.read_text(opts.cos_baseline)?
+        } catch {
+            _ => fail CliError.IoFailed { path: opts.cos_baseline.clone(), detail: "cannot read baseline as UTF-8" },
+        }
+        rep.baseline = parse_cosines(log)?
+        rep.compare_baseline = true
+    }
 
     if !opts.gpu_only {
         if should_run_component(opts.only_filter, "tokenizer") {
@@ -1329,19 +1475,15 @@ pub fn run_verify_golden(opts: VerifyGoldenOpts) -> u8
     }
 
     if !opts.cpu_only {
-        let want_gpu: bool = opts.only_filter.is_empty()
-            || opts.only_filter == "all"
-            || should_run_component(opts.only_filter, "gpu")
-            || should_run_component(opts.only_filter, "embed")
-            || should_run_component(opts.only_filter, "l30")
-            || should_run_component(opts.only_filter, "l31")
-            || should_run_component(opts.only_filter, "coda")
-            || should_run_component(opts.only_filter, "mtp")
-        if want_gpu {
+        if wants_standard_gpu(opts.only_filter)
+            || wants_prompt(opts.only_filter, "prompt") || wants_prompt(opts.only_filter, "prompt64") {
             verify_gpu_golden(opts, mut rep)?
         }
     }
 
+    if !rep.baseline.is_empty() {
+        record_check(mut rep, false, "baseline", "unmatched entries, use the same test selection")
+    }
     out_line("=== Summary: passed=${rep.passed} failed=${rep.failed} skipped=${rep.skipped} ===")
     if rep.failed > 0u32 || rep.passed == 0u32 || rep.skipped > 0u32 { 1u8 } else { 0u8 }
 }

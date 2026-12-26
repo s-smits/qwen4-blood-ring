@@ -118,90 +118,6 @@ priv fn free_opt_buf(move opt: Option<qwen4_metal.GpuBuffer>) needs { qwen4_meta
     }
 }
 
-/// Fast CPU unified-memory copy between two `STORAGE_SHARED` `GpuBuffer`s.
-@overflow(wrap)
-priv fn copy_gpu_bytes_cpu(
-    src: qwen4_metal.GpuBuffer,
-    src_off: u64,
-    dst: qwen4_metal.GpuBuffer,
-    dst_off: u64,
-    nbytes: u64,
-) needs { std.Unsafe } {
-    if nbytes == 0u64 {
-        return
-    }
-    let s_addr: u64 = src.ptr.raw() + src_off
-    let d_addr: u64 = dst.ptr.raw() + dst_off
-    if (s_addr & 7u64) == 0u64 && (d_addr & 7u64) == 0u64 {
-        let words: u64 = nbytes >> 3u64
-        let sp = std.ffi.Ptr.from_raw<u64>(s_addr)
-        let dp = std.ffi.MutPtr.from_raw<u64>(d_addr)
-        let i: u64 = 0u64
-        while words - i >= 4u64 {
-            dp.write_at(i, sp.read_at(i))
-            dp.write_at(i + 1u64, sp.read_at(i + 1u64))
-            dp.write_at(i + 2u64, sp.read_at(i + 2u64))
-            dp.write_at(i + 3u64, sp.read_at(i + 3u64))
-            i += 4u64
-        }
-        while i < words {
-            dp.write_at(i, sp.read_at(i))
-            i += 1u64
-        }
-        let j: u64 = words << 3u64
-        while j < nbytes {
-            dst.ptr.write_at(dst_off + j, src.ptr.read_at(src_off + j))
-            j += 1u64
-        }
-    } else {
-        let i: u64 = 0u64
-        while i < nbytes {
-            dst.ptr.write_at(dst_off + i, src.ptr.read_at(src_off + i))
-            i += 1u64
-        }
-    }
-}
-
-/// Zeroes a byte range inside a `STORAGE_SHARED` `GpuBuffer` from the CPU side.
-@overflow(wrap)
-priv fn zero_gpu_range_cpu(
-    dst: qwen4_metal.GpuBuffer,
-    dst_off: u64,
-    nbytes: u64,
-) needs { std.Unsafe } {
-    if nbytes == 0u64 {
-        return
-    }
-    let d_addr: u64 = dst.ptr.raw() + dst_off
-    if (d_addr & 7u64) == 0u64 {
-        let words: u64 = nbytes >> 3u64
-        let dp = std.ffi.MutPtr.from_raw<u64>(d_addr)
-        let i: u64 = 0u64
-        while words - i >= 4u64 {
-            dp.write_at(i, 0u64)
-            dp.write_at(i + 1u64, 0u64)
-            dp.write_at(i + 2u64, 0u64)
-            dp.write_at(i + 3u64, 0u64)
-            i += 4u64
-        }
-        while i < words {
-            dp.write_at(i, 0u64)
-            i += 1u64
-        }
-        let j: u64 = words << 3u64
-        while j < nbytes {
-            dst.ptr.write_at(dst_off + j, 0u8)
-            j += 1u64
-        }
-    } else {
-        let i: u64 = 0u64
-        while i < nbytes {
-            dst.ptr.write_at(dst_off + i, 0u8)
-            i += 1u64
-        }
-    }
-}
-
 /// Grows a `[hkv, cap, row_bytes]` slab linearly from `old_cap` to `new_cap`, copying only
 /// `live_tokens` per KV head, zeroing ONLY the newly grown tail `[copy_tokens..new_cap)` per
 /// head (avoiding redundant full-slab CPU zeroing over live prefixes), and immediately freeing
@@ -228,10 +144,10 @@ priv fn grow_kv_slab(
             let dst_base: u64 = h * head_new_bytes
             if copy_bytes > 0u64 {
                 let src_base: u64 = h * head_old_bytes
-                copy_gpu_bytes_cpu(old_ref, src_base, new_buf, dst_base, copy_bytes)
+                qwen4_metal.copy_shared_bytes(old_ref, src_base, new_buf, dst_base, copy_bytes)
             }
             if tail_bytes > 0u64 {
-                zero_gpu_range_cpu(new_buf, dst_base + copy_bytes, tail_bytes)
+                qwen4_metal.zero_shared_bytes(new_buf, dst_base + copy_bytes, tail_bytes)
             }
         }
     } else {
@@ -267,6 +183,9 @@ pub struct GdnState {
     pub proj_stride: u32,
     pub max_verify_steps: u32,
     pub pending_replay_keep: u32,
+    /// GPU transactions allocate empty slots before encoding. Until a
+    /// candidate completes, the live state is still the pre-verify state.
+    priv awaiting_candidate: bool = false,
 }
 
 /// Allocates a zero-initialized `GdnState` (`conv_state` + `ssm_state`; rollback buffers stay lazy).
@@ -315,17 +234,25 @@ pub fn GdnState.new(
     }
 }
 
+/// A separate convolution destination avoids a blit encoder between layers.
+/// Decode uses only this small buffer. Verification also needs the FP32 state.
+pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalContext)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
+{
+    if gdn.snap_conv.is_none() {
+        let b = alloc_zero_buf(ctx, gdn.conv_state.len)?
+        let prev = std.mem.replace(mut gdn.snap_conv, .Some(move b))
+        free_opt_buf(move prev)
+    }
+}
+
 /// Lazily allocates speculative rollback buffers (`snap_conv`, `snap_ssm`, `last_window`,
 /// `last_proj`) on first use. No-op once allocated.
 pub fn GdnState.ensure_rollback_buffers(
     mut gdn: GdnState,
     ctx: qwen4_metal.MetalContext,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    if gdn.snap_conv.is_none() {
-        let b = alloc_zero_buf(ctx, gdn.conv_state.len)?
-        let prev = std.mem.replace(mut gdn.snap_conv, .Some(move b))
-        free_opt_buf(move prev)
-    }
+    gdn.ensure_conv_target(ctx)?
     if gdn.snap_ssm.is_none() {
         let b = alloc_zero_buf(ctx, gdn.ssm_state.len)?
         let prev = std.mem.replace(mut gdn.snap_ssm, .Some(move b))
@@ -346,6 +273,22 @@ pub fn GdnState.ensure_rollback_buffers(
     }
 }
 
+/// The caller checks both slots first. Swapping the pair also restores a
+/// rejected block without copying the FP32 recurrent state back on the CPU.
+pub fn GdnState.exchange_conv(mut gdn: GdnState) {
+    if std.mem.replace(mut gdn.snap_conv, .None) is .Some(next) {
+        gdn.snap_conv = .Some(std.mem.replace(mut gdn.conv_state, move next))
+    }
+}
+
+pub fn GdnState.exchange_candidate(mut gdn: GdnState) {
+    gdn.awaiting_candidate = false
+    gdn.exchange_conv()
+    if std.mem.replace(mut gdn.snap_ssm, .None) is .Some(next) {
+        gdn.snap_ssm = .Some(std.mem.replace(mut gdn.ssm_state, move next))
+    }
+}
+
 /// Snapshots current `(conv_state, ssm_state)` into `(snap_conv, snap_ssm)`.
 pub fn GdnState.snapshot_for_spec(
     mut gdn: GdnState,
@@ -354,10 +297,10 @@ pub fn GdnState.snapshot_for_spec(
     gdn.ensure_rollback_buffers(ctx)?
     gdn.pending_replay_keep = 0u32
     if gdn.snap_conv is .Some(sc) {
-        copy_gpu_bytes_cpu(gdn.conv_state, 0u64, sc, 0u64, gdn.conv_state.len)
+        qwen4_metal.copy_shared_bytes(gdn.conv_state, 0u64, sc, 0u64, gdn.conv_state.len)
     }
     if gdn.snap_ssm is .Some(ss) {
-        copy_gpu_bytes_cpu(gdn.ssm_state, 0u64, ss, 0u64, gdn.ssm_state.len)
+        qwen4_metal.copy_shared_bytes(gdn.ssm_state, 0u64, ss, 0u64, gdn.ssm_state.len)
     }
 }
 
@@ -371,7 +314,7 @@ pub fn GdnState.commit_spec(
     mut gdn: GdnState,
     keep: u32,
     block_size: u32,
-) needs { std.Unsafe } fails { CacheError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if keep > block_size {
         fail .InvalidKeepCount { keep, block_size }
     }
@@ -380,14 +323,13 @@ pub fn GdnState.commit_spec(
         return
     }
     if keep == 0u32 {
-        let .Some(sc) = gdn.snap_conv else {
+        if gdn.snap_conv.is_none() {
             fail .MissingRollbackBuffer { msg: "GdnState.snap_conv not initialized" }
         }
-        let .Some(ss) = gdn.snap_ssm else {
+        if gdn.snap_ssm.is_none() {
             fail .MissingRollbackBuffer { msg: "GdnState.snap_ssm not initialized" }
         }
-        copy_gpu_bytes_cpu(sc, 0u64, gdn.conv_state, 0u64, gdn.conv_state.len)
-        copy_gpu_bytes_cpu(ss, 0u64, gdn.ssm_state, 0u64, gdn.ssm_state.len)
+        gdn.exchange_candidate()
         gdn.pending_replay_keep = 0u32
         return
     }
@@ -399,12 +341,12 @@ pub fn GdnState.commit_spec(
     if src_off + gdn.conv_state.len > win.len {
         fail .InvalidKeepCount { keep, block_size }
     }
-    copy_gpu_bytes_cpu(win, src_off, gdn.conv_state, 0u64, gdn.conv_state.len)
+    qwen4_metal.copy_shared_bytes(win, src_off, gdn.conv_state, 0u64, gdn.conv_state.len)
     gdn.pending_replay_keep = keep
 }
 
 /// Resets `conv_state` and `ssm_state` to zero.
-pub fn GdnState.reset(mut gdn: GdnState) needs { std.Unsafe } {
+pub fn GdnState.reset(mut gdn: GdnState) needs { qwen4_metal.MetalSys, std.Unsafe } {
     gdn.conv_state.zero_cpu()
     gdn.ssm_state.zero_cpu()
     gdn.pending_replay_keep = 0u32
@@ -733,10 +675,10 @@ pub fn RingTailQsaCache.ensure_pooled_capacity(
     let copy_blocks: u32 = if cache.pooled_blocks < new_cap { cache.pooled_blocks } else { new_cap }
     let copy_bytes: u64 = copy_blocks.to_u64() * row_bytes
     if copy_bytes > 0u64 {
-        copy_gpu_bytes_cpu(cache.pooled_index_keys, 0u64, new_buf, 0u64, copy_bytes)
+        qwen4_metal.copy_shared_bytes(cache.pooled_index_keys, 0u64, new_buf, 0u64, copy_bytes)
     }
     if total_bytes > copy_bytes {
-        zero_gpu_range_cpu(new_buf, copy_bytes, total_bytes - copy_bytes)
+        qwen4_metal.zero_shared_bytes(new_buf, copy_bytes, total_bytes - copy_bytes)
     }
     let old_buf = std.mem.replace(mut cache.pooled_index_keys, move new_buf)
     qwen4_metal.free_buffer(move old_buf)
@@ -770,8 +712,8 @@ pub fn RingTailQsaCache.ensure_raw_capacity(
             },
         }
         if cache.index_offset > 0u32 {
-            copy_gpu_bytes_cpu(cache.raw_tail_k, 0u64, new_k, 0u64, cache.index_offset.to_u64() * row_bytes)
-            copy_gpu_bytes_cpu(cache.raw_tail_pos, 0u64, new_p, 0u64, cache.index_offset.to_u64() * 4u64)
+            qwen4_metal.copy_shared_bytes(cache.raw_tail_k, 0u64, new_k, 0u64, cache.index_offset.to_u64() * row_bytes)
+            qwen4_metal.copy_shared_bytes(cache.raw_tail_pos, 0u64, new_p, 0u64, cache.index_offset.to_u64() * 4u64)
         }
         let old_k = std.mem.replace(mut cache.raw_tail_k, move new_k)
         let old_p = std.mem.replace(mut cache.raw_tail_pos, move new_p)
@@ -805,8 +747,8 @@ pub fn RingTailQsaCache.ensure_raw_capacity(
     for t in cache.raw_base_offset.to_u64()..cache.index_offset.to_u64() {
         let src_slot: u64 = t % old_cap.to_u64()
         let dst_slot: u64 = t % new_cap.to_u64()
-        copy_gpu_bytes_cpu(cache.raw_tail_k, src_slot * row_bytes, new_k, dst_slot * row_bytes, row_bytes)
-        copy_gpu_bytes_cpu(cache.raw_tail_pos, src_slot * 4u64, new_p, dst_slot * 4u64, 4u64)
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_k, src_slot * row_bytes, new_k, dst_slot * row_bytes, row_bytes)
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_pos, src_slot * 4u64, new_p, dst_slot * 4u64, 4u64)
     }
     let old_k = std.mem.replace(mut cache.raw_tail_k, move new_k)
     let old_p = std.mem.replace(mut cache.raw_tail_pos, move new_p)
@@ -849,8 +791,8 @@ pub fn RingTailQsaCache.compact_raw_tail(
     for t in keep_start.to_u64()..cache.index_offset.to_u64() {
         let src_slot: u64 = t % old_cap.to_u64()
         let dst_slot: u64 = t % new_cap.to_u64()
-        copy_gpu_bytes_cpu(cache.raw_tail_k, src_slot * row_bytes, new_k, dst_slot * row_bytes, row_bytes)
-        copy_gpu_bytes_cpu(cache.raw_tail_pos, src_slot * 4u64, new_p, dst_slot * 4u64, 4u64)
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_k, src_slot * row_bytes, new_k, dst_slot * row_bytes, row_bytes)
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_pos, src_slot * 4u64, new_p, dst_slot * 4u64, 4u64)
     }
     let old_k = std.mem.replace(mut cache.raw_tail_k, move new_k)
     let old_p = std.mem.replace(mut cache.raw_tail_pos, move new_p)
@@ -962,7 +904,7 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
 /// Captures exact metadata + unpooled partial-block raw tail (`<= 3` tokens when pooled)
 /// for prefix caching or arbitrary-length rollback. Zero GPU dispatches.
 pub fn snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     let idx_off: u32 = cache.index_offset
@@ -1026,7 +968,7 @@ pub fn snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
 
 /// Companion dot-call method for `snapshot_meta`.
 pub fn RingTailQsaCache.snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     snapshot_meta(cache)?
@@ -1036,7 +978,7 @@ pub fn RingTailQsaCache.snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapsho
 /// Supports rolling back arbitrarily many generated tokens past `RING_TAIL_RAW_CAP`
 /// with 0.0000 drift against a fresh prefill.
 pub fn restore_meta(mut cache: RingTailQsaCache, snap: QsaMetaSnapshot)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     if snap.compress_ratio != cache.compress_ratio {
@@ -1101,7 +1043,7 @@ pub fn restore_meta(mut cache: RingTailQsaCache, snap: QsaMetaSnapshot)
 
 /// Companion dot-call method for `restore_meta`.
 pub fn RingTailQsaCache.restore_meta(mut cache: RingTailQsaCache, snap: QsaMetaSnapshot)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     restore_meta(mut cache, snap)?
@@ -1237,7 +1179,7 @@ pub fn PleConvCache.snapshot_for_spec(
     ple.spec_input_ids.clear()
     if ple.snap_conv is .Some(sc) {
         if ple.has_conv_state {
-            copy_gpu_bytes_cpu(ple.conv_cache, 0u64, sc, 0u64, ple.conv_cache.len)
+            qwen4_metal.copy_shared_bytes(ple.conv_cache, 0u64, sc, 0u64, ple.conv_cache.len)
         } else {
             sc.zero_cpu()
         }
@@ -1260,7 +1202,7 @@ pub fn PleConvCache.commit_spec(
     mut ple: PleConvCache,
     keep: u32,
     block_size: u32,
-) needs { std.Unsafe } fails { CacheError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if keep > block_size {
         fail .InvalidKeepCount { keep, block_size }
     }
@@ -1272,7 +1214,7 @@ pub fn PleConvCache.commit_spec(
         ple.tok_hist = ple.snap_tok_hist
         ple.has_conv_state = ple.snap_has_conv
         if ple.snap_conv is .Some(sc) {
-            copy_gpu_bytes_cpu(sc, 0u64, ple.conv_cache, 0u64, ple.conv_cache.len)
+            qwen4_metal.copy_shared_bytes(sc, 0u64, ple.conv_cache, 0u64, ple.conv_cache.len)
         } else {
             ple.conv_cache.zero_cpu()
         }
@@ -1309,9 +1251,9 @@ pub fn PleConvCache.commit_spec(
         let dst_off: u64 = r * row_bytes
         if src_row < s_u64 {
             if ple.snap_has_conv {
-                copy_gpu_bytes_cpu(sc, src_row * row_bytes, ple.conv_cache, dst_off, row_bytes)
+                qwen4_metal.copy_shared_bytes(sc, src_row * row_bytes, ple.conv_cache, dst_off, row_bytes)
             } else {
-                zero_gpu_range_cpu(ple.conv_cache, dst_off, row_bytes)
+                qwen4_metal.zero_shared_bytes(ple.conv_cache, dst_off, row_bytes)
             }
         } else {
             let in_row: u64 = src_row - s_u64
@@ -1319,7 +1261,7 @@ pub fn PleConvCache.commit_spec(
             if in_off + row_bytes > sci.len {
                 fail .InvalidKeepCount { keep, block_size }
             }
-            copy_gpu_bytes_cpu(sci, in_off, ple.conv_cache, dst_off, row_bytes)
+            qwen4_metal.copy_shared_bytes(sci, in_off, ple.conv_cache, dst_off, row_bytes)
         }
     }
     ple.has_conv_state = true
@@ -1327,7 +1269,7 @@ pub fn PleConvCache.commit_spec(
 }
 
 /// Resets `PleConvCache` to initial empty state (`conv_cache = 0`, `tok_hist = [eos, eos]`).
-pub fn PleConvCache.reset(mut ple: PleConvCache) needs { std.Unsafe } {
+pub fn PleConvCache.reset(mut ple: PleConvCache) needs { qwen4_metal.MetalSys, std.Unsafe } {
     ple.conv_cache.zero_cpu()
     ple.tok_hist = [ple.eos_token_id, ple.eos_token_id]
     ple.has_conv_state = false
@@ -1593,11 +1535,16 @@ pub fn SequenceCache.layer_count(seq: SequenceCache) -> u64 {
     seq.layer_ids.len()
 }
 
+// The low-level GPU encoder snapshots the old state and updates it in
+// place. StageModel instead writes a candidate and publishes it on success.
+@derive(Copy)
+priv enum GdnTransaction { CpuSnapshot, GpuSnapshot, Candidate }
+
 priv fn begin_spec_tx_impl(
     mut seq: SequenceCache,
     ctx: qwen4_metal.MetalContext,
     block_size: u32,
-    cpu_snapshot_gdn: bool,
+    mode: GdnTransaction,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
     if seq.spec_tx.is_some() {
         fail .SpecTxAlreadyActive
@@ -1607,7 +1554,8 @@ priv fn begin_spec_tx_impl(
     }
 
     for g in mut seq.gdn_states {
-        if cpu_snapshot_gdn {
+        g.awaiting_candidate = mode is .Candidate
+        if mode is .CpuSnapshot {
             g.snapshot_for_spec(ctx)?
         } else {
             g.ensure_rollback_buffers(ctx)?
@@ -1654,7 +1602,7 @@ pub fn begin_spec_tx(
     ctx: qwen4_metal.MetalContext,
     block_size: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    begin_spec_tx_impl(mut seq, ctx, block_size, true)?
+    begin_spec_tx_impl(mut seq, ctx, block_size, .CpuSnapshot)?
 }
 
 /// Companion dot-call method for `begin_spec_tx`.
@@ -1675,7 +1623,7 @@ pub fn begin_spec_tx_gpu_owned(
     ctx: qwen4_metal.MetalContext,
     block_size: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    begin_spec_tx_impl(mut seq, ctx, block_size, false)?
+    begin_spec_tx_impl(mut seq, ctx, block_size, .GpuSnapshot)?
 }
 
 /// Companion dot-call method for `begin_spec_tx_gpu_owned`.
@@ -1693,7 +1641,7 @@ pub fn SequenceCache.begin_spec_tx_gpu_owned(
 /// - Restores GDN `conv_state` (and `ssm_state` when `keep == 0` or `keep == block_size`;
 ///   for `0 < keep < block_size`, marks `gdn.pending_replay_keep = keep` for GPU replay).
 pub fn commit_spec_tx(mut seq: SequenceCache, keep: u32)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     let .Some(tx) = std.mem.replace(mut seq.spec_tx, .None) else {
@@ -1706,7 +1654,8 @@ pub fn commit_spec_tx(mut seq: SequenceCache, keep: u32)
     }
 
     for g in mut seq.gdn_states {
-        g.commit_spec(keep, tx.block_size)?
+        if !g.awaiting_candidate { g.commit_spec(keep, tx.block_size)? }
+        g.awaiting_candidate = false
     }
 
     for qi in 0u64..seq.qsa_caches.len() {
@@ -1759,7 +1708,7 @@ pub fn commit_spec_tx(mut seq: SequenceCache, keep: u32)
 
 /// Companion dot-call method for `commit_spec_tx`.
 pub fn SequenceCache.commit_spec_tx(mut seq: SequenceCache, keep: u32)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     commit_spec_tx(mut seq, keep)?
@@ -1801,12 +1750,12 @@ pub fn SequenceCache.commit_spec_tx_gpu(
 }
 
 /// Aborts an active speculative transaction, rolling every layer cleanly back to `start_offset`.
-pub fn abort_spec_tx(mut seq: SequenceCache) needs { std.Unsafe } fails { CacheError } {
+pub fn abort_spec_tx(mut seq: SequenceCache) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     commit_spec_tx(mut seq, 0u32)?
 }
 
 /// Companion dot-call method for `abort_spec_tx`.
-pub fn SequenceCache.abort_spec_tx(mut seq: SequenceCache) needs { std.Unsafe } fails { CacheError } {
+pub fn SequenceCache.abort_spec_tx(mut seq: SequenceCache) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     abort_spec_tx(mut seq)?
 }
 
@@ -1822,7 +1771,7 @@ pub fn SequenceCache.has_pending_gdn_replay(seq: SequenceCache) -> bool {
 
 /// Captures a complete RAM prefix snapshot across all GDN layers, QSA layers, PLE, and MTP.
 pub fn SequenceCache.snapshot_prefix(seq: SequenceCache) -> SequencePrefixSnapshot
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { CacheError }
 {
     let gdn_snaps: Vec<GdnHostSnapshot> = Vec.with_capacity<GdnHostSnapshot>(seq.gdn_states.len())
@@ -1882,7 +1831,7 @@ pub fn SequenceCache.snapshot_prefix(seq: SequenceCache) -> SequencePrefixSnapsh
 pub fn SequenceCache.restore_prefix(
     mut seq: SequenceCache,
     snap: SequencePrefixSnapshot,
-) needs { std.Unsafe } fails { CacheError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if snap.gdn_snaps.len() != seq.gdn_states.len() || snap.qsa_snaps.len() != seq.qsa_caches.len() {
         fail .InvalidSnapshot {
             msg: "prefix snapshot layer counts mismatch sequence cache",
@@ -2334,7 +2283,25 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
             assert false
         }
         assert snap_check[0] == snap_marker[0] && snap_check[1] == snap_marker[1]
-        seq.commit_spec_tx(2u32)?
+        // Emulate the direct encoder's completed snapshot and in-place update.
+        let cmd = ctx.begin_batch()?
+        if seq.gdn_states[0].snap_conv is .Some(dst) {
+            cmd.blit_copy(seq.gdn_states[0].conv_state.as_ref(), dst.as_ref(), dst.len)?
+        }
+        if seq.gdn_states[0].snap_ssm is .Some(dst) {
+            cmd.blit_copy(seq.gdn_states[0].ssm_state.as_ref(), dst.as_ref(), dst.len)?
+        }
+        cmd.blit_zero(seq.gdn_states[0].conv_state.as_ref(), seq.gdn_states[0].conv_state.len)?
+        let _ = cmd.commit_and_wait()?
+        seq.abort_spec_tx()?
+        seq.gdn_states[0].conv_state.read_u16_slice(0u64, mut snap_check)?
+        assert snap_check == conv_marker
+        // With a separate candidate, failure before submission leaves
+        // the live state untouched even though the other slot is stale.
+        begin_spec_tx_impl(mut seq, ctx, 2u32, .Candidate)?
+        seq.abort_spec_tx()?
+        seq.gdn_states[0].conv_state.read_u16_slice(0u64, mut snap_check)?
+        assert snap_check == conv_marker
 
         // Verify SequenceCache.reset releases GDN & PLE rollback buffers back to .None
         let bytes_with_rollback: u64 = seq.total_bytes()
@@ -2358,7 +2325,8 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         assert seq.gdn_states[0].snap_ssm.is_some()
         assert seq.gdn_states[0].last_window.is_some()
         assert seq.gdn_states[0].last_proj.is_some()
-        seq.commit_spec_tx(2u32)?
+        seq.commit_spec_tx(1u32)?
+        assert seq.gdn_states[0].pending_replay_keep == 1u32
 
         seq.free_all()
     }

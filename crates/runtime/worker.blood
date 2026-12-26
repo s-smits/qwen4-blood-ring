@@ -7,12 +7,12 @@ namespace qwen4_runtime
 //   1. RX / Pre-Decode Thread(s): listens on `listen_host:listen_port` (or
 //      reverse-dials `upstream_host:listen_port` for R1 in 4/5-Air & R2 in
 //      3-Air), accepts 1..4 striped tuned TCP sockets, decodes raw BF16
-//      (zero-copy recycled 4x256 KiB ingress slots, skipping Vec<u16> copies!)
+//      (recycled RX bytes, skipping Vec<u16> copies)
 //      or SIMD WHT6/WHT5/INT8 activations OFF-GPU, and on `has_ple` ranks runs
 //      16-thread SSD PLE lookup (`qwen4_ple`) off-GPU before pushing ready
 //      `WorkItem`s onto the GPU `Channel`.
-//   2. Dedicated Single GPU Thread: owns `StageModel`, `IoActivationRing`
-//      (`4 x 256 KiB` ingress + `2 x 256 KiB` egress `StorageModeShared`
+//   2. Dedicated Single GPU Thread: owns `StageModel`, `WorkerIoRing`
+//      (`2 x 256 KiB` in-place `StorageModeShared`
 //      `GpuBuffer`s isolated from `ScratchArena`), per-`req_id`
 //      `Map<u32, SequenceCache>`, 256-entry `EvictedTombstoneRing` (preventing
 //      4-socket Wi-Fi reset-vs-batch resurrection races), RAM prefix snapshots,
@@ -53,8 +53,8 @@ pub const WORKER_PLE_DEFAULT_EOS: i64 = 248_044i64
 /// against late `MSG_STEP_BATCH` frames resurrecting an already-reset `req_id`.
 pub const TOMBSTONE_RING_CAP: u64 = 256u64
 
-/// Default `WorkerIoRing` dimensions: `4 x 256 KiB` ingress + `2 x 256 KiB` egress
-/// `StorageModeShared` `GpuBuffer`s (`1.5 MiB` total; fits up to `B=4, L=4, H=8192` BF16).
+/// Default `WorkerIoRing` dimensions: `2 x 256 KiB` in-place
+/// `StorageModeShared` `GpuBuffer`s (`512 KiB` total; fits up to `B=4, L=4, H=8192` BF16).
 pub const IO_RING_INGRESS_SLOTS: u64 = 4u64
 pub const IO_RING_EGRESS_SLOTS: u64 = 2u64
 pub const IO_RING_SLOT_BYTES: u64 = 262_144u64
@@ -85,7 +85,7 @@ pub struct WorkerConfig {
     pub is_tail_rank: bool = false,
     /// Ring tail worker rank (`3` for 3/4-Air, `4` for 5-Air). Never hardcoded inside dispatch.
     pub tail_rank: u32 = 3u32,
-    /// Number of pipeline slots for `IoActivationRing` ingress buffers (default `4`).
+    /// Number of recycled RX byte buffers (default `4`).
     pub pipeline_slots: u32 = 4u32,
     /// Run Metal `L=1` & `L=4` warmup passes before accepting ring traffic.
     pub enable_warmup: bool = true,
@@ -332,54 +332,22 @@ pub fn EvictedTombstoneRing.active_len(r: EvictedTombstoneRing) -> u64 {
 }
 
 // ============================================================================
-// Zero-Copy `WorkerIoRing` (`4 x 256 KiB` Ingress + `2 x 256 KiB` Ping-Pong Egress
-// `StorageModeShared` `GpuBuffer`s Isolated from `ScratchArena`)
-// ============================================================================
-
-/// Pre-allocated unified-memory (`StorageModeShared`) activation staging ring owned
-/// by the Dedicated Single GPU Thread:
-/// - `ingress`: `pipeline_slots` (`4`) x `256 KiB` `GpuBuffer`s so incoming raw BF16
-///   decode frames never overwrite `ScratchArena` while Metal is executing.
-/// - `egress`: `2` x `256 KiB` ping-pong `GpuBuffer`s paired with `egress_free_rx/tx`
-///   slot tokens so `AsyncSender` fires atomic `writev` (`send_frame_gpu_raw` /
-///   `send_raw_bf16_gpu_fast`) straight out of `StorageModeShared` Metal memory!
-/// - `h_in_u16_scratch`: single reusable host BF16 view buffer (zero per-step alloc).
+/// Shared activation slots. A raw hop writes into the same allocation that
+/// the GPU updates and the sender retains until writev completes.
 pub linear struct WorkerIoRing {
-    pub ingress: Vec<qwen4_metal.GpuBuffer>,
     pub egress: Vec<qwen4_metal.GpuBuffer>,
     priv egress_free_rx: std.sync.Channel<u64>,
     priv egress_free_tx: std.sync.Sink<u64>,
     pub slot_bytes: u64,
-    pub ingress_cursor: u64,
-    pub egress_cursor: u64,
-    pub h_in_u16_scratch: Vec<u16>,
-    pub h_in_u16_len: u64,
 }
 
-/// Allocates `ingress_slots` (default 4) + `egress_slots` (default 2) `StorageModeShared`
-/// Metal buffers of `slot_bytes` (default 256 KiB) each.
 pub fn WorkerIoRing.alloc(
     ctx: qwen4_metal.MetalContext,
-    ingress_slots: u64,
     egress_slots: u64,
     slot_bytes: u64,
 ) -> WorkerIoRing needs { qwen4_metal.MetalSys } fails { RuntimeError } {
-    let eff_in: u64 = if ingress_slots == 0u64 { IO_RING_INGRESS_SLOTS } else { ingress_slots }
     let eff_out: u64 = if egress_slots == 0u64 { IO_RING_EGRESS_SLOTS } else { egress_slots }
     let eff_bytes: u64 = if slot_bytes == 0u64 { IO_RING_SLOT_BYTES } else { slot_bytes }
-
-    let ingress: Vec<qwen4_metal.GpuBuffer> = Vec.with_capacity<qwen4_metal.GpuBuffer>(eff_in)
-    for _i in 0u64..eff_in {
-        match (try ctx.alloc_shared(eff_bytes)) {
-            .Ok(buf) => ingress.push(move buf),
-            .Err(me) => {
-                for prev in move ingress {
-                    qwen4_metal.free_buffer(move prev)
-                }
-                fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } }
-            },
-        }
-    }
 
     let egress: Vec<qwen4_metal.GpuBuffer> = Vec.with_capacity<qwen4_metal.GpuBuffer>(eff_out)
     for _i in 0u64..eff_out {
@@ -387,9 +355,6 @@ pub fn WorkerIoRing.alloc(
             .Ok(buf) => egress.push(move buf),
             .Err(me) => {
                 for prev in move egress {
-                    qwen4_metal.free_buffer(move prev)
-                }
-                for prev in move ingress {
                     qwen4_metal.free_buffer(move prev)
                 }
                 fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } }
@@ -404,15 +369,10 @@ pub fn WorkerIoRing.alloc(
     }
 
     WorkerIoRing {
-        ingress: move ingress,
         egress: move egress,
         egress_free_rx: move egress_free_rx,
         egress_free_tx: move egress_free_tx,
         slot_bytes: eff_bytes,
-        ingress_cursor: 0u64,
-        egress_cursor: 0u64,
-        h_in_u16_scratch: Vec.filled<u16>(eff_bytes / 2u64, 0u16),
-        h_in_u16_len: 0u64,
     }
 }
 
@@ -427,46 +387,12 @@ pub fn WorkerIoRing.return_egress_slot(ring: WorkerIoRing, slot_idx: u64) {
     let _ = ring.egress_free_tx.send(slot_idx)
 }
 
-/// Stages raw little-endian BF16 wire bytes into the next `StorageModeShared` ingress
-/// `GpuBuffer` slot (isolated from `ScratchArena`) and mirrors them into the pre-sized
-/// `h_in_u16_scratch` buffer with zero per-step heap allocations when `raw_bytes.len() <= slot_bytes`.
-@overflow(wrap)
-pub fn WorkerIoRing.stage_ingress_raw_bf16(
-    mut ring: WorkerIoRing,
-    raw_bytes: [u8],
-) -> Option<u64> needs { std.Unsafe } {
-    let n_bytes: u64 = raw_bytes.len()
-    let n_u16: u64 = n_bytes / 2u64
-    let slot_opt: Option<u64> = if n_bytes > 0u64 && n_bytes <= ring.slot_bytes && !ring.ingress.is_empty() {
-        let slot: u64 = ring.ingress_cursor % ring.ingress.len()
-        ring.ingress_cursor = (slot + 1u64) % ring.ingress.len()
-        let ok: bool = match (try qwen4_metal.write_u8_slice(ring.ingress[slot], 0u64, raw_bytes)) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
-        if ok { .Some(slot) } else { .None }
-    } else {
-        .None
+priv fn wk_acquire_slot(ring: WorkerIoRing, n_bytes: u64) -> Option<u64> {
+    if n_bytes == 0u64 || n_bytes > ring.slot_bytes { return .None }
+    match ring.egress_free_rx.try_recv() {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
     }
-
-    if ring.h_in_u16_scratch.len() < n_u16 {
-        let need_extra: u64 = n_u16 - ring.h_in_u16_scratch.len()
-        ring.h_in_u16_scratch.reserve(need_extra)
-        for _i in 0u64..need_extra {
-            ring.h_in_u16_scratch.push(0u16)
-        }
-    }
-    ring.h_in_u16_len = n_u16
-    if slot_opt is .Some(slot) {
-        let dst_m = ring.h_in_u16_scratch.slice_mut(0u64, n_u16)
-        let _ = try qwen4_metal.read_u16_slice(ring.ingress[slot], 0u64, mut dst_m)
-    } else {
-        let dst_m = ring.h_in_u16_scratch.slice_mut(0u64, n_u16)
-        for i in 0u64..n_u16 {
-            dst_m[i] = std.bytes.load_u16_le(raw_bytes, i * 2u64)
-        }
-    }
-    slot_opt
 }
 
 /// Acquires a free ping-pong `StorageModeShared` egress `GpuBuffer` slot without blocking
@@ -476,18 +402,9 @@ pub fn WorkerIoRing.stage_ingress_raw_bf16(
 pub fn WorkerIoRing.try_stage_egress_gpu(
     ring: WorkerIoRing,
     h_bf16: [u16],
-) -> Option<(u64, u64, u64)> needs { std.Unsafe } {
+) -> Option<(u64, u64, u64)> needs { qwen4_metal.MetalSys, std.Unsafe } {
     let n_bytes: u64 = h_bf16.len() * 2u64
-    if n_bytes == 0u64 || n_bytes > ring.slot_bytes || ring.egress.is_empty() {
-        return .None
-    }
-    let slot: u64 = match ring.egress_free_rx.try_recv() {
-        .Ok(s) => s,
-        .Err(_) => return .None,
-    }
-    if slot >= ring.egress.len() {
-        return .None
-    }
+    let .Some(slot) = wk_acquire_slot(ring, n_bytes) else { return .None }
     match (try qwen4_metal.write_u16_slice(ring.egress[slot], 0u64, h_bf16)) {
         .Ok(_) => .Some((slot, ring.egress[slot].ptr.raw(), n_bytes)),
         .Err(_) => {
@@ -497,61 +414,11 @@ pub fn WorkerIoRing.try_stage_egress_gpu(
     }
 }
 
-/// Stages outgoing BF16 activations into the next ping-pong `StorageModeShared` egress
-/// `GpuBuffer` slot and copies contiguous little-endian bytes into `dst_bytes` (fallback
-/// when callers need an owned `Bytes` copy).
-@overflow(wrap)
-pub fn WorkerIoRing.stage_egress_bf16(
-    mut ring: WorkerIoRing,
-    h_bf16: [u16],
-    mut dst_bytes: std.bytes.Bytes,
-) -> Option<u64> needs { std.Unsafe } {
-    let n_u16: u64 = h_bf16.len()
-    let n_bytes: u64 = n_u16 * 2u64
-    let slot_opt: Option<u64> = if n_bytes > 0u64 && n_bytes <= ring.slot_bytes && !ring.egress.is_empty() {
-        let slot: u64 = ring.egress_cursor % ring.egress.len()
-        ring.egress_cursor = (slot + 1u64) % ring.egress.len()
-        let ok: bool = match (try qwen4_metal.write_u16_slice(ring.egress[slot], 0u64, h_bf16)) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
-        if ok { .Some(slot) } else { .None }
-    } else {
-        .None
-    }
-
-    if slot_opt is .Some(slot) {
-        dst_bytes.resize(n_bytes, 0u8)
-        let dst_m = dst_bytes.slice_mut(0u64, n_bytes)
-        let _ = try qwen4_metal.read_u8_slice(ring.egress[slot], 0u64, mut dst_m)
-    } else {
-        wk_bf16_u16_to_le_bytes(h_bf16, mut dst_bytes)
-    }
-    slot_opt
-}
-
-/// Returns a `BufferRef` view into ingress slot `slot`.
-pub fn WorkerIoRing.ingress_ref(ring: WorkerIoRing, slot: u64, byte_len: u64) -> qwen4_metal.BufferRef {
-    let idx: u64 = slot % ring.ingress.len()
-    let clamped: u64 = if byte_len <= ring.slot_bytes { byte_len } else { ring.slot_bytes }
-    qwen4_metal.BufferRef.new(ring.ingress[idx].handle, 0u64, clamped)
-}
-
-/// Returns a `BufferRef` view into egress slot `slot`.
-pub fn WorkerIoRing.egress_ref(ring: WorkerIoRing, slot: u64, byte_len: u64) -> qwen4_metal.BufferRef {
-    let idx: u64 = slot % ring.egress.len()
-    let clamped: u64 = if byte_len <= ring.slot_bytes { byte_len } else { ring.slot_bytes }
-    qwen4_metal.BufferRef.new(ring.egress[idx].handle, 0u64, clamped)
-}
-
 /// Releases every Metal `StorageModeShared` buffer and slot channel owned by `ring`.
 pub fn WorkerIoRing.free(move ring: WorkerIoRing) needs { qwen4_metal.MetalSys } {
-    let WorkerIoRing { ingress, egress, egress_free_rx, egress_free_tx, .. } = move ring
+    let WorkerIoRing { egress, egress_free_rx, egress_free_tx, .. } = move ring
     std.sync.Sink.release(move egress_free_tx)
     std.sync.Channel.release(move egress_free_rx)
-    for b in move ingress {
-        qwen4_metal.free_buffer(move b)
-    }
     for b in move egress {
         qwen4_metal.free_buffer(move b)
     }
@@ -1508,7 +1375,7 @@ pub fn AsyncSender.send_gpu_raw_egress(
     }
 }
 
-/// Enqueues pre-staged raw BF16 bytes (from `IoActivationRing`) for single-`writev` send
+/// Enqueues pre-staged raw BF16 bytes (from `WorkerIoRing`) for single-`writev` send
 /// and automatic buffer recycling (zero per-step allocation on Ethernet/USB4 decode!).
 pub fn AsyncSender.send_raw_activation_bytes(
     sender: AsyncSender,
@@ -1636,6 +1503,43 @@ priv fn wk_extract_step_tensors(
     (move toks_opt, move h_opt, batch, seq_len)
 }
 
+/// Expand only explicitly marked first-hop WHT6 embeddings. Consume the
+/// marker so it cannot be propagated with later layers' full-width outputs.
+priv fn wk_expand_embeddings(mut d: qwen4_wire.DecodedPayload, hidden: u64) fails { qwen4_wire.WireError } {
+    let tiled = false
+    for m in d.meta {
+        if m.key == "embed_tile" {
+            if tiled || m.value != 4.0f64 { fail .InvalidShape { reason: "invalid embedding marker" } }
+            tiled = true
+        }
+    }
+    if !tiled { return }
+    if hidden != 2048u64 || d.tensors.len() != 1u64 || d.tensors[0u64].name != "h"
+        || d.tensors[0u64].shape.len() != 3u64 || d.tensors[0u64].shape[2u64] != 2048u32
+        || d.tensors[0u64].wire_dtype != qwen4_wire.DTYPE_WHT6G64 {
+        fail .InvalidShape { reason: "invalid compact embedding shape or codec" }
+    }
+    let rows = d.tensors[0u64].shape[0u64].to_u64() * d.tensors[0u64].shape[1u64].to_u64()
+    let .Bf16 { values } = d.tensors[0u64].data else {
+        fail .InvalidShape { reason: "expected decoded BF16 embedding" }
+    }
+    if rows == 0u64 || rows > 8192u64 || values.len() != rows * hidden {
+        fail .InvalidShape { reason: "invalid compact embedding length" }
+    }
+    let out = Vec.filled<u16>(rows * hidden * 4u64, 0u16)
+    for r in 0u64..rows {
+        for stream in 0u64..4u64 {
+            let at = (4u64 * r + stream) * hidden
+            let _ = std.slice.copy_from(mut out[at..at + hidden], values.view_of()[r * hidden..(r + 1u64) * hidden])
+        }
+    }
+    d.tensors[0u64].shape[2u64] = 8192u32
+    d.tensors[0u64].data = .Bf16 { values: move out }
+    let meta: Vec<qwen4_wire.WireMeta> = []
+    for m in d.meta { if m.key != "embed_tile" { meta.push(m.clone()) } }
+    d.meta = move meta
+}
+
 /// Off-GPU frame decode + shadow PLE tracking + 16-thread SSD PLE lookup.
 /// Keeps the TCP stream 100% synchronized even when a payload is corrupt.
 /// On Ethernet/USB4 raw BF16 `"h"` frames, skips `Vec<u16>` decode/copy completely!
@@ -1682,7 +1586,7 @@ priv fn wk_decode_work_item(
 
     // ZERO-COPY RAW BF16 FAST PATH (Ethernet / 40 Gb/s USB4):
     // Keeps `raw_payload` directly (zero Vec<u16> copy on RX thread!) so GPU stages
-    // `raw_payload[data_off..data_off+data_len]` straight into `IoActivationRing.ingress`.
+    // `raw_payload[data_off..data_off+data_len]` straight into a leased shared output slot or model scratch.
     if wk_try_parse_raw_bf16_fast(mtype, raw_payload.view_of()) is .Some(fast) {
         return WorkItem {
             recv_ns,
@@ -1702,7 +1606,11 @@ priv fn wk_decode_work_item(
     }
 
     // Standard off-GPU decode (tokens on R1, or WHT6/WHT5/INT8 SIMD on Wi-Fi / 3-Air).
-    let dec_res = try qwen4_wire.unpack_payload(mtype, raw_payload.view_of())
+    let dec_res = try {
+        let d = qwen4_wire.unpack_payload(mtype, raw_payload.view_of())?
+        wk_expand_embeddings(mut d, ple_hidden_size)?
+        move d
+    }
     wk_pool_return_buf(rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
 
     let dec = match move dec_res {
@@ -2123,7 +2031,7 @@ priv fn wk_spawn_spill_worker(
 // ============================================================================
 
 /// Pure Blood distributed pipeline-parallel worker owning `StageModel`,
-/// `IoActivationRing` (`4 x 256 KiB` ingress + `2 x 256 KiB` egress Metal
+/// `WorkerIoRing` (`2 x 256 KiB` in-place Metal
 /// `StorageModeShared` buffers), per-sequence GPU KV caches, 256-entry
 /// `EvictedTombstoneRing`, RAM prefix cache, NVMe `DiskPrefixStore`,
 /// RX/pre-decode thread(s), and striped `AsyncSender` TX lane thread(s).
@@ -2192,8 +2100,8 @@ priv fn wk_warmup_model(mut model: qwen4_model.StageModel)
     std.sys.Stdio.eprintln("[rank${model.rank}] Metal warmup (L=1,4) complete in ${dt_ms} ms")
 }
 
-/// Initializes `PipelineWorker`: loads `StageModel`, allocates zero-copy `IoActivationRing`
-/// (`pipeline_slots x 256 KiB` ingress + `2 x 256 KiB` egress `StorageModeShared` `GpuBuffer`s),
+/// Initializes `PipelineWorker`: loads `StageModel`, allocates zero-copy `WorkerIoRing`
+/// (`2 x 256 KiB` in-place `StorageModeShared` `GpuBuffer`s),
 /// extracts shareable `PleStore` for off-GPU RX lookups, opens `DiskPrefixStore`, binds TCP
 /// listener (if listening mode), and spawns async spill, TX, and RX thread(s).
 pub fn PipelineWorker.start(
@@ -2246,7 +2154,7 @@ pub fn PipelineWorker.start(
 
     // Allocate StorageModeShared WorkerIoRing isolated from ScratchArena.
     let in_slots: u64 = if cfg.pipeline_slots > 0u32 { cfg.pipeline_slots.to_u64() } else { IO_RING_INGRESS_SLOTS }
-    let io_ring: WorkerIoRing = match (try WorkerIoRing.alloc(model.ctx, in_slots, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)) {
+    let io_ring: WorkerIoRing = match (try WorkerIoRing.alloc(model.ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)) {
         .Ok(r) => r,
         .Err(e) => {
             model.close()
@@ -2615,10 +2523,16 @@ priv fn wk_enqueue_activation_tx(
     out_shape: [u32; 3],
     codec: qwen4_wire.WireMode,
     move meta: Vec<qwen4_wire.WireMeta>,
-) needs { std.Unsafe } {
+    shared_slot: Option<u64>,
+) needs { qwen4_metal.MetalSys, std.Unsafe } {
     match codec {
         .Raw => {
-            match w.io_ring.try_stage_egress_gpu(hidden_bf16.view_of()) {
+            let staged: Option<(u64, u64, u64)> = match shared_slot {
+                .Some(i) => .Some((i, w.io_ring.egress[i].ptr.raw(),
+                    out_shape[0u64].to_u64() * out_shape[1u64].to_u64() * out_shape[2u64].to_u64() * 2u64)),
+                .None => w.io_ring.try_stage_egress_gpu(hidden_bf16.view_of()),
+            }
+            match staged {
                 .Some((slot_idx, gpu_raw_ptr, byte_len)) => {
                     let ok = w.tx_sender.send_gpu_raw_egress(
                         hdr, move batch_items, slot_idx, gpu_raw_ptr, byte_len, out_shape, move meta,
@@ -2647,19 +2561,15 @@ priv fn wk_enqueue_activation_tx(
     }
 }
 
-/// Runs `StageModel.forward_prelude_and_layers` cleanly using disjoint field borrows
-/// (`mut w.model` separate from `w.io_ring.h_in_u16_scratch`, zero `view_escapes`).
 priv fn wk_run_stage_forward(
     mut model: qwen4_model.StageModel,
-    mut batch_caches: [qwen4_model.SequenceCache],
-    has_raw_h: bool,
-    raw_h_slice: [u16],
-    has_toks: bool,
-    toks_vec: [i32],
-    has_h_vec: bool,
-    h_vec: [u16],
-    has_ple_vec: bool,
-    ple_vec: [u16],
+    mut caches: [qwen4_model.SequenceCache],
+    ring: WorkerIoRing,
+    slot: Option<u64>,
+    raw: [u8],
+    toks: Option<Vec<i32>>,
+    hidden: Option<Vec<u16>>,
+    ple: Option<Vec<u16>>,
     batch: u32,
     seq_len: u32,
     is_verify: bool,
@@ -2667,18 +2577,14 @@ priv fn wk_run_stage_forward(
     needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { qwen4_model.ModelError }
 {
-    let toks_opt: Option<[i32]> = if has_toks { .Some(toks_vec) } else { .None }
-    let h_opt: Option<[u16]> = if has_raw_h {
-        .Some(raw_h_slice)
-    } else if has_h_vec {
-        .Some(h_vec)
-    } else {
-        .None
+    let t: Option<[i32]> = match toks { .Some(v) => .Some(v.view_of()), .None => .None }
+    let h: Option<[u16]> = match hidden { .Some(v) => .Some(v.view_of()), .None => .None }
+    let p: Option<[u16]> = match ple { .Some(v) => .Some(v.view_of()), .None => .None }
+    let buf: Option<qwen4_metal.GpuBuffer> = match slot {
+        .Some(i) => .Some(ring.egress[i].clone()),
+        .None => .None,
     }
-    let ple_opt: Option<[u16]> = if has_ple_vec { .Some(ple_vec) } else { .None }
-    model.forward_prelude_and_layers(
-        mut batch_caches, toks_opt, h_opt, ple_opt, batch, seq_len, is_verify,
-    )?
+    model.forward_worker(mut caches, t, h, p, batch, seq_len, is_verify, raw, buf)?
 }
 
 /// Dispatches a single `WorkItem` on the Dedicated Single GPU Thread.
@@ -2968,13 +2874,6 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
             return
         }
 
-        // Stage raw BF16 ingress into `WorkerIoRing.ingress` & recycle RX buffer immediately!
-        if has_raw_h {
-            let slice_raw = raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)]
-            let _slot = w.io_ring.stage_ingress_raw_bf16(slice_raw)
-            wk_pool_return_buf(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
-            w.stats.raw_fast_rx_hits += 1u64
-        }
 
         let cache = match (try wk_take_or_create_cache(mut w, req_id)) {
             .Ok(c) => c,
@@ -2999,29 +2898,19 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
         let is_verify: bool = ((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
         let batch_caches: Vec<qwen4_model.SequenceCache> = [move cache]
-        let has_toks: bool = tokens.is_some()
-        let toks_vec: Vec<i32> = tokens ?? []
-        let has_h_vec: bool = !has_raw_h && h_in.is_some()
-        let h_vec: Vec<u16> = h_in ?? []
-        let has_ple_vec: bool = pre_ple.is_some()
-        let ple_vec: Vec<u16> = pre_ple ?? []
-
+        let codec = resolve_outgoing_codec_for_hop(flags, is_tail)
+        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, raw_h_len) } else { .None }
         let t_g0: u64 = std.perf.now_ns()
         let fwd_res = try wk_run_stage_forward(
-            mut w.model,
-            mut batch_caches.view_of_mut(),
-            has_raw_h,
-            w.io_ring.h_in_u16_scratch.view_of()[0u64..w.io_ring.h_in_u16_len],
-            has_toks,
-            toks_vec.view_of(),
-            has_h_vec,
-            h_vec.view_of(),
-            has_ple_vec,
-            ple_vec.view_of(),
-            1u32,
-            seq_len,
-            is_verify,
+            mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot,
+            raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)],
+            tokens, h_in, pre_ple, 1u32, seq_len, is_verify,
         )
+        if has_raw_h {
+            wk_pool_return_buf(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
+            w.stats.raw_fast_rx_hits += 1u64
+        }
+        if fwd_res.is_err() && slot is .Some(i) { w.io_ring.return_egress_slot(i) }
         let wall_gpu_ms: f64 = (std.perf.now_ns() - t_g0).to_f64() / 1_000_000.0f64
 
         match move fwd_res {
@@ -3047,8 +2936,7 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
                 let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
                 let out_shape: [u32; 3] = [1u32, seq_len, stream_w]
-                let codec: qwen4_wire.WireMode = resolve_outgoing_codec_for_hop(flags, is_tail)
-                wk_enqueue_activation_tx(mut w, hdr, [], move out.hidden_bf16, out_shape, codec, move meta)
+                wk_enqueue_activation_tx(mut w, hdr, [], move out.hidden_bf16, out_shape, codec, move meta, slot)
                 w.stats.steps_single += 1u64
             },
             .Err(me) => {
@@ -3100,12 +2988,6 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
             return
         }
 
-        if has_raw_h {
-            let slice_raw = raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)]
-            let _slot = w.io_ring.stage_ingress_raw_bf16(slice_raw)
-            wk_pool_return_buf(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
-            w.stats.raw_fast_rx_hits += 1u64
-        }
 
         // Gather all B per-request SequenceCaches and commit any pending speculative txs.
         let batch_caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(b_cnt)
@@ -3174,29 +3056,19 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         }
 
         let is_verify: bool = ((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
-        let has_toks: bool = tokens.is_some()
-        let toks_vec: Vec<i32> = tokens ?? []
-        let has_h_vec: bool = !has_raw_h && h_in.is_some()
-        let h_vec: Vec<u16> = h_in ?? []
-        let has_ple_vec: bool = pre_ple.is_some()
-        let ple_vec: Vec<u16> = pre_ple ?? []
-
+        let codec = resolve_outgoing_codec_for_hop(flags, is_tail)
+        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, raw_h_len) } else { .None }
         let t_g0: u64 = std.perf.now_ns()
         let fwd_res = try wk_run_stage_forward(
-            mut w.model,
-            mut batch_caches.view_of_mut(),
-            has_raw_h,
-            w.io_ring.h_in_u16_scratch.view_of()[0u64..w.io_ring.h_in_u16_len],
-            has_toks,
-            toks_vec.view_of(),
-            has_h_vec,
-            h_vec.view_of(),
-            has_ple_vec,
-            ple_vec.view_of(),
-            b_cnt.to_u32(),
-            seq_len,
-            is_verify,
+            mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot,
+            raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)],
+            tokens, h_in, pre_ple, b_cnt.to_u32(), seq_len, is_verify,
         )
+        if has_raw_h {
+            wk_pool_return_buf(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64, IO_RING_SLOT_BYTES + 4096u64)
+            w.stats.raw_fast_rx_hits += 1u64
+        }
+        if fwd_res.is_err() && slot is .Some(i) { w.io_ring.return_egress_slot(i) }
         let wall_gpu_ms: f64 = (std.perf.now_ns() - t_g0).to_f64() / 1_000_000.0f64
 
         match move fwd_res {
@@ -3219,9 +3091,8 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
                 let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
                 let out_shape: [u32; 3] = [b_cnt.to_u32(), seq_len, stream_w]
-                let codec: qwen4_wire.WireMode = resolve_outgoing_codec_for_hop(flags, is_tail)
                 wk_enqueue_activation_tx(
-                    mut w, hdr, move batch_items, move out.hidden_bf16, out_shape, codec, move meta,
+                    mut w, hdr, move batch_items, move out.hidden_bf16, out_shape, codec, move meta, slot,
                 )
                 w.stats.steps_batch += 1u64
             },
@@ -3273,7 +3144,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
 }
 
 /// Cleanly shuts down RX listener/conn threads, TX sender lanes, async NVMe spill
-/// worker, all live GPU `SequenceCache` KV slabs, `IoActivationRing`, `PleStore`, and `StageModel`.
+/// worker, all live GPU `SequenceCache` KV slabs, `WorkerIoRing`, `PleStore`, and `StageModel`.
 pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats
     needs {
         std.Unsafe,
@@ -3518,14 +3389,49 @@ test "build_ping_pong_payload attaches telemetry and preserves opaque legacy pin
     assert std.bytes.cmp(legacy.view_of(), b"ping") == .Equal
 }
 
-test "WorkerIoRing StorageModeShared ingress/egress roundtrip and raw BF16 fast parser" {
+test "one WHT6 embedding per token reconstructs identical HC streams for single and batch frames" {
+    let rows = Vec.with_capacity<u16>(4096u64)
+    let full = Vec.with_capacity<u16>(16384u64)
+    for r in 0u64..2u64 {
+        for i in 0u64..2048u64 {
+            rows.push(qwen4_wire.f32_to_bf16_rne(((i + r * 3u64) % 79u64).to_f32() - 34.0f32))
+        }
+        for _s in 0u64..4u64 {
+            for i in 0u64..2048u64 { full.push(rows[r * 2048u64 + i]) }
+        }
+    }
+    let meta = [qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 }]
+    let items = [
+        qwen4_wire.BatchItem { req_id: 1u32, step_id: 7u32, aux: 0u32 },
+        qwen4_wire.BatchItem { req_id: 2u32, step_id: 8u32, aux: 0u32 },
+    ]
+    let plain = qwen4_wire.pack_step_payload(full.view_of(), [1u32, 2u32, 8192u32], .Wht6, [])?
+    let reference = qwen4_wire.unpack_payload(qwen4_wire.MSG_STEP, plain.view_of())?
+    for batch in [false, true] {
+        let body = if batch {
+            qwen4_wire.pack_batch_payload(items, rows.view_of(), [2u32, 1u32, 2048u32], .Wht6, meta)?
+        } else {
+            qwen4_wire.pack_step_payload(rows.view_of(), [1u32, 2u32, 2048u32], .Wht6, meta)?
+        }
+        let kind = if batch { qwen4_wire.MSG_STEP_BATCH } else { qwen4_wire.MSG_STEP }
+        let d = qwen4_wire.unpack_payload(kind, body.view_of())?
+        assert body.len() * 3u64 < plain.len()
+        wk_expand_embeddings(mut d, 2048u64)?
+        assert d.meta.is_empty() && d.tensors[0u64].shape[2u64] == 8192u32
+        assert d.tensors[0u64].data == reference.tensors[0u64].data
+        if batch { assert d.batch_items.len() == 2u64 }
+        d.meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 })
+        assert (try wk_expand_embeddings(mut d, 2048u64)).is_err()
+    }
+}
+
+test "WorkerIoRing StorageModeShared roundtrip and raw BF16 fast parser" {
     provide { std.Unsafe, qwen4_metal.MetalSys } {
         let ctx = qwen4_metal.MetalContext.init()?
         defer ctx.destroy()
 
-        let ring = WorkerIoRing.alloc(ctx, IO_RING_INGRESS_SLOTS, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)?
+        let ring = WorkerIoRing.alloc(ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)?
         defer ring.free()
-        assert ring.ingress.len() == 4u64
         assert ring.egress.len() == 2u64
 
         // Pack a raw BF16 MSG_STEP payload and verify zero-copy fast parser + StorageModeShared staging.
@@ -3544,11 +3450,18 @@ test "WorkerIoRing StorageModeShared ingress/egress roundtrip and raw BF16 fast 
             assert fast.data_len == 256u64
             assert fast.meta.len() == 1u64 && fast.meta[0u64].key == "r1_gpu_ms"
             let raw_slice = payload.view_of()[fast.data_off..(fast.data_off + fast.data_len)]
-            let slot_in = ring.stage_ingress_raw_bf16(raw_slice)
-            assert slot_in == .Some(0u64)
-            assert ring.h_in_u16_len == 128u64
-            for i in 0u64..128u64 {
-                assert ring.h_in_u16_scratch[i] == h_src[i]
+            assert wk_acquire_slot(ring, 0u64).is_none()
+            assert wk_acquire_slot(ring, ring.slot_bytes + 1u64).is_none()
+            let slots = [wk_acquire_slot(ring, fast.data_len), wk_acquire_slot(ring, fast.data_len)]
+            assert wk_acquire_slot(ring, fast.data_len).is_none()
+            for s in slots {
+                if s is .Some(i) {
+                    ring.egress[i].write_u8_slice(0u64, raw_slice)?
+                    let got = Vec.filled<u16>(128u64, 0u16)
+                    ring.egress[i].read_u16_slice(0u64, mut got)?
+                    assert got == h_src
+                    ring.return_egress_slot(i)
+                }
             }
         }
 
@@ -3568,8 +3481,7 @@ test "WorkerIoRing StorageModeShared ingress/egress roundtrip and raw BF16 fast 
 
         // Verify fallback egress staging into StorageModeShared ping-pong slot -> raw bytes.
         let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-        let slot_out = ring.stage_egress_bf16(h_src.view_of(), mut out_bytes)
-        assert slot_out == .Some(0u64)
+        wk_bf16_u16_to_le_bytes(h_src.view_of(), mut out_bytes)
         assert out_bytes.len() == 256u64
         for i in 0u64..128u64 {
             assert std.bytes.load_u16_le(out_bytes.view_of(), i * 2u64) == h_src[i]
@@ -3581,7 +3493,7 @@ test "AsyncSender live loopback zero-copy Metal GPU writev and striped WHT6 roun
     provide { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_metal.MetalSys, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let ctx = qwen4_metal.MetalContext.init()?
         defer ctx.destroy()
-        let ring = WorkerIoRing.alloc(ctx, 2u64, 2u64, 4096u64)?
+        let ring = WorkerIoRing.alloc(ctx, 2u64, 4096u64)?
         defer ring.free()
 
         let (listener, port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?

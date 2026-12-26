@@ -43,6 +43,7 @@ pub struct StageOutput {
 
 /// Output of Rank-0 `forward_coda_and_head` (BF16 logits + `raw_hidden` for MTP).
 pub struct CodaOutput {
+    pub greedy_tokens: Vec<i32> = [],
     pub logits_bf16: Vec<u16>,
     pub raw_hidden_bf16: Vec<u16>,
     pub batch: u32,
@@ -67,6 +68,8 @@ pub struct MtpOutput {
 /// Linear because it owns GPU Metal handles, `mmap` weights, optional `PleStore` FD,
 /// and optional `AneContext` worker threads — consume with `StageModel.close(move m)`.
 pub linear struct StageModel {
+    pub trace_ops: bool = false,
+    pub timings: Vec<qwen4_metal.OpTiming> = [],
     pub ctx: qwen4_metal.MetalContext,
     pub weights: StageWeights,
     pub scratch: qwen4_metal.ScratchArena,
@@ -164,6 +167,19 @@ priv fn stage_commit_wait(move cmd: qwen4_metal.CmdBatch) -> f64
     }
 }
 
+priv fn stage_complete(
+    move cmd: qwen4_metal.CmdBatch,
+    trace: bool,
+    mut timings: Vec<qwen4_metal.OpTiming>,
+) -> f64 needs { qwen4_metal.MetalSys } fails { ModelError } {
+    if !trace { return stage_commit_wait(move cmd)? }
+    try {
+        cmd.finish_trace(mut timings)?
+    } catch {
+        err => fail ModelError.Metal { err },
+    }
+}
+
 priv fn stage_wait_cmd(cmd_h: qwen4_metal.ObjcHandle) -> f64
     needs { qwen4_metal.MetalSys }
     fails { ModelError }
@@ -189,117 +205,67 @@ priv fn stage_close_opt_ane(move opt: Option<AneStageOffload>) needs { qwen4_ane
     }
 }
 
-/// Launches `layer_linear[li]` asynchronously on ANE while safely moving and restoring `m.ane`.
-priv fn stage_ane_launch_linear(
-    mut opt_ane: Option<AneStageOffload>,
-    li: u64,
-    in_ptr: std.ffi.Ptr<u16>,
-    out_ptr: std.ffi.MutPtr<u16>,
-    total_t: u64,
-) -> Option<qwen4_ane.AnePtrWaitHandle> needs { std.Unsafe } fails { ModelError } {
-    let taken = move opt_ane
-    match move taken {
+/// Submit the independent GPU projections and the ANE graph together.
+/// Drain both before reusing shared scratch, including on failure.
+priv fn stage_join_prefill(
+    move cmd: qwen4_metal.CmdBatch, mut opt: Option<AneStageOffload>, li: u64, shared: bool,
+    input: std.ffi.Ptr<u16>, output: std.ffi.MutPtr<u16>, count: u64,
+) -> f64 needs { std.Unsafe, qwen4_ane.AneSys, qwen4_metal.MetalSys } fails { ModelError } {
+    let gpu = cmd.commit_async()
+    let result: Result<qwen4_ane.AnePtrWaitHandle, qwen4_ane.AneError> = match move opt {
         .Some(a) => {
-            let res: Result<Option<qwen4_ane.AnePtrWaitHandle>, ModelError> = if li < a.layer_linear.len() {
-                match a.layer_linear[li] {
-                    .Some(lin) => {
-                        let r = try qwen4_ane.AneLinear.eval_chunks_ptr_async(a.ctx, lin, in_ptr, out_ptr, total_t)
-                        match move r {
-                            .Ok(h) => {
-                                a.calls += 1u64
-                                .Ok(.Some(move h))
-                            },
-                            .Err(ae) => .Err(ModelError.Ane { err: ae }),
-                        }
-                    },
-                    .None => .Ok(.None),
+            let res = try {
+                if shared {
+                    let .Some(se) = a.layer_se[li] else {
+                        fail qwen4_ane.AneError.InvalidArgs { detail: "missing shared expert" }
+                    }
+                    qwen4_ane.AneSharedExpert.eval_chunks_ptr_async(a.ctx, se, input, output, count)?
+                } else {
+                    let .Some(lin) = a.layer_linear[li] else {
+                        fail qwen4_ane.AneError.InvalidArgs { detail: "missing projection" }
+                    }
+                    qwen4_ane.AneLinear.eval_chunks_ptr_async(a.ctx, lin, input, output, count)?
                 }
-            } else {
-                .Ok(.None)
             }
-            opt_ane = .Some(move a)
-            match move res {
-                .Ok(hopt) => hopt,
-                .Err(e) => fail e,
-            }
+            if res.is_ok() { a.calls += 1u64 }
+            opt = .Some(move a)
+            res
         },
         .None => {
-            opt_ane = .None
-            .None
+            opt = .None
+            .Err(qwen4_ane.AneError.InvalidArgs { detail: "missing ANE context" })
         },
     }
-}
-
-/// Launches `layer_se[li]` asynchronously on ANE while safely moving and restoring `m.ane`.
-priv fn stage_ane_launch_se(
-    mut opt_ane: Option<AneStageOffload>,
-    li: u64,
-    in_ptr: std.ffi.Ptr<u16>,
-    out_ptr: std.ffi.MutPtr<u16>,
-    total_t: u64,
-) -> Option<qwen4_ane.AnePtrWaitHandle> needs { std.Unsafe } fails { ModelError } {
-    let taken = move opt_ane
-    match move taken {
-        .Some(a) => {
-            let res: Result<Option<qwen4_ane.AnePtrWaitHandle>, ModelError> = if li < a.layer_se.len() {
-                match a.layer_se[li] {
-                    .Some(se) => {
-                        let r = try qwen4_ane.AneSharedExpert.eval_chunks_ptr_async(a.ctx, se, in_ptr, out_ptr, total_t)
-                        match move r {
-                            .Ok(h) => {
-                                a.calls += 1u64
-                                .Ok(.Some(move h))
-                            },
-                            .Err(ae) => .Err(ModelError.Ane { err: ae }),
-                        }
-                    },
-                    .None => .Ok(.None),
-                }
-            } else {
-                .Ok(.None)
-            }
-            opt_ane = .Some(move a)
-            match move res {
-                .Ok(hopt) => hopt,
-                .Err(e) => fail e,
-            }
-        },
-        .None => {
-            opt_ane = .None
-            .None
-        },
+    let completed = match move result {
+        .Ok(h) => try h.wait(),
+        .Err(err) => Result<(), qwen4_ane.AneError>.Err(err),
     }
+    let ms = stage_wait_cmd(gpu)?
+    if completed is .Err(err) { fail ModelError.Ane { err } }
+    ms
 }
 
-/// Runs Rank-0 `AneVocabLut4` 248,320-vocab argmax while safely moving and restoring `m.ane`.
-priv fn stage_ane_vocab_argmax(
+/// The ANE queue owns a transposed copy before this returns. The coordinator
+/// can immediately reuse the Metal scratch arena for another request.
+priv fn stage_launch_vocab(
     mut opt_ane: Option<AneStageOffload>,
     x_ptr: std.ffi.Ptr<u16>,
     batch_rows: u64,
-) -> Vec<i32> needs { std.Unsafe } fails { ModelError } {
+) -> qwen4_ane.AneVocabWaitHandle needs { std.Unsafe } fails { ModelError } {
     let taken = move opt_ane
     match move taken {
         .Some(a) => {
-            let res: Result<Vec<i32>, ModelError> = match a.vocab_lut4 {
-                .Some(vlut) => {
-                    let h_res = try qwen4_ane.AneVocabLut4.argmax_ptr_async(a.ctx, vlut, x_ptr, batch_rows)
-                    match move h_res {
-                        .Ok(h) => {
-                            a.calls += 1u64
-                            match (try h.wait()) {
-                                .Ok(toks) => .Ok(move toks),
-                                .Err(ae) => .Err(ModelError.Ane { err: ae }),
-                            }
-                        },
-                        .Err(ae) => .Err(ModelError.Ane { err: ae }),
-                    }
-                },
-                .None => .Err(ModelError.MissingComponent { what: "AneStageOffload.vocab_lut4" }),
+            let res = try {
+                let .Some(vlut) = a.vocab_lut4 else {
+                    fail qwen4_ane.AneError.InvalidArgs { detail: "missing ANE vocab" }
+                }
+                qwen4_ane.AneVocabLut4.argmax_ptr_async(a.ctx, vlut, x_ptr, batch_rows)?
             }
+            if res.is_ok() { a.calls += 1u64 }
             opt_ane = .Some(move a)
             match move res {
-                .Ok(toks) => toks,
-                .Err(e) => fail e,
+                .Ok(h) => move h,
+                .Err(err) => fail ModelError.Ane { err },
             }
         },
         .None => {
@@ -494,7 +460,7 @@ priv fn stage_init_ane(
 
     // 8 GB hardware insight: on < 8 GiB hosts under "auto", attach ONLY SharedExpert (54 MiB)
     // instead of all 18 kernels (+365 MiB wired aned RAM).
-    let attach_linear: bool = is_full || (is_auto && !is_8gb_host)
+    let attach_linear: bool = is_full || mode_l == "linear" || (is_auto && !is_8gb_host)
     let attach_se: bool = is_full || is_auto || is_se_only
     let attach_vocab: bool = weights.manifest.has_head
         && weights.lm_head.is_some()
@@ -835,6 +801,7 @@ pub fn StageModel.close(move m: StageModel)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
     let StageModel {
+        trace_ops: _, timings: _,
         ctx,
         weights,
         scratch,
@@ -866,7 +833,7 @@ priv fn stage_build_pos_ids_buf(
     caches: [SequenceCache],
     seq_len: u32,
     use_mtp_offset: bool,
-) -> qwen4_metal.BufferRef needs { std.Unsafe } fails { ModelError } {
+) -> qwen4_metal.BufferRef needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
     let b_u64: u64 = caches.len()
     let l_u64: u64 = seq_len.to_u64()
     let total: u64 = b_u64 * l_u64
@@ -905,9 +872,13 @@ priv fn stage_prepare_caches(
     for b in 0u64..caches.len() {
         if is_verify && caches[b].spec_tx.is_none() {
             try {
-                caches[b].begin_spec_tx_gpu_owned(ctx, seq_len)?
+                begin_spec_tx_impl(mut caches[b], ctx, seq_len, .Candidate)?
             } catch {
                 err => fail ModelError.Cache { err },
+            }
+        } else if !is_verify && seq_len == 1u32 && caches[b].spec_tx.is_none() {
+            for g in mut caches[b].gdn_states {
+                try { g.ensure_conv_target(ctx)? } catch { err => fail ModelError.Cache { err } }
             }
         }
         for qi in 0u64..caches[b].qsa_caches.len() {
@@ -915,6 +886,28 @@ priv fn stage_prepare_caches(
                 caches[b].qsa_caches[qi].prepare_append(ctx, seq_len)?
             } catch {
                 err => fail ModelError.Cache { err },
+            }
+        }
+    }
+}
+
+priv fn stage_can_exchange_conv(caches: [SequenceCache]) -> bool {
+    for cache in caches {
+        if cache.spec_tx.is_some() { return false }
+    }
+    true
+}
+
+/// Publish only the layers that this command actually ran. An encoding
+/// error or failed submission leaves speculative candidates unpublished.
+priv fn stage_publish_gdn(mut caches: [SequenceCache], start: u64, end: u64, seq_len: u32, verify: bool) {
+    if !verify && (seq_len != 1u32 || !stage_can_exchange_conv(caches)) { return }
+    for cache in mut caches {
+        for li in start..end {
+            if cache.layer_is_linear[li] {
+                let slot = cache.layer_slot[li]
+                if verify { cache.gdn_states[slot].exchange_candidate() }
+                else { cache.gdn_states[slot].exchange_conv() }
             }
         }
     }
@@ -935,7 +928,7 @@ priv fn stage_prepare_ple_embeddings(
     seq_len: u32,
     is_verify: bool,
 ) -> Option<qwen4_metal.BufferRef>
-    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks }
+    needs { qwen4_metal.MetalSys, std.Unsafe, std.sys.Fs, std.tasks.Tasks }
     fails { ModelError }
 {
     if !has_stage_ple {
@@ -1234,6 +1227,7 @@ priv fn stage_run_layers(
         }
 
         // 1. Attention Hyper-Connection (fuses previous layer's deferred MLP residual write).
+        cmd.phase("hc.attn")
         let hc_a_res = try encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, lw.attn_hc, h_buf,
             pending_branch, pending_inj, total_rows, ones_centered,
@@ -1258,6 +1252,7 @@ priv fn stage_run_layers(
             false
         }
 
+        cmd.phase(if lw.is_linear { "gdn" } else { "qsa" })
         if lw.is_linear {
             let .Some(gdn_w) = lw.gdn else {
                 cmd.discard()
@@ -1281,39 +1276,14 @@ priv fn stage_run_layers(
 
                 // Launch GPU z+b+a projection asynchronously while ANE runs in_proj_qkv!
                 let cmd_zba = stage_begin_batch(m.ctx)?
-                let ane_wait_opt = match (try stage_ane_launch_linear(mut m.ane, li, in_ptr, out_ptr, l_u64)) {
-                    .Ok(w) => move w,
-                    .Err(e) => {
-                        cmd_zba.discard()
-                        fail e
-                    },
-                }
-
                 let zba_enc = try encode_gdn_prefill_zba_only(
                     mut cmd_zba, m.ctx, gdn_w, mixed_a, z_buf, b_buf, a_buf, seq_len,
                 )
-                match zba_enc {
-                    .Ok(_) => {},
-                    .Err(me) => {
-                        cmd_zba.discard()
-                        match move ane_wait_opt {
-                            .Some(h) => { let _ = try h.wait() },
-                            .None => {},
-                        }
-                        fail ModelError.Metal { err: me }
-                    },
+                if zba_enc is .Err(err) {
+                    cmd_zba.discard()
+                    fail ModelError.Metal { err }
                 }
-                let zba_cmd_h = cmd_zba.commit_async()
-
-                let ane_res: Result<(), qwen4_ane.AneError> = match move ane_wait_opt {
-                    .Some(h) => try h.wait(),
-                    .None => .Ok(()),
-                }
-                acc_gpu_ms += stage_wait_cmd(zba_cmd_h)?
-                match ane_res {
-                    .Ok(_) => {},
-                    .Err(ae) => fail ModelError.Ane { err: ae },
-                }
+                acc_gpu_ms += stage_join_prefill(move cmd_zba, mut m.ane, li, false, in_ptr, out_ptr, l_u64)?
 
                 cmd = stage_begin_batch(m.ctx)?
                 let st_view = GdnStateView.from_state(caches[0u64].gdn_states[gdn_slot])
@@ -1335,8 +1305,9 @@ priv fn stage_run_layers(
                     let s_b: u64 = caches[b].layer_slot[li]
                     gdn_views.push(GdnStateView.from_state(caches[b].gdn_states[s_b]))
                 }
-                let g_res = try encode_gdn_decode_batch(
+                let g_res = try gdn_decode_lanes(
                     mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(), mixed_a, persistent_branch,
+                    stage_can_exchange_conv(caches),
                 )
                 match g_res {
                     .Ok(_) => {},
@@ -1351,9 +1322,9 @@ priv fn stage_run_layers(
                     let s_b: u64 = caches[b].layer_slot[li]
                     gdn_views.push(GdnStateView.from_state(caches[b].gdn_states[s_b]))
                 }
-                let g_res = try encode_gdn_verify_batch(
+                let g_res = try gdn_verify_lanes(
                     mut cmd, m.ctx, mut m.scratch, gdn_w, gdn_views.view_of(),
-                    mixed_a, persistent_branch, seq_len, is_verify,
+                    mixed_a, persistent_branch, seq_len, is_verify, is_verify,
                 )
                 match g_res {
                     .Ok(_) => {},
@@ -1411,22 +1382,23 @@ priv fn stage_run_layers(
                 let in_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mixed_a.offset)
                 let out_ptr = std.ffi.MutPtr.from_raw<u16>(m.scratch.buf.ptr.raw() + ane_q.offset)
 
-                let ane_wait_opt = stage_ane_launch_linear(mut m.ane, li, in_ptr, out_ptr, l_u64)?
-                match move ane_wait_opt {
-                    .Some(h) => {
-                        try {
-                            h.wait()?
-                        } catch {
-                            ae => fail ModelError.Ane { err: ae },
-                        }
+                qsa_validate_config(qsa_cfg, qsa_w)?
+                let kvi = stage_begin_batch(m.ctx)?
+                let projections = try qsa_encode_qkvi_projections(
+                    mut kvi, m.ctx, mut m.scratch, qsa_w, mixed_a, .Some(ane_q), seq_len,
+                )
+                let (q, k, v, idx) = match projections {
+                    .Ok(buffers) => buffers,
+                    .Err(e) => {
+                        kvi.discard()
+                        fail e
                     },
-                    .None => {},
                 }
-
+                acc_gpu_ms += stage_join_prefill(move kvi, mut m.ane, li, false, in_ptr, out_ptr, l_u64)?
                 cmd = stage_begin_batch(m.ctx)?
-                let q_res = try encode_qsa_layer_single(
+                let q_res = try qsa_encode_projected_single(
                     mut cmd, m.ctx, mut m.scratch, qsa_w, mut caches[0u64].qsa_caches[qsa_slot],
-                    mixed_a, pos_ids_buf, persistent_branch, seq_len, qsa_cfg, .Some(ane_q),
+                    q, k, v, idx, pos_ids_buf, persistent_branch, seq_len, qsa_cfg,
                 )
                 match q_res {
                     .Ok(_) => {},
@@ -1463,6 +1435,7 @@ priv fn stage_run_layers(
         }
 
         // 3. MLP Hyper-Connection (fuses attention/GDN branch residual write into h_buf).
+        cmd.phase("hc.moe")
         let hc_m_res = try encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, h_buf,
             .Some(persistent_branch), inj_a, total_rows, ones_centered,
@@ -1485,6 +1458,7 @@ priv fn stage_run_layers(
             false
         }
 
+        cmd.phase("moe")
         if has_ane_se {
             acc_gpu_ms += stage_commit_wait(move cmd)?
             let l_u64: u64 = seq_len.to_u64()
@@ -1494,39 +1468,14 @@ priv fn stage_run_layers(
 
             // Concurrently run GPU 256-expert routed-only MoE while ANE executes fused SharedExpert!
             let cmd_moe = stage_begin_batch(m.ctx)?
-            let se_wait_opt = match (try stage_ane_launch_se(mut m.ane, li, in_ptr, out_ptr, l_u64)) {
-                .Ok(w) => move w,
-                .Err(e) => {
-                    cmd_moe.discard()
-                    fail e
-                },
-            }
-
             let moe_enc = try encode_moe_routed_only(
                 mut cmd_moe, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, seq_len,
             )
-            match moe_enc {
-                .Ok(_) => {},
-                .Err(me) => {
-                    cmd_moe.discard()
-                    match move se_wait_opt {
-                        .Some(h) => { let _ = try h.wait() },
-                        .None => {},
-                    }
-                    fail ModelError.Metal { err: me }
-                },
+            if moe_enc is .Err(err) {
+                cmd_moe.discard()
+                fail ModelError.Metal { err }
             }
-            let moe_cmd_h = cmd_moe.commit_async()
-
-            let se_res: Result<(), qwen4_ane.AneError> = match move se_wait_opt {
-                .Some(h) => try h.wait(),
-                .None => .Ok(()),
-            }
-            acc_gpu_ms += stage_wait_cmd(moe_cmd_h)?
-            match se_res {
-                .Ok(_) => {},
-                .Err(ae) => fail ModelError.Ane { err: ae },
-            }
+            acc_gpu_ms += stage_join_prefill(move cmd_moe, mut m.ane, li, true, in_ptr, out_ptr, l_u64)?
 
             // Resume single command buffer and add pre-gated ANE shared expert output in-place.
             cmd = stage_begin_batch(m.ctx)?
@@ -1624,6 +1573,27 @@ pub fn StageModel.forward_prelude_and_layers(
     needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { ModelError }
 {
+    m.forward_worker(mut caches, tokens_opt, h_in_opt, ple_emb_opt, batch, seq_len, is_verify, [], .None)?
+}
+
+/// The caller retains the optional shared slot until the asynchronous sender
+/// has finished. Raw BF16 can enter the residual stream in place, bypassing
+/// host tensor materialisation on both sides of the stage.
+pub fn StageModel.forward_worker(
+    mut m: StageModel,
+    mut caches: [SequenceCache],
+    tokens_opt: Option<[i32]>,
+    h_in_opt: Option<[u16]>,
+    ple_emb_opt: Option<[u16]>,
+    batch: u32,
+    seq_len: u32,
+    is_verify: bool,
+    raw: [u8],
+    slot: Option<qwen4_metal.GpuBuffer>,
+) -> StageOutput
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+    fails { ModelError }
+{
     if batch == 0u32 || seq_len == 0u32 {
         return StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: 0.0f64 }
     }
@@ -1638,11 +1608,20 @@ pub fn StageModel.forward_prelude_and_layers(
     let stream_w: u64 = m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64()
     let h_elems: u64 = rows_u64 * stream_w
 
-    // Prepare QSA linear slabs & speculative snapshots BEFORE opening CmdBatch.
+    if !raw.is_empty() && (raw.len() != h_elems * 2u64 || tokens_opt.is_some() || h_in_opt.is_some()) {
+        fail ModelError.InvalidInput { msg: "invalid raw activation length or conflicting inputs" }
+    }
+    if slot is .Some(buf) {
+        if raw.is_empty() || buf.len < raw.len() {
+            fail ModelError.InvalidInput { msg: "invalid shared activation slot" }
+        }
+    }
     stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify)?
-
     m.scratch.reset()
-    let h_buf = stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?
+    let h_buf = match slot {
+        .Some(buf) => buf.slice(0u64, raw.len()),
+        .None => stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?,
+    }
     let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, false)?
     let ple_buf_opt = stage_prepare_ple_embeddings(
         mut m.ple_store, m.weights.manifest.has_ple, m.weights.config.hidden_size.to_u64(),
@@ -1650,6 +1629,7 @@ pub fn StageModel.forward_prelude_and_layers(
     )?
 
     let cmd = stage_begin_batch(m.ctx)?
+    if m.trace_ops { cmd.start_trace(m.ctx) }
     match (tokens_opt, h_in_opt) {
         (.Some(toks), _) => {
             if toks.len() < rows_u64 {
@@ -1696,9 +1676,20 @@ pub fn StageModel.forward_prelude_and_layers(
             }
         },
         (.None, .None) => {
-            cmd.discard()
-            fail ModelError.InvalidInput {
-                msg: "forward_prelude_and_layers requires either tokens_opt or h_in_opt",
+            if raw.is_empty() {
+                cmd.discard()
+                fail ModelError.InvalidInput { msg: "missing worker input" }
+            }
+            try {
+                match slot {
+                    .Some(buf) => buf.write_u8_slice(0u64, raw)?,
+                    .None => m.scratch.buf.write_u8_slice(h_buf.offset, raw)?,
+                }
+            } catch {
+                err => {
+                    cmd.discard()
+                    fail ModelError.Metal { err }
+                },
             }
         },
     }
@@ -1708,8 +1699,12 @@ pub fn StageModel.forward_prelude_and_layers(
         mut m, mut caches, move cmd, h_buf, pos_ids_buf, ple_buf_opt,
         batch, seq_len, is_verify, false, 0u64, prelude_end,
     )?
-    let tail_ms: f64 = stage_commit_wait(move cmd_done)?
+    let tail_ms = stage_complete(move cmd_done, m.trace_ops, mut m.timings)?
+    stage_publish_gdn(mut caches, 0u64, prelude_end, seq_len, is_verify)
 
+    if slot.is_some() {
+        return StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: prior_ms + tail_ms }
+    }
     let hidden_out: Vec<u16> = Vec.filled<u16>(h_elems, 0u16)
     try {
         qwen4_metal.read_u16_slice(m.scratch.buf, h_buf.offset, mut hidden_out)?
@@ -1742,6 +1737,24 @@ pub fn StageModel.forward_coda_and_head_ex(
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { ModelError }
 {
+    m.forward_coda_sampled(mut caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, false)?
+}
+
+/// The coordinator requests IDs only when every live lane is purely greedy.
+pub fn StageModel.forward_coda_sampled(
+    mut m: StageModel,
+    mut caches: [SequenceCache],
+    h_in: [u16],
+    batch: u32,
+    seq_len: u32,
+    last_only_logits: bool,
+    is_verify: bool,
+    skip_head: bool,
+    greedy: bool,
+) -> CodaOutput
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+    fails { ModelError }
+{
     if batch == 0u32 || seq_len == 0u32 {
         return CodaOutput {
             logits_bf16: [],
@@ -1769,7 +1782,6 @@ pub fn StageModel.forward_coda_and_head_ex(
     let h_dim: u64 = m.weights.config.hidden_size.to_u64()
     let stream_w: u64 = m.weights.config.hc_count.to_u64() * h_dim
     let h_elems: u64 = rows_u64 * stream_w
-    let vocab_u64: u64 = lm_head.n.to_u64()
     let ones_centered: bool = m.weights.rmsnorm_ones_centered()
 
     if h_in.len() < h_elems {
@@ -1790,6 +1802,7 @@ pub fn StageModel.forward_coda_and_head_ex(
     }
 
     let cmd0 = stage_begin_batch(m.ctx)?
+    if m.trace_ops { cmd0.start_trace(m.ctx) }
     let coda_start: u64 = m.weights.manifest.prelude.len()
     let coda_end: u64 = m.weights.layers.len()
     let (cmd, pending_branch, pending_inj, prior_ms) = stage_run_layers(
@@ -1799,6 +1812,7 @@ pub fn StageModel.forward_coda_and_head_ex(
 
     // Final hyper_connection_mixer fuses the last Coda layer's deferred residual write into
     // `h_buf` (yielding exact `raw_hidden` for MTP) and produces `mixed [B * L, 2048]`.
+    cmd.phase("hc.final")
     let mix_res = try encode_hc_forward_ex(
         mut cmd, m.ctx, mut m.scratch, final_mixer, h_buf,
         pending_branch, pending_inj, total_rows, ones_centered,
@@ -1813,6 +1827,7 @@ pub fn StageModel.forward_coda_and_head_ex(
 
     if skip_head {
         let tail_ms: f64 = stage_commit_wait(move cmd)?
+        stage_publish_gdn(mut caches, coda_start, coda_end, seq_len, is_verify)
         let raw_hidden_out: Vec<u16> = Vec.filled<u16>(h_elems, 0u16)
         try {
             qwen4_metal.read_u16_slice(m.scratch.buf, h_buf.offset, mut raw_hidden_out)?
@@ -1865,76 +1880,18 @@ pub fn StageModel.forward_coda_and_head_ex(
         mixed_all
     }
 
-    let logits_elems: u64 = logits_rows.to_u64() * vocab_u64
-    let logits_bytes: u64 = logits_elems * 2u64
-    // Allocate logits from scratch when it fits comfortably, else dedicated shared buffer.
-    let use_ext_logits: bool = m.scratch.remaining() < logits_bytes + 4096u64
-    let ext_logits_opt: Option<qwen4_metal.GpuBuffer> = if use_ext_logits {
-        match (try m.ctx.alloc_shared(logits_bytes)) {
-            .Ok(b) => .Some(move b),
-            .Err(me) => {
-                cmd.discard()
-                fail ModelError.Metal { err: me }
-            },
-        }
-    } else {
-        .None
-    }
-    let logits_ref: qwen4_metal.BufferRef = match ext_logits_opt {
-        .Some(eb) => eb.as_ref(),
-        .None => match (try stage_alloc_scratch(mut m.scratch, logits_bytes)) {
-            .Ok(r) => r,
-            .Err(e) => {
-                cmd.discard()
-                fail e
-            },
-        },
-    }
-
-    let head_res = try encode_qlinear(mut cmd, m.ctx, lm_head, head_in, logits_ref, logits_rows)
-    match head_res {
-        .Ok(_) => {},
-        .Err(me) => {
-            cmd.discard()
-            if ext_logits_opt is .Some(_) {
-                let b_old = std.mem.replace(mut ext_logits_opt, .None)
-                if b_old is .Some(eb) { eb.free() }
-            }
-            fail ModelError.Metal { err: me }
-        },
-    }
-
-    let wait_res = try stage_commit_wait(move cmd)
-    let tail_ms: f64 = match wait_res {
-        .Ok(ms) => ms,
-        .Err(e) => {
-            if ext_logits_opt is .Some(_) {
-                let b_old = std.mem.replace(mut ext_logits_opt, .None)
-                if b_old is .Some(eb) { eb.free() }
-            }
-            fail e
-        },
-    }
-
-    let logits_out: Vec<u16> = Vec.filled<u16>(logits_elems, 0u16)
+    let (logits_out, tokens, tail_ms) = stage_head(
+        move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, head_in, logits_rows, greedy, !greedy,
+    )?
+    stage_publish_gdn(mut caches, coda_start, coda_end, seq_len, is_verify)
     let raw_hidden_out: Vec<u16> = Vec.filled<u16>(h_elems, 0u16)
-    let read_res = try {
-        match ext_logits_opt {
-            .Some(eb) => qwen4_metal.read_u16_slice(eb, 0u64, mut logits_out)?,
-            .None => qwen4_metal.read_u16_slice(m.scratch.buf, logits_ref.offset, mut logits_out)?,
-        }
+    try {
         qwen4_metal.read_u16_slice(m.scratch.buf, h_buf.offset, mut raw_hidden_out)?
+    } catch {
+        me => fail ModelError.Metal { err: me },
     }
-    if ext_logits_opt is .Some(_) {
-        let b_old = std.mem.replace(mut ext_logits_opt, .None)
-        if b_old is .Some(eb) { eb.free() }
-    }
-    match read_res {
-        .Ok(_) => {},
-        .Err(me) => fail ModelError.Metal { err: me },
-    }
-
     CodaOutput {
+        greedy_tokens: move tokens,
         logits_bf16: move logits_out,
         raw_hidden_bf16: move raw_hidden_out,
         batch,
@@ -1942,6 +1899,77 @@ pub fn StageModel.forward_coda_and_head_ex(
         logits_rows,
         gpu_ms: prior_ms + tail_ms,
     }
+}
+
+/// One command buffer owns projection and optional argmax. Keep the overflow
+/// buffer alive through GPU completion even on an unretained queue.
+priv fn stage_head(
+    move cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    trace: bool,
+    mut timings: Vec<qwen4_metal.OpTiming>,
+    head: QLinearWeights,
+    x: qwen4_metal.BufferRef,
+    rows: u32,
+    argmax: bool,
+    read_logits: bool,
+) -> (Vec<u16>, Vec<i32>, f64)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+    fails { ModelError }
+{
+    let n: u64 = rows.to_u64()
+    let count: u64 = n * head.n.to_u64()
+    let fused = rows <= 2u32 && argmax && !read_logits && head.bits == 6u32 && head.gs == 64u32
+        && head.n == 248320u32 && head.k == 2048u32 && scratch.remaining() >= count + 1024u64
+    let reserve: u64 = if argmax { n * 1028u64 + 1024u64 } else { 256u64 }
+    let external: Option<qwen4_metal.GpuBuffer> = if !fused && scratch.remaining() < count * 2u64 + reserve {
+        match (try ctx.alloc_shared(count * 2u64)) {
+            .Ok(b) => .Some(move b),
+            .Err(err) => {
+                cmd.discard()
+                fail ModelError.Metal { err }
+            },
+        }
+    } else { .None }
+    defer { if external is .Some(b) { b.free() } }
+    let encoded = try {
+        let logits = if fused { x } else { match external {
+            .Some(b) => b.as_ref(),
+            .None => scratch.alloc(count * 2u64)?,
+        } }
+        cmd.phase("head")
+        if !fused { encode_qlinear(mut cmd, ctx, head, x, logits, rows)? }
+        let ids = if argmax {
+            let buf = scratch.alloc(n * 4u64)?
+            encode_greedy_head(mut cmd, ctx, mut scratch, logits, buf, .None, rows, head.n,
+                if fused { .Some(head) } else { .None })?
+            buf
+        } else { logits }
+        (logits, ids)
+    }
+    let (logits, ids) = match encoded {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            cmd.discard()
+            fail ModelError.Metal { err }
+        },
+    }
+    let ms = stage_complete(move cmd, trace, mut timings)?
+    let values: Vec<u16> = if read_logits { Vec.filled<u16>(count, 0u16) } else { [] }
+    let tokens: Vec<i32> = if argmax { Vec.filled<i32>(n, 0i32) } else { [] }
+    try {
+        if read_logits {
+            match external {
+                .Some(b) => b.read_u16_slice(0u64, mut values)?,
+                .None => scratch.buf.read_u16_slice(logits.offset, mut values)?,
+            }
+        }
+        if argmax { scratch.buf.read_i32_slice(ids.offset, mut tokens)? }
+    } catch {
+        err => fail ModelError.Metal { err },
+    }
+    (move values, move tokens, ms)
 }
 
 /// Rank-0 Coda + `lm_head` forward pass (convenience wrapper with `is_verify = false`, `skip_head = false`).
@@ -1980,6 +2008,61 @@ pub fn StageModel.forward_mtp(
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { ModelError }
 {
+    m.forward_mtp_ex(mut caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab, true)?
+}
+
+/// Keep full draft logits for numerical verification only.
+pub fn StageModel.forward_mtp_ex(
+    mut m: StageModel,
+    mut caches: [SequenceCache],
+    next_tokens: [i32],
+    raw_hidden: [u16],
+    batch: u32,
+    seq_len: u32,
+    last_only: bool,
+    use_ane_vocab: bool,
+    read_logits: bool,
+) -> MtpOutput
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+    fails { ModelError }
+{
+    let job: Option<qwen4_ane.AneVocabWaitHandle> = .None
+    let res = try m.launch_mtp(
+        mut caches, next_tokens, raw_hidden, batch, seq_len, last_only, use_ane_vocab, read_logits, mut job,
+    )
+    let ids = match move job {
+        .Some(h) => match (try h.wait()) {
+            .Ok(tokens) => move tokens,
+            .Err(err) => fail ModelError.Ane { err },
+        },
+        .None => Vec.new<i32>(),
+    }
+    match move res {
+        .Ok(out) => {
+            if out.used_ane_vocab { out.draft_tokens = move ids }
+            move out
+        },
+        .Err(e) => fail e,
+    }
+}
+
+/// If an ANE job is returned, the caller must consume it before closing the stage.
+/// Metal-only calls can run while a prior slot owns the ANE worker.
+pub fn StageModel.launch_mtp(
+    mut m: StageModel,
+    mut caches: [SequenceCache],
+    next_tokens: [i32],
+    raw_hidden: [u16],
+    batch: u32,
+    seq_len: u32,
+    last_only: bool,
+    use_ane_vocab: bool,
+    read_logits: bool,
+    mut job: Option<qwen4_ane.AneVocabWaitHandle>,
+) -> MtpOutput
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
+    fails { ModelError }
+{
     if batch == 0u32 || seq_len == 0u32 {
         return MtpOutput {
             logits_bf16: [],
@@ -2012,7 +2095,6 @@ pub fn StageModel.forward_mtp(
     let h_dim: u64 = m.weights.config.hidden_size.to_u64()
     let hc_cnt: u64 = m.weights.config.hc_count.to_u64()
     let stream_w: u64 = hc_cnt * h_dim
-    let vocab_u64: u64 = lm_head.n.to_u64()
     let ones_centered: bool = m.weights.rmsnorm_ones_centered()
     let rms_eps: f32 = m.weights.config.rms_norm_eps
     let qsa_cfg: QsaConfig = QsaConfig.from_stage_weights(m.weights)
@@ -2034,7 +2116,7 @@ pub fn StageModel.forward_mtp(
     let out_rows: u32 = if slice_last { batch } else { total_rows }
     let out_rows_u64: u64 = out_rows.to_u64()
 
-    let can_ane_vocab: bool = use_ane_vocab
+    let can_ane_vocab: bool = use_ane_vocab && job.is_none()
         && out_rows_u64 <= qwen4_ane.ANE_VOCAB_SEQ
         && match m.ane {
             .Some(a) => a.vocab_lut4.is_some(),
@@ -2056,6 +2138,10 @@ pub fn StageModel.forward_mtp(
     }
 
     let cmd = stage_begin_batch(m.ctx)?
+    if m.trace_ops {
+        cmd.start_trace(m.ctx)
+        cmd.phase("mtp")
+    }
 
     // 1. Embed next_tokens [B*L, 2048] + fuse with raw_hidden [B*L, 8192] -> h_mtp [B*L, 8192]
     let prep_res = try {
@@ -2229,16 +2315,18 @@ pub fn StageModel.forward_mtp(
     if can_ane_vocab {
         let gpu_ms: f64 = stage_commit_wait(move cmd)?
         let x_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mtp_out.offset)
-        let draft_toks = stage_ane_vocab_argmax(mut m.ane, x_ptr, out_rows_u64)?
         let mtp_hidden_out: Vec<u16> = Vec.filled<u16>(out_rows_u64 * stream_w, 0u16)
         try {
             qwen4_metal.read_u16_slice(m.scratch.buf, h_active.offset, mut mtp_hidden_out)?
         } catch {
             me => fail ModelError.Metal { err: me },
         }
+        let next = stage_launch_vocab(mut m.ane, x_ptr, out_rows_u64)?
+        let prev = std.mem.replace(mut job, .Some(move next))
+        if move prev is .Some(old) { let _ = try old.wait() }
         return MtpOutput {
             logits_bf16: [],
-            draft_tokens: move draft_toks,
+            draft_tokens: [],
             mtp_hidden_bf16: move mtp_hidden_out,
             batch,
             seq_len,
@@ -2248,93 +2336,15 @@ pub fn StageModel.forward_mtp(
         }
     }
 
-    // 5B. Metal GPU `lm_head` + `encode_argmax_248k` inside the same single `CmdBatch`!
-    let logits_elems: u64 = out_rows_u64 * vocab_u64
-    let logits_bytes: u64 = logits_elems * 2u64
-    let use_ext_logits: bool = m.scratch.remaining() < logits_bytes + 8192u64
-    let ext_logits_opt: Option<qwen4_metal.GpuBuffer> = if use_ext_logits {
-        match (try m.ctx.alloc_shared(logits_bytes)) {
-            .Ok(b) => .Some(move b),
-            .Err(me) => {
-                cmd.discard()
-                fail ModelError.Metal { err: me }
-            },
-        }
-    } else {
-        .None
-    }
-    let logits_ref: qwen4_metal.BufferRef = match ext_logits_opt {
-        .Some(eb) => eb.as_ref(),
-        .None => match (try stage_alloc_scratch(mut m.scratch, logits_bytes)) {
-            .Ok(r) => r,
-            .Err(e) => {
-                cmd.discard()
-                fail e
-            },
-        },
-    }
-    let am_idx_ref = match (try stage_alloc_scratch(mut m.scratch, out_rows_u64 * 4u64)) {
-        .Ok(r) => r,
-        .Err(e) => {
-            cmd.discard()
-            if ext_logits_opt is .Some(_) {
-                let b_old = std.mem.replace(mut ext_logits_opt, .None)
-                if b_old is .Some(eb) { eb.free() }
-            }
-            fail e
-        },
-    }
-
-    let head_am_res = try {
-        encode_qlinear(mut cmd, m.ctx, lm_head, mtp_out, logits_ref, out_rows)?
-        encode_argmax_248k(
-            mut cmd, m.ctx, mut m.scratch, logits_ref, am_idx_ref, .None, out_rows, lm_head.n,
-        )?
-    }
-    match head_am_res {
-        .Ok(_) => {},
-        .Err(me) => {
-            cmd.discard()
-            if ext_logits_opt is .Some(_) {
-                let b_old = std.mem.replace(mut ext_logits_opt, .None)
-                if b_old is .Some(eb) { eb.free() }
-            }
-            fail ModelError.Metal { err: me }
-        },
-    }
-
-    let wait_res = try stage_commit_wait(move cmd)
-    let gpu_ms: f64 = match wait_res {
-        .Ok(ms) => ms,
-        .Err(e) => {
-            if ext_logits_opt is .Some(_) {
-                let b_old = std.mem.replace(mut ext_logits_opt, .None)
-                if b_old is .Some(eb) { eb.free() }
-            }
-            fail e
-        },
-    }
-
-    let logits_out: Vec<u16> = Vec.filled<u16>(logits_elems, 0u16)
-    let draft_toks: Vec<i32> = Vec.filled<i32>(out_rows_u64, 0i32)
+    let (logits_out, draft_toks, gpu_ms) = stage_head(
+        move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, mtp_out, out_rows, true, read_logits,
+    )?
     let mtp_hidden_out: Vec<u16> = Vec.filled<u16>(out_rows_u64 * stream_w, 0u16)
-    let read_res = try {
-        match ext_logits_opt {
-            .Some(eb) => qwen4_metal.read_u16_slice(eb, 0u64, mut logits_out)?,
-            .None => qwen4_metal.read_u16_slice(m.scratch.buf, logits_ref.offset, mut logits_out)?,
-        }
-        qwen4_metal.read_i32_slice(m.scratch.buf, am_idx_ref.offset, mut draft_toks)?
+    try {
         qwen4_metal.read_u16_slice(m.scratch.buf, h_active.offset, mut mtp_hidden_out)?
+    } catch {
+        me => fail ModelError.Metal { err: me },
     }
-    if ext_logits_opt is .Some(_) {
-        let b_old = std.mem.replace(mut ext_logits_opt, .None)
-        if b_old is .Some(eb) { eb.free() }
-    }
-    match read_res {
-        .Ok(_) => {},
-        .Err(me) => fail ModelError.Metal { err: me },
-    }
-
     MtpOutput {
         logits_bf16: move logits_out,
         draft_tokens: move draft_toks,
@@ -2617,7 +2627,7 @@ priv fn stage_append_gpu_bytes(
     byte_off: u64,
     nbytes: u64,
     mut out: std.bytes.Bytes,
-) needs { std.Unsafe } fails { ModelError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
     if nbytes == 0u64 {
         return
     }
@@ -2637,7 +2647,7 @@ priv fn stage_append_kv_slab(
     off: u64,
     row_bytes: u64,
     mut out: std.bytes.Bytes,
-) needs { std.Unsafe } fails { ModelError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
     let live_bytes: u64 = off * row_bytes
     if live_bytes == 0u64 {
         return
@@ -2661,7 +2671,7 @@ priv fn stage_read_kv_slab(
     cap: u64,
     off: u64,
     row_bytes: u64,
-) needs { std.Unsafe } fails { ModelError } {
+) needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
     let live_bytes: u64 = off * row_bytes
     let total_need: u64 = hkv * live_bytes
     if total_need > raw.len() - pos {
@@ -2699,7 +2709,7 @@ priv fn stage_make_td(move shape: Vec<u64>, dt: qwen4_prefix_disk.TensorDType) -
 priv fn stage_pack_qsa_cache_bytes(
     q: RingTailQsaCache,
     mut raw: std.bytes.Bytes,
-) -> qwen4_prefix_disk.QsaLayerMeta needs { std.Unsafe } fails { ModelError } {
+) -> qwen4_prefix_disk.QsaLayerMeta needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
     let off: u64 = q.offset.to_u64()
     let hkv: u64 = q.hkv.to_u64()
     let cap: u64 = q.kv_capacity.to_u64()
@@ -3018,7 +3028,7 @@ pub fn StageModel.snapshot_prefix_bytes(
     m: StageModel,
     cache: SequenceCache,
 ) -> (qwen4_prefix_disk.PrefixMeta, Vec<u8>)
-    needs { std.Unsafe }
+    needs { qwen4_metal.MetalSys, std.Unsafe }
     fails { ModelError }
 {
     let raw = std.bytes.Bytes.with_capacity(cache.total_bytes())

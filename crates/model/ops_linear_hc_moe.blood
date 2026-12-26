@@ -11,14 +11,26 @@ namespace qwen4_model
 // prefill scratch well within 8 GiB unified-memory Air budgets.
 // ============================================================================
 
-/// Canonical QLinear kernel names in `shaders/qlinear.metal` (12 kernels).
+/// Canonical QLinear kernel names in `shaders/qlinear.metal`.
 pub fn qlinear_kernel_names() -> Vec<str> {
     let out: Vec<str> = [
         "qwen4_qmv_q4_g64",
         "qwen4_qmv_q6_g64",
+        "qwen4_q6_greedy",
+        "qwen4_q6_greedy_pair",
         "qwen4_qmv_q8_g64",
         "qwen4_qmv_q8_g128",
         "qwen4_qmv_fused4_q8_g64",
+        "qwen4_qmm_skinny8_q4_g64",
+        "qwen4_qmm_skinny8_q6_g64",
+        "qwen4_qmm_skinny8_q8_g64",
+        "qwen4_qmm_skinny8_q8_g128",
+        "qwen4_qmm_skinny8_fused4_q8_g64",
+        "qwen4_qmm_skinny16_q4_g64",
+        "qwen4_qmm_skinny16_q6_g64",
+        "qwen4_qmm_skinny16_q8_g64",
+        "qwen4_qmm_skinny16_q8_g128",
+        "qwen4_qmm_skinny16_fused4_q8_g64",
         "qwen4_qmm_q4_g64",
         "qwen4_qmm_q6_g64",
         "qwen4_qmm_q8_g64",
@@ -74,16 +86,45 @@ priv fn ceil_div_u64(a: u64, b: u64) -> u64 requires b > 0u64 {
     }
 }
 
-/// Selects the QMV (`m <= 4`) or tiled QMM (`m >= 5`) kernel name for affine `(bits, gs)`.
-priv fn select_qlinear_kernel(bits: u32, gs: u32, is_qmv: bool) -> str fails { qwen4_metal.MetalError } {
+// Four-token GDN verification must agree bit-for-bit with sequential QMV.
+// BM=1 selects QMV. Both skinny QMM variants cover 32 columns per group.
+priv fn qlinear_bm(m: u32) -> u32 {
+    if m <= 4u32 { 1u32 } else if m <= 8u32 { 8u32 } else if m <= 16u32 { 16u32 } else { 32u32 }
+}
+
+priv fn qlinear_bn(bm: u32) -> u64 {
+    if bm == 32u32 { 64u64 } else { 32u64 }
+}
+
+priv fn select_qlinear_kernel(bits: u32, gs: u32, bm: u32) -> str fails { qwen4_metal.MetalError } {
     if bits == 4u32 && gs == 64u32 {
-        if is_qmv { "qwen4_qmv_q4_g64" } else { "qwen4_qmm_q4_g64" }
+        match bm {
+            1u32 => "qwen4_qmv_q4_g64",
+            8u32 => "qwen4_qmm_skinny8_q4_g64",
+            16u32 => "qwen4_qmm_skinny16_q4_g64",
+            _ => "qwen4_qmm_q4_g64",
+        }
     } else if bits == 6u32 && gs == 64u32 {
-        if is_qmv { "qwen4_qmv_q6_g64" } else { "qwen4_qmm_q6_g64" }
+        match bm {
+            1u32 => "qwen4_qmv_q6_g64",
+            8u32 => "qwen4_qmm_skinny8_q6_g64",
+            16u32 => "qwen4_qmm_skinny16_q6_g64",
+            _ => "qwen4_qmm_q6_g64",
+        }
     } else if bits == 8u32 && gs == 64u32 {
-        if is_qmv { "qwen4_qmv_q8_g64" } else { "qwen4_qmm_q8_g64" }
+        match bm {
+            1u32 => "qwen4_qmv_q8_g64",
+            8u32 => "qwen4_qmm_skinny8_q8_g64",
+            16u32 => "qwen4_qmm_skinny16_q8_g64",
+            _ => "qwen4_qmm_q8_g64",
+        }
     } else if bits == 8u32 && gs == 128u32 {
-        if is_qmv { "qwen4_qmv_q8_g128" } else { "qwen4_qmm_q8_g128" }
+        match bm {
+            1u32 => "qwen4_qmv_q8_g128",
+            8u32 => "qwen4_qmm_skinny8_q8_g128",
+            16u32 => "qwen4_qmm_skinny16_q8_g128",
+            _ => "qwen4_qmm_q8_g128",
+        }
     } else {
         fail qwen4_metal.MetalError.InvalidArgument {
             detail: "unsupported QLinear affine format (bits=$bits, gs=$gs)",
@@ -97,8 +138,7 @@ priv fn select_qlinear_kernel(bits: u32, gs: u32, is_qmv: bool) -> str fails { q
 
 /// Encodes `Y[m, w.n] = X[m, w.k] @ W[w.n, w.k]^T` with optional epilogue `flags`
 /// (`QL_FLAG_ACCUMULATE`, `QL_FLAG_SILU`).
-/// Dispatches `qwen4_qmv_{q4,q6,q8}_g{64,128}` for `m <= 4` and tiled
-/// `qwen4_qmm_{q4,q6,q8}_g{64,128}` for `m >= 5`.
+/// Uses QMV for 1–4 rows, skinny QMM for 5–16 and full QMM for larger batches.
 pub fn encode_qlinear_flags(
     mut cmd: qwen4_metal.CmdBatch,
     ctx: qwen4_metal.MetalContext,
@@ -111,8 +151,8 @@ pub fn encode_qlinear_flags(
     if m == 0u32 || w.n == 0u32 {
         return
     }
-    let is_qmv: bool = m <= 4u32
-    let kname: str = select_qlinear_kernel(w.bits, w.gs, is_qmv)?
+    let bm = qlinear_bm(m)
+    let kname: str = select_qlinear_kernel(w.bits, w.gs, bm)?
     let params = pack_qlinear_params(
         m,
         w.n,
@@ -132,14 +172,13 @@ pub fn encode_qlinear_flags(
     cmd.set_buf(4u64, y)?
     cmd.set_bytes(5u64, params)?
 
-    if is_qmv {
+    if bm == 1u32 {
         // 2 simdgroups, 8 output rows/TG: TG=(32, 2, 1), Grid=((N + 7) / 8, 1, 1)
         let gx = ceil_div_u64(w.n.to_u64(), 8u64)
         cmd.dispatch_tg(gx, 1u64, 1u64, 32u64, 2u64, 1u64)?
     } else {
-        // 4 simdgroups, tile BM=32 x BN=64: TG=(128, 1, 1), Grid=((N + 63) / 64, (M + 31) / 32, 1)
-        let gx = ceil_div_u64(w.n.to_u64(), 64u64)
-        let gy = ceil_div_u64(m.to_u64(), 32u64)
+        let gx = ceil_div_u64(w.n.to_u64(), qlinear_bn(bm))
+        let gy = ceil_div_u64(m.to_u64(), bm.to_u64())
         cmd.dispatch_tg(gx, gy, 1u64, 128u64, 1u64, 1u64)?
     }
 }
@@ -224,8 +263,13 @@ priv fn encode_qlinear_fused4_impl(
         flags,
     )
 
-    let is_qmv: bool = m <= 4u32
-    let kname: str = if is_qmv { "qwen4_qmv_fused4_q8_g64" } else { "qwen4_qmm_fused4_q8_g64" }
+    let bm = qlinear_bm(m)
+    let kname: str = match bm {
+        1u32 => "qwen4_qmv_fused4_q8_g64",
+        8u32 => "qwen4_qmm_skinny8_fused4_q8_g64",
+        16u32 => "qwen4_qmm_skinny16_fused4_q8_g64",
+        _ => "qwen4_qmm_fused4_q8_g64",
+    }
 
     cmd.set_pso(ctx, kname)?
     cmd.set_buf(0u64, x)?
@@ -247,7 +291,7 @@ priv fn encode_qlinear_fused4_impl(
     cmd.set_buf(16u64, y3)?
     cmd.set_bytes(17u64, params)?
 
-    if is_qmv {
+    if bm == 1u32 {
         // Grid TGs: ((sg0 + sg1 + sg2 + sg3 + 1) / 2, 1, 1), sgi = (Ni + 3) / 4
         let sg0 = ceil_div_u64(w0.n.to_u64(), 4u64)
         let sg1 = ceil_div_u64(w1.n.to_u64(), 4u64)
@@ -256,13 +300,10 @@ priv fn encode_qlinear_fused4_impl(
         let gx = ceil_div_u64(sg0 + sg1 + sg2 + sg3, 2u64)
         cmd.dispatch_tg(gx, 1u64, 1u64, 32u64, 2u64, 1u64)?
     } else {
-        // Grid TGs: (t0 + t1 + t2 + t3, (M + 31) / 32, 1), ti = (Ni + 63) / 64
-        let t0 = ceil_div_u64(w0.n.to_u64(), 64u64)
-        let t1 = ceil_div_u64(w1.n.to_u64(), 64u64)
-        let t2 = ceil_div_u64(w2.n.to_u64(), 64u64)
-        let t3 = ceil_div_u64(w3.n.to_u64(), 64u64)
-        let gx = t0 + t1 + t2 + t3
-        let gy = ceil_div_u64(m.to_u64(), 32u64)
+        let bn = qlinear_bn(bm)
+        let gx = ceil_div_u64(w0.n.to_u64(), bn) + ceil_div_u64(w1.n.to_u64(), bn)
+            + ceil_div_u64(w2.n.to_u64(), bn) + ceil_div_u64(w3.n.to_u64(), bn)
+        let gy = ceil_div_u64(m.to_u64(), bm.to_u64())
         cmd.dispatch_tg(gx, gy, 1u64, 128u64, 1u64, 1u64)?
     }
 }
@@ -1163,8 +1204,8 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
         let ctx = qwen4_metal.MetalContext.init()?
         defer ctx.destroy()
 
-        let files: Vec<str> = ["qlinear.metal"]
-        let klists: Vec<Vec<str>> = [qlinear_kernel_names()]
+        let files: Vec<str> = ["qlinear.metal", "embed_ple_mtp.metal"]
+        let klists: Vec<Vec<str>> = [qlinear_kernel_names(), embed_ple_mtp_kernel_names()]
         ctx.load_shader_dir(
             "shaders",
             files.view_of(),
@@ -1172,10 +1213,10 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
         )?
 
         let k_dim: u32 = 256u32
-        let n_dim: u32 = 32u32
-        let m_max: u32 = 6u32
+        let n_dim: u32 = 67u32
+        let m_max: u32 = 35u32
 
-        // Input X[6, 256]: row m filled with (m + 1) * 0.25f32
+        // Input X[35, 256]: row m filled with (m + 1) * 0.25f32
         let x_buf = ctx.alloc_shared(m_max.to_u64() * k_dim.to_u64() * 2u64)?
         defer x_buf.free()
         let x_host: Vec<u16> = Vec.with_capacity<u16>(m_max.to_u64() * k_dim.to_u64())
@@ -1190,11 +1231,11 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
         let y_buf = ctx.alloc_shared(m_max.to_u64() * 128u64 * 2u64)?
         defer y_buf.free()
 
-        // Test all 4 formats: (4,64), (6,64), (8,64), (8,128) for M=1 (QMV), M=3 (QMV), M=6 (QMM)
+        // Include partially occupied tiles, a scalar N tail and an extra prefill row tile.
         let fmts_bits: [u32; 4] = [4u32, 6u32, 8u32, 8u32]
         let fmts_gs: [u32; 4] = [64u32, 64u32, 64u32, 128u32]
         let fmts_q: [u32; 4] = [5u32, 21u32, 40u32, 12u32]
-        let ms: [u32; 3] = [1u32, 3u32, 6u32]
+        let ms: [u32; 9] = [1u32, 3u32, 4u32, 6u32, 8u32, 9u32, 16u32, 17u32, 35u32]
 
         for fi in 0u64..4u64 {
             let bits = fmts_bits[fi]
@@ -1208,7 +1249,7 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
             defer sb.free()
             defer bb.free()
 
-            for mi in 0u64..3u64 {
+            for mi in 0u64..ms.len() {
                 let m = ms[mi]
                 y_buf.zero_cpu()
                 let cmd = ctx.begin_batch()?
@@ -1219,15 +1260,44 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
                 y_buf.read_u16_slice(0u64, mut out)?
                 for r in 0u64..m.to_u64() {
                     let xv = (r + 1u64).to_f32() * 0.25f32
-                    let expected = k_dim.to_f32() * xv * w_val
-                    let got = bf16_to_f32_bits(out[r * n_dim.to_u64()])
-                    assert abs_f32(got - expected) <= 0.5f32
+                    let expected = f32_to_bf16_rne(k_dim.to_f32() * xv * w_val)
+                    for n in 0u64..n_dim.to_u64() {
+                        assert out[r * n_dim.to_u64() + n] == expected
+                    }
                 }
+            }
+            if bits == 6u32 {
+                // Row 66 wins in FP32, but the logits round to a BF16 tie
+                // with row 7. Check the partial last group and low-ID rule.
+                let earlier = Vec.filled<u16>(4u64, 0u16)
+                let later = Vec.filled<u16>(4u64, f32_to_bf16_rne(0.001953125f32))
+                bb.write_u16_slice(7u64 * 8u64, earlier.view_of())?
+                bb.write_u16_slice(66u64 * 8u64, later.view_of())?
+                let scratch = qwen4_metal.ScratchArena.new(ctx, 4096u64)?
+                defer scratch.free()
+                let ids = ctx.alloc_shared(16u64)?
+                defer ids.free()
+                let neg = Vec.filled<u16>(k_dim.to_u64(), f32_to_bf16_rne(-0.5f32))
+                x_buf.write_u16_slice(k_dim.to_u64() * 2u64, neg.view_of())?
+                for m in [1u32, 2u32] {
+                    let cmd = ctx.begin_batch()?
+                    encode_qlinear(mut cmd, ctx, ql, x_buf.as_ref(), y_buf.as_ref(), m)?
+                    encode_argmax_248k(mut cmd, ctx, mut scratch, y_buf.as_ref(), ids.slice(0u64, 8u64), .None, m, n_dim)?
+                    encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), ids.slice(8u64, 8u64),
+                        .None, m, n_dim, .Some(ql))?
+                    let _ = cmd.commit_and_wait()?
+                    let top: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+                    ids.read_i32_slice(0u64, mut top)?
+                    assert top[0] == 7i32 && top[2] == top[0]
+                    if m == 2u32 { assert top[1] == 0i32 && top[3] == top[1] }
+                    assert scratch.offset == 0u64
+                }
+                x_buf.write_u16_slice(0u64, x_host.view_of())?
             }
         }
 
-        // Test encode_qlinear_fused4 (packed) for M=2 (QMV) and M=6 (QMM)
-        let (w0, w0b, s0b, b0b) = pack_uniform_qweight(ctx, 1u64, 16u32, k_dim, 8u32, 64u32, 8u32, 0.125f32, 0.0f32)?
+        // The 67-column first projection leaves each later packed output unaligned.
+        let (w0, w0b, s0b, b0b) = pack_uniform_qweight(ctx, 1u64, 67u32, k_dim, 8u32, 64u32, 8u32, 0.125f32, 0.0f32)?
         defer w0b.free(); defer s0b.free(); defer b0b.free()
         let (w1, w1b, s1b, b1b) = pack_uniform_qweight(ctx, 1u64, 16u32, k_dim, 8u32, 64u32, 16u32, 0.125f32, 0.0f32)?
         defer w1b.free(); defer s1b.free(); defer b1b.free()
@@ -1236,28 +1306,29 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
         let (w3, w3b, s3b, b3b) = pack_uniform_qweight(ctx, 1u64, 8u32, k_dim, 8u32, 64u32, 32u32, 0.125f32, 0.0f32)?
         defer w3b.free(); defer s3b.free(); defer b3b.free()
 
-        let fused_ms: [u32; 2] = [2u32, 6u32]
-        for mi in 0u64..2u64 {
+        let fused_ms: [u32; 5] = [2u32, 4u32, 8u32, 16u32, 35u32]
+        for mi in 0u64..fused_ms.len() {
             let m = fused_ms[mi]
             y_buf.zero_cpu()
             let cmd = ctx.begin_batch()?
             encode_qlinear_fused4(mut cmd, ctx, w0, w1, w2, w3, x_buf.as_ref(), y_buf.as_ref(), m)?
             let _ = cmd.commit_and_wait()?
 
-            let n_tot: u64 = 48u64
+            let n_tot: u64 = 99u64
             let out: Vec<u16> = Vec.filled<u16>(m.to_u64() * n_tot, 0u16)
             y_buf.read_u16_slice(0u64, mut out)?
             for r in 0u64..m.to_u64() {
                 let xv = (r + 1u64).to_f32() * 0.25f32
                 let base = r * n_tot
-                assert abs_f32(bf16_to_f32_bits(out[base + 0u64]) - k_dim.to_f32() * xv * 1.0f32) <= 0.5f32
-                assert abs_f32(bf16_to_f32_bits(out[base + 16u64]) - k_dim.to_f32() * xv * 2.0f32) <= 0.5f32
-                assert abs_f32(bf16_to_f32_bits(out[base + 32u64]) - k_dim.to_f32() * xv * 3.0f32) <= 0.5f32
-                assert abs_f32(bf16_to_f32_bits(out[base + 40u64]) - k_dim.to_f32() * xv * 4.0f32) <= 0.5f32
+                for n in 0u64..n_tot {
+                    let scale = if n < 67u64 { 1.0f32 } else if n < 83u64 { 2.0f32 }
+                        else if n < 91u64 { 3.0f32 } else { 4.0f32 }
+                    assert out[base + n] == f32_to_bf16_rne(k_dim.to_f32() * xv * scale)
+                }
             }
 
             // Test encode_qlinear_fused4_split (separate contiguous Y0..Y3)
-            let ys0 = ctx.alloc_shared(m.to_u64() * 16u64 * 2u64)?
+            let ys0 = ctx.alloc_shared(m.to_u64() * 67u64 * 2u64)?
             defer ys0.free()
             let ys1 = ctx.alloc_shared(m.to_u64() * 16u64 * 2u64)?
             defer ys1.free()
@@ -1274,13 +1345,50 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
             )?
             let _ = cmd_sp.commit_and_wait()?
 
-            let sp0: Vec<u16> = Vec.filled<u16>(m.to_u64() * 16u64, 0u16)
+            let sp0: Vec<u16> = Vec.filled<u16>(m.to_u64() * 67u64, 0u16)
             let sp3: Vec<u16> = Vec.filled<u16>(m.to_u64() * 8u64, 0u16)
             ys0.read_u16_slice(0u64, mut sp0)?
             ys3.read_u16_slice(0u64, mut sp3)?
             for r in 0u64..m.to_u64() {
-                assert sp0[r * 16u64] == out[r * n_tot + 0u64]
-                assert sp3[r * 8u64] == out[r * n_tot + 40u64]
+                assert sp0[r * 67u64 + 66u64] == out[r * n_tot + 66u64]
+                assert sp3[r * 8u64] == out[r * n_tot + 91u64]
+            }
+        }
+
+        // One outlier in a single K tile exercises the cross-simdgroup rescue.
+        // Vary the two g128 scales independently and accumulate over an odd N.
+        let (w, wb, sb, bb) = pack_uniform_qweight(ctx, 1u64, n_dim, k_dim, 8u32, 128u32, 1u32, 1.0f32, -0.5f32)?
+        defer wb.free(); defer sb.free(); defer bb.free()
+        let scales: Vec<u16> = []
+        for n in 0u64..n_dim.to_u64() {
+            scales.push(f32_to_bf16_rne((n + 1u64).to_f32()))
+            scales.push(f32_to_bf16_rne((n + 1u64).to_f32() * 2.0f32))
+        }
+        sb.write_u16_slice(0u64, scales.view_of())?
+        let sparse = Vec.filled<u16>(16u64 * 256u64, 0u16)
+        for r in 0u64..16u64 {
+            let a = if r == 3u64 { 131072.0f32 } else { (r + 1u64).to_f32() }
+            sparse[r * 256u64 + 31u64] = f32_to_bf16_rne(a)
+            sparse[r * 256u64 + 64u64] = f32_to_bf16_rne(2.0f32)
+            sparse[r * 256u64 + 255u64] = f32_to_bf16_rne(4.0f32)
+        }
+        x_buf.write_u16_slice(0u64, sparse.view_of())?
+        for m in [8u32, 16u32] {
+            fill_buf_u16_const(y_buf, f32_to_bf16_rne(1.0f32))
+            let cmd = ctx.begin_batch()?
+            encode_qlinear_flags(mut cmd, ctx, w, x_buf.as_ref(), y_buf.as_ref(), m, QL_FLAG_ACCUMULATE)?
+            let _ = cmd.commit_and_wait()?
+            let out = Vec.filled<u16>(m.to_u64() * n_dim.to_u64(), 0u16)
+            y_buf.read_u16_slice(0u64, mut out)?
+            for r in 0u64..m.to_u64() {
+                let a = bf16_to_f32_bits(sparse[r * 256u64 + 31u64])
+                for n in 0u64..n_dim.to_u64() {
+                    let scale = (n + 1u64).to_f32()
+                    // The dequantised weights are rounded to BF16 before the MMA.
+                    let w1 = bf16_to_f32_bits(f32_to_bf16_rne(2.0f32 * scale - 0.5f32))
+                    let expected = 1.0f32 + (a + 2.0f32) * (scale - 0.5f32) + 4.0f32 * w1
+                    assert out[r * n_dim.to_u64() + n] == f32_to_bf16_rne(expected)
+                }
             }
         }
     }
