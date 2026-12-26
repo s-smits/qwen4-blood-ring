@@ -11,7 +11,7 @@
 //   - Q8 g128 : 8-bit unsigned packed LE uint32_t, group_size=128, scales/biases BF16
 //
 // Decode uses FP32 QMV with exact integer unpack for M=1..4. QMM uses
-// BF16-rounded affine weights, half matrix inputs and FP32 accumulation.
+// BF16-rounded affine weights, BF16 matrix inputs and FP32 accumulation.
 // The 8x32 and 16x32 specialisations cover M=5..16. Larger prefill batches
 // keep 32x64 tiles and adapt the final tile to the remaining rows.
 //
@@ -257,6 +257,28 @@ static inline void ql_dequant16_to_tg_half4(
     dst[3] = half4(clamp(float4(bfloat4(f3)), -65504.0f, 65504.0f));
 }
 
+// Keep BF16 input range through matrix multiplication.
+template <uint BITS>
+static inline void ql_dequant16_to_tg_bfloat4(
+    const device uint32_t* w,
+    float sc,
+    float bi,
+    threadgroup bfloat4* dst
+) {
+    float4 f0, f1, f2, f3;
+    if (BITS == 4u) {
+        ql_dequant16_q4_f4(w, sc, bi, f0, f1, f2, f3);
+    } else if (BITS == 6u) {
+        ql_dequant16_q6_f4(w, sc, bi, f0, f1, f2, f3);
+    } else {
+        ql_dequant16_q8_f4(w, sc, bi, f0, f1, f2, f3);
+    }
+    dst[0] = bfloat4(f0);
+    dst[1] = bfloat4(f1);
+    dst[2] = bfloat4(f2);
+    dst[3] = bfloat4(f3);
+}
+
 static inline float ql_silu(float x) {
     // Overflow-free SiLU matching MLX (avoids NaN for extreme negative values).
     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
@@ -390,6 +412,48 @@ static inline void ql_qmv_dispatch(
     const ulong Kg = (g_stride_in != 0u) ? ulong(g_stride_in) : ulong(K >> GS_SH);
     const uint valid_r = min(4u, N - out_row);
 
+    // Match the eight-value lane traversal of MLX's single-row Q8 projections.
+    if (BITS == 8u && M == 1u && (K & 255u) == 0u && valid_r == 4u) {
+        #pragma clang fp contract(off)
+        float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = simd_lid * 8u; k < K; k += 256u) {
+            float xv[8];
+            float sx = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                xv[i] = float(x[k + i]);
+                sx += xv[i];
+            }
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const ulong row = ulong(out_row + r);
+                const ulong off = row * Kg + ulong(k >> GS_SH);
+                const device uchar* q = reinterpret_cast<const device uchar*>(w + row * Kw) + k;
+                float dot_q = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) dot_q += xv[i] * float(q[i]);
+                accum[r] += fma(float(scales[off]), dot_q, sx * float(biases[off]));
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const float total = simd_sum(accum[r]);
+            if (simd_lid == 0u) ql_store_elem(y_base + out_col_off + out_row + r, total, epilogue_flags);
+        }
+        return;
+    }
+
+    // Paired decode can retain both rows in registers without the four-row tail checks.
+    if (BITS == 8u && M == 2u && valid_r == 4u) {
+        for (uint rb = 0u; rb < 4u; rb += 2u) {
+            const ulong row = ulong(out_row + rb);
+            ql_qmv_d2_pair<BITS, GS, 2u>(
+                x, w + row * Kw + ulong(simd_lid) * WORDS, scales + row * Kg, biases + row * Kg,
+                y_base, 2u, K, Kw, Kg, out_stride, out_col_off, out_row + rb, true, epilogue_flags, simd_lid
+            );
+        }
+        return;
+    }
     for (uint m0 = 0u; m0 < M; m0 += 4u) {
         const uint m_rem = min(4u, M - m0);
         const device bfloat* xm = x + ulong(m0) * ulong(K);
@@ -643,7 +707,7 @@ kernel void qwen4_qmv_fused4_q8_g64(
 // =============================================================================
 // BM=8/16, BN=32: one 16-weight unpack per lane, 5.625/6.75 KiB of tile storage.
 // BM=32, BN=64: two unpacks per lane, 13.5 KiB. Short prefill tails keep BN=64.
-// The same storage holds padded half inputs and then the FP32 output tile.
+// The same storage holds padded BF16 inputs and then the FP32 output tile.
 
 template <uint BM, uint BN>
 static inline void ql_qmm_store_rows(
@@ -675,7 +739,20 @@ static inline void ql_qmm_store_rows(
     }
 }
 
-template <uint BITS, uint GS, uint BM, uint BN>
+// MLX uses up to 512 output tiles for the Q8 split-K dispatch on M1.
+// Reduce contiguous partitions in order in registers, without another pass.
+// Fused projections are one wide matrix, regardless of the output layout.
+template <uint GS>
+static inline uint ql_partition_width(uint M, uint N, uint K) {
+    if (M <= 16u) return K;
+    const uint tiles = ((M + 31u) / 32u) * ((N + 31u) / 32u);
+    const uint groups = K / GS;
+    uint parts = max(1u, min(groups, 512u / tiles));
+    while (groups % parts != 0u) --parts;
+    return K / parts;
+}
+
+template <uint BITS, uint GS, uint BM, uint BN, bool FUSED = false>
 static inline void ql_qmm_tile(
     const device bfloat* x,
     const device uint32_t* w,
@@ -687,8 +764,7 @@ static inline void ql_qmm_tile(
     uint out_stride, uint out_col_off,
     uint y_row, uint y_col, uint epilogue_flags,
     uint simd_gid, uint simd_lid,
-    threadgroup float* smem,
-    threadgroup atomic_uint* tg_ovf
+    threadgroup float* smem
 ) {
     constexpr uint BK = 64u;
     constexpr uint BK_PAD = BK + 8u;
@@ -702,14 +778,14 @@ static inline void ql_qmm_tile(
     const uint tid = simd_gid * 32u + simd_lid;
     const ulong Kw = (w_stride_in != 0u) ? ulong(w_stride_in) : (ulong(K >> 4) * WORDS);
     const ulong Kg = (g_stride_in != 0u) ? ulong(g_stride_in) : ulong(K >> GS_SH);
-    threadgroup half* Xs = reinterpret_cast<threadgroup half*>(smem);
-    threadgroup half* Ws = Xs + BM * BK_PAD;
+    threadgroup bfloat* Xs = reinterpret_cast<threadgroup bfloat*>(smem);
+    threadgroup bfloat* Ws = Xs + BM * BK_PAD;
     const uint xr = tid / (BK / X_PER_LANE);
     const uint xc = (tid * X_PER_LANE) % BK;
     const uint wr = tid / (BK / W_PER_LANE);
     const uint wc = (tid * W_PER_LANE) % BK;
-    threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc);
-    threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
+    threadgroup bfloat4* xdst = reinterpret_cast<threadgroup bfloat4*>(Xs + xr * BK_PAD + xc);
+    threadgroup bfloat4* wdst = reinterpret_cast<threadgroup bfloat4*>(Ws + wr * BK_PAD + wc);
     const uint gm = y_row + xr;
     const uint gn = y_col + wr;
 
@@ -719,70 +795,49 @@ static inline void ql_qmm_tile(
     constexpr uint TN = BN / (8u * (4u / SG_ROWS));
     const uint sg_m = (simd_gid / (4u / SG_ROWS)) * (TM * 8u);
     const uint sg_n = (simd_gid % (4u / SG_ROWS)) * (TN * 8u);
+    const uint part = (BITS == 8u && !FUSED) ? ql_partition_width<GS>(M, N, K) : K;
+    uint next_boundary = part;
     simdgroup_float8x8 acc[TM][TN];
+    float2 running[TM][TN] = {};
     #pragma clang loop unroll(full)
     for (uint tm = 0u; tm < TM; ++tm)
         #pragma clang loop unroll(full)
         for (uint tn = 0u; tn < TN; ++tn)
             acc[tm][tn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    if (tid == 0u) atomic_store_explicit(tg_ovf, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0u; k < K; k += BK) {
-        bool overflow = false;
         if (gm < M) {
             const device bfloat4* src = reinterpret_cast<const device bfloat4*>(x + ulong(gm) * K + k + xc);
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < X_PER_LANE / 4u; ++j) {
-                const float4 v = float4(src[j]);
-                overflow |= any(abs(v) > 65504.0f);
-                xdst[j] = half4(clamp(v, -65504.0f, 65504.0f));
+                xdst[j] = src[j];
             }
         } else {
             #pragma clang loop unroll(full)
-            for (uint j = 0u; j < X_PER_LANE / 4u; ++j) xdst[j] = half4(0.0h);
+            for (uint j = 0u; j < X_PER_LANE / 4u; ++j) xdst[j] = bfloat4(bfloat(0.0f));
         }
-        if (simd_any(overflow) && simd_lid == 0u)
-            atomic_store_explicit(tg_ovf, 1u, memory_order_relaxed);
-
         if (gn < N) {
             const ulong g = ulong(gn) * Kg + (k >> GS_SH);
             const float sc = float(scales[g]), bi = float(biases[g]);
             const device uint32_t* wp = w + ulong(gn) * Kw + ulong((k + wc) >> 4) * WORDS;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < W_PER_LANE / 16u; ++j)
-                ql_dequant16_to_tg_half4<BITS>(wp + j * WORDS, sc, bi, wdst + j * 4u);
+                ql_dequant16_to_tg_bfloat4<BITS>(wp + j * WORDS, sc, bi, wdst + j * 4u);
         } else {
             #pragma clang loop unroll(full)
-            for (uint j = 0u; j < W_PER_LANE / 4u; ++j) wdst[j] = half4(0.0h);
+            for (uint j = 0u; j < W_PER_LANE / 4u; ++j) wdst[j] = bfloat4(bfloat(0.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // A single large activation rescales the whole K tile, including other simdgroups.
-        if (atomic_load_explicit(tg_ovf, memory_order_relaxed) != 0u) {
-            if (gm < M) {
-                const device bfloat4* src = reinterpret_cast<const device bfloat4*>(x + ulong(gm) * K + k + xc);
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < X_PER_LANE / 4u; ++j)
-                    xdst[j] = half4(clamp(float4(src[j]) * 0.00390625f, -65504.0f, 65504.0f));
-            }
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < W_PER_LANE / 4u; ++j)
-                wdst[j] = half4(clamp(float4(wdst[j]) * 256.0f, -65504.0f, 65504.0f));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) atomic_store_explicit(tg_ovf, 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < BK; kk += 8u) {
-            simdgroup_half8x8 a[TM];
+            simdgroup_matrix<bfloat, 8, 8> a[TM];
             #pragma clang loop unroll(full)
             for (uint tm = 0u; tm < TM; ++tm)
                 simdgroup_load(a[tm], Xs + (sg_m + tm * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), false);
             #pragma clang loop unroll(full)
             for (uint tn = 0u; tn < TN; ++tn) {
-                simdgroup_half8x8 b;
+                simdgroup_matrix<bfloat, 8, 8> b;
                 simdgroup_load(b, Ws + (sg_n + tn * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
                 #pragma clang loop unroll(full)
                 for (uint tm = 0u; tm < TM; ++tm)
@@ -790,6 +845,19 @@ static inline void ql_qmm_tile(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part < K && k + BK == next_boundary) {
+            next_boundary += part;
+            #pragma clang loop unroll(full)
+            for (uint tm = 0u; tm < TM; ++tm) {
+                #pragma clang loop unroll(full)
+                for (uint tn = 0u; tn < TN; ++tn) {
+                    thread auto& frag = acc[tm][tn].thread_elements();
+                    running[tm][tn] += float2(frag[0], frag[1]);
+                    frag[0] = k + BK == K ? running[tm][tn].x : 0.0f;
+                    frag[1] = k + BK == K ? running[tm][tn].y : 0.0f;
+                }
+            }
+        }
     }
 
     #pragma clang loop unroll(full)
@@ -802,24 +870,24 @@ static inline void ql_qmm_tile(
     ql_qmm_store_rows<BM, BN>(smem, y_base, M, N, out_stride, out_col_off, y_row, y_col, epilogue_flags, tid);
 }
 
-template <uint BITS, uint GS, uint BM, uint BN>
+template <uint BITS, uint GS, uint BM, uint BN, bool FUSED = false>
 static inline void ql_qmm_dispatch(
     const device bfloat* x, const device uint32_t* w,
     const device bfloat* scales, const device bfloat* biases, device bfloat* y,
     uint M, uint K, uint N, uint ws, uint gs, uint stride, uint offset,
     uint row, uint col, uint flags, uint sg, uint lane,
-    threadgroup float* smem, threadgroup atomic_uint* ovf
+    threadgroup float* smem
 ) {
     if (row >= M || col >= N) return;
     if (BM == 32u && M - row <= 8u) {
-        ql_qmm_tile<BITS, GS, 8u, BN>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
-                                      row, col, flags, sg, lane, smem, ovf);
+        ql_qmm_tile<BITS, GS, 8u, BN, FUSED>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
+                                      row, col, flags, sg, lane, smem);
     } else if (BM == 32u && M - row <= 16u) {
-        ql_qmm_tile<BITS, GS, 16u, BN>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
-                                       row, col, flags, sg, lane, smem, ovf);
+        ql_qmm_tile<BITS, GS, 16u, BN, FUSED>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
+                                       row, col, flags, sg, lane, smem);
     } else {
-        ql_qmm_tile<BITS, GS, BM, BN>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
-                                      row, col, flags, sg, lane, smem, ovf);
+        ql_qmm_tile<BITS, GS, BM, BN, FUSED>(x, w, scales, biases, y, M, K, N, ws, gs, stride, offset,
+                                      row, col, flags, sg, lane, smem);
     }
 }
 
@@ -837,10 +905,9 @@ kernel void ql_qmm(
     uint simd_lid [[thread_index_in_simdgroup]]
 ) {
     threadgroup float smem[(BM + BN) * 36u];
-    threadgroup atomic_uint tg_ovf;
     ql_qmm_dispatch<BITS, GS, BM, BN>(
         x, w, scales, biases, y, p.M, p.K, p.N, p.w_stride, p.g_stride, p.N, 0u,
-        tgid.y * BM, tgid.x * BN, p.flags, simd_gid, simd_lid, smem, &tg_ovf
+        tgid.y * BM, tgid.x * BN, p.flags, simd_gid, simd_lid, smem
     );
 }
 
@@ -870,7 +937,6 @@ kernel void ql_qmm_fused4(
     uint simd_lid [[thread_index_in_simdgroup]]
 ) {
     threadgroup float smem[(BM + BN) * 36u];
-    threadgroup atomic_uint tg_ovf;
 
     const uint t0 = (p.N0 + BN - 1u) / BN;
     const uint t1 = (p.N1 + BN - 1u) / BN;
@@ -908,11 +974,11 @@ kernel void ql_qmm_fused4(
     const uint out_stride = split_out ? proj_N : n_total;
     const uint out_col_off = split_out ? 0u : global_off;
 
-    ql_qmm_dispatch<8u, 64u, BM, BN>(
+    ql_qmm_dispatch<8u, 64u, BM, BN, true>(
         x, w_sel, s_sel, b_sel, y_base,
         p.M, p.K, proj_N, p.w_stride, p.g_stride,
         out_stride, out_col_off, tgid.y * BM, local_col, 0u,
-        simd_gid, simd_lid, smem, &tg_ovf
+        simd_gid, simd_lid, smem
     );
 }
 
@@ -1053,23 +1119,24 @@ kernel void qwen4_se_gu_swiglu_q8_g128(
             }
 
             g0 = simd_sum(g0); u0 = simd_sum(u0);
-            if (simd_lid == 0u) ql_store_elem(ym + row, ql_silu(float(bfloat(g0))) * float(bfloat(u0)), acc_flag);
+            if (simd_lid == 0u) ql_store_elem(ym + row, float(q4_silu_bf16(bfloat(g0))) * float(bfloat(u0)), acc_flag);
             if (m_rem > 1u) {
                 g1 = simd_sum(g1); u1 = simd_sum(u1);
-                if (simd_lid == 0u) ql_store_elem(ym + ulong(p.N) + row, ql_silu(float(bfloat(g1))) * float(bfloat(u1)), acc_flag);
+                if (simd_lid == 0u) ql_store_elem(ym + ulong(p.N) + row, float(q4_silu_bf16(bfloat(g1))) * float(bfloat(u1)), acc_flag);
             }
             if (m_rem > 2u) {
                 g2 = simd_sum(g2); u2 = simd_sum(u2);
-                if (simd_lid == 0u) ql_store_elem(ym + 2ul * ulong(p.N) + row, ql_silu(float(bfloat(g2))) * float(bfloat(u2)), acc_flag);
+                if (simd_lid == 0u) ql_store_elem(ym + 2ul * ulong(p.N) + row, float(q4_silu_bf16(bfloat(g2))) * float(bfloat(u2)), acc_flag);
             }
             if (m_rem > 3u) {
                 g3 = simd_sum(g3); u3 = simd_sum(u3);
-                if (simd_lid == 0u) ql_store_elem(ym + 3ul * ulong(p.N) + row, ql_silu(float(bfloat(g3))) * float(bfloat(u3)), acc_flag);
+                if (simd_lid == 0u) ql_store_elem(ym + 3ul * ulong(p.N) + row, float(q4_silu_bf16(bfloat(g3))) * float(bfloat(u3)), acc_flag);
             }
         }
     }
 }
 
+#pragma clang fp contract(off)
 static inline void ql_se_swiglu_store_rows(
     threadgroup float* stage_g,
     threadgroup float* stage_u,
@@ -1098,10 +1165,10 @@ static inline void ql_se_swiglu_store_rows(
                     const float4 gv = float4(bfloat4(*reinterpret_cast<const threadgroup float4*>(stage_g + off)));
                     const float4 uv = float4(bfloat4(*reinterpret_cast<const threadgroup float4*>(stage_u + off)));
                     const float4 outv = float4(
-                        ql_silu(gv.x) * uv.x,
-                        ql_silu(gv.y) * uv.y,
-                        ql_silu(gv.z) * uv.z,
-                        ql_silu(gv.w) * uv.w
+                        float(q4_silu_bf16(bfloat(gv.x))) * uv.x,
+                        float(q4_silu_bf16(bfloat(gv.y))) * uv.y,
+                        float(q4_silu_bf16(bfloat(gv.z))) * uv.z,
+                        float(q4_silu_bf16(bfloat(gv.w))) * uv.w
                     );
                     ql_store_vec4(y + ulong(gm) * ulong(N) + gn, outv, acc_flag, aligned4);
                 }
@@ -1117,7 +1184,7 @@ static inline void ql_se_swiglu_store_rows(
                     const uint off = r * STAGE_LD + c_base;
                     device bfloat* yp = y + ulong(gm) * ulong(N) + gn;
                     for (uint j = 0u; j < rem; ++j) {
-                        ql_store_elem(yp + j, ql_silu(float(bfloat(stage_g[off + j]))) * float(bfloat(stage_u[off + j])), acc_flag);
+                        ql_store_elem(yp + j, float(q4_silu_bf16(bfloat(stage_g[off + j]))) * float(bfloat(stage_u[off + j])), acc_flag);
                     }
                 }
             }
@@ -1280,6 +1347,11 @@ kernel void qwen4_se_gu_swiglu_qmm_q8_g128(
             acc_u[tm][tn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
 
+
+    float2 g_run[2][2] = {};
+    float2 u_run[2][2] = {};
+    const uint part = ql_partition_width<128u>(p.M, p.N, p.K);
+    uint boundary = part;
     for (uint k = 0u; k < p.K; k += BK) {
         threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc);
         uint ov = 0u;
@@ -1361,6 +1433,23 @@ kernel void qwen4_se_gu_swiglu_qmm_q8_g128(
                 simdgroup_multiply_accumulate(acc_g[1][tn], a1, bg_m, acc_g[1][tn]);
                 simdgroup_multiply_accumulate(acc_u[0][tn], a0, bu_m, acc_u[0][tn]);
                 simdgroup_multiply_accumulate(acc_u[1][tn], a1, bu_m, acc_u[1][tn]);
+            }
+        }
+        if (part < p.K && k + BK == boundary) {
+            boundary += part;
+            #pragma unroll
+            for (uint tm = 0u; tm < 2u; ++tm) {
+                #pragma unroll
+                for (uint tn = 0u; tn < 2u; ++tn) {
+                    thread auto& g_frag = acc_g[tm][tn].thread_elements();
+                    thread auto& u_frag = acc_u[tm][tn].thread_elements();
+                    g_run[tm][tn] += float2(g_frag[0], g_frag[1]);
+                    u_run[tm][tn] += float2(u_frag[0], u_frag[1]);
+                    g_frag[0] = (k + BK == p.K) ? g_run[tm][tn].x : 0.0f;
+                    g_frag[1] = (k + BK == p.K) ? g_run[tm][tn].y : 0.0f;
+                    u_frag[0] = (k + BK == p.K) ? u_run[tm][tn].x : 0.0f;
+                    u_frag[1] = (k + BK == p.K) ? u_run[tm][tn].y : 0.0f;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

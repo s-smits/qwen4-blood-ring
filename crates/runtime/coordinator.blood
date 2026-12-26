@@ -1860,6 +1860,7 @@ priv linear struct CoordBackend {
     priv vocab_job: Option<qwen4_ane.AneVocabWaitHandle>
     priv live: Option<qwen4_model.StageModel>
     priv mock: Option<CoordMockStage>
+    priv embed: Option<qwen4_model.QLinearWeights>
     priv vocab_size: u64
     priv stream_width: u64
     priv topology: str
@@ -1882,6 +1883,7 @@ priv fn coord_backend_live(move m: qwen4_model.StageModel) -> CoordBackend {
     }
     CoordBackend {
         vocab_job: .None,
+        embed: m.weights.embed_tokens,
         live: .Some(move m),
         mock: .None,
         vocab_size,
@@ -1900,6 +1902,7 @@ priv fn coord_backend_mock(move ms: CoordMockStage) -> CoordBackend {
     let ane_vocab_fast_path: bool = ms.cfg.ane_fast_path
     CoordBackend {
         vocab_job: .None,
+        embed: .None,
         live: .None,
         mock: .Some(move ms),
         vocab_size,
@@ -2315,112 +2318,21 @@ priv fn coord_backend_restore_prefix_disk(
     fail RuntimeError.InvalidState { msg: "backend/cache variant mismatch in restore_prefix_disk" }
 }
 
-/// Standalone R0 needs all streams. A three-node peer can restore them after decode.
-/// Fails closed if `embed_tokens` is missing (never emits silent all-zero activations).
-priv fn coord_standalone_embed_live(
-    mut m: qwen4_model.StageModel,
-    tokens: [i32],
-    batch: u32,
-    seq_len: u32,
-    tile: bool,
-) -> (Vec<u16>, f64)
-    needs { std.Unsafe, qwen4_metal.MetalSys }
-    fails { RuntimeError }
-{
-    let total_rows: u32 = batch * seq_len
-    let rows_u64: u64 = total_rows.to_u64()
-    let stream_w: u64 = m.weights.config.hidden_size.to_u64() * (if tile { m.weights.config.hc_count.to_u64() } else { 1u64 })
-    let h_elems: u64 = rows_u64 * stream_w
-    let .Some(embed_w) = m.weights.embed_tokens else {
+/// A standalone step and the first three-node hop both consume host BF16 rows.
+/// Prelude and MTP keep their embeddings in the GPU command buffer.
+priv fn coord_backend_embed(
+    b: CoordBackend, tokens: [i32], tile: bool, mock_fill: u16,
+) -> Vec<u16> needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+    if b.mock.is_some() { return Vec.filled<u16>(tokens.len() * b.stream_width, mock_fill) }
+    let .Some(q) = b.embed else {
         fail RuntimeError.Model { err: qwen4_model.ModelError.MissingComponent { what: "StageWeights.embed_tokens" } }
     }
-    m.scratch.reset()
-    let tok_buf = try {
-        m.scratch.alloc(rows_u64 * 4u64)?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
+    if q.k.to_u64() * 4u64 != b.stream_width {
+        fail RuntimeError.InvalidConfig { msg: "embedding width does not match HC streams" }
     }
-    let h_buf = try {
-        m.scratch.alloc(h_elems * 2u64)?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-    }
-    try {
-        qwen4_metal.write_i32_slice(m.scratch.buf, tok_buf.offset, tokens[0u64..rows_u64])?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-    }
-    let cmd = try {
-        m.ctx.begin_batch()?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-    }
-    let enc_res = try qwen4_model.encode_embed(mut cmd, m.ctx, embed_w, tok_buf, h_buf, total_rows, tile)
-    match enc_res {
-        .Ok(()) => {},
-        .Err(me) => {
-            cmd.discard()
-            fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } }
-        },
-    }
-    let gpu_ms: f64 = try {
-        cmd.commit_and_wait()?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-    }
-    let h_out: Vec<u16> = Vec.filled<u16>(h_elems, 0u16)
-    try {
-        qwen4_metal.read_u16_slice(m.scratch.buf, h_buf.offset, mut h_out)?
-    } catch {
-        me => fail RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: me } },
-    }
-    (move h_out, gpu_ms)
-}
-
-priv fn coord_live_embed(
-    mut opt: Option<qwen4_model.StageModel>,
-    tokens: [i32],
-    batch: u32,
-    seq_len: u32,
-    tile: bool,
-) -> Option<(Vec<u16>, f64)>
-    needs { std.Unsafe, qwen4_metal.MetalSys }
-    fails { RuntimeError }
-{
-    let taken = move opt
-    match move taken {
-        .Some(m) => {
-            let res = try coord_standalone_embed_live(mut m, tokens, batch, seq_len, tile)
-            opt = .Some(move m)
-            match move res {
-                .Ok(pair) => .Some(move pair),
-                .Err(e) => fail e,
-            }
-        },
-        .None => {
-            opt = .None
-            .None
-        },
-    }
-}
-
-/// Runs R0 local token embedding across Live or Mock backend without `match mut`.
-priv fn coord_backend_embed(
-    mut b: CoordBackend,
-    tokens: [i32],
-    batch: u32,
-    seq_len: u32,
-    tile: bool,
-    mock_fill_bf16: u16,
-) -> (Vec<u16>, f64)
-    needs { std.Unsafe, qwen4_metal.MetalSys }
-    fails { RuntimeError }
-{
-    if coord_live_embed(mut b.live, tokens, batch, seq_len, tile)? is .Some(pair) {
-        return pair
-    }
-    let sw: u64 = coord_backend_stream_width(b)
-    (Vec.filled<u16>(batch.to_u64() * seq_len.to_u64() * sw, mock_fill_bf16), 0.0f64)
+    return try {
+        qwen4_model.gather_embed_rows(q, tokens, tile)?
+    } catch { e => fail RuntimeError.Model { err: e } }
 }
 
 /// In the three-node topology R0 has no prelude before transmission.
@@ -2433,10 +2345,10 @@ priv fn coord_pack_embeddings(
     let width = coord_backend_stream_width(b)
     let codec = three_air_r0_wire_codec(mode)
     let single = compact && width == 8192u64 && b.live.is_some() && codec == qwen4_wire.WireMode.Wht6
-    let (h, ms) = coord_backend_embed(mut b, tokens, batch, len, !single, qwen4_sampler.f32_to_bf16_rne(0.25f32))?
+    let h = coord_backend_embed(b, tokens, !single, qwen4_sampler.f32_to_bf16_rne(0.25f32))?
     let shape: [u32; 3] = [batch, len, if single { 2048u32 } else { width.to_u32() }]
     let meta: Vec<qwen4_wire.WireMeta> = []
-    if ms > 0.0f64 { meta.push(qwen4_wire.WireMeta { key: "r0_embed_ms", value: ms }) }
+
     if single { meta.push(qwen4_wire.WireMeta { key: "embed_tile", value: 4.0f64 }) }
     let payload = try {
         if items.is_empty() {
@@ -3724,9 +3636,7 @@ priv fn coord_dispatch_single_step(
         // Standalone single-node R0 mode: embed tokens locally and push synthetic return frame!
         let l_u32: u32 = token_ids.len().to_u32()
         let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
-        let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, token_ids.view_of(), 1u32, l_u32, true, 0u16,
-        )?
+        let h_bf16 = coord_backend_embed(eng.backend, token_ids.view_of(), true, 0u16)?
         let shape: Vec<u32> = [1u32, l_u32, sw_u32]
         let tensor = qwen4_wire.WireTensor {
             name: "h",
@@ -3734,11 +3644,6 @@ priv fn coord_dispatch_single_step(
             wire_dtype: qwen4_wire.DTYPE_BF16,
             shape: move shape,
             data: .Bf16 { values: move h_bf16 },
-        }
-        let meta_v: Vec<qwen4_wire.WireMeta> = if embed_ms > 0.0f64 {
-            [qwen4_wire.WireMeta { key: "r1_gpu_ms", value: embed_ms }]
-        } else {
-            []
         }
         let synth = qwen4_wire.DecodedFrame {
             header: qwen4_wire.FrameHeader {
@@ -3751,7 +3656,7 @@ priv fn coord_dispatch_single_step(
             },
             batch_items: [],
             tensors: [move tensor],
-            meta: move meta_v,
+            meta: [],
         }
         eng.r3_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {
@@ -3865,9 +3770,7 @@ priv fn coord_dispatch_batch_step(
 
     if eng.cfg.topology_mode.is_standalone() {
         let sw_u32: u32 = coord_backend_stream_width(eng.backend).to_u32()
-        let (h_bf16, embed_ms): (Vec<u16>, f64) = coord_backend_embed(
-            mut eng.backend, flat_toks.view_of(), b_cnt.to_u32(), seq_len, true, 0u16,
-        )?
+        let h_bf16 = coord_backend_embed(eng.backend, flat_toks.view_of(), true, 0u16)?
         let shape: Vec<u32> = [b_cnt.to_u32(), seq_len, sw_u32]
         let tensor = qwen4_wire.WireTensor {
             name: "h",
@@ -3875,11 +3778,6 @@ priv fn coord_dispatch_batch_step(
             wire_dtype: qwen4_wire.DTYPE_BF16,
             shape: move shape,
             data: .Bf16 { values: move h_bf16 },
-        }
-        let meta_v: Vec<qwen4_wire.WireMeta> = if embed_ms > 0.0f64 {
-            [qwen4_wire.WireMeta { key: "r1_gpu_ms", value: embed_ms }]
-        } else {
-            []
         }
         let synth = qwen4_wire.DecodedFrame {
             header: qwen4_wire.FrameHeader {
@@ -3892,7 +3790,7 @@ priv fn coord_dispatch_batch_step(
             },
             batch_items: move items,
             tensors: [move tensor],
-            meta: move meta_v,
+            meta: [],
         }
         eng.r3_batch_inbox.push(CoordInboundReturn { frame: move synth, recv_ns: std.sys.Clock.now() })
     } else if eng.cfg.topology_mode.is_three_air() {

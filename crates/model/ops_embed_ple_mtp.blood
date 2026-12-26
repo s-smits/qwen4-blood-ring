@@ -55,6 +55,76 @@ priv fn epm_rmsnorm_tg_size(group_dim: u32) -> u64 {
 // 1. Embedding Lookup (`qwen4_embed_q8_g64_tile4`)
 // ============================================================================
 
+@overflow(wrap)
+priv fn epm_f32_to_bf16(v: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(v)
+    let lsb: u32 = (bits >> 16u32) & 1u32
+    ((bits + 0x7FFFu32 + lsb) >> 16u32).to_u16()
+}
+
+@overflow(wrap)
+priv fn epm_bf16_to_f32(h: u16) -> f32 {
+    std.f32.from_bits(h.to_u32() << 16u32)
+}
+
+priv fn embed_span_ok(buf: qwen4_metal.BufferRef, needed: u64) -> bool needs { qwen4_metal.MetalSys } {
+    if buf.handle.is_null() || needed > buf.len { return false }
+    let bytes = qwen4_metal.MetalSys.buffer_length(buf.handle)
+    buf.offset <= bytes && needed <= bytes - buf.offset
+}
+
+/// The coordinator needs host BF16 rows to pack a frame. Gather them from
+/// the same immutable Q8 bytes as encode_embed without a GPU round trip.
+/// The byte times BF16 product fits exactly in FP32 before bias addition.
+pub fn gather_embed_rows(
+    q: QLinearWeights, tokens: [i32], tile: bool,
+) -> Vec<u16> needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let dim = q.k.to_u64()
+    let gs = q.gs.to_u64()
+    let rows = q.n.to_u64()
+    if q.bits != 8u32 || dim == 0u64 || gs == 0u64 || dim % gs != 0u64 || gs % 4u64 != 0u64 {
+        fail ModelError.InvalidConfig { msg: "host embedding requires complete Q8 groups" }
+    }
+    let groups = dim / gs
+    let params = rows * groups * 2u64
+    if !embed_span_ok(q.w, rows * dim) || !embed_span_ok(q.s, params) || !embed_span_ok(q.b, params)
+        || q.s.offset % 2u64 != 0u64 || q.b.offset % 2u64 != 0u64 {
+        fail ModelError.InvalidConfig { msg: "invalid embedding buffer extent or alignment" }
+    }
+    let .Some(w) = qwen4_metal.MetalSys.buffer_contents(q.w.handle) else {
+        fail ModelError.InvalidConfig { msg: "inaccessible embedding weights" }
+    }
+    let .Some(s) = qwen4_metal.MetalSys.buffer_contents(q.s.handle) else {
+        fail ModelError.InvalidConfig { msg: "inaccessible embedding scales" }
+    }
+    let .Some(b) = qwen4_metal.MetalSys.buffer_contents(q.b.handle) else {
+        fail ModelError.InvalidConfig { msg: "inaccessible embedding biases" }
+    }
+    let bytes = std.ffi.Ptr.from_raw<u8>(w.raw() + q.w.offset)
+    let scales = std.ffi.Ptr.from_raw<u16>(s.raw() + q.s.offset)
+    let biases = std.ffi.Ptr.from_raw<u16>(b.raw() + q.b.offset)
+    let width = if tile { dim * 4u64 } else { dim }
+    let out = Vec.filled<u16>(tokens.len() * width, 0u16)
+    for i in 0u64..tokens.len() {
+        if tokens[i] < 0i32 || tokens[i].to_u64() >= rows { continue }
+        let row = tokens[i].to_u64()
+        let dst = i * width
+        for g in 0u64..groups {
+            let idx = row * groups + g
+            let sc = epm_bf16_to_f32(scales.read_at(idx))
+            let bi = epm_bf16_to_f32(biases.read_at(idx))
+            let src = row * dim + g * gs
+            for j in 0u64..gs {
+                out[dst + g * gs + j] = epm_f32_to_bf16(bytes.read_at(src + j).to_f32() * sc + bi)
+            }
+        }
+        if tile {
+            for j in dim..width { out[dst + j] = out[dst + j - dim] }
+        }
+    }
+    move out
+}
+
 /// Encodes affine Q8 embedding lookup `tokens_buf [num_tokens]` (i32) -> `out_buf` (BF16).
 /// - `tile4 == false`: writes `[num_tokens, embed_w.k]` BF16 (MTP input embedding).
 /// - `tile4 == true` : writes `[num_tokens, 4 * embed_w.k]` BF16 (4-stream Prelude input).
@@ -702,17 +772,7 @@ pub fn encode_bf16_copy_strided(
 // Live Metal GPU Integration Tests (Embed, PLE, MTP Fuse, Gather, Argmax)
 // ============================================================================
 
-@overflow(wrap)
-priv fn epm_f32_to_bf16(v: f32) -> u16 {
-    let bits: u32 = std.f32.to_bits(v)
-    let lsb: u32 = (bits >> 16u32) & 1u32
-    ((bits + 0x7FFFu32 + lsb) >> 16u32).to_u16()
-}
 
-@overflow(wrap)
-priv fn epm_bf16_to_f32(h: u16) -> f32 {
-    std.f32.from_bits(h.to_u32() << 16u32)
-}
 
 @overflow(wrap)
 priv fn epm_abs_f32(v: f32) -> f32 {
@@ -845,6 +905,24 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), gather_rows, argm
 
         let p_out: Vec<u16> = Vec.filled<u16>(3u64 * dim.to_u64(), 0u16)
         out_plain.read_u16_slice(0u64, mut p_out)?
+        let host_rows = gather_embed_rows(emb_ql, toks, false)?
+        let host_tile = gather_embed_rows(emb_ql, toks, true)?
+        for i in 0u64..p_out.len() {
+            assert host_rows[i] == p_out[i]
+            let d = dim.to_u64()
+            for stream in 0u64..4u64 {
+                assert host_tile[(i / d * 4u64 + stream) * d + i % d] == p_out[i]
+            }
+        }
+        let invalid: [i32; 2] = [-1i32, 16i32]
+        let zeros = gather_embed_rows(emb_ql, invalid, false)?
+        for z in zeros { assert z == 0u16 }
+        let short = emb_ql
+        short.s.len -= 2u64
+        assert (try gather_embed_rows(short, toks, false)).is_err()
+        let displaced = emb_ql
+        displaced.w.offset = 1u64
+        assert (try gather_embed_rows(displaced, toks, false)).is_err()
         assert epm_abs_f32(epm_bf16_to_f32(p_out[0u64]) - 0.75f32) < 1e-3f32
         assert epm_abs_f32(epm_bf16_to_f32(p_out[dim.to_u64()]) - 2.0f32) < 1e-3f32
         assert epm_abs_f32(epm_bf16_to_f32(p_out[2u64 * dim.to_u64()]) - 4.0f32) < 1e-3f32

@@ -894,8 +894,8 @@ priv fn encode_moe_impl(
         cmd.set_bytes(3u64, zinc_params)?
         cmd.dispatch_tg(t_u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
 
-        if num_tokens < 64u32 {
-            // ---- Regime 2: Prefill MoE Direct (17 <= T <= 63, zero extra scratch) ----
+        if num_tokens <= 32u32 {
+            // ---- Regime 2: Prefill MoE Direct (17 <= T <= 32, fallback without OXIL) ----
             // 3. qwen4_moe_prefill_gu_q4: TG=(32, 2, 1), Grid=(128, T * 8, 1)
             cmd.set_pso(ctx, "qwen4_moe_prefill_gu_q4")?
             cmd.set_buf(0u64, x)?
@@ -924,7 +924,7 @@ priv fn encode_moe_impl(
             cmd.set_bytes(9u64, zinc_params)?
             cmd.dispatch_tg(128u64, t_u64, 1u64, 32u64, 8u64, 1u64)?
         } else {
-            // ---- Regime 3: Prefill MoE Expert-Grouped (T >= 64, 1x DRAM weight read/expert) ----
+            // ---- Regime 3: Prefill MoE Expert-Grouped (T >= 33, reuse weights across routed tokens) ----
             let exp_offsets = scratch.alloc(257u64 * 4u64)?
             let sorted_ts = scratch.alloc(t_u64 * 8u64 * 4u64)?
             let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
@@ -937,7 +937,11 @@ priv fn encode_moe_impl(
             cmd.set_bytes(3u64, zinc_params)?
             cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
 
-            // 4. qwen4_moe_prefill_gu_grouped_q4: TG=(32, 8, 1), Grid=(64, 256, 1)
+            // The matrix path handles 64 gate/up or 128 down rows per group.
+            // The short-prompt path handles 8 or 32 rows respectively.
+            let matrix = num_tokens >= 128u32
+            let gu_groups = if matrix { 8u64 } else { 64u64 }
+            let down_groups = if matrix { 16u64 } else { 64u64 }
             cmd.set_pso(ctx, "qwen4_moe_prefill_gu_grouped_q4")?
             cmd.set_buf(0u64, x)?
             cmd.set_buf(1u64, exp_offsets)?
@@ -950,9 +954,8 @@ priv fn encode_moe_impl(
             cmd.set_buf(8u64, moe.sw_up.b)?
             cmd.set_buf(9u64, h_mid)?
             cmd.set_bytes(10u64, zinc_params)?
-            cmd.dispatch_tg(64u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+            cmd.dispatch_tg(gu_groups, 256u64, 1u64, 32u64, 8u64, 1u64)?
 
-            // 5. qwen4_moe_prefill_down_grouped_q4: TG=(32, 8, 1), Grid=(64, 256, 1)
             cmd.set_pso(ctx, "qwen4_moe_prefill_down_grouped_q4")?
             cmd.set_buf(0u64, h_mid)?
             cmd.set_buf(1u64, exp_offsets)?
@@ -962,7 +965,7 @@ priv fn encode_moe_impl(
             cmd.set_buf(5u64, moe.sw_down.b)?
             cmd.set_buf(6u64, d_part)?
             cmd.set_bytes(7u64, zinc_params)?
-            cmd.dispatch_tg(64u64, 256u64, 1u64, 32u64, 8u64, 1u64)?
+            cmd.dispatch_tg(down_groups, 256u64, 1u64, 32u64, 8u64, 1u64)?
 
             // 6. qwen4_moe_prefill_reduce_bf16: TG=(256, 1, 1), Grid=(2, T, 1)
             cmd.set_pso(ctx, "qwen4_moe_prefill_reduce_bf16")?
@@ -982,8 +985,8 @@ priv fn encode_moe_impl(
 
 /// Encodes complete MoE + Shared Expert forward pass (`y [num_tokens, 2048]`):
 /// - `num_tokens <= 16`: Zinc `v3_pairs` (`rtr_multi` -> `topk_pairs` -> `gu_pairs` -> `down_pairs`)
-/// - `17 <= num_tokens < 64`: Prefill Direct (`moe_prefill_router_bf16` -> `topk` -> `gu_q4` -> `down_q4`)
-/// - `num_tokens >= 64`: Prefill Expert-Grouped (`router` -> `topk` -> `group_experts` -> `gu_grouped_q4` -> `down_grouped_q4` -> `reduce_bf16`)
+/// - `17 <= num_tokens <= 32`: OXIL when available, otherwise Prefill Direct (`moe_prefill_router_bf16` -> `topk` -> `gu_q4` -> `down_q4`)
+/// - `num_tokens >= 33`: Prefill Expert-Grouped (`router` -> `topk` -> `group_experts` -> `gu_grouped_q4` -> `down_grouped_q4` -> `reduce_bf16`)
 /// When `ane_shared_override` is `.Some(buf)`, skips GPU shared expert and fuses the pre-gated ANE buffer directly.
 pub fn encode_moe_forward(
     mut cmd: qwen4_metal.CmdBatch,
@@ -1493,11 +1496,12 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
         )?
 
         // Construct non-zero uniform-weight MoE layer:
-        //   x = 1.0, gate selects experts 0..7 equally (weight = 0.125 each),
+        //   x = 1.0, gate selects experts 0..7 equally,
         //   sw_gate = 1/1024 -> dot = 2.0, sw_up = 1/2048 -> dot = 1.0,
-        //   h_mid = bf16(silu(2.0) * 1.0) ~= 1.765625, sw_down = 1/512 -> routed = h_mid.
-        //   se_gate = 1/1024, se_up = 1/2048, se_down = 1/512 -> shared_y = h_mid,
-        //   se_router_gate = 0 -> sigmoid(0) = 0.5 -> GPU fused = 1.5 * h_mid ~= 2.6484375.
+        //   BF16 SiLU(2) = 1.7578125, sw_down = se_down = 1/512, sigmoid(0) = 0.5.
+        // Zinc normalises the eight scores in FP32 (0.125 each). MLX prefill
+        // sums them in BF16 (0.12451171875 each), yielding 1.75 after reduction.
+        // Check the final BF16 words against each reference independently.
         let gate_buf = ctx.alloc_shared(256u64 * 2048u64 * 2u64)?
         defer gate_buf.free()
         gate_buf.zero_cpu()
@@ -1537,7 +1541,7 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
             se_router_gate: se_rtr,
         }
 
-        let t_max: u64 = 64u64
+        let t_max: u64 = 129u64
         let x_buf = ctx.alloc_shared(t_max * 2048u64 * 2u64)?
         defer x_buf.free()
         fill_buf_u16_const(x_buf, f32_to_bf16_rne(1.0f32))
@@ -1552,34 +1556,24 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
         let scratch = qwen4_metal.ScratchArena.new(ctx, 16u64 * 1024u64 * 1024u64)?
         defer scratch.free()
 
-        let regimes: [u32; 3] = [2u32, 20u32, 64u32]
-        let ref_gpu_bits: u16 = 0u16
-        let ref_ane_bits: u16 = 0u16
-
-        for ri in 0u64..3u64 {
-            let nt = regimes[ri]
-            let last_row_off: u64 = (nt.to_u64() - 1u64) * 2048u64 * 2u64
+        for nt in [2u32, 20u32, 32u32, 33u32, 64u32, 127u32, 128u32, 129u32] {
+            let count = nt.to_u64() * 2048u64
+            let gpu_word = f32_to_bf16_rne(if nt <= 16u32 { 2.640625f32 } else { 2.625f32 })
+            let ane_word = f32_to_bf16_rne(3.5f32)
             scratch.reset()
 
-            // A) GPU fused path: routed (~1.7656) + 0.5 * shared (~0.8828) ~= 2.6484
+            // A) Routed output plus the gated GPU shared expert.
             y_buf.zero_cpu()
             let cmd1 = ctx.begin_batch()?
             encode_moe_forward(mut cmd1, ctx, mut scratch, moe, x_buf.as_ref(), y_buf.as_ref(), nt, .None)?
             assert scratch.offset == 0u64
             let _ = cmd1.commit_and_wait()?
 
-            let out_a: Vec<u16> = Vec.filled<u16>(8u64, 0u16)
-            y_buf.read_u16_slice(last_row_off, mut out_a)?
-            let val_a = bf16_to_f32_bits(out_a[0u64])
-            assert abs_f32(val_a - 2.6484375f32) <= 0.05f32
-            if ri == 0u64 {
-                ref_gpu_bits = out_a[0u64]
-            } else {
-                // 0-ULP bit-exact parity across zinc_v3_pairs (T=2), prefill_direct (T=20), prefill_grouped (T=64)!
-                assert out_a[0u64] == ref_gpu_bits
-            }
+            let out_a: Vec<u16> = Vec.filled<u16>(count, 0u16)
+            y_buf.read_u16_slice(0u64, mut out_a)?
+            for i in 0u64..count { assert out_a[i] == gpu_word }
 
-            // B) ANE pre-gated override path: routed (~1.7656) + 1.75 ~= 3.5156
+            // B) Both paths round the sum with the pre-gated ANE override to 3.5.
             y_buf.zero_cpu()
             let cmd2 = ctx.begin_batch()?
             encode_moe_forward(
@@ -1588,15 +1582,9 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
             assert scratch.offset == 0u64
             let _ = cmd2.commit_and_wait()?
 
-            let out_b: Vec<u16> = Vec.filled<u16>(8u64, 0u16)
-            y_buf.read_u16_slice(last_row_off, mut out_b)?
-            let val_b = bf16_to_f32_bits(out_b[0u64])
-            assert abs_f32(val_b - 3.515625f32) <= 0.05f32
-            if ri == 0u64 {
-                ref_ane_bits = out_b[0u64]
-            } else {
-                assert out_b[0u64] == ref_ane_bits
-            }
+            let out_b: Vec<u16> = Vec.filled<u16>(count, 0u16)
+            y_buf.read_u16_slice(0u64, mut out_b)?
+            for i in 0u64..count { assert out_b[i] == ane_word }
 
             // C) Deferred GPU || ANE overlap: encode_moe_routed_only + encode_moe_add_shared in-place
             y_buf.zero_cpu()
@@ -1605,11 +1593,9 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
             encode_moe_add_shared(mut cmd3, ctx, y_buf.as_ref(), ane_buf.as_ref(), .None, y_buf.as_ref(), nt)?
             let _ = cmd3.commit_and_wait()?
 
-            let out_c: Vec<u16> = Vec.filled<u16>(8u64, 0u16)
-            y_buf.read_u16_slice(last_row_off, mut out_c)?
-            // 0-ULP bit-exact parity with fused ANE override!
-            assert out_c[0u64] == out_b[0u64]
-            assert out_c[7u64] == out_b[7u64]
+            let out_c: Vec<u16> = Vec.filled<u16>(count, 0u16)
+            y_buf.read_u16_slice(0u64, mut out_c)?
+            for i in 0u64..count { assert out_c[i] == out_b[i] }
         }
     }
 }

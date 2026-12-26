@@ -88,6 +88,9 @@ union GdnScanSmem {
 // Internal Helpers (all gdn_-prefixed static inline)
 // ============================================================================
 
+// Keep the BF16 intermediates of softplus, L2 normalisation and the output
+// gate. On Apple7, contraction across these casts changes the recurrent state.
+#pragma clang fp contract(off)
 static inline float gdn_log1p(float x) {
     const float xp1 = 1.0f + x;
     if (xp1 == metal::numeric_limits<float>::max()) {
@@ -112,18 +115,6 @@ static inline bfloat gdn_softplus_bf16(bfloat x) {
 static inline float gdn_sigmoid_f32(float x) {
     const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
     return (x < 0.0f) ? sy : (1.0f - sy);
-}
-
-// Sigmoid rounded once to bf16 (matches MLX unary Sigmoid functor bit-for-bit).
-static inline bfloat gdn_sigmoid_bf16(bfloat x) {
-    const float xf = float(x);
-    const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(xf)));
-    return bfloat((xf < 0.0f) ? sy : (1.0f - sy));
-}
-
-// SiLU = x * bf16(sigmoid(x)) rounded to bf16 (matches MLX nn.silu bit-for-bit).
-static inline bfloat gdn_silu_bf16(bfloat x) {
-    return bfloat(float(x) * float(gdn_sigmoid_bf16(x)));
 }
 
 // Load A_log[hv] supporting BOTH real-checkpoint F32 (flags & 16u) and BF16 (unit tests).
@@ -262,7 +253,7 @@ kernel void qwen4_gdn_batch_decode_step(
             }
             acc += float(qkv[channel]) * float(conv_w[channel * 4u + 3u]);
             const bfloat conv = bfloat(acc);
-            const bfloat act = gdn_silu_bf16(conv);
+            const bfloat act = q4_silu_bf16(conv);
             activated[i] = act;
             const bfloat sqv = bfloat(float(act) * float(act));
             l2acc = bfloat(float(l2acc) + float(sqv));
@@ -280,7 +271,7 @@ kernel void qwen4_gdn_batch_decode_step(
             for (uint i = 0u; i < 4u; ++i) {
                 const bfloat l2 = bfloat(float(activated[i]) * float(inv));
                 if (is_q) {
-                    tq[lane * 4u + i] = bfloat(float(l2) * p.q_scale);
+                    tq[lane * 4u + i] = bfloat(float(l2) * float(bfloat(p.q_scale)));
                 } else {
                     tk[lane * 4u + i] = l2;
                 }
@@ -291,7 +282,7 @@ kernel void qwen4_gdn_batch_decode_step(
             }
         }
     } else if (sg == 3u && lane == 0u) {
-        tg_beta[0] = gdn_sigmoid_bf16(b_in[hv]);
+        tg_beta[0] = q4_sigmoid_bf16(b_in[hv]);
         tg_g[0] = gdn_compute_g(a_in[hv], dt_bias[hv], gdn_load_a_log(A_log, hv, p.flags));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -443,7 +434,7 @@ kernel void qwen4_gdn_batch_verify_step(
             const bfloat x_t = proj_row[size_t(t) * p_stride + channel];
             acc += float(x_t) * float(conv_w[channel * 4u + 3u]);
             const bfloat conv = bfloat(acc);
-            const bfloat act = gdn_silu_bf16(conv);
+            const bfloat act = q4_silu_bf16(conv);
             activated[i] = act;
             const bfloat sqv = bfloat(float(act) * float(act));
             l2acc = bfloat(float(l2acc) + float(sqv));
@@ -468,7 +459,7 @@ kernel void qwen4_gdn_batch_verify_step(
             for (uint i = 0u; i < 4u; ++i) {
                 const bfloat l2 = bfloat(float(activated[i]) * float(inv));
                 if (is_q) {
-                    tq[t * kGdnDK + lane * 4u + i] = bfloat(float(l2) * p.q_scale);
+                    tq[t * kGdnDK + lane * 4u + i] = bfloat(float(l2) * float(bfloat(p.q_scale)));
                 } else {
                     tk[t * kGdnDK + lane * 4u + i] = l2;
                 }
@@ -482,7 +473,7 @@ kernel void qwen4_gdn_batch_verify_step(
     if (sg == (kGdnSimdgroups - 1u) && lane < S) {
         const uint t = lane;
         const bfloat bv = proj_row[size_t(t) * p_stride + kGdnBOff + hv];
-        tg_beta[t] = gdn_sigmoid_bf16(bv);
+        tg_beta[t] = q4_sigmoid_bf16(bv);
         const bfloat av = proj_row[size_t(t) * p_stride + kGdnAOff + hv];
         tg_g[t] = gdn_compute_g(av, dt_bias[hv], gdn_load_a_log(A_log, hv, p.flags));
     }
@@ -665,7 +656,7 @@ kernel void qwen4_gdn_verify_replay_single(
             const bfloat x_t = proj[size_t(t) * p_stride + channel];
             acc += float(x_t) * float(conv_w[channel * 4u + 3u]);
             const bfloat conv = bfloat(acc);
-            const bfloat act = gdn_silu_bf16(conv);
+            const bfloat act = q4_silu_bf16(conv);
             activated[i] = act;
             const bfloat sqv = bfloat(float(act) * float(act));
             l2acc = bfloat(float(l2acc) + float(sqv));
@@ -695,7 +686,7 @@ kernel void qwen4_gdn_verify_replay_single(
     if (sg == (kGdnSimdgroups - 1u) && lane < keep) {
         const uint t = lane;
         const bfloat bv = proj[size_t(t) * p_stride + kGdnBOff + hv];
-        tg_beta[t] = gdn_sigmoid_bf16(bv);
+        tg_beta[t] = q4_sigmoid_bf16(bv);
         const bfloat av = proj[size_t(t) * p_stride + kGdnAOff + hv];
         tg_g[t] = gdn_compute_g(av, dt_bias[hv], gdn_load_a_log(A_log, hv, p.flags));
     }
@@ -796,7 +787,7 @@ kernel void qwen4_gdn_prefill_prework(
             acc += float(xv) * float(conv_w[channel * 4u + tap]);
         }
         const bfloat conv = bfloat(acc);
-        const bfloat act = gdn_silu_bf16(conv);
+        const bfloat act = q4_silu_bf16(conv);
         activated[i] = act;
         const bfloat sqv = bfloat(float(act) * float(act));
         l2acc = bfloat(float(l2acc) + float(sqv));
@@ -810,7 +801,7 @@ kernel void qwen4_gdn_prefill_prework(
         for (uint i = 0u; i < 4u; ++i) {
             const bfloat l2 = bfloat(float(activated[i]) * float(inv));
             if (is_q) {
-                q_out[out_base + i] = bfloat(float(l2) * p.q_scale);
+                q_out[out_base + i] = bfloat(float(l2) * float(bfloat(p.q_scale)));
             } else {
                 k_out[out_base + i] = l2;
             }
@@ -823,7 +814,7 @@ kernel void qwen4_gdn_prefill_prework(
         if (lane == 0u) {
             const size_t ba_off = size_t(row) * ba_stride + size_t(head);
             const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(head);
-            beta_out[gb_off] = gdn_sigmoid_bf16(b_in[ba_off]);
+            beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]);
             g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_bias[head], gdn_load_a_log(A_log, head, p.flags));
         }
     }
@@ -878,7 +869,7 @@ kernel void qwen4_gdn_compute_g_beta(
     const size_t ba_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnHV);
     const size_t ba_off = size_t(row) * ba_stride + size_t(hv);
     const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(hv);
-    beta_out[gb_off] = gdn_sigmoid_bf16(b_in[ba_off]);
+    beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]);
     g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_bias[hv], gdn_load_a_log(A_log, hv, p.flags));
 }
 
@@ -902,6 +893,8 @@ kernel void qwen4_gdn_compute_g_beta(
 //   threads_per_threadgroup = (128, 1, 1)    [4 simdgroups]
 // ============================================================================
 
+// The WY block solve and scan accumulate in FP32.
+#pragma clang fp contract(fast)
 kernel void qwen4_gdn_wy_solve16(
     const device bfloat*  q       [[buffer(0)]],  // [B, L, 16, 128]
     const device bfloat*  k       [[buffer(1)]],  // [B, L, 16, 128]
@@ -1050,6 +1043,8 @@ kernel void qwen4_gdn_wy_solve16(
 //   state_out MAY alias state_in (in-place update is race-free).
 // ============================================================================
 
+// Preserve the rounded state contribution before adding the block output.
+#pragma clang fp contract(off)
 kernel void qwen4_gdn_wy_scan16(
     const device bfloat*  q         [[buffer(0)]],  // [B, L, 16, 128]
     const device bfloat*  k         [[buffer(1)]],  // [B, L, 16, 128]
@@ -1177,7 +1172,7 @@ kernel void qwen4_gdn_wy_scan16(
             const uint w_idx = r * kGdnSmallStride + t;
             if (t < B) {
                 const float vv = float(v_b[(size_t(t0 + t) * size_t(kGdnHV) + size_t(hv)) * size_t(D_FIX) + size_t(dv_sg + r)]);
-                my_work[w_idx] = vv - d_t * my_work[w_idx];
+                my_work[w_idx] = fma(-d_t, my_work[w_idx], vv);
             } else {
                 my_work[w_idx] = 0.0f;
             }
@@ -1266,6 +1261,7 @@ kernel void qwen4_gdn_wy_scan16(
 //   out MAY alias y (in-place update is race-free).
 // ============================================================================
 
+#pragma clang fp contract(off)
 kernel void qwen4_gdn_prefill_norm_gate(
     const device bfloat*      y      [[buffer(0)]],  // [L, 32, 128]
     const device bfloat*      z      [[buffer(1)]],  // [L, z_stride] (reads 0..4095)

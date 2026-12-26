@@ -628,6 +628,22 @@ pub fn RingTailQsaCache.shader_raw_capacity(cache: RingTailQsaCache) -> u32 {
     if cache.is_ring_tail { cache.raw_capacity } else { 0u32 }
 }
 
+// The new tail is zeroed, so copying the old width restores both live
+// tokens and padding. Moving heads towards the start in order is overlap-safe.
+priv fn restore_kv_stride(
+    mut slot: Option<qwen4_metal.GpuBuffer>, hkv: u32, old_cap: u32, new_cap: u32, row_bytes: u64,
+) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    if old_cap == 0u32 {
+        free_opt_buf(std.mem.replace(mut slot, .None))
+    } else if slot is .Some(buf) {
+        let old_stride = old_cap.to_u64() * row_bytes
+        let new_stride = new_cap.to_u64() * row_bytes
+        for h in 1u64..hkv.to_u64() {
+            qwen4_metal.copy_shared_bytes(buf, h * new_stride, buf, h * old_stride, old_stride)
+        }
+    }
+}
+
 /// Ensures KV slabs have capacity for at least `needed_tokens`, growing in exact linear
 /// increments of `cache.step` (default `2048`) and immediately freeing replaced old slabs.
 pub fn RingTailQsaCache.ensure_kv_capacity(
@@ -635,25 +651,48 @@ pub fn RingTailQsaCache.ensure_kv_capacity(
     ctx: qwen4_metal.MetalContext,
     needed_tokens: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    if needed_tokens == 0u32 {
-        return
-    }
-    if cache.k_w.is_some() && needed_tokens <= cache.kv_capacity {
-        return
-    }
+    if needed_tokens <= cache.kv_capacity { return }
+    cache.reserve_kv_capacity(ctx, round_up_step(needed_tokens, cache.step))?
+}
+
+/// When the final context length is known, reserve it without rounding every
+/// slot up by a full growth step for the last few decode tokens.
+pub fn RingTailQsaCache.reserve_kv_capacity(
+    mut cache: RingTailQsaCache,
+    ctx: qwen4_metal.MetalContext,
+    new_cap: u32,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    if new_cap <= cache.kv_capacity { return }
     let old_cap: u32 = cache.kv_capacity
-    let new_cap: u32 = round_up_step(needed_tokens, cache.step)
     let k_rb: u64 = cache.k_row_bytes()
     let v_rb: u64 = cache.v_row_bytes()
 
-    grow_kv_slab(ctx, mut cache.k_w, cache.hkv, old_cap, new_cap, cache.offset, k_rb)?
-    grow_kv_slab(ctx, mut cache.v_w, cache.hkv, old_cap, new_cap, cache.offset, v_rb)?
-    if cache.is_quantized() {
-        let sb_rb: u64 = cache.sb_row_bytes()
-        grow_kv_slab(ctx, mut cache.k_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
-        grow_kv_slab(ctx, mut cache.k_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
-        grow_kv_slab(ctx, mut cache.v_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
-        grow_kv_slab(ctx, mut cache.v_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+    let sb_rb = cache.sb_row_bytes()
+    // Allocate one slab at a time to keep the peak bounded. If a later
+    // allocation fails, the earlier slabs must still use the old head stride.
+    let grown = 0u32
+    let result = try {
+        grow_kv_slab(ctx, mut cache.k_w, cache.hkv, old_cap, new_cap, cache.offset, k_rb)?
+        grown = 1u32
+        grow_kv_slab(ctx, mut cache.v_w, cache.hkv, old_cap, new_cap, cache.offset, v_rb)?
+        if cache.is_quantized() {
+            grown = 2u32
+            grow_kv_slab(ctx, mut cache.k_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            grown = 3u32
+            grow_kv_slab(ctx, mut cache.k_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            grown = 4u32
+            grow_kv_slab(ctx, mut cache.v_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            grown = 5u32
+            grow_kv_slab(ctx, mut cache.v_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+        }
+    }
+    if result is .Err(err) {
+        if grown >= 1u32 { restore_kv_stride(mut cache.k_w, cache.hkv, old_cap, new_cap, k_rb) }
+        if grown >= 2u32 { restore_kv_stride(mut cache.v_w, cache.hkv, old_cap, new_cap, v_rb) }
+        if grown >= 3u32 { restore_kv_stride(mut cache.k_s, cache.hkv, old_cap, new_cap, sb_rb) }
+        if grown >= 4u32 { restore_kv_stride(mut cache.k_b, cache.hkv, old_cap, new_cap, sb_rb) }
+        if grown >= 5u32 { restore_kv_stride(mut cache.v_s, cache.hkv, old_cap, new_cap, sb_rb) }
+        fail err
     }
     cache.kv_capacity = new_cap
 }
@@ -812,7 +851,13 @@ pub fn RingTailQsaCache.prepare_append(
         return
     }
     let target_tokens: u32 = cache.offset + append_len
-    cache.ensure_kv_capacity(ctx, target_tokens)?
+    // Short requests fit in one prefill chunk. Keep explicit reservations
+    // intact and revert to the regular growth step for longer contexts.
+    if cache.kv_capacity == 0u32 && target_tokens <= 256u32 && cache.step > 256u32 {
+        cache.reserve_kv_capacity(ctx, 256u32)?
+    } else {
+        cache.ensure_kv_capacity(ctx, target_tokens)?
+    }
     cache.ensure_raw_capacity(ctx, append_len)?
     let target_blocks: u32 = (cache.index_offset + append_len) / cache.compress_ratio
     if target_blocks > 0u32 {
@@ -2016,8 +2061,10 @@ test "RingTailQsaCache all 4 KV modes linear growth, per-head copy, wrap, trim, 
             assert c.raw_tail_k.len == 64u64 * 128u64 * 2u64
             assert c.raw_tail_pos.len == 64u64 * 4u64
 
-            // Linear growth step=2048 -> 2048 -> 4096 -> 6144 (never 8192 doubling!)
-            c.ensure_kv_capacity(ctx, 1u32)?
+            c.prepare_append(ctx, 16u32)?
+            c.ensure_kv_capacity(ctx, 256u32)?
+            assert c.kv_capacity == 256u32
+            c.ensure_kv_capacity(ctx, 257u32)?
             assert c.kv_capacity == 2048u32
             if modes[mi] == KV_MODE_BF16 {
                 assert c.k_s.is_none() && c.v_s.is_none()
@@ -2035,6 +2082,10 @@ test "RingTailQsaCache all 4 KV modes linear growth, per-head copy, wrap, trim, 
                 qwen4_metal.write_u8_slice(kw, 2049u64 * k_rb, sentinel)?
             }
             c.offset = 1u32
+            // Simulate a later allocation failing. Roll back an overlapping
+            // head move, then retry normal growth with the same cache.
+            grow_kv_slab(ctx, mut c.k_w, c.hkv, 2048u32, 2064u32, c.offset, k_rb)?
+            restore_kv_stride(mut c.k_w, c.hkv, 2048u32, 2064u32, k_rb)
             c.ensure_kv_capacity(ctx, 2049u32)?
             assert c.kv_capacity == 4096u32
             let readback: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
@@ -2053,6 +2104,16 @@ test "RingTailQsaCache all 4 KV modes linear growth, per-head copy, wrap, trim, 
 
             c.ensure_kv_capacity(ctx, 4097u32)?
             assert c.kv_capacity == 6144u32
+            c.reserve_kv_capacity(ctx, 6160u32)?
+            c.ensure_kv_capacity(ctx, 6160u32)?
+            c.reserve_kv_capacity(ctx, 1u32)?
+            assert c.kv_capacity == 6160u32
+            if c.k_w is .Some(kw3) {
+                qwen4_metal.read_u8_slice(kw3, 6160u64 * k_rb, mut readback)?
+                for j in 0u64..4u64 { assert readback[j] == sentinel[j] }
+            }
+            c.ensure_kv_capacity(ctx, 6161u32)?
+            assert c.kv_capacity == 8192u32
             c.free()
         }
 

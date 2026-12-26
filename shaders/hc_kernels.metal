@@ -212,7 +212,7 @@ kernel void qwen4_hc_fused_write_norm(
     const float denom = tot / float(HC_H) + params.eps;
     const float inv = (params.flags & HC_FLAG_PRECISE_RSQRT)
         ? metal::precise::rsqrt(denom)
-        : metal::rsqrt(denom);
+        : (params.rows == 1u ? 1.0f / precise::sqrt(denom) : metal::rsqrt(denom));
     const bool zero_centered = (params.flags & HC_FLAG_ZERO_CENTERED) != 0u;
 
     device bfloat* op_h = h_out + base;
@@ -849,7 +849,7 @@ kernel void qwen4_hc_up_v5_q8(
 // 6. qwen4_hc_prefill_silu_div4
 //    Prefill (R > 8) activation after tiled qwen4_qmm_q8_g64 down projection:
 //      v = float(raw_down[r, j]) * 0.25f
-//      act[r, j] = bfloat(v / (1.0f + metal::exp(-v)))
+//      act[r, j] = bfloat(v * sigmoid_bf16(v))
 //    Supports in-place (act == raw_down) safely.
 //
 //    Buffers:
@@ -861,6 +861,8 @@ kernel void qwen4_hc_up_v5_q8(
 //      threadgroups:          ((R * lowrank + 255) / 256, 1, 1)   [= (R, 1, 1) for lowrank=256]
 //      threadsPerThreadgroup: (256, 1, 1)
 // ============================================================================
+// Match the materialised BF16 activation before the up projection.
+#pragma clang fp contract(off)
 kernel void qwen4_hc_prefill_silu_div4(
     const device bfloat* raw_down [[buffer(0)]],
     device bfloat*       act      [[buffer(1)]],
@@ -875,7 +877,7 @@ kernel void qwen4_hc_prefill_silu_div4(
         ? 0.25f
         : (1.0f / float(params.hc_count));
     const float v = float(raw_down[idx]) * inv_hc;
-    act[idx] = bfloat(v / (1.0f + metal::exp(-v)));
+    act[idx] = q4_silu_bf16(bfloat(v));
 }
 
 // ============================================================================
@@ -949,7 +951,7 @@ kernel void qwen4_hc_prefill_tail_inject(
             const uint   n = s * HC_H + h;
             const bfloat x = xn_r[n];
             if (do_q8_inj) xs[h] = x;
-            const float g = hc_round_bf16(1.0f / (1.0f + metal::exp(-float(up_r[n]))));
+            const float g = hc_round_bf16(precise::divide(1.0f, 1.0f + precise::exp(-float(up_r[n]))));
             const float p = hc_round_bf16(g * float(x));
             acc[i] = (s == 0u) ? p : hc_round_bf16(acc[i] + p);
         }
@@ -1004,7 +1006,7 @@ kernel void qwen4_hc_prefill_tail_inject(
             for (uint i = 0u; i < 8u; ++i) v += part[t][i];
         }
         const float q    = hc_round_bf16(hc_round_bf16(v) * 0.25f);
-        const float gate = hc_round_bf16(1.0f / (1.0f + metal::exp(-q)));
+        const float gate = hc_round_bf16(precise::divide(1.0f, 1.0f + precise::exp(-q)));
         inj[(size_t)row * HC_S + t] = bfloat(2.0f * gate);
     }
 }

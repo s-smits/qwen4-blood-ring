@@ -97,6 +97,19 @@ static inline float q4_sigmoid(float x) {
     return (x < 0.0f) ? y : (1.0f - y);
 }
 
+// MLX evaluates each arithmetic step of sigmoid in the input dtype.
+static inline bfloat q4_sigmoid_bf16(bfloat x) {
+    #pragma clang fp contract(off)
+    const bfloat e = bfloat(precise::exp(abs(float(x))));
+    const bfloat y = bfloat(precise::divide(1.0f, float(bfloat(1.0f + float(e)))));
+    return float(x) < 0.0f ? y : bfloat(1.0f - float(y));
+}
+
+static inline bfloat q4_silu_bf16(bfloat x) {
+    #pragma clang fp contract(off)
+    return bfloat(float(x) * float(q4_sigmoid_bf16(x)));
+}
+
 // Fast-math sigmoid for bandwidth-bound epilogues where fast::exp suffices.
 static inline float q4_sigmoid_fast(float x) {
     return 1.0f / (1.0f + fast::exp(-x));
