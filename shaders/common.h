@@ -853,4 +853,81 @@ struct alignas(16) MtpFuseParams {
 };
 static_assert(sizeof(MtpFuseParams) == 32u, "MtpFuseParams must be 32 bytes");
 
+// The single-row Q8 path follows MLX's eight values per lane. Keep the
+// scalar sum order identical in the ordinary and shared-expert projections.
+template<uint GS_SH>
+static inline float4 q4_q8_single4(
+    const device bfloat* x, const device uint* w,
+    const device bfloat* scales, const device bfloat* biases,
+    uint K, ulong Kw, ulong Kg, uint out_row, uint simd_lid
+) {
+    #pragma clang fp contract(off)
+    float4 accum = 0.0f;
+    for (uint k = simd_lid * 8u; k < K; k += 256u) {
+        float xv[8];
+        float sx = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            xv[i] = float(x[k + i]);
+            sx += xv[i];
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const ulong row = ulong(out_row + r);
+            const ulong off = row * Kg + ulong(k >> GS_SH);
+            const device uchar* q = reinterpret_cast<const device uchar*>(w + row * Kw) + k;
+            float dot_q = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) dot_q += xv[i] * float(q[i]);
+            accum[r] += fma(float(scales[off]), dot_q, sx * float(biases[off]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) accum[r] = simd_sum(accum[r]);
+    return accum;
+}
+
+// Gate/up use two weight banks. Down uses two adjacent rows of one bank.
+// In both cases each lane reuses its 16 input values for both dot products.
+template<uint ROWS, bool GU>
+static inline void q4_shared_dual(
+    const device bfloat* x,
+    const device uint* wa, const device bfloat* sa, const device bfloat* ba,
+    const device uint* wb, const device bfloat* sb, const device bfloat* bb,
+    device bfloat* y, uint rows, uint K, uint N, uint lane, bool add
+) {
+    float a[ROWS] = {}, b[ROWS] = {};
+    for (uint k = lane * 16u; k < K; k += 512u) {
+        const uint i = k >> 2u, j = k >> 7u;
+        #pragma unroll
+        for (uint t = 0u; t < ROWS; ++t) {
+            if (t >= rows) continue;
+            const device bfloat4* xv = reinterpret_cast<const device bfloat4*>(x + t * K + k);
+            const float4 x0 = float4(xv[0]), x1 = float4(xv[1]), x2 = float4(xv[2]), x3 = float4(xv[3]);
+            const float4 xs = (x0 + x1) + (x2 + x3);
+            const float sx = (xs.x + xs.y) + (xs.z + xs.w);
+            const float da = dot(x0, float4(as_type<uchar4>(wa[i]))) + dot(x1, float4(as_type<uchar4>(wa[i+1])))
+                           + dot(x2, float4(as_type<uchar4>(wa[i+2]))) + dot(x3, float4(as_type<uchar4>(wa[i+3])));
+            const float db = dot(x0, float4(as_type<uchar4>(wb[i]))) + dot(x1, float4(as_type<uchar4>(wb[i+1])))
+                           + dot(x2, float4(as_type<uchar4>(wb[i+2]))) + dot(x3, float4(as_type<uchar4>(wb[i+3])));
+            a[t] = fma(float(sa[j]), da, fma(float(ba[j]), sx, a[t]));
+            b[t] = fma(float(sb[j]), db, fma(float(bb[j]), sx, b[t]));
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < ROWS; ++t) {
+        if (t >= rows) continue;
+        const float u = simd_sum(a[t]), v = simd_sum(b[t]);
+        if (lane != 0u) continue;
+        if (GU) {
+            float value = float(q4_silu_bf16(bfloat(u))) * float(bfloat(v));
+            if (add) value += float(y[t * N]);
+            y[t * N] = bfloat(value);
+        } else {
+            y[t * N] = bfloat(u);
+            y[t * N + 1u] = bfloat(v);
+        }
+    }
+}
+
 #endif // QWEN4_COMMON_H

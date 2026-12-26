@@ -15,54 +15,8 @@
 // The 8x32 and 16x32 specialisations cover M=5..16. Larger prefill batches
 // keep 32x64 tiles and adapt the final tile to the remaining rows.
 //
-// Compilation modes:
-//   - Standalone via MTLDevice.makeLibrary(source:options:) (no filesystem include needed)
-//   - Concatenated after shaders/common.h via qwen4_metal.preprocess_msl (QWEN4_COMMON_H guard)
-// All internal helpers are static inline and prefixed with ql_.
-// =============================================================================
+#include "common.h"
 
-#include <metal_stdlib>
-#include <metal_simdgroup>
-#include <metal_simdgroup_matrix>
-
-#ifndef QWEN4_COMMON_H
-#define QWEN4_COMMON_H
-
-using namespace metal;
-
-// Exact 1:1 ABI match with shaders/common.h (32 bytes, align 16)
-struct alignas(16) QLinearParams {
-    uint32_t M;           // [0]  Batch * seq rows (arbitrary M >= 1)
-    uint32_t N;           // [4]  Output features (rows of W, arbitrary N >= 1)
-    uint32_t K;           // [8]  Input features (multiple of group_size: 64 or 128)
-    uint32_t bits;        // [12] 4, 6, or 8
-    uint32_t group_size;  // [16] 64 or 128
-    uint32_t w_stride;    // [20] u32 words per row of W: (K * bits) / 32 (0 = auto)
-    uint32_t g_stride;    // [24] Scale/bias entries per row: K / group_size (0 = auto)
-    uint32_t flags;       // [28] bit0: accumulate into Y, bit1: SiLU epilogue
-};
-static_assert(sizeof(QLinearParams) == 32u, "QLinearParams must be 32 bytes");
-
-// Exact 1:1 ABI match with shaders/common.h (48 bytes, align 16)
-struct alignas(16) QLinearFused4Params {
-    uint32_t M;           // [0]  Batch * seq rows (arbitrary M >= 1)
-    uint32_t K;           // [4]  Input features (multiple of 64)
-    uint32_t N0;          // [8]  Output rows of projection 0 (GDN qkv=8192, QSA q=8192)
-    uint32_t N1;          // [12] Output rows of projection 1 (GDN z=4096,   QSA k=512)
-    uint32_t N2;          // [16] Output rows of projection 2 (GDN b=32,     QSA v=512)
-    uint32_t N3;          // [20] Output rows of projection 3 (GDN a=32,     QSA idx=640; 0 if unused)
-    uint32_t bits;        // [24] 8
-    uint32_t group_size;  // [28] 64
-    uint32_t w_stride;    // [32] u32 words per row of W: (K * bits) / 32 (0 = auto)
-    uint32_t g_stride;    // [36] Scale/bias entries per row: K / group_size (0 = auto)
-    uint32_t n_total;     // [40] Total output rows: N0 + N1 + N2 + N3 (0 = auto)
-    uint32_t flags;       // [44] bit0: 1 = split outputs (Y0..Y3), 0 = packed Y0[M, n_total]
-};
-static_assert(sizeof(QLinearFused4Params) == 48u, "QLinearFused4Params must be 48 bytes");
-
-#endif // QWEN4_COMMON_H
-
-// -----------------------------------------------------------------------------
 // Bit-Exact 16-Weight Dequant & Epilogue Helpers (all prefixed ql_)
 // -----------------------------------------------------------------------------
 // All packed weights use scalar uint32_t reads (4-byte alignment requirement),
@@ -414,31 +368,11 @@ static inline void ql_qmv_dispatch(
 
     // Match the eight-value lane traversal of MLX's single-row Q8 projections.
     if (BITS == 8u && M == 1u && (K & 255u) == 0u && valid_r == 4u) {
-        #pragma clang fp contract(off)
-        float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint k = simd_lid * 8u; k < K; k += 256u) {
-            float xv[8];
-            float sx = 0.0f;
+        const float4 out = q4_q8_single4<GS_SH>(x, w, scales, biases, K, Kw, Kg, out_row, simd_lid);
+        if (simd_lid == 0u) {
             #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) {
-                xv[i] = float(x[k + i]);
-                sx += xv[i];
-            }
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const ulong row = ulong(out_row + r);
-                const ulong off = row * Kg + ulong(k >> GS_SH);
-                const device uchar* q = reinterpret_cast<const device uchar*>(w + row * Kw) + k;
-                float dot_q = 0.0f;
-                #pragma unroll
-                for (uint i = 0u; i < 8u; ++i) dot_q += xv[i] * float(q[i]);
-                accum[r] += fma(float(scales[off]), dot_q, sx * float(biases[off]));
-            }
-        }
-        #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
-            const float total = simd_sum(accum[r]);
-            if (simd_lid == 0u) ql_store_elem(y_base + out_col_off + out_row + r, total, epilogue_flags);
+            for (uint r = 0u; r < 4u; ++r)
+                ql_store_elem(y_base + out_col_off + out_row + r, out[r], epilogue_flags);
         }
         return;
     }
@@ -1069,86 +1003,12 @@ kernel void qwen4_se_gu_swiglu_q8_g128(
 
     const ulong Kw = (p.w_stride != 0u) ? ulong(p.w_stride) : (ulong(p.K >> 4) * 4ul);
     const ulong Kg = (p.g_stride != 0u) ? ulong(p.g_stride) : ulong(p.K >> 7);
-    const uint acc_flag = p.flags & 1u;
-    const uint valid_r = min(2u, p.N - base);
-    const uint lk = simd_lid << 4;
-
-    for (uint m0 = 0u; m0 < p.M; m0 += 4u) {
-        const uint m_rem = min(4u, p.M - m0);
-        const device bfloat* xm = x + ulong(m0) * ulong(p.K);
-        device bfloat* ym = y + ulong(m0) * ulong(p.N);
-
-        for (uint r = 0u; r < valid_r; ++r) {
-            const ulong row = ulong(base + r);
-            const device uint32_t* wgr = wg + row * Kw + ulong(simd_lid) * 4ul;
-            const device uint32_t* wur = wu + row * Kw + ulong(simd_lid) * 4ul;
-            const device bfloat* sgr = sg + row * Kg;
-            const device bfloat* bgr = bg + row * Kg;
-            const device bfloat* sur = su + row * Kg;
-            const device bfloat* bur = bu + row * Kg;
-
-            float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-            float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-
-            for (uint k = 0u; k < p.K; k += 512u) {
-                if (k + lk >= p.K) break;
-                const uint g = (k + lk) >> 7;
-                const ulong kw = ulong(k >> 4) * 4ul;
-                const float s_g = float(sgr[g]), b_g = float(bgr[g]);
-                const float s_u = float(sur[g]), b_u = float(bur[g]);
-                half4 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
-                ql_unpack16_q8_h4(wgr + kw, wg0, wg1, wg2, wg3);
-                ql_unpack16_q8_h4(wur + kw, wu0, wu1, wu2, wu3);
-
-                const device bfloat* xk = xm + k + lk;
-                {
-                    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk);
-                    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-                    g0 = fma(s_g, dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3)), fma(b_g, sx, g0));
-                    u0 = fma(s_u, dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3)), fma(b_u, sx, u0));
-                }
-                if (m_rem > 1u) {
-                    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + p.K);
-                    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-                    g1 = fma(s_g, dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3)), fma(b_g, sx, g1));
-                    u1 = fma(s_u, dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3)), fma(b_u, sx, u1));
-                }
-                if (m_rem > 2u) {
-                    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + 2u * p.K);
-                    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-                    g2 = fma(s_g, dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3)), fma(b_g, sx, g2));
-                    u2 = fma(s_u, dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3)), fma(b_u, sx, u2));
-                }
-                if (m_rem > 3u) {
-                    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + 3u * p.K);
-                    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-                    g3 = fma(s_g, dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3)), fma(b_g, sx, g3));
-                    u3 = fma(s_u, dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3)), fma(b_u, sx, u3));
-                }
-            }
-
-            g0 = simd_sum(g0); u0 = simd_sum(u0);
-            if (simd_lid == 0u) ql_store_elem(ym + row, float(q4_silu_bf16(bfloat(g0))) * float(bfloat(u0)), acc_flag);
-            if (m_rem > 1u) {
-                g1 = simd_sum(g1); u1 = simd_sum(u1);
-                if (simd_lid == 0u) ql_store_elem(ym + ulong(p.N) + row, float(q4_silu_bf16(bfloat(g1))) * float(bfloat(u1)), acc_flag);
-            }
-            if (m_rem > 2u) {
-                g2 = simd_sum(g2); u2 = simd_sum(u2);
-                if (simd_lid == 0u) ql_store_elem(ym + 2ul * ulong(p.N) + row, float(q4_silu_bf16(bfloat(g2))) * float(bfloat(u2)), acc_flag);
-            }
-            if (m_rem > 3u) {
-                g3 = simd_sum(g3); u3 = simd_sum(u3);
-                if (simd_lid == 0u) ql_store_elem(ym + 3ul * ulong(p.N) + row, float(q4_silu_bf16(bfloat(g3))) * float(bfloat(u3)), acc_flag);
-            }
+    for (uint m = 0u; m < p.M; m += 4u) {
+        for (uint r = base; r < min(base + 2u, p.N); ++r) {
+            const ulong wi = r * Kw, gi = r * Kg;
+            q4_shared_dual<4u, true>(x + ulong(m) * p.K,
+                wg + wi, sg + gi, bg + gi, wu + wi, su + gi, bu + gi,
+                y + ulong(m) * p.N + r, p.M - m, p.K, p.N, simd_lid, (p.flags & 1u) != 0u);
         }
     }
 }

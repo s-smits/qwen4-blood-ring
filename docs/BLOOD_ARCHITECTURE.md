@@ -48,6 +48,8 @@
 - `GDN`: `HK=16, HV=32, DK=128, DV=128`, `conv_kernel=4`, `qkv_dim=8192` (`2048 Q + 2048 K + 4096 V`), `z_dim=4096`, `b_dim=32`, `a_dim=32`, `total_proj=12352`, state `[B, 32, 128, 128]` FP32, `conv_state [B, 3, 8192]` BF16.
 - `QSA`: `HQ=16, HKV=2, D=256`, `GQA=8`, `scale=0.0625`, `ROT=64`, `rope_theta=1e7`, `q_proj=8192` (`4096 Q + 4096 Gate`), `k_proj=512`, `v_proj=512`, `index_qk_proj=640` (`4×128 Q + 1×128 K`), `indexer_budget=2048` (`512` blocks × `4`), `KEEP_RAW_TAIL=64`.
 - `MoE`: `256` experts, `top_k=8`, `moe_inter=512`, `gate` BF16 `[256, 2048]`, `switch_mlp` affine Q4 g64, `shared_expert` affine Q8 g128 (`512`), `shared_expert_gate` affine Q8 g64 (`1`).
+  - For one to four rows with the GPU shared expert, `qwen4_zinc_route_gu` computes routing and the shared gate/up projection. Then `qwen4_zinc_topk_down` selects experts and projects the shared result. The routed gate/up and down passes keep their pair order. A dense shared gate or an ANE override uses the separate kernels.
+  - From 33 to 127 prefill rows, the grouped Q4 down projection reads four output weight rows per SIMD group and reuses them for all tokens routed to that expert. The switch to matrix tiles remains at 128 rows.
 - `Quantization`: ONLY 4 GPU affine `(bits, gs)` formats: `(4, 64)`, `(6, 64)`, `(8, 64)`, `(8, 128)` (plus CPU PLE `(4, 32)`). Formula: `w = q * scale + bias` where `weight` is packed little-endian `u32` and `scales`/`biases` are `bf16`.
 - `KV cache modes`: `0` = BF16 (Layer 39 & MTP), `8` = Q8 g64 (R0/R1), `4` = Q4 g64 (R2), `84` = Asymmetric K8/V4 g64 (R3).
 - `Topology F splits`:
@@ -84,7 +86,8 @@
 - `pub fn MetalContext.init(shader_dir: str) -> MetalContext needs { std.Unsafe, std.sys.Fs, MetalSys } fails { MetalError }`
 - `pub fn MetalContext.map_weight_chunks(mut ctx: MetalContext, sf: qwen4_safetensors.SafetensorsFile) -> Vec<ObjcHandle> needs { std.Unsafe, MetalSys } fails { MetalError }`
 - `pub fn MetalContext.alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { std.Unsafe, MetalSys } fails { MetalError }`
-- `pub struct CmdBatch` (single `MTLCommandBuffer` + active `MTLComputeCommandEncoder` with `set_pso`, `set_buf`, `set_bytes_raw`, `dispatch_tg`, `dispatch_threads`, `blit_copy`, `blit_zero`, `commit_wait -> f64`)
+- `CmdBatch` records work on one `MTLCommandBuffer` and switches between compute and blit encoders on demand.
+- `CmdBatch.set_bufs(start, refs)` binds consecutive slots in shader argument order. It shares the handle and offset cache with `set_buf`. Binding inline bytes invalidates that slot, and ending the encoder clears all slots.
 - `pub fn MetalContext.begin_batch(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError }`
 
 ### `qwen4_wire` (`crates/wire/`)

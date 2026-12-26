@@ -3,6 +3,7 @@
 // ============================================================================
 // Qwen4-35B-A3B Standalone Metal 3.1 MoE Kernels (Zero MLX)
 //   1. Zinc v3_pairs Decode / Verify (T <= 16, supports any T >= 1):
+//      - qwen4_zinc_route_gu and qwen4_zinc_topk_down (Q8 shared expert, T <= 4)
 //      - qwen4_zinc_v3_rtr_multi
 //      - qwen4_zinc_v3_topk_pairs
 //      - qwen4_zinc_v3_gu_pairs
@@ -544,6 +545,81 @@ kernel void qwen4_zinc_v3_rtr_multi(
     }
 }
 
+static inline void zn_topk_pair(
+    const device bfloat* logits, device uint* out_inds, device float* out_scores,
+    device uint* pair_masks, constant ZincParams& params, uint pair, uint sg, uint lane,
+    threadgroup uint (*tg_i)[8], threadgroup float (*tg_s)[8]
+) {
+    const uint T = params.num_tokens;
+    const uint t0 = pair * 2u;
+    if (t0 >= T) {
+        return;
+    }
+
+    const uint tok = t0 + sg;
+    const bool norm_topk = (params.flags & ZN_FLAG_NORM_TOPK) != 0u;
+
+    const bool solo = t0 + 1u == T;
+    if (tok < T) {
+        uint sel_i[8];
+        float sel_p[8];
+        zn_exact_topk8(logits + ulong(tok) * Q4_MOE_EXPERTS, lane, sel_i, sel_p);
+        if (lane == 0u) {
+            if (norm_topk) {
+                float total = 0.0f;
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) total += sel_p[j];
+                const float denom = float(bfloat(total));
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) sel_p[j] = float(bfloat(sel_p[j] / denom));
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (solo) {
+                    out_inds[t0 * 8u + j] = sel_i[j];
+                    out_scores[t0 * 8u + j] = sel_p[j];
+                } else {
+                    tg_i[sg][j] = sel_i[j];
+                    tg_s[sg][j] = sel_p[j];
+                }
+            }
+            if (solo) pair_masks[pair] = 0u;
+        }
+    }
+    if (solo) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg != 0u) return;
+    // Each group of eight lanes holds a copy of the slots. Only the first writes.
+    const uint j = lane & 7u;
+    const uint first = tg_i[0][j];
+    if (lane < 8u) {
+        out_inds[t0 * 8u + j] = first;
+        out_scores[t0 * 8u + j] = tg_s[0][j];
+    }
+    uint pmask = 0u;
+    // Keep the original swap order so the down projection sees exactly the
+    // same reduction tree, including for experts without a matching slot.
+    uint second = tg_i[1][j];
+    float score = tg_s[1][j];
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+        const uint e = simd_shuffle(first, ushort(s));
+        const uint match = simd_min(second == e ? j : 8u);
+        if (match < 8u) {
+            const ushort src = ushort(j == s ? match : j == match ? s : j);
+            second = simd_shuffle(second, src);
+            score = simd_shuffle(score, src);
+            pmask |= 1u << s;
+        }
+    }
+    if (lane < 8u) {
+        out_inds[(t0 + 1u) * 8u + j] = second;
+        out_scores[(t0 + 1u) * 8u + j] = score;
+    }
+    if (lane == 0u) pair_masks[pair] = pmask;
+}
+
 // 2. Exact BF16 Softmax + Top-8 + Pair-Aligned Slot Permutation
 // Dispatch: threadgroups = (1, P, 1) where P = (T + 1) / 2, threadsPerThreadgroup = (64, 1, 1)
 kernel void qwen4_zinc_v3_topk_pairs(
@@ -556,78 +632,96 @@ kernel void qwen4_zinc_v3_topk_pairs(
     uint  sg    [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
-    const uint T = params.num_tokens;
-    const uint pair = tgpig.y;
-    const uint t0 = pair * 2u;
-    if (t0 >= T) {
+    threadgroup uint ids[2][8];
+    threadgroup float weights[2][8];
+    zn_topk_pair(logits, out_inds, out_scores, pair_masks, params, tgpig.y, sg, lane, ids, weights);
+}
+
+// On decode the shared expert and router consume the same activations.
+// They meet only in the routed down projection. Use the first 128 groups
+// for router rows, the next 128 for shared gate/up and the last for its gate.
+kernel void qwen4_zinc_route_gu(
+    const device bfloat* x [[buffer(0)]],
+    const device ushort4* router [[buffer(1)]],
+    const device uint* w0 [[buffer(2)]],
+    const device bfloat* s0 [[buffer(3)]],
+    const device bfloat* b0 [[buffer(4)]],
+    device bfloat* logits [[buffer(5)]],
+    device float* shgate [[buffer(6)]],
+    const device uint* wg [[buffer(7)]],
+    const device bfloat* gs [[buffer(8)]],
+    const device bfloat* gb [[buffer(9)]],
+    const device uint* wu [[buffer(10)]],
+    const device bfloat* us [[buffer(11)]],
+    const device bfloat* ub [[buffer(12)]],
+    device bfloat* h [[buffer(13)]],
+    constant ZincParams& params [[buffer(14)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint id = group.x * 2u + sg;
+    const uint n = params.num_tokens;
+    const device ushort4* x4 = reinterpret_cast<const device ushort4*>(x);
+    if (id < 256u) {
+        zn_rtr_expert_block<4u>(x4, router + id * 512u, logits, id, lane, 0u, n);
+    } else if (id == 512u) {
+        zn_rtr_shgate_block<4u>(x4, w0, s0, b0, shgate, lane, 0u, n, true);
+    } else if (id < 512u) {
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint row = (id - 256u) * 2u + r;
+            const uint w = row * 512u, g = row * 16u;
+            if (n == 1u) {
+                q4_shared_dual<1u, true>(x, wg + w, gs + g, gb + g, wu + w, us + g, ub + g,
+                                         h + row, 1u, 2048u, 512u, lane, false);
+            } else {
+                q4_shared_dual<4u, true>(x, wg + w, gs + g, gb + g, wu + w, us + g, ub + g,
+                                         h + row, n, 2048u, 512u, lane, false);
+            }
+        }
+    }
+}
+
+// One group per pair selects experts. Each remaining group writes eight
+// shared down features. Single-row Q8 uses the eight-value reduction.
+kernel void qwen4_zinc_topk_down(
+    const device bfloat* logits [[buffer(0)]],
+    device uint* inds [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    device uint* masks [[buffer(3)]],
+    const device bfloat* h [[buffer(4)]],
+    const device uint* wd [[buffer(5)]],
+    const device bfloat* ds [[buffer(6)]],
+    const device bfloat* db [[buffer(7)]],
+    device bfloat* y [[buffer(8)]],
+    constant ZincParams& params [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint ids[2][8];
+    threadgroup float weights[2][8];
+    if (group.x < params.num_pairs) {
+        zn_topk_pair(logits, inds, scores, masks, params, group.x, sg, lane, ids, weights);
         return;
     }
-
-    const uint tok = t0 + sg;
-    const bool norm_topk = (params.flags & ZN_FLAG_NORM_TOPK) != 0u;
-    threadgroup uint  tg_i[2][8];
-    threadgroup float tg_s[2][8];
-
-    if (tok < T) {
-        uint sel_i[8];
-        float sel_p[8];
-        zn_exact_topk8(logits + ulong(tok) * Q4_MOE_EXPERTS, lane, sel_i, sel_p);
-        if (lane == 0u) {
-            if (norm_topk) {
-                float total = 0.0f;
-                #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) {
-                    total += sel_p[j];
-                }
-                const float denom = float(bfloat(total));
-                #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) {
-                    tg_i[sg][j] = sel_i[j];
-                    tg_s[sg][j] = float(bfloat(sel_p[j] / denom));
-                }
-            } else {
-                #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) {
-                    tg_i[sg][j] = sel_i[j];
-                    tg_s[sg][j] = sel_p[j];
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg != 0u) return;
-    // Each group of eight lanes holds a copy of the slots. Only the first writes.
-    const uint j = lane & 7u;
-    const uint first = tg_i[0][j];
-    if (lane < 8u) {
-        out_inds[t0 * 8u + j] = first;
-        out_scores[t0 * 8u + j] = tg_s[0][j];
-    }
-    uint pmask = 0u;
-    if (t0 + 1u < T) {
-        // Keep the original swap order so the down projection sees exactly the
-        // same reduction tree, including for experts without a matching slot.
-        uint second = tg_i[1][j];
-        float score = tg_s[1][j];
+    const uint base = (group.x - params.num_pairs) * 8u + sg * 4u;
+    if (params.num_tokens == 1u) {
+        const float4 v = q4_q8_single4<7u>(h, wd, ds, db, 512u, 128ul, 4ul, base, lane);
+        if (lane == 0u) q4_st_bf16x4(y + base, v);
+    } else {
         #pragma unroll
-        for (uint s = 0u; s < 8u; ++s) {
-            const uint e = simd_shuffle(first, ushort(s));
-            const uint match = simd_min(second == e ? j : 8u);
-            if (match < 8u) {
-                const ushort src = ushort(j == s ? match : j == match ? s : j);
-                second = simd_shuffle(second, src);
-                score = simd_shuffle(score, src);
-                pmask |= 1u << s;
-            }
-        }
-        if (lane < 8u) {
-            out_inds[(t0 + 1u) * 8u + j] = second;
-            out_scores[(t0 + 1u) * 8u + j] = score;
+        for (uint r = 0u; r < 4u; r += 2u) {
+            const uint row = base + r;
+            const uint w = row * 128u, g = row * 4u;
+            q4_shared_dual<4u, false>(h, wd + w, ds + g, db + g,
+                                      wd + w + 128u, ds + g + 4u, db + g + 4u,
+                                      y + row, params.num_tokens, 512u, 2048u, lane, false);
         }
     }
-    if (lane == 0u) pair_masks[pair] = pmask;
 }
+
 // 3. Zero-SRAM Paired Q4 g64 Gate + Up + SwiGLU
 // Dispatch: threadgroups = (1, 128, T * 8), threadsPerThreadgroup = (32, 2, 1)
 kernel void qwen4_zinc_v3_gu_pairs(
@@ -1389,65 +1483,30 @@ kernel void qwen4_moe_prefill_down_grouped_q4(
         return;
     }
     // Sorted MLX gather_qmm uses QMV until the average reaches four
-    // routes per expert. Process this expert in groups of at most three.
+    // routes per expert. Reuse each weight row across every routed token.
     if (params.num_tokens < 128u) {
-        for (uint first = start; first < end; first += 3u) {
-            const uint cnt = min(3u, end - first);
-            const uint row0 = tgpig.x * 32u + sg * RPS_SG;
-            if (row0 >= N) {
-                continue;
-            }
-            const uint g = lane >> 2u;
-            const device uint2* Wd2 = reinterpret_cast<const device uint2*>(Wd);
-            const uint ts0 = sorted_ts[first];
-
-            if (cnt == 1u) {
-                float xt0[16];
-                const float s0 = q4_q4_load16(H + ulong(ts0) * K + lane * 16u, xt0);
-                float dv[4];
-                #pragma unroll
-                for (uint r = 0u; r < RPS_SG; ++r) {
-                    const ulong ri = ulong(exp_id) * N + (row0 + r);
-                    const ulong so = ri * GROUPS + g;
-                    dv[r] = simd_sum(zn_prefill_dot16(Wd2[ri * 32ul + lane], xt0, float(Sd[so]), float(Bd[so]), s0));
-                }
-                if (lane == 0u) {
-                    q4_st_bf16x4(D_part + ulong(ts0) * N + row0, float4(dv[0], dv[1], dv[2], dv[3]));
-                }
-                continue;
-            }
-
-            const uint ts1 = sorted_ts[first + 1u];
-            const uint ts2 = (cnt > 2u) ? sorted_ts[first + 2u] : ts1;
-            const device bfloat* hp0 = H + ulong(ts0) * K + lane * 16u;
-            const device bfloat* hp1 = H + ulong(ts1) * K + lane * 16u;
-            const device bfloat* hp2 = H + ulong(ts2) * K + lane * 16u;
-
-            float dv0[4], dv1[4], dv2[4];
+        const uint row = tgpig.x * 32u + sg * RPS_SG;
+        if (row >= N) return;
+        uint2 w[4];
+        float scale[4], bias[4];
+        #pragma unroll
+        for (uint r = 0u; r < RPS_SG; ++r) {
+            const ulong ri = ulong(exp_id) * N + row + r;
+            const ulong so = ri * GROUPS + (lane >> 2u);
+            w[r] = reinterpret_cast<const device uint2*>(Wd)[ri * 32ul + lane];
+            scale[r] = float(Sd[so]);
+            bias[r] = float(Bd[so]);
+        }
+        for (uint pos = start; pos < end; ++pos) {
+            const uint ts = sorted_ts[pos];
+            float xt[16];
+            const float sx = q4_q4_load16(H + ulong(ts) * K + lane * 16u, xt);
+            float4 result;
             #pragma unroll
             for (uint r = 0u; r < RPS_SG; ++r) {
-                const ulong ri = ulong(exp_id) * N + (row0 + r);
-                const ulong so = ri * GROUPS + g;
-                const uint2 wdv = Wd2[ri * 32ul + lane];
-                const float sdv = float(Sd[so]);
-                const float bdv = float(Bd[so]);
-                float xt[16];
-                const float s0 = q4_q4_load16(hp0, xt);
-                dv0[r] = simd_sum(zn_prefill_dot16(wdv, xt, sdv, bdv, s0));
-                const float s1 = q4_q4_load16(hp1, xt);
-                dv1[r] = simd_sum(zn_prefill_dot16(wdv, xt, sdv, bdv, s1));
-                if (cnt > 2u) {
-                    const float s2 = q4_q4_load16(hp2, xt);
-                    dv2[r] = simd_sum(zn_prefill_dot16(wdv, xt, sdv, bdv, s2));
-                }
+                result[r] = simd_sum(zn_prefill_dot16(w[r], xt, scale[r], bias[r], sx));
             }
-            if (lane == 0u) {
-                q4_st_bf16x4(D_part + ulong(ts0) * N + row0, float4(dv0[0], dv0[1], dv0[2], dv0[3]));
-                q4_st_bf16x4(D_part + ulong(ts1) * N + row0, float4(dv1[0], dv1[1], dv1[2], dv1[3]));
-                if (cnt > 2u) {
-                    q4_st_bf16x4(D_part + ulong(ts2) * N + row0, float4(dv2[0], dv2[1], dv2[2], dv2[3]));
-                }
-            }
+            if (lane == 0u) q4_st_bf16x4(D_part + ulong(ts) * N + row, result);
         }
         return;
     }

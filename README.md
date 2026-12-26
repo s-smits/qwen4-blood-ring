@@ -23,31 +23,29 @@ The standard benchmark repeats eight numbered prompts. Each run used five pipeli
 | Uncached control, natural stopping | 3 | 505 | 58.23 | 59.12 |
 | Cached embeddings through `708942e`, fixed length | 10 | 512 | 61.80 | 60.96 |
 | Cached embeddings through `708942e`, natural stopping | 10 | 505 | 59.73 | 59.14 |
-| Joined pairs, first run, fixed length | 5 | 512 | 63.67 | 63.85 |
-| Joined pairs, first run, natural stopping | 10 | 505 | 62.84 | 62.36 |
-| Joined pairs, repeat, fixed length | 5 | 512 | 63.86 | 62.54 |
-| Joined pairs, repeat, natural stopping | 10 | 505 | 64.20 | 62.50 |
-| Joined pairs, final build, fixed length | 5 | 512 | **65.58** | **65.86** |
-| Joined pairs, final build, natural stopping | 10 | 505 | **62.11** | **62.50** |
+| Joined pairs, `97bf182`, fixed length | 5 | 512 | 65.58 | 65.86 |
+| Joined pairs, `97bf182`, natural stopping | 10 | 505 | 62.11 | 62.50 |
+| Fused MoE, fixed length | 5 | 512 | **65.71** | **66.34** |
+| Fused MoE, natural stopping | 10 | 505 | **62.47** | **61.75** |
 
 R0 now checks whether a second pair has already returned when it takes a pair from the queue. If both pairs use greedy, single-token decoding without MTP, it runs the final layers and vocabulary projection for four rows together. The workers still run two rows at a time. R0 never waits for a second pair. It keeps both sets of timings and uses the two-row hyper-connection reduction order. The `/health` field `joined_coda_calls` counts combined GPU passes.
 
-The first two builds with joined pairs cleared 60 tok/s on nine and eight of ten natural waves respectively, and on all five fixed waves each. The second build added queue cleanup, scratch sizing and malformed-frame checks. R0 joined 34–40 pairs of batches per natural wave on that build.
-
-With the final projection and ANE changes, **nine of ten natural waves** and **all five fixed waves** reached 60 tok/s. The pooled rates cover 5,050 tokens in 80.796 seconds with natural stopping and 2,560 tokens in 38.870 seconds at fixed length. That is a gain of 5.7% and 8.0% respectively over `708942e`. R0 joined 34–39 pairs of batches per natural wave. Natural rates were 64.44, 64.17, 61.92, 63.91, 65.02, 61.18, 59.23, 62.11, 62.11 and 61.41 tok/s. Fixed rates were 67.21, 64.80, 65.49, 65.58 and 66.27 tok/s.
+Both `97bf182` and the fused build cleared 60 tok/s on nine of ten natural waves and all five fixed waves. On the fused build the ten natural rates were 52.37, 60.52, 60.91, 65.46, 66.08, 61.68, 60.82, 64.62, 63.26 and 64.25 tok/s. R0 joined 36–39 pairs of batches per wave. The five fixed rates were 66.97, 65.71, 68.55, 65.03 and 65.57 tok/s. Pooled throughput rose by 0.7% at fixed length and fell by 1.2% with natural stopping. The slowest wave is included.
 
 The cached baseline used two sessions of five waves each, separated by the uncached control. In each session, the first fixed wave reused 757 of 824 input rows. Only three more misses occurred over the next four fixed waves. The `708942e` sessions cleared 60 on seven fixed and three natural waves.
 
-In a separate test, a client on another Mac sent 40 different English prompts (35–44 input tokens each) through an SSH tunnel to R0. It timed five groups of eight from client thread creation to the last completed stream, with natural stopping and a 64-token cap.
+A second client on another Mac sent 40 different English prompts (35–44 input tokens each) through an SSH tunnel to R0. It timed each group of eight from client thread creation to the last completed stream, with natural stopping and a 64-token cap. The fused build ran the five groups in order and again in reverse order in the same session.
 
 | Build | Generated tokens | Pooled tok/s | Mean R0 queue time |
 | --- | ---: | ---: | ---: |
 | `708942e`, first run | 2,341 | 58.38 | 22.24 ms |
 | `708942e`, repeat | 2,341 | 56.59 | 20.14 ms |
-| Joined pairs, repeat | 2,297 | 58.79 | 16.42 ms |
-| Joined pairs, final build | 2,308 | **58.77** | 15.13 ms |
+| Joined pairs, `97bf182` | 2,308 | 58.77 | 15.13 ms |
+| Fused MoE, forward order | 2,341 | 59.995 | 15.42 ms |
+| Fused MoE, reverse order | 2,341 | 60.127 | 15.20 ms |
+| Fused MoE, both passes | 4,682 | **60.061** | 15.31 ms |
 
-The final build took 39.27 seconds. The five rates were 56.42, 67.55, 56.11, 59.68 and 54.46 tok/s. Seven of the 40 requests ended early. The only group in which all eight streams reached the cap was also the fastest. Greedy continuations can vary with scheduling, even between runs of the same binary. This test remains below 60 tok/s overall and does not establish a speedup at identical outputs.
+Across 80 requests the fused build generated 4,682 tokens in 77.9542 seconds. Five of ten groups reached 60 tok/s and the median was 59.58. The first pass missed the target by 3.1 ms over 39.0198 seconds. The second took 38.9344 seconds. The margin is small relative to run-to-run variation. Greedy continuations can vary with scheduling even on the same binary, so these results do not establish a speedup at identical outputs.
 
 Separate sweeps used natural stopping and one wave at each concurrency. These waves are excluded from the ten-wave results above.
 
@@ -57,9 +55,10 @@ Separate sweeps used natural stopping and one wave at each concurrency. These wa
 | Cached after restart, tok/s | 7.19 | 35.83 | 62.08 | 68.54 | 73.49 |
 | Joined pairs, first run, tok/s | 8.35 | 37.73 | 62.29 | 70.10 | 75.30 |
 | Joined pairs, repeat, tok/s | 8.76 | 36.64 | 67.97 | 72.73 | 76.69 |
-| Joined pairs, final build, tok/s | 8.19 | 39.15 | 67.59 | 67.20 | 75.21 |
+| Joined pairs, `97bf182`, tok/s | 8.19 | 39.15 | 67.59 | 67.20 | 75.21 |
+| Fused MoE, tok/s | 8.45 | 39.17 | 64.38 | 69.80 | **75.53** |
 
-The historical 34.6 tok/s at eight requests had AWDL enabled. An earlier 62.5 tok/s result came from 16 requests. The final build independently measured 62.50 tok/s across ten waves of eight. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
+The historical 34.6 tok/s at eight requests had AWDL enabled. An earlier 62.5 tok/s result came from 16 requests. The `97bf182` build independently measured 62.50 tok/s across ten waves of eight. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
 
 Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-conns 1 --tcp-qos vo` on all ranks and suppress AWDL during the run. R0 used `--ane auto --ane-decode on --cache-embed --compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
 
@@ -72,7 +71,7 @@ bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --conc 8 --max-tokens 64
 bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --conc 8 --max-tokens 64
 ```
 
-`--require-full` checks the reported completion counts without changing EOS behaviour. `--ignore-eos` implies that check and continues greedy sampling past EOS. The default server still stops at EOS. A live client disconnect after 28 streaming events released the request and its KV allocation. The next stream completed. A separate test cancelled one of eight streams after its twelfth text delta. The seven remaining streams finished. The health endpoint reported zero active requests and zero KV tokens afterwards.
+`--require-full` checks the reported completion counts without changing EOS behaviour. `--ignore-eos` implies that check and continues greedy sampling past EOS. The default server still stops at EOS. A live client disconnect after 30 streaming events released the request and its KV allocation. The next stream completed. A separate test cancelled one of eight streams after its twelfth text delta. The seven remaining streams finished. The health endpoint reported zero active requests and zero KV tokens afterwards.
 
 ### Stage timings and memory
 
@@ -87,6 +86,24 @@ Medians in milliseconds on the same M1 Airs with real weights, synthetic activat
 R0's B4 L2 wall time above GPU time fell from 6.965 to 1.573 ms. No rank added swap during the paired stage runs. `--profile-ops` uses separate command buffers for diagnostic timings. Their sum includes extra submission overhead.
 
 After the four-row projection changes, R0 B4 L2 measured 51.701 ms wall and 50.243 ms GPU, a 1.458 ms difference. A separate advancing B1 L1 repeat measured 20.506 ms wall and 19.719 ms GPU. Both added zero swap. R2 and R3 measured 35.373 and 36.169 ms wall at B4 L2.
+
+#### Fused routing and shared expert
+
+For one to four decode rows, the shared expert's gate and up projections run in the same dispatch as the router. Its down projection runs alongside top-eight selection. This removes two Metal launches per layer, or 20 on R0 and 18 on each worker. In the isolated R0 B1 trace, the four operations took 1.338 ms summed over ten layers at `97bf182`. The two fused operations took 1.091 ms. Both timings include per-command overhead.
+
+The fused build measured 51.891 ms wall and 50.428 ms GPU for R0 B4 L2, a 1.463 ms gap. R2 and R3 measured 35.684 and 35.844 ms wall. All three added zero swap. The single-token results are in the bandwidth table below.
+
+For 33–127 prefill tokens, the grouped down projection reuses each expert's weights across every token assigned to it. `bench-stage --single --seq-len 40 --profile-ops --ane off` records a separate per-kernel trace after the timed prefill. The grouped gate/up and down projections took 58.06 and 26.82 ms in the R0 trace.
+
+| Rank | 40 tokens, wall ms | 64 tokens, wall ms |
+| --- | ---: | ---: |
+| R0 | 160.191 → 156.856 | 223.429 → 219.150 |
+| R2 | 143.275 → 139.622 | 198.618 → 194.114 |
+| R3 | 140.184 → 136.588 | 198.414 → 193.026 |
+
+These are separate runs with two warm-ups and five timed steps on `97bf182`, then two warm-ups and seven timed steps on the fused build. None added swap.
+
+#### Projection timings
 
 The four-row Q6 vocabulary projection now uses fixed strides for the 248,320 × 2,048 head. The four-row Q8 projections also skip the generic row-tail checks. Other shapes retain their existing code paths. An initial interleaved R0 B4 L1 comparison measured 34.020, 35.303, 37.164, 35.215 and 33.848 ms for both changes, Q6 alone, the original build, Q6 alone and both changes again. Each point used six warm-ups and 45 timed steps.
 
@@ -107,11 +124,11 @@ Metal now converts BF16 activations to the ANE's FP16 channel layout before each
 
 These are medians with `--ane auto`, two warm-ups and five timed steps. Hidden states and last-row logits matched the prior CPU conversion byte for byte at 256, 264 and 512 tokens, including the partially filled second block at 264. This comparison checks the change in layout against the previous ANE path. The MLX comparisons below use the GPU path.
 
-A repeat after scratch reuse and code cleanup measured 483.071 ms wall and 456.056 ms GPU at 256 tokens, then 776.850 ms wall and 740.538 ms GPU at 512 tokens. Neither run added swap.
+A repeat on the fused build measured 481.526 ms wall and 454.107 ms GPU at 256 tokens, then 775.090 ms wall and 738.864 ms GPU at 512 tokens. Neither run added swap.
 
-The overlap counter adds the positive part of GPU execution time plus time inside ANE evaluation calls minus elapsed wall time for each pair. The 512-token run recorded at least 382.44 ms of overlap across seven passes including warm-ups. This is a lower bound on concurrent calls. It excludes IOSurface copies from ANE evaluation time.
+The overlap counter adds the positive part of GPU execution time plus time inside ANE evaluation calls minus elapsed wall time for each pair. The 512-token run recorded at least 380.35 ms of overlap across seven passes including warm-ups. This is a lower bound on concurrent calls. It excludes IOSurface copies from ANE evaluation time.
 
-The throughput trials used K=0. In a separate live K=1 wave, eight clients generated 462 tokens at 52.59 tok/s. The ANE completed 26 vocabulary jobs with zero failures. R0 started 32 coda passes while a job was pending. A long HTTP request then recorded 20 prefill calls with at least 32.75 ms of overlap. The `/health` fields `ane_prefill_calls` and `ane_prefill_overlap_ms` are cumulative. The wired Ethernet/USB4 configuration still needs measurements.
+The throughput trials used K=0. In a separate live K=1 wave, eight clients generated 512 tokens at 49.15 tok/s. The ANE completed 26 vocabulary jobs with zero failures. R0 started 33 coda passes while a job was pending. A long HTTP request then recorded 20 prefill calls with at least 31.66 ms of overlap. The `/health` fields `ane_prefill_calls` and `ane_prefill_overlap_ms` are cumulative. The wired Ethernet/USB4 configuration still needs measurements.
 
 The ANE vocabulary scan now shares its one- to four-row code between slices and IOSurface pointers. For wider batches it can load eight aligned FP16 values at once. In an isolated R0 test over 248,320 rows at stride 32 (three warm-ups and 20 alternating samples per implementation), the eight-lane pointer scan fell from 1.028 to 0.264 ms. The two-lane scan measured 0.317 and 0.315 ms. These timings exclude ANE inference and networking.
 
@@ -121,11 +138,11 @@ Run `bench-stage --single --live-decode --profile-ops --ane off --warmup 6 --ite
 
 | Rank | Active matrix bytes | Read probe | Decode matrices | Share of probe | B1 L1 wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| R0 | 1,033,606,400 | 63.21 GB/s | 52.42 GB/s | 82.93% | 20.506 ms |
-| R2 | 558,152,832 | 63.70 GB/s | 50.67 GB/s | 79.55% | 11.564 ms |
-| R3 | 558,152,832 | 64.30 GB/s | 48.10 GB/s | 74.81% | 12.290 ms |
+| R0 | 1,033,606,400 | 63.55 GB/s | 52.95 GB/s | 83.32% | 20.317 ms |
+| R2 | 558,152,832 | 60.94 GB/s | 50.52 GB/s | 82.90% | 11.698 ms |
+| R3 | 558,152,832 | 63.92 GB/s | 49.84 GB/s | 77.98% | 11.898 ms |
 
-R2 and R3 ran immediately after the soak. At these read rates, streaming the active matrices once would take about 16.4 ms on R0 and 8.7–8.8 ms on R2 and R3. Reaching the rank targets will likely require reducing the bytes read per token or reusing them across tokens.
+At these read rates, streaming the active matrices once would take about 16.3 ms on R0, 9.2 ms on R2 and 8.7 ms on R3. Reaching the rank targets will likely require reducing the bytes read per token or reusing them across tokens.
 
 An experiment reserving less threadgroup memory for short hyper-connection kernels changed B1 wall time from 20.481 to 20.483 ms and B2 from 24.524 to 24.469 ms. The release retains the original allocation.
 
@@ -146,7 +163,9 @@ The QSA index now grows to match an existing long KV reservation. Standard worke
 
 The release suite passed **186/186** tests, including a scalar comparison of both ANE scan paths for 8,748 input shapes. That comparison also passed with AddressSanitizer. The synthetic stage fixture uses a sparse file for the zero-filled expert banks.
 
-The R0 real-weight suite passed **38/38**, including a byte-for-byte comparison of the wire embedding with Metal. The new joined-pair check compares 557,056 BF16 hidden values, 64 next-token IDs and all 993,280 logits of the seventeenth step with two independent pairs. All matched exactly. Both embedded-prompt suites passed **3/3** with the correct predicted tokens. All 29 cosine scores matched `708942e` exactly. The lowest was 0.996592, for the two-token verification hidden state. These checks cover R0. The complete model and rank latency targets of 15/9/9 ms remain open.
+The MoE test now compares the fused Q8 path with the separate BF16 router path for one through four rows. Another test switches a buffer slot to inline bytes and back, dispatches a second kernel and checks all 1,024 results. On an M3 Pro, seven intermediate buffers matched `97bf182` in 3,072 synthetic decode cases. The grouped down projection matched all 373,555,200 BF16 results for 33–127 tokens with three different distributions of tokens across experts.
+
+The R0 real-weight suite passed **38/38**, including a byte-for-byte comparison of the wire embedding with Metal. The new joined-pair check compares 557,056 BF16 hidden values, 64 next-token IDs and all 993,280 logits of the seventeenth step with two independent pairs. All matched exactly. Both embedded-prompt suites passed **3/3** with the correct predicted tokens. All 29 cosine scores matched both `97bf182` and `708942e` exactly. The lowest was 0.996592, for the two-token verification hidden state. These checks cover R0. The complete model and rank latency targets of 15/9/9 ms remain open.
 
 | R0 cosine against MLX | `e5d6f1f` | Revised Metal arithmetic |
 | --- | ---: | ---: |
