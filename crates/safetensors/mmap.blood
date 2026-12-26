@@ -1,0 +1,330 @@
+namespace qwen4_safetensors
+
+/// macOS / POSIX `open(2)` read-only flag.
+pub const O_RDONLY: i32 = 0i32
+
+/// macOS / POSIX `mmap(2)` read-only page protection.
+pub const PROT_READ: i32 = 1i32
+
+/// macOS / POSIX `mmap(2)` private copy-on-write mapping flag.
+pub const MAP_PRIVATE: i32 = 2i32
+
+/// POSIX `MAP_FAILED` sentinel (`(void *)-1`).
+pub const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Darwin `fcntl(2)` command: toggle kernel read-ahead (`0` disables, `1` enables).
+pub const F_RDAHEAD: i32 = 45i32
+
+/// Darwin `fcntl(2)` command: bypass UBC VFS page cache (`1` enables `F_NOCACHE`).
+pub const F_NOCACHE: i32 = 48i32
+
+/// macOS `madvise(2)` hint: default VM paging behavior.
+pub const MADV_NORMAL: i32 = 0i32
+
+/// macOS `madvise(2)` hint: expect random page references.
+pub const MADV_RANDOM: i32 = 1i32
+
+/// macOS `madvise(2)` hint: expect sequential page references (deactivate behind).
+pub const MADV_SEQUENTIAL: i32 = 2i32
+
+/// macOS `madvise(2)` hint: pages will be needed soon (readahead).
+pub const MADV_WILLNEED: i32 = 3i32
+
+/// macOS `madvise(2)` hint: pages are not needed soon (reclaimable).
+pub const MADV_DONTNEED: i32 = 4i32
+
+/// POSIX `st_mode` file-type bitmask (`S_IFMT`).
+priv const S_IFMT: u16 = 0xF000u16
+
+/// POSIX `st_mode` regular-file bit pattern (`S_IFREG`).
+priv const S_IFREG: u16 = 0x8000u16
+
+/// Bitmask for rounding offsets down to a 16 KiB `PAGE_SIZE` boundary.
+priv const PAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_C000u64
+
+/// Low-level POSIX/Darwin syscalls for zero-copy read-only `mmap` weight ownership.
+pub shareable extern service SafetensorsSys {
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: std.ffi.COff) -> u64 = "mmap";
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap";
+    fn madvise(addr: u64, len: std.ffi.CSize, advice: i32) -> i32 = "madvise";
+}
+
+/// Raw `PROT_READ | MAP_PRIVATE` file mapping metadata.
+@derive(Copy, Eq, Show)
+pub struct RawMmap {
+    pub ptr: u64
+    pub mmap_len: u64
+    pub file_len: u64
+}
+
+/// Darwin page-cache hygiene options for zero-copy `PROT_READ | MAP_PRIVATE` `mmap`.
+///
+/// The default (`MmapOptions.default_8gb()`) sets `F_NOCACHE=1` before `mmap`,
+/// advises `MADV_SEQUENTIAL` on the mapping (streaming + deactivate-behind), keeps
+/// eager `MADV_WILLNEED` off, and drops header-only pages with `MADV_DONTNEED`
+/// right after parsing so cold multi-GiB loads on 8 GB M1 Airs trigger +0 MiB swap.
+@derive(Copy, Eq, Show)
+pub struct MmapOptions {
+    pub nocache: bool = true
+    pub disable_readahead: bool = false
+    pub sequential: bool = true
+    pub willneed: bool = false
+    pub drop_header_pages: bool = true
+}
+
+/// Optimal 8 GB M1 Air page-cache hygiene (`F_NOCACHE` + `MADV_SEQUENTIAL`, no eager page-in).
+pub fn MmapOptions.default_8gb() -> MmapOptions {
+    MmapOptions {}
+}
+
+/// 16 GB host preset: `F_NOCACHE` + `MADV_SEQUENTIAL` + eager weight `MADV_WILLNEED`.
+pub fn MmapOptions.preload_16gb() -> MmapOptions {
+    MmapOptions { willneed: true }
+}
+
+/// Raw `PROT_READ | MAP_PRIVATE` mapping without `fcntl` or `madvise` hints.
+pub fn MmapOptions.unadvised() -> MmapOptions {
+    MmapOptions {
+        nocache: false,
+        disable_readahead: false,
+        sequential: false,
+        willneed: false,
+        drop_header_pages: false,
+    }
+}
+
+/// Round `offset` down to the nearest 16 KiB page boundary.
+@inline
+pub fn page_floor(offset: u64) -> u64 {
+    offset & PAGE_MASK
+}
+
+/// Round `len` up to the nearest 16 KiB page boundary (returns `0` for `0`).
+pub fn page_ceil(len: u64) -> u64 fails { SafetensorsError } {
+    if len == 0u64 {
+        return 0u64
+    }
+    let rem: u64 = PAGE_SIZE - 1u64
+    if len > std.u64.MAX - rem {
+        fail .InvalidHeader { msg: "length overflows 16 KiB page alignment" }
+    }
+    (len + rem) & PAGE_MASK
+}
+
+/// Round `len` up to the nearest 16 KiB page boundary, saturating at `cap`.
+priv fn page_ceil_sat(len: u64, cap: u64) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let rem: u64 = PAGE_SIZE - 1u64
+    if len >= cap || len > std.u64.MAX - rem {
+        return cap
+    }
+    let ceiled: u64 = (len + rem) & PAGE_MASK
+    if ceiled > cap { cap } else { ceiled }
+}
+
+priv fn close_fd_raw(fd: i32) needs { std.Unsafe, SafetensorsSys } {
+    let _ = SafetensorsSys.close(fd)
+}
+
+/// Issue `madvise(2)` on `[base_ptr + start, base_ptr + end)` within `[0, mmap_len]`.
+priv fn madvise_span(
+    base_ptr: u64,
+    mmap_len: u64,
+    start: u64,
+    end: u64,
+    advice: i32,
+) -> bool needs { std.Unsafe, SafetensorsSys } {
+    if base_ptr == 0u64 || end <= start || end > mmap_len || start > std.u64.MAX - base_ptr {
+        return false
+    }
+    SafetensorsSys.madvise(base_ptr + start, std.ffi.CSize.from_u64(end - start), advice) == 0i32
+}
+
+/// Apply best-effort Darwin `fcntl(2)` page-cache hints (`F_NOCACHE`, `F_RDAHEAD`) to `fd`.
+priv fn apply_darwin_fd_hints(fd: i32, opts: MmapOptions) needs { std.Unsafe, SafetensorsSys } {
+    if !std.os.macos() {
+        return
+    }
+    if opts.nocache {
+        let _ = SafetensorsSys.fcntl(fd, F_NOCACHE, 1i32)
+    }
+    if opts.disable_readahead {
+        let _ = SafetensorsSys.fcntl(fd, F_RDAHEAD, 0i32)
+    }
+}
+
+/// Open `path` read-only via `open(2)` + `fstat(2)`, apply Darwin page-cache hygiene
+/// (`opts`), and map the full file `PROT_READ | MAP_PRIVATE` up to `page_ceil(file_len)`.
+/// The file descriptor is always closed before returning; the mapping outlives it.
+pub fn mmap_file_ro_with(
+    path: str,
+    opts: MmapOptions,
+) -> RawMmap needs { std.Unsafe, SafetensorsSys } fails { SafetensorsError } {
+    let fd: i32 = provide { std.mem.Arena } {
+        let cs = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => fail .OpenFailed { path: path.clone(), errno: 22i32 },
+        }
+        try {
+            SafetensorsSys.open(cs, O_RDONLY, 0u32)?
+        } catch {
+            std.os.Errno { code } => fail .OpenFailed { path: path.clone(), errno: code },
+        }
+    }
+    defer close_fd_raw(fd)
+
+    let st: std.sys.CStat = std.sys.stat_of(0u16, 0i64)
+    try {
+        let _ = SafetensorsSys.fstat(fd, mut st)?
+    } catch {
+        std.os.Errno { code } => fail .StatFailed { path: path.clone(), errno: code },
+    }
+
+    if (std.sys.stat_mode(st) & S_IFMT) != S_IFREG {
+        fail .NotRegularFile { path: path.clone() }
+    }
+    let raw_size: i64 = std.sys.stat_size(st)
+    if raw_size <= 0i64 {
+        fail .EmptyFile { path: path.clone() }
+    }
+    let file_len: u64 = raw_size.to_u64()
+    let mmap_len: u64 = page_ceil(file_len)?
+
+    apply_darwin_fd_hints(fd, opts)
+
+    let ptr: u64 = SafetensorsSys.mmap(
+        0u64,
+        std.ffi.CSize.from_u64(mmap_len),
+        PROT_READ,
+        MAP_PRIVATE,
+        fd,
+        std.ffi.COff.from_i64(0i64),
+    )
+    if ptr == MAP_FAILED || ptr == 0u64 {
+        fail .MmapFailed { path: path.clone() }
+    }
+    if mmap_len > std.u64.MAX - ptr {
+        munmap_file(ptr, mmap_len)
+        fail .MmapFailed { path: path.clone() }
+    }
+
+    if opts.sequential {
+        let _ = madvise_span(ptr, mmap_len, 0u64, mmap_len, MADV_SEQUENTIAL)
+    }
+    if opts.willneed {
+        let _ = madvise_span(ptr, mmap_len, 0u64, mmap_len, MADV_WILLNEED)
+    }
+    RawMmap { ptr, mmap_len, file_len }
+}
+
+/// Open `path` read-only with default 8 GB-safe Darwin page-cache hygiene
+/// (`F_NOCACHE=1` + `MADV_SEQUENTIAL`, no eager `MADV_WILLNEED`).
+pub fn mmap_file_ro(path: str) -> RawMmap needs { std.Unsafe, SafetensorsSys } fails { SafetensorsError } {
+    mmap_file_ro_with(path, MmapOptions.default_8gb())?
+}
+
+/// Unmap a previously `mmap`'d range. No-op when `ptr == 0` or `mmap_len == 0`.
+pub fn munmap_file(ptr: u64, mmap_len: u64) needs { std.Unsafe, SafetensorsSys } {
+    if ptr == 0u64 || mmap_len == 0u64 {
+        return
+    }
+    let _ = SafetensorsSys.munmap(ptr, std.ffi.CSize.from_u64(mmap_len))
+}
+
+/// Issue `madvise(MADV_SEQUENTIAL)` over the entire mapped Safetensors file.
+pub fn advise_sequential(f: SafetensorsFile) -> bool needs { std.Unsafe, SafetensorsSys } {
+    madvise_span(f.mmap_ptr, f.mmap_len, 0u64, f.mmap_len, MADV_SEQUENTIAL)
+}
+
+/// Issue `madvise(MADV_WILLNEED)` over the entire mapped Safetensors file.
+pub fn advise_willneed(f: SafetensorsFile) -> bool needs { std.Unsafe, SafetensorsSys } {
+    madvise_span(f.mmap_ptr, f.mmap_len, 0u64, f.mmap_len, MADV_WILLNEED)
+}
+
+/// Issue `madvise(MADV_WILLNEED)` for `[offset, offset + len)`, expanding outward
+/// to enclosing 16 KiB page boundaries (clamped to `f.mmap_len`).
+pub fn advise_willneed_range(f: SafetensorsFile, offset: u64, len: u64) -> bool needs { std.Unsafe, SafetensorsSys } {
+    if f.mmap_ptr == 0u64 || f.mmap_len == 0u64 || len == 0u64 || offset >= f.mmap_len {
+        return false
+    }
+    let rem: u64 = f.mmap_len - offset
+    let raw_end: u64 = if len > rem { f.mmap_len } else { offset + len }
+    let start: u64 = page_floor(offset)
+    let end: u64 = page_ceil_sat(raw_end, f.mmap_len)
+    madvise_span(f.mmap_ptr, f.mmap_len, start, end, MADV_WILLNEED)
+}
+
+/// Issue `madvise(MADV_DONTNEED)` for `[offset, offset + len)`.
+/// Aligns strictly inward to whole 16 KiB pages (`page_ceil(offset)` .. `page_floor(end)`)
+/// so adjacent tensors sharing partial boundary pages are not evicted, except when
+/// `offset + len >= f.file_len` (trailing file page extends to `f.mmap_len`).
+pub fn advise_dontneed(f: SafetensorsFile, offset: u64, len: u64) -> bool needs { std.Unsafe, SafetensorsSys } {
+    if f.mmap_ptr == 0u64 || f.mmap_len == 0u64 || len == 0u64 || offset >= f.mmap_len {
+        return false
+    }
+    let rem: u64 = f.mmap_len - offset
+    let raw_end: u64 = if len > rem { f.mmap_len } else { offset + len }
+    let start: u64 = page_ceil_sat(offset, f.mmap_len)
+    let end: u64 = if raw_end >= f.file_len { f.mmap_len } else { page_floor(raw_end) }
+    madvise_span(f.mmap_ptr, f.mmap_len, start, end, MADV_DONTNEED)
+}
+
+/// Copy `len` bytes starting at `offset` from a raw mapped pointer into an owned `Vec<u8>`.
+/// Uses naturally-aligned 8-byte word loads across the interior for fast header/tensor readback.
+@overflow(wrap)
+pub fn read_bytes_copy_raw(ptr: u64, file_len: u64, offset: u64, len: u64) -> Vec<u8> needs { std.Unsafe } fails { SafetensorsError } {
+    if offset > file_len || len > file_len - offset || (len > 0u64 && ptr == 0u64) {
+        fail .ReadOutOfBounds { offset, len, file_len }
+    }
+    if len == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let addr: u64 = ptr + offset
+    let done: u64 = 0u64
+    let misalign: u64 = addr & 7u64
+    if misalign != 0u64 {
+        let head: u64 = 8u64 - misalign
+        let lead: u64 = if head < len { head } else { len }
+        let p_lead: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(addr)
+        for i in 0u64..lead {
+            out.push_byte(p_lead.read_at(i))
+        }
+        done = lead
+    }
+    let rem: u64 = len - done
+    let words: u64 = rem >> 3u64
+    if words > 0u64 {
+        let p64: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr + done)
+        for w in 0u64..words {
+            out.push_u64_le(p64.read_at(w))
+        }
+        done = done + (words << 3u64)
+    }
+    if done < len {
+        let p_tail: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(addr + done)
+        for i in 0u64..(len - done) {
+            out.push_byte(p_tail.read_at(i))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Copy `len` bytes starting at `offset` from `f`'s mapped file into an owned `Vec<u8>`.
+pub fn read_bytes_copy(f: SafetensorsFile, offset: u64, len: u64) -> Vec<u8> needs { std.Unsafe } fails { SafetensorsError } {
+    read_bytes_copy_raw(f.mmap_ptr, f.file_len, offset, len)?
+}
+
+/// Companion dot-call wrappers on `SafetensorsFile`.
+pub fn SafetensorsFile.advise_sequential(f: SafetensorsFile) -> bool needs { std.Unsafe, SafetensorsSys } { advise_sequential(f) }
+pub fn SafetensorsFile.advise_willneed(f: SafetensorsFile) -> bool needs { std.Unsafe, SafetensorsSys } { advise_willneed(f) }
+pub fn SafetensorsFile.advise_willneed_range(f: SafetensorsFile, offset: u64, len: u64) -> bool needs { std.Unsafe, SafetensorsSys } { advise_willneed_range(f, offset, len) }
+pub fn SafetensorsFile.advise_dontneed(f: SafetensorsFile, offset: u64, len: u64) -> bool needs { std.Unsafe, SafetensorsSys } { advise_dontneed(f, offset, len) }
+pub fn SafetensorsFile.read_bytes_copy(f: SafetensorsFile, offset: u64, len: u64) -> Vec<u8> needs { std.Unsafe } fails { SafetensorsError } { read_bytes_copy(f, offset, len)? }

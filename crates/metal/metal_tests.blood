@@ -1,0 +1,516 @@
+namespace qwen4_metal
+
+priv const TEST_COMPUTE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct AffineParams {
+    float scale;
+    float bias;
+    uint count;
+    uint _pad;
+};
+
+kernel void affine_f32(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant AffineParams &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < p.count) {
+        dst[gid] = src[gid] * p.scale + p.bias;
+    }
+}
+
+kernel void tg_sum_add_f32(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    threadgroup float *scratch [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    scratch[lid] = a[gid] + b[gid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[gid] = scratch[lid] * 2.0f;
+}
+
+kernel void xor_u8_to_u32(
+    device const uchar *src [[buffer(0)]],
+    device uint *dst [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        dst[gid] = uint(src[gid]) ^ 0x5Au;
+    }
+}
+"""
+
+priv fn pack_affine_params(scale: f32, bias: f32, count: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u32_le(std.f32.to_bits(scale))
+    b.push_u32_le(std.f32.to_bits(bias))
+    b.push_u32_le(count)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pack_u32_le(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "live metal context init, typed GpuBuffer IO, and invalid MSL error reporting" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?
+        defer ctx.destroy()
+
+        assert !ctx.device.is_null()
+        assert !ctx.queue.is_null()
+        assert ctx.max_buffer_len > 0u64
+        assert ctx.recommended_working_set > 0u64
+        assert !ctx.device_name().is_empty()
+
+        // Typed GpuBuffer round-trips: u8, u16, i32, f32, zero_cpu (aligned + unaligned offsets)
+        let buf = alloc_shared(ctx, 256u64)?
+        defer free_buffer(move buf)
+
+        buf.zero_cpu()
+        let src_u8: [u8; 6] = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8]
+        write_u8_slice(buf, 5u64, src_u8)?
+        let dst_u8: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        read_u8_slice(buf, 5u64, mut dst_u8)?
+        for i in 0u64..6u64 {
+            assert dst_u8[i] == src_u8[i]
+        }
+
+        let src_u16: [u16; 4] = [0x3F80u16, 0x4000u16, 0xBF80u16, 0xABCDu16]
+        write_u16_slice(buf, 16u64, src_u16)?
+        let dst_u16: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+        read_u16_slice(buf, 16u64, mut dst_u16)?
+        for i in 0u64..4u64 {
+            assert dst_u16[i] == src_u16[i]
+        }
+        // Unaligned u16 round-trip
+        write_u16_slice(buf, 33u64, src_u16)?
+        let dst_u16_u: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+        read_u16_slice(buf, 33u64, mut dst_u16_u)?
+        for i in 0u64..4u64 {
+            assert dst_u16_u[i] == src_u16[i]
+        }
+
+        let src_i32: [i32; 4] = [-100i32, 0i32, 42i32, 248320i32]
+        write_i32_slice(buf, 64u64, src_i32)?
+        let dst_i32: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+        read_i32_slice(buf, 64u64, mut dst_i32)?
+        for i in 0u64..4u64 {
+            assert dst_i32[i] == src_i32[i]
+        }
+
+        let src_f32: [f32; 4] = [-3.25f32, 0.0f32, 1.5f32, 1234.5f32]
+        write_f32_slice(buf, 128u64, src_f32)?
+        let dst_f32: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        read_f32_slice(buf, 128u64, mut dst_f32)?
+        for i in 0u64..4u64 {
+            assert dst_f32[i] == src_f32[i]
+        }
+
+        // Unaligned f32 round-trip
+        write_f32_slice(buf, 151u64, src_f32)?
+        let dst_f32_u: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        read_f32_slice(buf, 151u64, mut dst_f32_u)?
+        for i in 0u64..4u64 {
+            assert dst_f32_u[i] == src_f32[i]
+        }
+
+        // Compile error must report non-empty NSError.localizedDescription
+        let bad_res = try ctx.compile_msl("kernel void broken( { INVALID_MSL_SYNTAX", ["broken"])
+        assert bad_res.is_err()
+        let .Err(err) = bad_res else { assert false; return }
+        match err {
+            .ShaderCompile { detail } => {
+                assert !detail.is_empty()
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+}
+
+test "live metal ScratchArena + CmdBatch mixed compute, blit_copy, blit_zero + gpu_ms" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?
+        defer ctx.destroy()
+
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32", "tg_sum_add_f32"])?
+        assert ctx.pso_max_threads("affine_f32")? >= 64u64
+
+        // Allocate deterministic scratch arena (64 KiB)
+        let arena = ScratchArena.new(ctx, 65536u64)?
+        defer arena.free()
+
+        let count: u64 = 1024u64
+        let nbytes: u64 = count * 4u64
+
+        let ref_in = arena.alloc_aligned(nbytes, 256u64)?
+        let ref_mid = arena.alloc_aligned(nbytes, 256u64)?
+        let ref_copy = arena.alloc_aligned(nbytes, 256u64)?
+        let ref_zero = arena.alloc_aligned(nbytes, 256u64)?
+        let ref_out = arena.alloc_aligned(nbytes, 256u64)?
+        assert ref_in.offset == 0u64
+        assert ref_mid.offset % 256u64 == 0u64
+        assert ref_copy.offset % 256u64 == 0u64
+        assert ref_out.offset % 256u64 == 0u64
+
+        // Seed input values + non-zero poison in ref_zero to prove blit_zero clears it on GPU
+        let host_in: Vec<f32> = Vec.with_capacity<f32>(count)
+        let poison: Vec<f32> = Vec.with_capacity<f32>(count)
+        for i in 0u64..count {
+            host_in.push((i + 1u64).to_f32())
+            poison.push(9999.0f32)
+        }
+        write_f32_slice(arena.buf, ref_in.offset, host_in.view_of())?
+        write_f32_slice(arena.buf, ref_zero.offset, poison.view_of())?
+
+        // Single command buffer mixing:
+        //   1. compute (affine_f32: mid = in * 2.5 + 1.0)
+        //   2. blit_copy (copy = mid)
+        //   3. blit_zero (zero = 0.0)
+        //   4. compute (tg_sum_add_f32: out = (copy + zero) * 2.0 using threadgroup memory)
+        let params = pack_affine_params(2.5f32, 1.0f32, count.to_u32())
+        let b = begin_batch(ctx)?
+        set_pso(mut b, ctx, "affine_f32")?
+        set_buf(mut b, 0u64, ref_in)?
+        set_buf(mut b, 1u64, ref_mid)?
+        set_bytes(mut b, 2u64, params.view_of())?
+        dispatch_threads(mut b, count, 1u64, 1u64, 64u64, 1u64, 1u64)?
+
+        blit_copy(mut b, ref_mid, ref_copy, nbytes)?
+        blit_zero(mut b, ref_zero, nbytes)?
+
+        set_pso(mut b, ctx, "tg_sum_add_f32")?
+        set_buf(mut b, 0u64, ref_copy)?
+        set_buf(mut b, 1u64, ref_zero)?
+        set_buf(mut b, 2u64, ref_out)?
+        set_tg_mem(mut b, 0u64, 64u64 * 4u64)?
+        dispatch_tg(mut b, count / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+
+        let gpu_ms = commit_and_wait(move b)?
+        assert gpu_ms > 0.0f64
+
+        // Verify exact outputs for all 1024 elements and blit_zero cleared ref_zero
+        let host_out: Vec<f32> = Vec.filled<f32>(count, 0.0f32)
+        let host_zero: Vec<f32> = Vec.filled<f32>(count, -1.0f32)
+        read_f32_slice(arena.buf, ref_out.offset, mut host_out)?
+        read_f32_slice(arena.buf, ref_zero.offset, mut host_zero)?
+
+        for i in 0u64..count {
+            let expected = ((i + 1u64).to_f32() * 2.5f32 + 1.0f32) * 2.0f32
+            assert host_out[i] == expected
+            assert host_zero[i] == 0.0f32
+        }
+
+        // Verify ScratchArena.reset + BufferRef.slice + commit_async + wait_cmd + unretained batch
+        arena.reset()
+        assert arena.offset == 0u64
+        let whole = arena.alloc(nbytes * 2u64)?
+        let first_half = whole.slice(0u64, nbytes)
+        let second_half = whole.slice(nbytes, nbytes)
+        assert first_half.offset == whole.offset
+        assert second_half.offset == whole.offset + nbytes
+
+        let b2 = begin_batch_unretained(ctx)?
+        let p2 = pack_affine_params(3.0f32, -2.0f32, count.to_u32())
+        b2.set_pso(ctx, "affine_f32")?
+        b2.set_buf(0u64, first_half)?
+        b2.set_buf(1u64, second_half)?
+        b2.set_bytes(2u64, p2.view_of())?
+        b2.dispatch_threads(count, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let cmd = b2.commit_async()
+        let gpu_ms2 = wait_cmd(cmd)?
+        assert gpu_ms2 > 0.0f64
+
+        let host_out2: Vec<f32> = Vec.filled<f32>(count, 0.0f32)
+        read_f32_slice(arena.buf, second_half.offset, mut host_out2)?
+        for i in 0u64..count {
+            let expected = (i + 1u64).to_f32() * 3.0f32 - 2.0f32
+            assert host_out2[i] == expected
+        }
+    }
+}
+
+test "live metal load_shader_dir prepends common.h and strips #include" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_shaders_")?
+        defer tmp.close()?
+
+        let common_path = std.path.join(tmp.path(), "common.h")
+        let common_src = """
+#ifndef QWEN4_COMMON_H
+#define QWEN4_COMMON_H
+#include <metal_stdlib>
+using namespace metal;
+constant float COMMON_BIAS = 7.0f;
+#endif
+"""
+        std.sys.Fs.write(common_path, std.bytes.of_str(common_src))?
+
+        let kernel_path = std.path.join(tmp.path(), "add_bias.metal")
+        let kernel_src = """
+#include "common.h"
+kernel void add_common_bias(
+    device float *buf [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    buf[gid] = buf[gid] + COMMON_BIAS;
+}
+"""
+        std.sys.Fs.write(kernel_path, std.bytes.of_str(kernel_src))?
+
+        let ctx = MetalContext.init()?
+        defer ctx.destroy()
+
+        let k_per_file: Vec<Vec<str>> = [["add_common_bias"]]
+        ctx.load_shader_dir(tmp.path(), ["add_bias.metal"], k_per_file.view_of())?
+
+        let buf = ctx.alloc_shared(16u64)?
+        defer buf.free()
+        let init_vals: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        buf.write_f32_slice(0u64, init_vals)?
+
+        let b = ctx.begin_batch()?
+        b.set_pso(ctx, "add_common_bias")?
+        b.set_buf(0u64, buf.as_ref())?
+        b.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        let _ = b.commit_and_wait()?
+
+        let out_vals: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        buf.read_f32_slice(0u64, mut out_vals)?
+        assert out_vals[0u64] == 8.0f32
+        assert out_vals[1u64] == 9.0f32
+        assert out_vals[2u64] == 10.0f32
+        assert out_vals[3u64] == 11.0f32
+    }
+}
+
+test "live metal map_nocopy_chunk zero-copy reads 16 KiB PROT_READ mmap on GPU" {
+    provide { std.Unsafe, MetalSys, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_mmap_")?
+        defer tmp.close()?
+
+        // Create a deterministic 16 KiB file (exact Apple Silicon VM page size)
+        let page_len: u64 = VM_PAGE_SIZE
+        let file_bytes: Vec<u8> = Vec.with_capacity<u8>(page_len)
+        for i in 0u64..page_len {
+            file_bytes.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+        }
+        let file_path = std.path.join(tmp.path(), "weights_16k.bin")
+        std.sys.Fs.write(file_path, file_bytes)?
+
+        // mmap PROT_READ | MAP_PRIVATE
+        let rm = std.os.mmap_ro(file_path)?
+        defer {
+            let _ = try rm.close()
+        }
+        assert rm.len() == page_len
+
+        let ctx = MetalContext.init()?
+        defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["xor_u8_to_u32"])?
+
+        // First wrap via slice to verify and extract the exact page-aligned mmap base_ptr
+        let probe_buf = map_nocopy_slice(ctx, rm.view_of())?
+        let .Some(probe_ptr) = MetalSys.buffer_contents(probe_buf) else {
+            MetalSys.release(probe_buf)
+            assert false
+            return
+        }
+        let base_ptr = probe_ptr.raw()
+        MetalSys.release(probe_buf)
+        assert base_ptr != 0u64
+        assert base_ptr % VM_PAGE_SIZE == 0u64
+
+        // Now test the primary raw-pointer API: map_nocopy_chunk(ctx, base_ptr, byte_len)
+        let mapped_buf = map_nocopy_chunk(ctx, base_ptr, page_len)?
+        defer MetalSys.release(mapped_buf)
+
+        // Confirm true ZERO-COPY: MTLBuffer.contents must equal exact mmap virtual address
+        let .Some(mapped_ptr) = MetalSys.buffer_contents(mapped_buf) else {
+            assert false
+            return
+        }
+        assert mapped_ptr.raw() == base_ptr
+        assert MetalSys.buffer_length(mapped_buf) == page_len
+
+        // Dispatch live GPU kernel reading all 16,384 zero-copy mmap bytes and writing u32 outputs
+        let out_buf = alloc_shared(ctx, page_len * 4u64)?
+        defer free_buffer(move out_buf)
+        out_buf.zero_cpu()
+
+        let count_bytes = pack_u32_le(page_len.to_u32())
+        let b = begin_batch(ctx)?
+        b.set_pso(ctx, "xor_u8_to_u32")?
+        b.set_buf(0u64, BufferRef.new(mapped_buf, 0u64, page_len))?
+        b.set_buf(1u64, out_buf.as_ref())?
+        b.set_bytes(2u64, count_bytes.view_of())?
+        b.dispatch_threads(page_len, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let gpu_ms = b.commit_and_wait()?
+        assert gpu_ms > 0.0f64
+
+        // Verify all 16,384 bytes read by the GPU match the mmap file byte-for-byte
+        let host_out: Vec<i32> = Vec.filled<i32>(page_len, 0i32)
+        read_i32_slice(out_buf, 0u64, mut host_out)?
+        for i in 0u64..page_len {
+            let expected = (file_bytes[i].to_u32() ^ 0x5Au32).to_i32()
+            assert host_out[i] == expected
+        }
+
+        // Verify fail-closed validation on unaligned nocopy mapping, scratch overflow, and discard
+        let bad_align = try map_nocopy_chunk(ctx, base_ptr + 4096u64, page_len)
+        assert bad_align.is_err()
+        let bad_len = try map_nocopy_chunk(ctx, base_ptr, 4096u64)
+        assert bad_len.is_err()
+
+        let small_arena = ScratchArena.new(ctx, 512u64)?
+        defer small_arena.free()
+        let r0 = small_arena.alloc_aligned(256u64, 256u64)?
+        let oob_slice = try r0.try_slice(200u64, 100u64)
+        assert oob_slice.is_err()
+        let oob_alloc = try small_arena.alloc_aligned(512u64, 256u64)
+        assert oob_alloc.is_err()
+
+        let discarded = begin_batch(ctx)?
+        discarded.blit_zero(r0, 256u64)?
+        discarded.discard()
+    }
+}
+
+test "live metal MTLBinaryArchive disk PSO cache: cold save, warm hit, invalidation, and corrupt recovery" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_binarc_")?
+        defer tmp.close()?
+
+        let shader_dir = std.path.join(tmp.path(), "shaders")
+        let cache_dir = std.path.join(tmp.path(), "pso_cache")
+        std.sys.Fs.make_dir_all(shader_dir)?
+
+        let common_path = std.path.join(shader_dir, "common.h")
+        let common_src = """
+#ifndef QWEN4_COMMON_H
+#define QWEN4_COMMON_H
+#include <metal_stdlib>
+using namespace metal;
+constant float ARCHIVE_SCALE = 3.0f;
+#endif
+"""
+        std.sys.Fs.write(common_path, std.bytes.of_str(common_src))?
+
+        let shader_path = std.path.join(shader_dir, "cached_ops.metal")
+        let shader_v1 = """
+#include "common.h"
+kernel void cached_scale(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] = buf[gid] * ARCHIVE_SCALE + 1.0f;
+}
+kernel void cached_square(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    float v = buf[gid];
+    buf[gid] = v * v;
+}
+"""
+        std.sys.Fs.write(shader_path, std.bytes.of_str(shader_v1))?
+
+        let k_per_file: Vec<Vec<str>> = [["cached_scale", "cached_square"]]
+
+        // 1. Cold start: builds PSOs and serializes MTLBinaryArchive to disk
+        let t0 = std.sys.Clock.now()
+        let ctx1 = MetalContext.init()?
+        let cold = ctx1.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
+        let cold_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
+        ctx1.destroy()
+
+        assert !cold.archive_loaded
+        assert cold.archive_saved
+        assert cold.pso_hits == 0u64
+        assert cold.pso_misses == 2u64
+        assert cold.total_psos == 2u64
+        assert std.sys.Fs.exists(cold.archive_path)?
+
+        // 2. Warm start in a brand-new MetalContext: must hit MTLBinaryArchive (0 misses!)
+        let t1 = std.sys.Clock.now()
+        let ctx2 = MetalContext.init()?
+        let warm = ctx2.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
+        let warm_ms = (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0f64
+
+        assert warm.archive_path == cold.archive_path
+        assert warm.archive_loaded
+        assert !warm.archive_saved
+        assert warm.pso_hits == 2u64
+        assert warm.pso_misses == 0u64
+
+        // Execute warm-loaded PSOs live on GPU
+        let buf = ctx2.alloc_shared(16u64)?
+        let init_vals: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        buf.write_f32_slice(0u64, init_vals)?
+        let b = ctx2.begin_batch()?
+        b.set_pso(ctx2, "cached_scale")?
+        b.set_buf(0u64, buf.as_ref())?
+        b.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        b.set_pso(ctx2, "cached_square")?
+        b.set_buf(0u64, buf.as_ref())?
+        b.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        let _ = b.commit_and_wait()?
+
+        let out_vals: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        buf.read_f32_slice(0u64, mut out_vals)?
+        assert out_vals[0u64] == 16.0f32
+        assert out_vals[1u64] == 49.0f32
+        assert out_vals[2u64] == 100.0f32
+        assert out_vals[3u64] == 169.0f32
+        buf.free()
+        ctx2.destroy()
+
+        std.sys.Stdio.eprintln("qwen4_metal binarc test: cold=${cold_ms}ms warm=${warm_ms}ms hits=${warm.pso_hits}/${warm.total_psos}")
+
+        // 3. Corrupt archive resilience: overwrite archive with garbage and confirm graceful rebuild
+        std.sys.Fs.write(cold.archive_path, std.bytes.of_str("CORRUPT_ARCHIVE_BYTES"))?
+        let ctx3 = MetalContext.init()?
+        let rec = ctx3.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
+        ctx3.destroy()
+        assert !rec.archive_loaded
+        assert rec.archive_saved
+        assert rec.pso_misses == 2u64
+
+        // 4. Content-hash invalidation: edit shader source -> new cache key & updated GPU output
+        let shader_v2 = """
+#include "common.h"
+kernel void cached_scale(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] = buf[gid] * ARCHIVE_SCALE + 5.0f;
+}
+kernel void cached_square(device float *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] = buf[gid] + 1.0f;
+}
+"""
+        std.sys.Fs.write(shader_path, std.bytes.of_str(shader_v2))?
+        let ctx4 = MetalContext.init()?
+        defer ctx4.destroy()
+        let v2_stats = ctx4.load_shader_dir_cached(shader_dir, ["cached_ops.metal"], k_per_file.view_of(), cache_dir)?
+        assert v2_stats.archive_path != cold.archive_path
+        assert !v2_stats.archive_loaded
+        assert v2_stats.archive_saved
+
+        let buf4 = ctx4.alloc_shared(16u64)?
+        defer buf4.free()
+        buf4.write_f32_slice(0u64, init_vals)?
+        let b4 = ctx4.begin_batch()?
+        b4.set_pso(ctx4, "cached_scale")?
+        b4.set_buf(0u64, buf4.as_ref())?
+        b4.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        let _ = b4.commit_and_wait()?
+        let out4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        buf4.read_f32_slice(0u64, mut out4)?
+        assert out4[0u64] == 8.0f32
+        assert out4[1u64] == 11.0f32
+    }
+}

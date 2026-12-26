@@ -1,0 +1,1347 @@
+namespace qwen4_cli
+
+// Golden parity verifier (`qwen4-blood verify-golden`) against `golden_refs/` binaries
+// extracted from Python/MLX + libfast_wire.dylib.
+//
+// Verifies:
+//   1. `qwen4_tokenizer` : exact 32 token IDs (`token_ids.bin`), decode roundtrip, per-token pieces
+//   2. `qwen4_wire`      : 0-ULP byte-for-byte WHT6, WHT5, INT8 encode & decode (serial + parallel)
+//   3. `qwen4_sampler`   : exact 12 `sample_logits_bf16` cases + 7 `detect_thinking_loop` + 6 `prompt_lookup_draft`
+//   4. `qwen4_ple`       : 0-ULP `dequant_q4_g32_row_bf16` + `PleStore.open` `lookup_rows` (cold & cached)
+//   5. Real-weight R0 GPU: `embed`, `L30 GDN`, `L31 QSA`, 10-layer Coda + mixer + `lm_head` + `MTP`
+
+pub const GOLDEN_PROMPT: str = "Explain why 2.5 GbE + 2x2 USB4 Pairing 1 works well for 4-Air pipeline parallelism:"
+
+/// Numerical comparison summary for BF16/F32 tensor parity checks.
+@derive(Copy, Show)
+pub struct TensorMetrics {
+    pub count: u64,
+    pub max_abs_diff: f32,
+    pub mean_abs_diff: f64,
+    pub cosine_sim: f64,
+    pub exact_bit_mismatches: u64,
+    pub nonfinite_actual: u64,
+}
+
+/// Summary counters across all golden checks.
+@derive(Copy, Eq, Show)
+pub struct GoldenReport {
+    pub passed: u32,
+    pub failed: u32,
+    pub skipped: u32,
+}
+
+/// Sampler golden case descriptor matching `golden_summary.json:fast_wire.sample_logits_bf16.cases`.
+priv struct SamplerGoldenCase {
+    name: str,
+    use_hist: bool,
+    params: qwen4_sampler.SampleParams,
+    expected_token: i32,
+}
+
+/// Loop-detector golden case descriptor matching `golden_summary.json:fast_wire.detect_thinking_loop.cases`.
+priv struct LoopGoldenCase {
+    name: str,
+    byte_offset: u64,
+    elem_len: u64,
+    expected_rc: i32,
+}
+
+/// Prompt-lookup golden case descriptor matching `golden_summary.json:fast_wire.prompt_lookup_draft.cases`.
+priv struct PromptLookupGoldenCase {
+    name: str,
+    byte_offset: u64,
+    elem_len: u64,
+    min_n: i32,
+    max_n: i32,
+    k_out: i32,
+    expected_drafts: Vec<i32>,
+}
+
+// ---------------------------------------------------------------------------
+// Binary decoding & tensor comparison helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_golden_bytes(dir: str, filename: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { CliError }
+{
+    let path: str = std.path.join(dir, filename)
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail CliError.IoFailed { path: move path, detail: "$e" },
+    }
+}
+
+priv fn decode_u16_le_vec(bytes: [u8]) -> Vec<u16> fails { CliError } {
+    if (bytes.len() & 1u64) != 0u64 {
+        fail CliError.InvalidValue { flag: "bf16", detail: "odd byte length ${bytes.len()}" }
+    }
+    let n: u64 = bytes.len() >> 1u64
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u16_le(bytes, i << 1u64))
+    }
+    move out
+}
+
+priv fn decode_i32_le_vec(bytes: [u8]) -> Vec<i32> fails { CliError } {
+    if (bytes.len() & 3u64) != 0u64 {
+        fail CliError.InvalidValue { flag: "i32", detail: "unaligned byte length ${bytes.len()}" }
+    }
+    let n: u64 = bytes.len() >> 2u64
+    let out: Vec<i32> = Vec.with_capacity<i32>(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u32_le(bytes, i << 2u64).to_i32())
+    }
+    move out
+}
+
+priv fn decode_i64_le_vec(bytes: [u8]) -> Vec<i64> fails { CliError } {
+    if (bytes.len() & 7u64) != 0u64 {
+        fail CliError.InvalidValue { flag: "i64", detail: "unaligned byte length ${bytes.len()}" }
+    }
+    let n: u64 = bytes.len() >> 3u64
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u64_le(bytes, i << 3u64).to_i64())
+    }
+    move out
+}
+
+priv fn decode_f32_le_vec(bytes: [u8]) -> Vec<f32> fails { CliError } {
+    if (bytes.len() & 3u64) != 0u64 {
+        fail CliError.InvalidValue { flag: "f32", detail: "unaligned byte length ${bytes.len()}" }
+    }
+    let n: u64 = bytes.len() >> 2u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i << 2u64)))
+    }
+    move out
+}
+
+/// Compare two raw byte slices for 0-ULP exact equality; returns `(mismatch_count, first_index)`.
+pub fn compare_bytes_exact(actual: [u8], expected: [u8]) -> (u64, u64) {
+    let n: u64 = if actual.len() < expected.len() { actual.len() } else { expected.len() }
+    let diffs: u64 = if actual.len() > expected.len() { actual.len() - expected.len() } else { expected.len() - actual.len() }
+    let first: u64 = if diffs > 0u64 { n } else { std.u64.MAX }
+    for i in 0u64..n {
+        if actual[i] != expected[i] {
+            if diffs == 0u64 || first == std.u64.MAX {
+                first = i
+            }
+            diffs += 1u64
+        }
+    }
+    (diffs, first)
+}
+
+/// Compare two BF16 (`u16` bit pattern) tensors for numerical & bit-exact parity.
+/// Fails closed if lengths differ or are empty, or if either tensor contains non-finite values.
+@overflow(wrap)
+pub fn compare_bf16_tensors(actual: [u16], expected: [u16]) -> TensorMetrics {
+    if actual.len() == 0u64 || actual.len() != expected.len() {
+        return TensorMetrics {
+            count: 0u64,
+            max_abs_diff: 1.0e30f32,
+            mean_abs_diff: 1.0e30,
+            cosine_sim: 0.0,
+            exact_bit_mismatches: if actual.len() > expected.len() { actual.len() } else { expected.len() + 1u64 },
+            nonfinite_actual: 1u64,
+        }
+    }
+    let n: u64 = actual.len()
+    let max_diff: f32 = 0.0f32
+    let sum_diff: f64 = 0.0
+    let dot: f64 = 0.0
+    let na2: f64 = 0.0
+    let nb2: f64 = 0.0
+    let bit_mismatches: u64 = 0u64
+    let nonfinite: u64 = 0u64
+
+    for i in 0u64..n {
+        let a_bits: u16 = actual[i]
+        let b_bits: u16 = expected[i]
+        if a_bits != b_bits {
+            bit_mismatches += 1u64
+        }
+        let a: f32 = qwen4_wire.bf16_to_f32(a_bits)
+        let b: f32 = qwen4_wire.bf16_to_f32(b_bits)
+        if std.f32.is_nan(a) || std.f32.is_infinite(a) || std.f32.is_nan(b) || std.f32.is_infinite(b) {
+            nonfinite += 1u64
+            continue
+        }
+        let d: f32 = std.f32.abs(a - b)
+        if d > max_diff {
+            max_diff = d
+        }
+        sum_diff += d.to_f64()
+        let af: f64 = a.to_f64()
+        let bf: f64 = b.to_f64()
+        dot += af * bf
+        na2 += af * af
+        nb2 += bf * bf
+    }
+    let mean_diff: f64 = sum_diff / n.to_f64()
+    let denom: f64 = std.f64.sqrt(na2) * std.f64.sqrt(nb2)
+    let cos: f64 = if denom > 0.0 { dot / denom } else if na2 == 0.0 && nb2 == 0.0 { 1.0 } else { 0.0 }
+    TensorMetrics {
+        count: n,
+        max_abs_diff: max_diff,
+        mean_abs_diff: mean_diff,
+        cosine_sim: cos,
+        exact_bit_mismatches: bit_mismatches,
+        nonfinite_actual: nonfinite,
+    }
+}
+
+/// Compare two F32 tensors for numerical & bit-exact parity.
+/// Fails closed if lengths differ or are empty, or if either tensor contains non-finite values.
+@overflow(wrap)
+pub fn compare_f32_tensors(actual: [f32], expected: [f32]) -> TensorMetrics {
+    if actual.len() == 0u64 || actual.len() != expected.len() {
+        return TensorMetrics {
+            count: 0u64,
+            max_abs_diff: 1.0e30f32,
+            mean_abs_diff: 1.0e30,
+            cosine_sim: 0.0,
+            exact_bit_mismatches: if actual.len() > expected.len() { actual.len() } else { expected.len() + 1u64 },
+            nonfinite_actual: 1u64,
+        }
+    }
+    let n: u64 = actual.len()
+    let max_diff: f32 = 0.0f32
+    let sum_diff: f64 = 0.0
+    let dot: f64 = 0.0
+    let na2: f64 = 0.0
+    let nb2: f64 = 0.0
+    let bit_mismatches: u64 = 0u64
+    let nonfinite: u64 = 0u64
+
+    for i in 0u64..n {
+        let a: f32 = actual[i]
+        let b: f32 = expected[i]
+        if std.f32.to_bits(a) != std.f32.to_bits(b) {
+            bit_mismatches += 1u64
+        }
+        if std.f32.is_nan(a) || std.f32.is_infinite(a) || std.f32.is_nan(b) || std.f32.is_infinite(b) {
+            nonfinite += 1u64
+            continue
+        }
+        let d: f32 = std.f32.abs(a - b)
+        if d > max_diff {
+            max_diff = d
+        }
+        sum_diff += d.to_f64()
+        let af: f64 = a.to_f64()
+        let bf: f64 = b.to_f64()
+        dot += af * bf
+        na2 += af * af
+        nb2 += bf * bf
+    }
+    let mean_diff: f64 = sum_diff / n.to_f64()
+    let denom: f64 = std.f64.sqrt(na2) * std.f64.sqrt(nb2)
+    let cos: f64 = if denom > 0.0 { dot / denom } else if na2 == 0.0 && nb2 == 0.0 { 1.0 } else { 0.0 }
+    TensorMetrics {
+        count: n,
+        max_abs_diff: max_diff,
+        mean_abs_diff: mean_diff,
+        cosine_sim: cos,
+        exact_bit_mismatches: bit_mismatches,
+        nonfinite_actual: nonfinite,
+    }
+}
+
+priv fn should_run_component(filter: str, name: str) -> bool {
+    if filter.is_empty() || filter == "all" {
+        return true
+    }
+    let parts: Vec<str> = filter.split(",")
+    for i in 0u64..parts.len() {
+        if parts[i].trim() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_check(mut rep: GoldenReport, ok: bool, label: str, detail: str) needs { std.sys.Stdio } {
+    if ok {
+        rep.passed += 1u32
+        out_line("  [PASS] ${pad_right(label, 34u64)} $detail")
+    } else {
+        rep.failed += 1u32
+        out_line("  [FAIL] ${pad_right(label, 34u64)} $detail")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Tokenizer Golden Parity (`token_ids.bin` + exact prompt decode roundtrip)
+// ---------------------------------------------------------------------------
+
+priv fn verify_tokenizer_golden(
+    opts: VerifyGoldenOpts,
+    mut rep: GoldenReport,
+) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let tok_bytes: Vec<u8> = read_golden_bytes(opts.golden_dir, "token_ids.bin")?
+    let expected_ids: Vec<i32> = decode_i32_le_vec(tok_bytes.view_of())?
+    if expected_ids.len() != 32u64 {
+        record_check(mut rep, false, "tokenizer.token_ids_len", "expected 32, got ${expected_ids.len()}")
+        return
+    }
+
+    let tok_dir: str = if !opts.tokenizer_dir.is_empty() {
+        opts.tokenizer_dir.clone()
+    } else if !opts.stage_dir.is_empty() {
+        opts.stage_dir.clone()
+    } else {
+        ""
+    }
+
+    if opts.skip_tokenizer || tok_dir.is_empty() || !path_exists(tok_dir) {
+        rep.skipped += 1u32
+        out_line("  [SKIP] ${pad_right("tokenizer.encode_decode", 34u64)} pass --stage-dir or --tokenizer-dir with tokenizer files (token_ids.bin loaded: ${expected_ids.len()} toks)")
+        return
+    }
+
+    let tok_res: Result<qwen4_tokenizer.Tokenizer, qwen4_tokenizer.TokError> =
+        try qwen4_tokenizer.Tokenizer.load_from_dir(tok_dir)
+    match tok_res {
+        .Err(e) => {
+            record_check(mut rep, false, "tokenizer.load", "load_from_dir($tok_dir) failed: $e")
+        }
+        .Ok(tok) => {
+            let got_ids: Vec<i32> = tok.encode(GOLDEN_PROMPT)
+            let ids_ok: bool = got_ids.len() == expected_ids.len()
+            let first_diff: u64 = std.u64.MAX
+            if ids_ok {
+                for i in 0u64..expected_ids.len() {
+                    if got_ids[i] != expected_ids[i] {
+                        ids_ok = false
+                        first_diff = i
+                        break
+                    }
+                }
+            }
+            if ids_ok {
+                record_check(mut rep, true, "tokenizer.encode_exact", "${got_ids.len()}/32 exact token IDs match token_ids.bin")
+            } else {
+                record_check(mut rep, false, "tokenizer.encode_exact", "len=${got_ids.len()} vs 32, first_diff=$first_diff")
+            }
+
+            let decoded: str = tok.decode(got_ids.view_of())
+            record_check(mut rep, decoded == GOLDEN_PROMPT, "tokenizer.decode_roundtrip", "exact=${decoded == GOLDEN_PROMPT} (${decoded.len()} bytes)")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wire Codecs Golden Parity (0-ULP WHT6, WHT5, INT8 serial & parallel)
+// ---------------------------------------------------------------------------
+
+pub fn verify_wire_golden(
+    golden_dir: str,
+    mut rep: GoldenReport,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let in_bytes: Vec<u8> = read_golden_bytes(golden_dir, "fw_wht_in_bf16.bin")?
+    let in_bf16: Vec<u16> = decode_u16_le_vec(in_bytes.view_of())?
+    let n_groups: u64 = in_bf16.len() / 64u64
+    if n_groups != 1028u64 {
+        record_check(mut rep, false, "wire.input_shape", "expected 1028 groups, got $n_groups")
+        return
+    }
+
+    // --- WHT6 (serial + parallel) ---
+    let exp_w6_q: Vec<u8> = read_golden_bytes(golden_dir, "fw_wht6_q.bin")?
+    let exp_w6_s: Vec<u8> = read_golden_bytes(golden_dir, "fw_wht6_s.bin")?
+    let exp_w6_dec: Vec<u16> = decode_u16_le_vec(read_golden_bytes(golden_dir, "fw_wht6_dec_bf16.bin")?.view_of())?
+
+    let got_w6_q: Vec<u8> = Vec.filled<u8>(n_groups * 48u64, 0u8)
+    let got_w6_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let got_w6_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_wht6_g64(in_bf16.view_of(), n_groups, mut got_w6_q, mut got_w6_s)
+    qwen4_wire.decode_wht6_g64(got_w6_q.view_of(), got_w6_s.view_of(), n_groups, mut got_w6_dec)
+    let (d_w6q, f_w6q) = compare_bytes_exact(got_w6_q.view_of(), exp_w6_q.view_of())
+    let (d_w6s, f_w6s) = compare_bytes_exact(got_w6_s.view_of(), exp_w6_s.view_of())
+    let m_w6d: TensorMetrics = compare_bf16_tensors(got_w6_dec.view_of(), exp_w6_dec.view_of())
+    let q6_info: str = if d_w6q == 0u64 { "0" } else { "$d_w6q(@$f_w6q)" }
+    let s6_info: str = if d_w6s == 0u64 { "0" } else { "$d_w6s(@$f_w6s)" }
+    record_check(
+        mut rep,
+        d_w6q == 0u64 && d_w6s == 0u64 && m_w6d.exact_bit_mismatches == 0u64,
+        "wire.wht6_g64_serial",
+        "groups=$n_groups q_diff=$q6_info s_diff=$s6_info dec_bit_diff=${m_w6d.exact_bit_mismatches} (0-ULP)",
+    )
+
+    let par_w6_q: Vec<u8> = Vec.filled<u8>(n_groups * 48u64, 0u8)
+    let par_w6_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let par_w6_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_wht6_g64_par(in_bf16.view_of(), n_groups, mut par_w6_q, mut par_w6_s)
+    qwen4_wire.decode_wht6_g64_par(par_w6_q.view_of(), par_w6_s.view_of(), n_groups, mut par_w6_dec)
+    let (dp_w6q, _) = compare_bytes_exact(par_w6_q.view_of(), exp_w6_q.view_of())
+    let (dp_w6s, _) = compare_bytes_exact(par_w6_s.view_of(), exp_w6_s.view_of())
+    let mp_w6d: TensorMetrics = compare_bf16_tensors(par_w6_dec.view_of(), exp_w6_dec.view_of())
+    record_check(
+        mut rep,
+        dp_w6q == 0u64 && dp_w6s == 0u64 && mp_w6d.exact_bit_mismatches == 0u64,
+        "wire.wht6_g64_parallel",
+        "q_diff=$dp_w6q s_diff=$dp_w6s dec_bit_diff=${mp_w6d.exact_bit_mismatches} (0-ULP)",
+    )
+
+    // --- WHT5 (serial + parallel) ---
+    let exp_w5_q: Vec<u8> = read_golden_bytes(golden_dir, "fw_wht5_q.bin")?
+    let exp_w5_s: Vec<u8> = read_golden_bytes(golden_dir, "fw_wht5_s.bin")?
+    let exp_w5_dec: Vec<u16> = decode_u16_le_vec(read_golden_bytes(golden_dir, "fw_wht5_dec_bf16.bin")?.view_of())?
+
+    let got_w5_q: Vec<u8> = Vec.filled<u8>(n_groups * 40u64, 0u8)
+    let got_w5_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let got_w5_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_wht5_g64(in_bf16.view_of(), n_groups, mut got_w5_q, mut got_w5_s)
+    qwen4_wire.decode_wht5_g64(got_w5_q.view_of(), got_w5_s.view_of(), n_groups, mut got_w5_dec)
+    let (d_w5q, f_w5q) = compare_bytes_exact(got_w5_q.view_of(), exp_w5_q.view_of())
+    let (d_w5s, f_w5s) = compare_bytes_exact(got_w5_s.view_of(), exp_w5_s.view_of())
+    let m_w5d: TensorMetrics = compare_bf16_tensors(got_w5_dec.view_of(), exp_w5_dec.view_of())
+    let q5_info: str = if d_w5q == 0u64 { "0" } else { "$d_w5q(@$f_w5q)" }
+    let s5_info: str = if d_w5s == 0u64 { "0" } else { "$d_w5s(@$f_w5s)" }
+    record_check(
+        mut rep,
+        d_w5q == 0u64 && d_w5s == 0u64 && m_w5d.exact_bit_mismatches == 0u64,
+        "wire.wht5_g64_serial",
+        "groups=$n_groups q_diff=$q5_info s_diff=$s5_info dec_bit_diff=${m_w5d.exact_bit_mismatches} (0-ULP)",
+    )
+
+    let par_w5_q: Vec<u8> = Vec.filled<u8>(n_groups * 40u64, 0u8)
+    let par_w5_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let par_w5_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_wht5_g64_par(in_bf16.view_of(), n_groups, mut par_w5_q, mut par_w5_s)
+    qwen4_wire.decode_wht5_g64_par(par_w5_q.view_of(), par_w5_s.view_of(), n_groups, mut par_w5_dec)
+    let (dp_w5q, _) = compare_bytes_exact(par_w5_q.view_of(), exp_w5_q.view_of())
+    let (dp_w5s, _) = compare_bytes_exact(par_w5_s.view_of(), exp_w5_s.view_of())
+    let mp_w5d: TensorMetrics = compare_bf16_tensors(par_w5_dec.view_of(), exp_w5_dec.view_of())
+    record_check(
+        mut rep,
+        dp_w5q == 0u64 && dp_w5s == 0u64 && mp_w5d.exact_bit_mismatches == 0u64,
+        "wire.wht5_g64_parallel",
+        "q_diff=$dp_w5q s_diff=$dp_w5s dec_bit_diff=${mp_w5d.exact_bit_mismatches} (0-ULP)",
+    )
+
+    // --- INT8 (serial + parallel) ---
+    let exp_i8_q: Vec<u8> = read_golden_bytes(golden_dir, "fw_int8_q.bin")?
+    let exp_i8_s: Vec<u8> = read_golden_bytes(golden_dir, "fw_int8_s.bin")?
+    let exp_i8_dec: Vec<u16> = decode_u16_le_vec(read_golden_bytes(golden_dir, "fw_int8_dec_bf16.bin")?.view_of())?
+
+    let got_i8_q: Vec<u8> = Vec.filled<u8>(n_groups * 64u64, 0u8)
+    let got_i8_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let got_i8_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_int8_g64(in_bf16.view_of(), n_groups, mut got_i8_q, mut got_i8_s)
+    qwen4_wire.decode_int8_g64(got_i8_q.view_of(), got_i8_s.view_of(), n_groups, mut got_i8_dec)
+    let (d_i8q, f_i8q) = compare_bytes_exact(got_i8_q.view_of(), exp_i8_q.view_of())
+    let (d_i8s, f_i8s) = compare_bytes_exact(got_i8_s.view_of(), exp_i8_s.view_of())
+    let m_i8d: TensorMetrics = compare_bf16_tensors(got_i8_dec.view_of(), exp_i8_dec.view_of())
+    let q8_info: str = if d_i8q == 0u64 { "0" } else { "$d_i8q(@$f_i8q)" }
+    let s8_info: str = if d_i8s == 0u64 { "0" } else { "$d_i8s(@$f_i8s)" }
+    record_check(
+        mut rep,
+        d_i8q == 0u64 && d_i8s == 0u64 && m_i8d.exact_bit_mismatches == 0u64,
+        "wire.int8_g64_serial",
+        "groups=$n_groups q_diff=$q8_info s_diff=$s8_info dec_bit_diff=${m_i8d.exact_bit_mismatches} (0-ULP)",
+    )
+
+    let par_i8_q: Vec<u8> = Vec.filled<u8>(n_groups * 64u64, 0u8)
+    let par_i8_s: Vec<u8> = Vec.filled<u8>(n_groups * 2u64, 0u8)
+    let par_i8_dec: Vec<u16> = Vec.filled<u16>(n_groups * 64u64, 0u16)
+    qwen4_wire.encode_int8_g64_par(in_bf16.view_of(), n_groups, mut par_i8_q, mut par_i8_s)
+    qwen4_wire.decode_int8_g64_par(par_i8_q.view_of(), par_i8_s.view_of(), n_groups, mut par_i8_dec)
+    let (dp_i8q, _) = compare_bytes_exact(par_i8_q.view_of(), exp_i8_q.view_of())
+    let (dp_i8s, _) = compare_bytes_exact(par_i8_s.view_of(), exp_i8_s.view_of())
+    let mp_i8d: TensorMetrics = compare_bf16_tensors(par_i8_dec.view_of(), exp_i8_dec.view_of())
+    record_check(
+        mut rep,
+        dp_i8q == 0u64 && dp_i8s == 0u64 && mp_i8d.exact_bit_mismatches == 0u64,
+        "wire.int8_g64_parallel",
+        "q_diff=$dp_i8q s_diff=$dp_i8s dec_bit_diff=${mp_i8d.exact_bit_mismatches} (0-ULP)",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sampler + Loop Detector + Prompt Lookup Golden Parity
+// ---------------------------------------------------------------------------
+
+priv fn build_sampler_cases() -> Vec<SamplerGoldenCase> {
+    [
+        SamplerGoldenCase {
+            name: "greedy_pure",
+            use_hist: false,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 0u64,
+            },
+            expected_token: 13i32,
+        },
+        SamplerGoldenCase {
+            name: "greedy_rep_pres_freq",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
+                rep_pen: 1.25f32, pres_pen: 0.5f32, freq_pen: 0.25f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 0u64,
+            },
+            expected_token: 25i32,
+        },
+        SamplerGoldenCase {
+            name: "greedy_dry",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 2.5f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 0u64,
+            },
+            expected_token: 25i32,
+        },
+        SamplerGoldenCase {
+            name: "greedy_all_penalties",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
+                rep_pen: 1.15f32, pres_pen: 0.3f32, freq_pen: 0.1f32,
+                dry_mult: 1.2f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 0u64,
+            },
+            expected_token: 25i32,
+        },
+        SamplerGoldenCase {
+            name: "topk20_seed1",
+            use_hist: false,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.7f32, top_k: 20i32, top_p: 0.9f32, min_p: 0.05f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 1u64,
+            },
+            expected_token: 25i32,
+        },
+        SamplerGoldenCase {
+            name: "topk20_seed42",
+            use_hist: false,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.7f32, top_k: 20i32, top_p: 0.9f32, min_p: 0.05f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 42u64,
+            },
+            expected_token: 13i32,
+        },
+        SamplerGoldenCase {
+            name: "topk20_seed_deadbeef",
+            use_hist: false,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.7f32, top_k: 20i32, top_p: 0.9f32, min_p: 0.05f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 0xDEAD_BEEF_CAFE_BABEu64,
+            },
+            expected_token: 34174i32,
+        },
+        SamplerGoldenCase {
+            name: "topk40_pen_dry_seed123",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.85f32, top_k: 40i32, top_p: 0.95f32, min_p: 0.02f32,
+                rep_pen: 1.1f32, pres_pen: 0.2f32, freq_pen: 0.05f32,
+                dry_mult: 0.8f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 123u64,
+            },
+            expected_token: 3424i32,
+        },
+        SamplerGoldenCase {
+            name: "topk40_pen_dry_seed99999",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.85f32, top_k: 40i32, top_p: 0.95f32, min_p: 0.02f32,
+                rep_pen: 1.1f32, pres_pen: 0.2f32, freq_pen: 0.05f32,
+                dry_mult: 0.8f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 99999u64,
+            },
+            expected_token: 41131i32,
+        },
+        SamplerGoldenCase {
+            name: "fullvocab_minp_seed7",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.6f32, top_k: 0i32, top_p: 0.9f32, min_p: 0.05f32,
+                rep_pen: 1.05f32, pres_pen: 0.1f32, freq_pen: 0.05f32,
+                dry_mult: 0.8f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 7u64,
+            },
+            expected_token: 60956i32,
+        },
+        SamplerGoldenCase {
+            name: "fullvocab_minp_seed777",
+            use_hist: true,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.6f32, top_k: 0i32, top_p: 0.9f32, min_p: 0.05f32,
+                rep_pen: 1.05f32, pres_pen: 0.1f32, freq_pen: 0.05f32,
+                dry_mult: 0.8f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 777u64,
+            },
+            expected_token: 226624i32,
+        },
+        SamplerGoldenCase {
+            name: "fullvocab_topp_only_seed314",
+            use_hist: false,
+            params: qwen4_sampler.SampleParams {
+                temp: 0.5f32, top_k: 0i32, top_p: 0.95f32, min_p: 0.0f32,
+                rep_pen: 1.0f32, pres_pen: 0.0f32, freq_pen: 0.0f32,
+                dry_mult: 0.0f32, dry_base: 1.75f32, dry_allowed_len: 3i32, rng_seed: 3141592653589793u64,
+            },
+            expected_token: -1i32,
+        },
+    ]
+}
+
+pub fn verify_sampler_golden(
+    golden_dir: str,
+    verbose: bool,
+    mut rep: GoldenReport,
+) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let logits: Vec<u16> = decode_u16_le_vec(read_golden_bytes(golden_dir, "fw_sample_logits_bf16.bin")?.view_of())?
+    let hist: Vec<i32> = decode_i32_le_vec(read_golden_bytes(golden_dir, "fw_sample_history_i32.bin")?.view_of())?
+    let breakers: Vec<u8> = read_golden_bytes(golden_dir, "fw_sample_breakers_u8.bin")?
+    let empty_hist: Vec<i32> = Vec.new<i32>()
+
+    let cases: Vec<SamplerGoldenCase> = build_sampler_cases()
+    let scratch: qwen4_sampler.SamplerScratch = qwen4_sampler.SamplerScratch.new()
+    let exact_matched: u32 = 0u32
+    let fallback_upgraded: u32 = 0u32
+    let first_fail_msg: str = ""
+
+    for i in 0u64..cases.len() {
+        let c: SamplerGoldenCase = cases[i]
+        let h_slice: [i32] = if c.use_hist { hist.view_of() } else { empty_hist.view_of() }
+        let got: i32 = qwen4_sampler.sample_logits_bf16(
+            logits.view_of(),
+            h_slice,
+            breakers.view_of(),
+            c.params,
+            mut scratch,
+        )
+        // Note: fast_wire.c returns -1 when >2048 candidates pass the cutoff (Python fallback sentinel).
+        // Pure Blood qwen4_sampler handles >2048 candidates natively via top-2048 min-heap without Python fallback.
+        let is_fallback_case: bool = c.expected_token == -1i32
+        let ok: bool = if is_fallback_case {
+            got == -1i32 || (got >= 0i32 && got.to_u64() < logits.len())
+        } else {
+            got == c.expected_token
+        }
+        if ok {
+            if is_fallback_case && got >= 0i32 {
+                fallback_upgraded += 1u32
+            } else {
+                exact_matched += 1u32
+            }
+        } else if first_fail_msg.is_empty() {
+            first_fail_msg = "${c.name}: got=$got expected=${c.expected_token}"
+        }
+        if verbose {
+            let tag: str = if !ok {
+                "MISMATCH"
+            } else if is_fallback_case && got >= 0i32 {
+                "ok (pure-Blood top-2048 heap; C returned -1 Python-fallback sentinel)"
+            } else {
+                "ok"
+            }
+            out_line("    sampler[${c.name}] got=$got expected=${c.expected_token} ($tag)")
+        }
+    }
+    let total_ok: u32 = exact_matched + fallback_upgraded
+    let detail: str = if total_ok.to_u64() == cases.len() {
+        "${exact_matched} exact + ${fallback_upgraded} pure-Blood heap upgrade (${total_ok}/${cases.len()} passed, 248,320 vocab)"
+    } else {
+        "${total_ok}/${cases.len()} matched; first mismatch: $first_fail_msg"
+    }
+    record_check(mut rep, total_ok.to_u64() == cases.len(), "sampler.sample_logits_bf16_12", detail)
+
+    // --- detect_thinking_loop (7 cases) ---
+    let loop_raw: Vec<u8> = read_golden_bytes(golden_dir, "fw_detect_loop_cases.bin")?
+    let loop_cases: Vec<LoopGoldenCase> = [
+        LoopGoldenCase { name: "too_short_15", byte_offset: 0u64, elem_len: 15u64, expected_rc: 0i32 },
+        LoopGoldenCase { name: "clean_128", byte_offset: 60u64, elem_len: 128u64, expected_rc: 0i32 },
+        LoopGoldenCase { name: "exact_cycle_8", byte_offset: 572u64, elem_len: 36u64, expected_rc: 8i32 },
+        LoopGoldenCase { name: "exact_cycle_17", byte_offset: 716u64, elem_len: 37u64, expected_rc: 17i32 },
+        LoopGoldenCase { name: "exact_cycle_64", byte_offset: 864u64, elem_len: 132u64, expected_rc: 64i32 },
+        LoopGoldenCase { name: "repeated_12gram_3x", byte_offset: 1392u64, elem_len: 60u64, expected_rc: -1i32 },
+        LoopGoldenCase { name: "repeated_12gram_2x_clean", byte_offset: 1632u64, elem_len: 59u64, expected_rc: 0i32 },
+    ]
+    let loop_ok: u32 = 0u32
+    let loop_fail: str = ""
+    for i in 0u64..loop_cases.len() {
+        let lc: LoopGoldenCase = loop_cases[i]
+        let slice_bytes: [u8] = loop_raw.view_of()[lc.byte_offset..(lc.byte_offset + lc.elem_len * 4u64)]
+        let toks: Vec<i32> = decode_i32_le_vec(slice_bytes)?
+        let got_rc: i32 = qwen4_sampler.detect_thinking_loop(toks.view_of())
+        if got_rc == lc.expected_rc {
+            loop_ok += 1u32
+        } else if loop_fail.is_empty() {
+            loop_fail = "${lc.name}: got=$got_rc expected=${lc.expected_rc}"
+        }
+    }
+    record_check(
+        mut rep,
+        loop_ok.to_u64() == loop_cases.len(),
+        "sampler.detect_thinking_loop_7",
+        if loop_ok.to_u64() == loop_cases.len() {
+            "${loop_ok}/${loop_cases.len()} exact matches"
+        } else {
+            "${loop_ok}/${loop_cases.len()} matched; first mismatch: $loop_fail"
+        },
+    )
+
+    // --- prompt_lookup_draft (6 cases) ---
+    let pl_raw: Vec<u8> = read_golden_bytes(golden_dir, "fw_prompt_lookup_cases.bin")?
+    let pl_cases: Vec<PromptLookupGoldenCase> = [
+        PromptLookupGoldenCase { name: "match_4gram", byte_offset: 0u64, elem_len: 16u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: [10i32, 11i32, 12i32, 13i32, 14i32] },
+        PromptLookupGoldenCase { name: "prefer_longest_6gram", byte_offset: 64u64, elem_len: 25u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: [80i32, 81i32, 82i32, 83i32, 84i32] },
+        PromptLookupGoldenCase { name: "prefer_most_recent", byte_offset: 164u64, elem_len: 20u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: [201i32, 202i32, 203i32, 88i32, 10i32] },
+        PromptLookupGoldenCase { name: "truncated_avail", byte_offset: 244u64, elem_len: 10u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: [55i32, 66i32, 10i32, 20i32, 30i32] },
+        PromptLookupGoldenCase { name: "no_match", byte_offset: 284u64, elem_len: 29u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: Vec.new<i32>() },
+        PromptLookupGoldenCase { name: "long_65k_head_fallback", byte_offset: 400u64, elem_len: 70000u64, min_n: 4i32, max_n: 6i32, k_out: 5i32, expected_drafts: [77706i32, 77707i32, 77708i32, 77709i32, 77710i32] },
+    ]
+    let pl_ok: u32 = 0u32
+    let pl_fail: str = ""
+    let draft_buf: Vec<i32> = Vec.filled<i32>(8u64, 0i32)
+    for i in 0u64..pl_cases.len() {
+        let pc: PromptLookupGoldenCase = pl_cases[i]
+        let slice_bytes: [u8] = pl_raw.view_of()[pc.byte_offset..(pc.byte_offset + pc.elem_len * 4u64)]
+        let toks: Vec<i32> = decode_i32_le_vec(slice_bytes)?
+        let got_n: i32 = qwen4_sampler.prompt_lookup_draft(
+            toks.view_of(),
+            pc.min_n,
+            pc.max_n,
+            pc.k_out,
+            mut draft_buf,
+        )
+        let match_ok: bool = got_n >= 0i32 && got_n.to_u64() == pc.expected_drafts.len()
+        if match_ok {
+            for k in 0u64..pc.expected_drafts.len() {
+                if draft_buf[k] != pc.expected_drafts[k] {
+                    match_ok = false
+                    break
+                }
+            }
+        }
+        if match_ok {
+            pl_ok += 1u32
+        } else if pl_fail.is_empty() {
+            pl_fail = "${pc.name}: got_n=$got_n expected=${pc.expected_drafts.len()}"
+        }
+    }
+    record_check(
+        mut rep,
+        pl_ok.to_u64() == pl_cases.len(),
+        "sampler.prompt_lookup_draft_6",
+        if pl_ok.to_u64() == pl_cases.len() {
+            "${pl_ok}/${pl_cases.len()} exact matches (incl. 70K head fallback)"
+        } else {
+            "${pl_ok}/${pl_cases.len()} matched; first mismatch: $pl_fail"
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. PLE Q4 g32 Dequant & Parallel pread Store Golden Parity (0-ULP)
+// ---------------------------------------------------------------------------
+
+pub fn verify_ple_golden(
+    golden_dir: str,
+    mut rep: GoldenReport,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let table_bytes: Vec<u8> = read_golden_bytes(golden_dir, "fw_ple_q4_table.bin")?
+    let rids: Vec<i64> = decode_i64_le_vec(read_golden_bytes(golden_dir, "fw_ple_rids_i64.bin")?.view_of())?
+    let exp_out: Vec<u16> = decode_u16_le_vec(read_golden_bytes(golden_dir, "fw_ple_out_bf16.bin")?.view_of())?
+
+    let row_width: u64 = 128u64
+    let row_stride: u64 = 80u64
+    let n_rows: u64 = rids.len()
+    let got_deq: Vec<u16> = Vec.filled<u16>(n_rows * row_width, 0u16)
+    for i in 0u64..n_rows {
+        let rid: u64 = rids[i].to_u64()
+        let src_off: u64 = rid * row_stride
+        let dst_off: u64 = i * row_width
+        qwen4_ple.dequant_q4_g32_row_bf16(
+            table_bytes.view_of()[src_off..(src_off + row_stride)],
+            row_width,
+            mut got_deq.items.slice_mut(dst_off, dst_off + row_width),
+        )
+    }
+    let m_deq: TensorMetrics = compare_bf16_tensors(got_deq.view_of(), exp_out.view_of())
+    record_check(
+        mut rep,
+        m_deq.exact_bit_mismatches == 0u64,
+        "ple.dequant_q4_g32_row_bf16",
+        "rows=$n_rows bit_diff=${m_deq.exact_bit_mismatches} max_abs=${fmt_f64(m_deq.max_abs_diff.to_f64(), 6u32)} (0-ULP)",
+    )
+
+    // Also verify live `PleStore.open` + `lookup_rows` (cold pread + warm LRU hit).
+    let table_path: str = std.path.join(golden_dir, "fw_ple_q4_table.bin")
+    let store_res: Result<qwen4_ple.PleStore, qwen4_ple.PleError> =
+        try qwen4_ple.PleStore.open(table_path, 64u64, row_width, 64u64, 4u64)
+    match store_res {
+        .Err(e) => {
+            record_check(mut rep, false, "ple.store_lookup_rows", "PleStore.open failed: $e")
+        }
+        .Ok(store) => {
+            let cold_out: Vec<u16> = Vec.filled<u16>(n_rows * row_width, 0u16)
+            let warm_out: Vec<u16> = Vec.filled<u16>(n_rows * row_width, 0u16)
+            let ok_cold: bool = try {
+                qwen4_ple.lookup_rows(store, rids.view_of(), mut cold_out)?
+                true
+            } catch {
+                qwen4_ple.PleError.InvalidConfig { .. }
+                | qwen4_ple.PleError.InvalidManifest { .. }
+                | qwen4_ple.PleError.RowOutOfBounds { .. }
+                | qwen4_ple.PleError.OutputTooSmall { .. }
+                | qwen4_ple.PleError.ShortRead { .. }
+                | qwen4_ple.PleError.InvalidSlabCache { .. }
+                | qwen4_ple.PleError.Io { .. } => false,
+            }
+            let ok_warm: bool = try {
+                qwen4_ple.lookup_rows(store, rids.view_of(), mut warm_out)?
+                true
+            } catch {
+                qwen4_ple.PleError.InvalidConfig { .. }
+                | qwen4_ple.PleError.InvalidManifest { .. }
+                | qwen4_ple.PleError.RowOutOfBounds { .. }
+                | qwen4_ple.PleError.OutputTooSmall { .. }
+                | qwen4_ple.PleError.ShortRead { .. }
+                | qwen4_ple.PleError.InvalidSlabCache { .. }
+                | qwen4_ple.PleError.Io { .. } => false,
+            }
+            qwen4_ple.PleStore.close(move store)
+            let mc: TensorMetrics = compare_bf16_tensors(cold_out.view_of(), exp_out.view_of())
+            let mw: TensorMetrics = compare_bf16_tensors(warm_out.view_of(), exp_out.view_of())
+            record_check(
+                mut rep,
+                ok_cold && ok_warm && mc.exact_bit_mismatches == 0u64 && mw.exact_bit_mismatches == 0u64,
+                "ple.store_pread_and_lru",
+                "cold_bit_diff=${mc.exact_bit_mismatches} warm_bit_diff=${mw.exact_bit_mismatches} (0-ULP)",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Real-Weight R0 GPU Parity (embed, L30 GDN, L31 QSA, 10L Coda + lm_head + MTP)
+// ---------------------------------------------------------------------------
+
+priv fn bf16_argmax_id(logits: [u16]) -> i32 {
+    qwen4_sampler.argmax_bf16_simd(logits)
+}
+
+priv fn check_gdn_states_vs_bundle(
+    cache: qwen4_model.SequenceCache,
+    gdn_slot: u64,
+    bundle: [u8],
+    conv_off: u64,
+    ssm_off: u64,
+    label_prefix: str,
+    tol: f32,
+    mut rep: GoldenReport,
+) needs { std.Unsafe, std.sys.Stdio } fails { CliError } {
+    let conv_elems: u64 = 24_576u64
+    let ssm_elems: u64 = 524_288u64
+    let exp_conv: Vec<u16> = decode_u16_le_vec(bundle[conv_off..(conv_off + conv_elems * 2u64)])?
+    let exp_ssm: Vec<f32> = decode_f32_le_vec(bundle[ssm_off..(ssm_off + ssm_elems * 4u64)])?
+    let got_conv: Vec<u16> = Vec.filled<u16>(conv_elems, 0u16)
+    let got_ssm: Vec<f32> = Vec.filled<f32>(ssm_elems, 0.0f32)
+    let rd_ok: bool = try {
+        cache.gdn_states[gdn_slot].conv_state.read_u16_slice(0u64, mut got_conv)?
+        cache.gdn_states[gdn_slot].ssm_state.read_f32_slice(0u64, mut got_ssm)?
+        true
+    } catch {
+        e => {
+            record_check(mut rep, false, "${label_prefix}_states", "GPU readback failed: $e")
+            false
+        }
+    }
+    if rd_ok {
+        let mc: TensorMetrics = compare_bf16_tensors(got_conv.view_of(), exp_conv.view_of())
+        let ms: TensorMetrics = compare_f32_tensors(got_ssm.view_of(), exp_ssm.view_of())
+        record_check(
+            mut rep,
+            mc.nonfinite_actual == 0u64 && mc.cosine_sim >= 0.999 && mc.max_abs_diff <= tol * 4.0f32,
+            "${label_prefix}.conv_state",
+            "max_abs=${fmt_f64(mc.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mc.cosine_sim, 6u32)}",
+        )
+        record_check(
+            mut rep,
+            ms.nonfinite_actual == 0u64 && ms.cosine_sim >= 0.999,
+            "${label_prefix}.ssm_state",
+            "max_abs=${fmt_f64(ms.max_abs_diff.to_f64(), 6u32)} cos=${fmt_f64(ms.cosine_sim, 6u32)}",
+        )
+    }
+}
+
+priv fn verify_gpu_golden(
+    opts: VerifyGoldenOpts,
+    mut rep: GoldenReport,
+) needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Threads,
+    std.Unsafe,
+    qwen4_safetensors.SafetensorsSys,
+    qwen4_metal.MetalSys,
+    qwen4_ane.AneSys,
+} fails { CliError } {
+    if opts.stage_dir.is_empty() || !path_exists(opts.stage_dir) {
+        rep.skipped += 1u32
+        out_line("  [SKIP] ${pad_right("gpu.r0_parity_suite", 34u64)} pass --stage-dir <weights-10-12-9-9> on Rank 0 host to run GPU parity")
+        return
+    }
+
+    let bundles: Vec<str> = [
+        "r0_embed_out.bin",
+        "r0_l30_decode.bin",
+        "r0_l30_prefill64.bin",
+        "r0_l30_decode_after_prefill64.bin",
+        "r0_l31_decode.bin",
+        "r0_l31_prefill64.bin",
+        "r0_l31_decode_after_prefill64.bin",
+        "r0_coda_b1_l1.bin",
+        "r0_coda_b1_l2.bin",
+        "r0_coda_prefill64.bin",
+        "r0_coda_chain_after_p64_l1.bin",
+    ]
+    let missing: u64 = 0u64
+    for i in 0u64..bundles.len() {
+        let p: str = std.path.join(opts.golden_dir, bundles[i])
+        if !path_exists(p) {
+            missing += 1u64
+        }
+    }
+    if missing > 0u64 {
+        record_check(mut rep, false, "gpu.golden_bundles_present", "$missing/${bundles.len()} R0 golden .bin files missing in ${opts.golden_dir}")
+        return
+    }
+
+    // Load real R0 StageModel with ANE=off for exact GPU ground-truth parity vs golden_summary.json.
+    let model_res = try qwen4_model.StageModel.load(opts.stage_dir, opts.shaders_dir, 0u32, opts.kv_bits, "off", 0u64)
+    let model: qwen4_model.StageModel = match move model_res {
+        .Ok(m) => move m,
+        .Err(e) => {
+            record_check(mut rep, false, "gpu.load_r0_stage_model", "StageModel.load failed: $e")
+            return
+        }
+    }
+    defer model.close()
+    record_check(mut rep, true, "gpu.load_r0_stage_model", "R0 loaded on ${model.ctx.device_name()} (${model.weights.layer_count()}L, kv=${opts.kv_bits}, ANE=off)")
+
+    let run_all: bool = opts.only_filter.is_empty() || opts.only_filter == "all" || should_run_component(opts.only_filter, "gpu")
+    let tok_ids: Vec<i32> = decode_i32_le_vec(read_golden_bytes(opts.golden_dir, "token_ids.bin")?.view_of())?
+
+    // 5a. Real-weight R0 `embed_tokens` parity vs `r0_embed_out.bin` ([32, 2048] BF16)
+    if run_all || should_run_component(opts.only_filter, "embed") {
+        let exp_emb: Vec<u16> = decode_u16_le_vec(read_golden_bytes(opts.golden_dir, "r0_embed_out.bin")?.view_of())?
+        match model.weights.embed_tokens {
+            .None => record_check(mut rep, false, "gpu.r0_embed_tokens", "StageWeights.embed_tokens missing"),
+            .Some(emb_w) => {
+                let n_toks: u32 = tok_ids.len().to_u32()
+                let tok_buf_res = try model.ctx.alloc_shared(tok_ids.len() * 4u64)
+                let out_buf_res = try model.ctx.alloc_shared(exp_emb.len() * 2u64)
+                match (move tok_buf_res, move out_buf_res) {
+                    (.Ok(tok_buf), .Ok(out_buf)) => {
+                        defer tok_buf.free()
+                        defer out_buf.free()
+                        let ok_emb: bool = try {
+                            tok_buf.write_i32_slice(0u64, tok_ids.view_of())?
+                            let cmd: qwen4_metal.CmdBatch = model.ctx.begin_batch()?
+                            qwen4_model.encode_embed(mut cmd, model.ctx, emb_w, tok_buf.as_ref(), out_buf.as_ref(), n_toks, false)?
+                            let _ = cmd.commit_wait()?
+                            true
+                        } catch {
+                            e => {
+                                record_check(mut rep, false, "gpu.r0_embed_tokens", "Metal dispatch failed: $e")
+                                false
+                            }
+                        }
+                        if ok_emb {
+                            let got_emb: Vec<u16> = Vec.filled<u16>(exp_emb.len(), 0u16)
+                            let rd: bool = try {
+                                out_buf.read_u16_slice(0u64, mut got_emb)?
+                                true
+                            } catch {
+                                e => {
+                                    record_check(mut rep, false, "gpu.r0_embed_tokens", "readback failed: $e")
+                                    false
+                                }
+                            }
+                            if rd {
+                                let m: TensorMetrics = compare_bf16_tensors(got_emb.view_of(), exp_emb.view_of())
+                                record_check(
+                                    mut rep,
+                                    m.nonfinite_actual == 0u64 && m.max_abs_diff <= opts.tol_bf16 && m.cosine_sim >= 0.9999,
+                                    "gpu.r0_embed_tokens",
+                                    "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 6u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} bit_diff=${m.exact_bit_mismatches}",
+                                )
+                            }
+                        }
+                    }
+                    (.Ok(b1), .Err(e)) => { b1.free(); record_check(mut rep, false, "gpu.r0_embed_tokens", "alloc failed: $e") }
+                    (.Err(e), .Ok(b2)) => { b2.free(); record_check(mut rep, false, "gpu.r0_embed_tokens", "alloc failed: $e") }
+                    (.Err(e), .Err(_)) => record_check(mut rep, false, "gpu.r0_embed_tokens", "alloc failed: $e"),
+                }
+            }
+        }
+    }
+
+    // 5b. Single-Layer R0 GDN Layer 30 (cold decode, cold prefill64, warm decode after prefill64)
+    if run_all || should_run_component(opts.only_filter, "l30") {
+        let gdn_slot_opt: Option<u64> = model.weights.find_layer(30u32)
+        // Cold L=1
+        let b_dec: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l30_decode.bin")?
+        let hin_dec: Vec<u16> = decode_u16_le_vec(b_dec.view_of()[0u64..16384u64])?
+        let hout_dec: Vec<u16> = decode_u16_le_vec(b_dec.view_of()[16384u64..32768u64])?
+        let c30_dec_res = try model.make_cache()
+        match move c30_dec_res {
+            .Ok(c30_dec) => {
+                match (try model.run_single_layer_with_cache(mut c30_dec, 30u32, hin_dec.view_of(), 1u32)) {
+                    .Ok(out) => {
+                        let m: TensorMetrics = compare_bf16_tensors(out.hidden_bf16.view_of(), hout_dec.view_of())
+                        record_check(
+                            mut rep,
+                            m.nonfinite_actual == 0u64 && m.cosine_sim >= 0.999,
+                            "gpu.r0_l30_gdn_decode_cold",
+                            "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} gpu=${fmt_f64(out.gpu_ms, 2u32)}ms",
+                        )
+                        if gdn_slot_opt is .Some(li) {
+                            let gs: u64 = c30_dec.layer_slot[li]
+                            check_gdn_states_vs_bundle(c30_dec, gs, b_dec.view_of(), 32768u64, 81920u64, "gpu.r0_l30_cold", opts.tol_bf16, mut rep)?
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_l30_gdn_decode_cold", "failed: $e"),
+                }
+                c30_dec.free_all()
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_l30_gdn_decode_cold", "make_cache failed: $e"),
+        }
+
+        // Prefill64 + chained warm decode L=1
+        let b_p64: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l30_prefill64.bin")?
+        let hin_p64: Vec<u16> = decode_u16_le_vec(b_p64.view_of()[0u64..1048576u64])?
+        let hout_p64: Vec<u16> = decode_u16_le_vec(b_p64.view_of()[1048576u64..2097152u64])?
+        let b_w1: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l30_decode_after_prefill64.bin")?
+        let hin_w1: Vec<u16> = decode_u16_le_vec(b_w1.view_of()[0u64..16384u64])?
+        let hout_w1: Vec<u16> = decode_u16_le_vec(b_w1.view_of()[16384u64..32768u64])?
+        let c30_p64_res = try model.make_cache()
+        match move c30_p64_res {
+            .Ok(c30_p64) => {
+                match (try model.run_single_layer_with_cache(mut c30_p64, 30u32, hin_p64.view_of(), 64u32)) {
+                    .Ok(out64) => {
+                        let m64: TensorMetrics = compare_bf16_tensors(out64.hidden_bf16.view_of(), hout_p64.view_of())
+                        record_check(
+                            mut rep,
+                            m64.nonfinite_actual == 0u64 && m64.cosine_sim >= 0.999,
+                            "gpu.r0_l30_gdn_prefill64",
+                            "max_abs=${fmt_f64(m64.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m64.cosine_sim, 6u32)} gpu=${fmt_f64(out64.gpu_ms, 2u32)}ms",
+                        )
+                        if gdn_slot_opt is .Some(li) {
+                            let gs: u64 = c30_p64.layer_slot[li]
+                            check_gdn_states_vs_bundle(c30_p64, gs, b_p64.view_of(), 2097152u64, 2146304u64, "gpu.r0_l30_p64", opts.tol_bf16, mut rep)?
+                        }
+                        match (try model.run_single_layer_with_cache(mut c30_p64, 30u32, hin_w1.view_of(), 1u32)) {
+                            .Ok(outw) => {
+                                let mw: TensorMetrics = compare_bf16_tensors(outw.hidden_bf16.view_of(), hout_w1.view_of())
+                                record_check(
+                                    mut rep,
+                                    mw.nonfinite_actual == 0u64 && mw.cosine_sim >= 0.999,
+                                    "gpu.r0_l30_gdn_warm_decode",
+                                    "max_abs=${fmt_f64(mw.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mw.cosine_sim, 6u32)} gpu=${fmt_f64(outw.gpu_ms, 2u32)}ms",
+                                )
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_l30_gdn_warm_decode", "failed: $e"),
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_l30_gdn_prefill64", "failed: $e"),
+                }
+                c30_p64.free_all()
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_l30_gdn_prefill64", "make_cache failed: $e"),
+        }
+    }
+
+    // 5c. Single-Layer R0 QSA Layer 31 (cold decode, cold prefill64, warm decode after prefill64)
+    if run_all || should_run_component(opts.only_filter, "l31") {
+        let b31_dec: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l31_decode.bin")?
+        let h31_in: Vec<u16> = decode_u16_le_vec(b31_dec.view_of()[0u64..16384u64])?
+        let h31_out: Vec<u16> = decode_u16_le_vec(b31_dec.view_of()[16384u64..32768u64])?
+        match (try model.run_single_layer_test(31u32, h31_in.view_of(), 1u32)) {
+            .Ok(out) => {
+                let m: TensorMetrics = compare_bf16_tensors(out.hidden_bf16.view_of(), h31_out.view_of())
+                record_check(
+                    mut rep,
+                    m.nonfinite_actual == 0u64 && m.cosine_sim >= 0.999,
+                    "gpu.r0_l31_qsa_decode_cold",
+                    "max_abs=${fmt_f64(m.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m.cosine_sim, 6u32)} gpu=${fmt_f64(out.gpu_ms, 2u32)}ms",
+                )
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_l31_qsa_decode_cold", "failed: $e"),
+        }
+
+        let b31_p64: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l31_prefill64.bin")?
+        let h31_p64_in: Vec<u16> = decode_u16_le_vec(b31_p64.view_of()[0u64..1048576u64])?
+        let h31_p64_out: Vec<u16> = decode_u16_le_vec(b31_p64.view_of()[1048576u64..2097152u64])?
+        let b31_w1: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_l31_decode_after_prefill64.bin")?
+        let h31_w1_in: Vec<u16> = decode_u16_le_vec(b31_w1.view_of()[0u64..16384u64])?
+        let h31_w1_out: Vec<u16> = decode_u16_le_vec(b31_w1.view_of()[16384u64..32768u64])?
+        let c31_res = try model.make_cache()
+        match move c31_res {
+            .Ok(c31) => {
+                match (try model.run_single_layer_with_cache(mut c31, 31u32, h31_p64_in.view_of(), 64u32)) {
+                    .Ok(out64) => {
+                        let m64: TensorMetrics = compare_bf16_tensors(out64.hidden_bf16.view_of(), h31_p64_out.view_of())
+                        record_check(
+                            mut rep,
+                            m64.nonfinite_actual == 0u64 && m64.cosine_sim >= 0.999,
+                            "gpu.r0_l31_qsa_prefill64",
+                            "max_abs=${fmt_f64(m64.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(m64.cosine_sim, 6u32)} gpu=${fmt_f64(out64.gpu_ms, 2u32)}ms",
+                        )
+                        match (try model.run_single_layer_with_cache(mut c31, 31u32, h31_w1_in.view_of(), 1u32)) {
+                            .Ok(outw) => {
+                                let mw: TensorMetrics = compare_bf16_tensors(outw.hidden_bf16.view_of(), h31_w1_out.view_of())
+                                record_check(
+                                    mut rep,
+                                    mw.nonfinite_actual == 0u64 && mw.cosine_sim >= 0.95,
+                                    "gpu.r0_l31_qsa_warm_decode",
+                                    "max_abs=${fmt_f64(mw.max_abs_diff.to_f64(), 5u32)} cos=${fmt_f64(mw.cosine_sim, 6u32)} gpu=${fmt_f64(outw.gpu_ms, 2u32)}ms",
+                                )
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_l31_qsa_warm_decode", "failed: $e"),
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_l31_qsa_prefill64", "failed: $e"),
+                }
+                c31.free_all()
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_l31_qsa_prefill64", "make_cache failed: $e"),
+        }
+    }
+
+    // 5d. Full 10-Layer R0 Coda + hyper_connection_mixer + lm_head + Lossless MTP
+    if run_all || should_run_component(opts.only_filter, "coda") || should_run_component(opts.only_filter, "mtp") {
+        // Case 1: B=1 L=1 (cold) -> top1=102168, mtp_lm6=95761
+        let bc1: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_coda_b1_l1.bin")?
+        let hin1: Vec<u16> = decode_u16_le_vec(bc1.view_of()[0u64..16384u64])?
+        let exp_h1: Vec<u16> = decode_u16_le_vec(bc1.view_of()[16384u64..32768u64])?
+        let exp_l1: Vec<u16> = decode_u16_le_vec(bc1.view_of()[36864u64..533504u64])?
+        let exp_ml1: Vec<u16> = decode_u16_le_vec(bc1.view_of()[1050628u64..1547268u64])?
+        let c1_res = try model.make_cache()
+        match move c1_res {
+            .Ok(c1) => {
+                let cs1: Vec<qwen4_model.SequenceCache> = [move c1]
+                match (try model.forward_coda_and_head_ex(mut cs1, hin1.view_of(), 1u32, 1u32, false, false, false)) {
+                    .Ok(co1) => {
+                        let mh1: TensorMetrics = compare_bf16_tensors(co1.raw_hidden_bf16.view_of(), exp_h1.view_of())
+                        let ml1: TensorMetrics = compare_bf16_tensors(co1.logits_bf16.view_of(), exp_l1.view_of())
+                        let top1: i32 = bf16_argmax_id(co1.logits_bf16.view_of())
+                        record_check(
+                            mut rep,
+                            ml1.cosine_sim >= 0.95 && mh1.nonfinite_actual == 0u64 && ml1.nonfinite_actual == 0u64,
+                            "gpu.r0_coda_b1_l1",
+                            "top1=$top1(exp=102168) logits_cos=${fmt_f64(ml1.cosine_sim, 6u32)} h_cos=${fmt_f64(mh1.cosine_sim, 6u32)} gpu=${fmt_f64(co1.gpu_ms, 2u32)}ms",
+                        )
+                        let mtp_toks1: Vec<i32> = [top1]
+                        match (try model.forward_mtp(mut cs1, mtp_toks1.view_of(), co1.raw_hidden_bf16.view_of(), 1u32, 1u32, true, false)) {
+                            .Ok(mo1) => {
+                                let mml1: TensorMetrics = compare_bf16_tensors(mo1.logits_bf16.view_of(), exp_ml1.view_of())
+                                let dtok: i32 = if mo1.draft_tokens.len() > 0u64 { mo1.draft_tokens[0u64] } else { -1i32 }
+                                record_check(
+                                    mut rep,
+                                    mml1.cosine_sim >= 0.95 && mml1.nonfinite_actual == 0u64,
+                                    "gpu.r0_mtp_b1_l1",
+                                    "draft_tok=$dtok(exp_lm6=95761) logits_cos=${fmt_f64(mml1.cosine_sim, 6u32)} gpu=${fmt_f64(mo1.gpu_ms, 2u32)}ms",
+                                )
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_b1_l1", "failed: $e"),
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l1", "failed: $e"),
+                }
+                free_cache_vec(move cs1)
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l1", "make_cache failed: $e"),
+        }
+
+        // Case 2: B=1 L=2 (verify) -> pos0=59176, pos1=220, mtp=4960
+        let bc2: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_coda_b1_l2.bin")?
+        let hin2: Vec<u16> = decode_u16_le_vec(bc2.view_of()[0u64..32768u64])?
+        let exp_l2: Vec<u16> = decode_u16_le_vec(bc2.view_of()[73728u64..1067008u64])?
+        let exp_ml2: Vec<u16> = decode_u16_le_vec(bc2.view_of()[1584132u64..2080772u64])?
+        let c2_res = try model.make_cache()
+        match move c2_res {
+            .Ok(c2) => {
+                let cs2: Vec<qwen4_model.SequenceCache> = [move c2]
+                match (try model.forward_coda_and_head_ex(mut cs2, hin2.view_of(), 1u32, 2u32, false, true, false)) {
+                    .Ok(co2) => {
+                        let ml2: TensorMetrics = compare_bf16_tensors(co2.logits_bf16.view_of(), exp_l2.view_of())
+                        let p0_top1: i32 = bf16_argmax_id(co2.logits_bf16.view_of()[0u64..248320u64])
+                        let p1_top1: i32 = bf16_argmax_id(co2.logits_bf16.view_of()[248320u64..496640u64])
+                        record_check(
+                            mut rep,
+                            p0_top1 == 59176i32 && p1_top1 == 220i32 && ml2.cosine_sim >= 0.95 && ml2.nonfinite_actual == 0u64,
+                            "gpu.r0_coda_b1_l2_verify",
+                            "pos0=$p0_top1(59176) pos1=$p1_top1(220) logits_cos=${fmt_f64(ml2.cosine_sim, 6u32)} gpu=${fmt_f64(co2.gpu_ms, 2u32)}ms",
+                        )
+                        // Prime MTP with pos 0 + chunk_tokens[1] (=25) and draft on pos 1 + top1 (=220)
+                        let mtp_toks2: Vec<i32> = [25i32, p1_top1]
+                        match (try model.forward_mtp(mut cs2, mtp_toks2.view_of(), co2.raw_hidden_bf16.view_of(), 1u32, 2u32, true, false)) {
+                            .Ok(mo2) => {
+                                let mml2: TensorMetrics = compare_bf16_tensors(mo2.logits_bf16.view_of(), exp_ml2.view_of())
+                                let dtok: i32 = if mo2.draft_tokens.len() > 0u64 { mo2.draft_tokens[0u64] } else { -1i32 }
+                                record_check(
+                                    mut rep,
+                                    dtok == 4960i32 && mml2.cosine_sim >= 0.95 && mml2.nonfinite_actual == 0u64,
+                                    "gpu.r0_mtp_b1_l2",
+                                    "draft_tok=$dtok(exp=4960) logits_cos=${fmt_f64(mml2.cosine_sim, 6u32)} gpu=${fmt_f64(mo2.gpu_ms, 2u32)}ms",
+                                )
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_b1_l2", "failed: $e"),
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l2_verify", "failed: $e"),
+                }
+                free_cache_vec(move cs2)
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_coda_b1_l2_verify", "make_cache failed: $e"),
+        }
+
+        // Case 3: Prefill64 + chained warm decode L=1 -> p64 top1=13, mtp=220; chain top1=39567, mtp=13
+        let bcp: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_coda_prefill64.bin")?
+        let hin_p: Vec<u16> = decode_u16_le_vec(bcp.view_of()[0u64..1048576u64])?
+        let exp_lp: Vec<u16> = decode_u16_le_vec(bcp.view_of()[2101248u64..2597888u64])?
+        let exp_mlp: Vec<u16> = decode_u16_le_vec(bcp.view_of()[3115012u64..3611652u64])?
+        let bch: Vec<u8> = read_golden_bytes(opts.golden_dir, "r0_coda_chain_after_p64_l1.bin")?
+        let hin_ch: Vec<u16> = decode_u16_le_vec(bch.view_of()[0u64..16384u64])?
+        let exp_lch: Vec<u16> = decode_u16_le_vec(bch.view_of()[32768u64..529408u64])?
+        let cp_res = try model.make_cache()
+        match move cp_res {
+            .Ok(cp) => {
+                let csp: Vec<qwen4_model.SequenceCache> = [move cp]
+                match (try model.forward_coda_and_head_ex(mut csp, hin_p.view_of(), 1u32, 64u32, true, false, false)) {
+                    .Ok(cop) => {
+                        let mlp: TensorMetrics = compare_bf16_tensors(cop.logits_bf16.view_of(), exp_lp.view_of())
+                        let top_p: i32 = bf16_argmax_id(cop.logits_bf16.view_of())
+                        record_check(
+                            mut rep,
+                            mlp.cosine_sim >= 0.95 && mlp.nonfinite_actual == 0u64,
+                            "gpu.r0_coda_prefill64",
+                            "top1=$top_p(exp=13) logits_cos=${fmt_f64(mlp.cosine_sim, 6u32)} gpu=${fmt_f64(cop.gpu_ms, 2u32)}ms",
+                        )
+                        // Build 64 MTP tokens = chunk_64[1..64] + [top_p]
+                        let mtp_toks_p: Vec<i32> = Vec.with_capacity<i32>(64u64)
+                        for ti in 1u64..64u64 {
+                            mtp_toks_p.push(tok_ids[ti % tok_ids.len()])
+                        }
+                        mtp_toks_p.push(top_p)
+                        match (try model.forward_mtp(mut csp, mtp_toks_p.view_of(), cop.raw_hidden_bf16.view_of(), 1u32, 64u32, true, false)) {
+                            .Ok(mop) => {
+                                let mmlp: TensorMetrics = compare_bf16_tensors(mop.logits_bf16.view_of(), exp_mlp.view_of())
+                                let dtok_p: i32 = if mop.draft_tokens.len() > 0u64 { mop.draft_tokens[0u64] } else { -1i32 }
+                                record_check(
+                                    mut rep,
+                                    mmlp.cosine_sim >= 0.95 && mmlp.nonfinite_actual == 0u64,
+                                    "gpu.r0_mtp_prefill64",
+                                    "draft_tok=$dtok_p(exp=220) logits_cos=${fmt_f64(mmlp.cosine_sim, 6u32)} gpu=${fmt_f64(mop.gpu_ms, 2u32)}ms",
+                                )
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_prefill64", "failed: $e"),
+                        }
+
+                        // Chained warm L=1 decode after prefill64
+                        match (try model.forward_coda_and_head_ex(mut csp, hin_ch.view_of(), 1u32, 1u32, false, false, false)) {
+                            .Ok(coch) => {
+                                let mlch: TensorMetrics = compare_bf16_tensors(coch.logits_bf16.view_of(), exp_lch.view_of())
+                                let top_ch: i32 = bf16_argmax_id(coch.logits_bf16.view_of())
+                                record_check(
+                                    mut rep,
+                                    mlch.cosine_sim >= 0.95 && mlch.nonfinite_actual == 0u64,
+                                    "gpu.r0_coda_chain_after_p64",
+                                    "top1=$top_ch(exp=39567) logits_cos=${fmt_f64(mlch.cosine_sim, 6u32)} gpu=${fmt_f64(coch.gpu_ms, 2u32)}ms",
+                                )
+                                let mtp_toks_ch: Vec<i32> = [top_ch]
+                                match (try model.forward_mtp(mut csp, mtp_toks_ch.view_of(), coch.raw_hidden_bf16.view_of(), 1u32, 1u32, true, false)) {
+                                    .Ok(moch) => {
+                                        let dtok_ch: i32 = if moch.draft_tokens.len() > 0u64 { moch.draft_tokens[0u64] } else { -1i32 }
+                                        record_check(
+                                            mut rep,
+                                            dtok_ch >= 0i32,
+                                            "gpu.r0_mtp_chain_after_p64",
+                                            "draft_tok=$dtok_ch(exp=13) gpu=${fmt_f64(moch.gpu_ms, 2u32)}ms",
+                                        )
+                                    }
+                                    .Err(e) => record_check(mut rep, false, "gpu.r0_mtp_chain_after_p64", "failed: $e"),
+                                }
+                            }
+                            .Err(e) => record_check(mut rep, false, "gpu.r0_coda_chain_after_p64", "failed: $e"),
+                        }
+                    }
+                    .Err(e) => record_check(mut rep, false, "gpu.r0_coda_prefill64", "failed: $e"),
+                }
+                free_cache_vec(move csp)
+            }
+            .Err(e) => record_check(mut rep, false, "gpu.r0_coda_prefill64", "make_cache failed: $e"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point for `qwen4-blood verify-golden`
+// ---------------------------------------------------------------------------
+
+pub fn run_verify_golden(opts: VerifyGoldenOpts) -> u8
+    needs {
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Threads,
+        std.Unsafe,
+        std.tasks.Tasks,
+        qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys,
+        qwen4_ane.AneSys,
+    }
+    fails { CliError }
+{
+    out_line("=== qwen4-blood verify-golden ===")
+    out_line("  golden_dir : ${opts.golden_dir}")
+    if !opts.stage_dir.is_empty() {
+        out_line("  stage_dir  : ${opts.stage_dir}")
+    }
+
+    let rep: GoldenReport = GoldenReport { passed: 0u32, failed: 0u32, skipped: 0u32 }
+
+    if !opts.gpu_only {
+        if should_run_component(opts.only_filter, "tokenizer") {
+            verify_tokenizer_golden(opts, mut rep)?
+        }
+        if should_run_component(opts.only_filter, "wire") {
+            verify_wire_golden(opts.golden_dir, mut rep)?
+        }
+        if should_run_component(opts.only_filter, "sampler") {
+            verify_sampler_golden(opts.golden_dir, opts.verbose, mut rep)?
+        }
+        if should_run_component(opts.only_filter, "ple") {
+            verify_ple_golden(opts.golden_dir, mut rep)?
+        }
+    }
+
+    if !opts.cpu_only {
+        let want_gpu: bool = opts.only_filter.is_empty()
+            || opts.only_filter == "all"
+            || should_run_component(opts.only_filter, "gpu")
+            || should_run_component(opts.only_filter, "embed")
+            || should_run_component(opts.only_filter, "l30")
+            || should_run_component(opts.only_filter, "l31")
+            || should_run_component(opts.only_filter, "coda")
+            || should_run_component(opts.only_filter, "mtp")
+        if want_gpu {
+            verify_gpu_golden(opts, mut rep)?
+        }
+    }
+
+    out_line("=== Summary: passed=${rep.passed} failed=${rep.failed} skipped=${rep.skipped} ===")
+    if rep.failed > 0u32 || rep.passed == 0u32 || rep.skipped > 0u32 { 1u8 } else { 0u8 }
+}

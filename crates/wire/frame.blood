@@ -1,0 +1,937 @@
+namespace qwen4_wire
+
+// Exact 18-byte `!BBIIII` binary wire framing protocol (100% wire-compatible with protocol.py).
+// Includes bulk `write_spare` raw BF16 packing, zero-copy scatter-gather `RawFrameEnvelope`
+// (with merged 18B header+prefix for 1-syscall atomic `writev`), 3-Air activation hop codec
+// routing, and `FLAG_RAGGED_BATCH` reservation for OXIL ragged batches.
+
+pub const MSG_STEP: u8 = 1u8
+pub const MSG_RESET: u8 = 2u8
+pub const MSG_PING: u8 = 3u8
+pub const MSG_PONG: u8 = 4u8
+pub const MSG_RESTORE_PREFIX: u8 = 5u8
+pub const MSG_STEP_BATCH: u8 = 6u8
+pub const MSG_SPILL_PREFIX: u8 = 7u8
+
+pub const FLAG_VERIFY: u8 = 1u8
+pub const FLAG_RESTORE_OK: u8 = 2u8
+pub const FLAG_SAVE_PREFIX: u8 = 4u8
+pub const FLAG_FAST_VERIFY: u8 = 8u8
+pub const FLAG_WIRE_SHIFT: u8 = 4u8
+pub const FLAG_WIRE_ANY: u8 = 0x70u8
+/// Bit 7 reserved for OXIL ragged-batch framing.
+pub const FLAG_RAGGED_BATCH: u8 = 0x80u8
+
+pub const FRAME_HEADER_LEN: u64 = 18u64
+pub const MAX_FRAME_BYTES: u64 = 268435456u64
+
+pub const DTYPE_BF16: u8 = 1u8
+pub const DTYPE_FP32: u8 = 2u8
+pub const DTYPE_INT32: u8 = 3u8
+pub const DTYPE_INT8G64: u8 = 4u8
+pub const DTYPE_WHT5G64: u8 = 5u8
+pub const DTYPE_WHT6G64: u8 = 6u8
+
+/// Wire compression mode encoded in header flags bits 4..6.
+@derive(Copy, Eq, Show)
+pub enum WireMode {
+    Raw,
+    Int8,
+    Wht6,
+    Wht5,
+    Wht668,
+    Wht665,
+}
+
+pub fn WireMode.code(m: WireMode) -> u8 {
+    match m {
+        .Raw => 0u8,
+        .Int8 => 1u8,
+        .Wht6 => 2u8,
+        .Wht5 => 3u8,
+        .Wht668 => 4u8,
+        .Wht665 => 5u8,
+    }
+}
+
+pub fn WireMode.from_code(code: u8) -> Option<WireMode> {
+    match code {
+        0u8 => .Some(.Raw),
+        1u8 => .Some(.Int8),
+        2u8 => .Some(.Wht6),
+        3u8 => .Some(.Wht5),
+        4u8 => .Some(.Wht668),
+        5u8 => .Some(.Wht665),
+        _ => .None,
+    }
+}
+
+pub fn WireMode.from_str(s: str) -> Option<WireMode> {
+    if s == "raw" { .Some(.Raw) }
+    else if s == "int8" { .Some(.Int8) }
+    else if s == "wht6" { .Some(.Wht6) }
+    else if s == "wht5" { .Some(.Wht5) }
+    else if s == "wht668" { .Some(.Wht668) }
+    else if s == "wht665" { .Some(.Wht665) }
+    else { .None }
+}
+
+pub fn WireMode.as_str(m: WireMode) -> str {
+    match m {
+        .Raw => "raw",
+        .Int8 => "int8",
+        .Wht6 => "wht6",
+        .Wht5 => "wht5",
+        .Wht668 => "wht668",
+        .Wht665 => "wht665",
+    }
+}
+
+pub fn WireMode.to_flag_bits(m: WireMode) -> u8 {
+    (m.code() & 0x07u8) << FLAG_WIRE_SHIFT
+}
+
+pub fn wire_mode_from_flags(flags: u8) -> WireMode {
+    WireMode.from_code((flags & FLAG_WIRE_ANY) >> FLAG_WIRE_SHIFT) ?? .Raw
+}
+
+/// Select the per-hop codec for 4-Air stage rank `1..=3` (rank `0` sends int32 tokens -> `.Raw`).
+pub fn hop_codec_for_rank(mode: WireMode, rank: u32) -> WireMode {
+    if rank < 1u32 || rank > 3u32 {
+        return .Raw
+    }
+    match mode {
+        .Wht668 => if rank == 3u32 { .Int8 } else { .Wht6 },
+        .Wht665 => if rank == 3u32 { .Wht5 } else { .Wht6 },
+        other => other,
+    }
+}
+
+/// Select the per-hop activation codec for both 4-Air (`R1->R2->R3->R0`) and 3-Air live
+/// (`R0->R2->R3->R0`, where Rank 0 sends BF16 activations directly to Rank 2 and must use hop-1 codec).
+pub fn hop_codec_for_activations(mode: WireMode, rank: u32, three_air: bool) -> WireMode {
+    if three_air && rank == 0u32 {
+        return hop_codec_for_rank(mode, 1u32)
+    }
+    hop_codec_for_rank(mode, rank)
+}
+
+pub fn encode_commit_aux(prev_verify_len: u32, prev_keep_len: u32) -> u32 {
+    ((prev_verify_len & 0xFFFFu32) << 16u32) | (prev_keep_len & 0xFFFFu32)
+}
+
+pub fn decode_commit_aux(aux: u32) -> (u32, u32) {
+    ((aux >> 16u32) & 0xFFFFu32, aux & 0xFFFFu32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub req_id: u32,
+    pub step_id: u32,
+    pub aux: u32,
+    pub payload_len: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BatchItem {
+    pub req_id: u32,
+    pub step_id: u32,
+    pub aux: u32,
+}
+
+@derive(Eq, Show)
+pub enum TensorData {
+    Bf16 { values: Vec<u16> },
+    Int32 { values: Vec<i32> },
+    Fp32 { values: Vec<f32> },
+}
+
+@derive(Eq, Show)
+pub struct WireTensor {
+    pub name: str,
+    pub dtype: u8,
+    pub wire_dtype: u8,
+    pub shape: Vec<u32>,
+    pub data: TensorData,
+}
+
+@derive(Eq, Show)
+pub struct WireMeta {
+    pub key: str,
+    pub value: f64,
+}
+
+@derive(Eq, Show)
+pub struct DecodedFrame {
+    pub header: FrameHeader,
+    pub batch_items: Vec<BatchItem>,
+    pub tensors: Vec<WireTensor>,
+    pub meta: Vec<WireMeta>,
+}
+
+@derive(Eq, Show)
+pub struct DecodedPayload {
+    pub batch_items: Vec<BatchItem>,
+    pub tensors: Vec<WireTensor>,
+    pub meta: Vec<WireMeta>,
+}
+
+/// Owned framing buffers for zero-copy scatter-gather `writev` of raw tensor payloads.
+/// `header_prefix` merges the 18B `FrameHeader` (`[0..18]`) + tensor prefix (`[18..]`) into ONE
+/// contiguous iovec so `[header_prefix, raw_tensor_bytes, suffix]` fires in 1 atomic `writev(3)`
+/// syscall with zero runt TCP packets.
+pub struct RawFrameEnvelope {
+    pub header: [u8; 18],
+    pub header_prefix: Vec<u8>,
+    pub suffix: Vec<u8>,
+}
+
+/// Metadata returned by zero-copy `recv_frame_into_gpu` / `recv_frame_into_slice` (payload bytes
+/// land directly in the caller's Metal `StorageModeShared` buffer or `[u8]` slice).
+@derive(Eq, Show)
+pub struct RawGpuFrame {
+    pub header: FrameHeader,
+    pub batch_items: Vec<BatchItem>,
+    pub tensor_name: str,
+    pub dtype: u8,
+    pub shape: Vec<u32>,
+    pub byte_len: u64,
+    pub meta: Vec<WireMeta>,
+}
+
+/// Pack a `FrameHeader` into an exact 18-byte big-endian `!BBIIII` array.
+pub fn pack_header(hdr: FrameHeader) -> [u8; 18] {
+    let out: [u8; 18] = [0u8; 18]
+    out[0u64] = hdr.msg_type
+    out[1u64] = hdr.flags
+    std.bytes.store_u32_be_slice(mut out, 2u64, hdr.req_id)
+    std.bytes.store_u32_be_slice(mut out, 6u64, hdr.step_id)
+    std.bytes.store_u32_be_slice(mut out, 10u64, hdr.aux)
+    std.bytes.store_u32_be_slice(mut out, 14u64, hdr.payload_len)
+    out
+}
+
+/// Unpack an 18-byte big-endian `!BBIIII` frame header and enforce `MAX_FRAME_BYTES`.
+pub fn unpack_header(bytes: [u8]) -> FrameHeader fails { WireError } {
+    if bytes.len() < FRAME_HEADER_LEN {
+        fail .Truncated { expected: FRAME_HEADER_LEN, actual: bytes.len() }
+    }
+    let payload_len: u32 = std.bytes.load_u32_be(bytes, 14u64)
+    if payload_len.to_u64() > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: payload_len.to_u64(), max: MAX_FRAME_BYTES }
+    }
+    FrameHeader {
+        msg_type: bytes[0u64],
+        flags: bytes[1u64],
+        req_id: std.bytes.load_u32_be(bytes, 2u64),
+        step_id: std.bytes.load_u32_be(bytes, 6u64),
+        aux: std.bytes.load_u32_be(bytes, 10u64),
+        payload_len: payload_len,
+    }
+}
+
+priv fn checked_num_elems(shape: [u32]) -> u64 fails { WireError } {
+    let ndim: u64 = shape.len()
+    if ndim < 1u64 || ndim > 6u64 {
+        fail .InvalidNdim { ndim: ndim.to_u8() }
+    }
+    let total: u64 = 1u64
+    for d in shape {
+        let du: u64 = d.to_u64()
+        if du > MAX_FRAME_BYTES {
+            fail .InvalidShape { reason: "dimension exceeds MAX_FRAME_BYTES" }
+        }
+        total = total * du
+        if total > MAX_FRAME_BYTES {
+            fail .InvalidShape { reason: "tensor element count exceeds MAX_FRAME_BYTES" }
+        }
+    }
+    total
+}
+
+priv fn write_batch_prefix(mut out: std.bytes.Bytes, items: [BatchItem]) {
+    out.push_u32_be(items.len().to_u32())
+    for item in items {
+        out.push_u32_be(item.req_id)
+        out.push_u32_be(item.step_id)
+        out.push_u32_be(item.aux)
+    }
+}
+
+priv fn write_meta_entries(mut out: std.bytes.Bytes, meta: [WireMeta]) {
+    for m in meta {
+        let kb: [u8] = m.key
+        out.push_u16_be(kb.len().to_u16())
+        out.push_bytes(kb)
+        out.push_u64_be(std.f64.to_bits(m.value))
+    }
+}
+
+/// Bulk-pack `[u16]` BF16 slice in little-endian into `Bytes` via `write_spare` (zero pre-zero-fill,
+/// 4 elements -> 1 `u64` LE word per step in a 1024-byte stack staging chunk).
+@overflow(wrap)
+priv fn push_u16_le_bulk(mut out: std.bytes.Bytes, src: [u16]) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    let _added: u64 = out.write_spare(n * 2u64) { mut w =>
+        let tmp: [u8; 1024] = [0u8; 1024]
+        let i: u64 = 0u64
+        while i < n {
+            let rem: u64 = n - i
+            let chunk: u64 = if rem > 512u64 { 512u64 } else { rem }
+            let j: u64 = 0u64
+            let dst_off: u64 = 0u64
+            while chunk - j >= 4u64 && n - (i + j) >= 4u64 && 1024u64 - dst_off >= 8u64 {
+                let word: u64 = src[i + j].to_u64()
+                    | (src[i + j + 1u64].to_u64() << 16u64)
+                    | (src[i + j + 2u64].to_u64() << 32u64)
+                    | (src[i + j + 3u64].to_u64() << 48u64)
+                std.bytes.store_u64_le_slice(mut tmp, dst_off, word)
+                j = j + 4u64
+                dst_off = dst_off + 8u64
+            }
+            while j < chunk && i + j < n && 1024u64 - dst_off >= 2u64 {
+                std.bytes.store_u16_le_slice(mut tmp, dst_off, src[i + j])
+                j = j + 1u64
+                dst_off = dst_off + 2u64
+            }
+            w.push_bytes(tmp[0u64..dst_off])
+            i = i + chunk
+        }
+    }
+}
+
+/// Bulk-pack `[i32]` slice in little-endian via `write_spare` (2 elements -> 1 `u64` LE word).
+@overflow(wrap)
+priv fn push_i32_le_bulk(mut out: std.bytes.Bytes, src: [i32]) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    let _added: u64 = out.write_spare(n * 4u64) { mut w =>
+        let tmp: [u8; 1024] = [0u8; 1024]
+        let i: u64 = 0u64
+        while i < n {
+            let rem: u64 = n - i
+            let chunk: u64 = if rem > 256u64 { 256u64 } else { rem }
+            let j: u64 = 0u64
+            let dst_off: u64 = 0u64
+            while chunk - j >= 2u64 && n - (i + j) >= 2u64 && 1024u64 - dst_off >= 8u64 {
+                let word: u64 = src[i + j].to_u32().to_u64() | (src[i + j + 1u64].to_u32().to_u64() << 32u64)
+                std.bytes.store_u64_le_slice(mut tmp, dst_off, word)
+                j = j + 2u64
+                dst_off = dst_off + 8u64
+            }
+            while j < chunk && i + j < n && 1024u64 - dst_off >= 4u64 {
+                std.bytes.store_u32_le_slice(mut tmp, dst_off, src[i + j].to_u32())
+                j = j + 1u64
+                dst_off = dst_off + 4u64
+            }
+            w.push_bytes(tmp[0u64..dst_off])
+            i = i + chunk
+        }
+    }
+}
+
+/// Stream compressed `[q | s]` payload directly into `Bytes` via `write_spare` with ZERO 4-6 MB pre-zero-fill!
+priv fn push_compressed_h_serial(mut out: std.bytes.Bytes, h_bf16: [u16], ng: u64, codec: WireMode, q_bpg: u64) {
+    let q_len: u64 = ng * q_bpg
+    let s_len: u64 = ng * 2u64
+    let _added: u64 = out.write_spare(q_len + s_len) { mut w =>
+        // Encode q in 256-group stack blocks (max 256*64 = 16 KiB) and collect scales without zeroing q_len
+        let local_q: [u8; 16384] = [0u8; 16384]
+        if ng <= 1024u64 {
+            let local_s: [u8; 2048] = [0u8; 2048]
+            let g: u64 = 0u64
+            while g < ng {
+                let rem: u64 = ng - g
+                let sub: u64 = if rem > 256u64 { 256u64 } else { rem }
+                let in_sub: [u16] = h_bf16[g * 64u64..(g + sub) * 64u64]
+                match codec {
+                    .Wht6 => encode_wht6_g64(in_sub, sub, mut local_q[0u64..sub * 48u64], mut local_s[g * 2u64..(g + sub) * 2u64]),
+                    .Wht5 => encode_wht5_g64(in_sub, sub, mut local_q[0u64..sub * 40u64], mut local_s[g * 2u64..(g + sub) * 2u64]),
+                    _ => encode_int8_g64(in_sub, sub, mut local_q[0u64..sub * 64u64], mut local_s[g * 2u64..(g + sub) * 2u64]),
+                }
+                w.push_bytes(local_q[0u64..sub * q_bpg])
+                g = g + sub
+            }
+            w.push_bytes(local_s[0u64..s_len])
+        } else {
+            let scales: Vec<u8> = Vec.filled<u8>(s_len, 0u8)
+            let g: u64 = 0u64
+            while g < ng {
+                let rem: u64 = ng - g
+                let sub: u64 = if rem > 256u64 { 256u64 } else { rem }
+                let in_sub: [u16] = h_bf16[g * 64u64..(g + sub) * 64u64]
+                match codec {
+                    .Wht6 => encode_wht6_g64(in_sub, sub, mut local_q[0u64..sub * 48u64], mut scales[g * 2u64..(g + sub) * 2u64]),
+                    .Wht5 => encode_wht5_g64(in_sub, sub, mut local_q[0u64..sub * 40u64], mut scales[g * 2u64..(g + sub) * 2u64]),
+                    _ => encode_int8_g64(in_sub, sub, mut local_q[0u64..sub * 64u64], mut scales[g * 2u64..(g + sub) * 2u64]),
+                }
+                w.push_bytes(local_q[0u64..sub * q_bpg])
+                g = g + sub
+            }
+            w.push_bytes(scales)
+        }
+    }
+}
+
+priv fn write_i32_tensor(mut out: std.bytes.Bytes, name: str, rows: u32, cols: u32, vals: [i32]) {
+    let nb: [u8] = name
+    out.push_u16_be(nb.len().to_u16())
+    out.push_bytes(nb)
+    out.push_byte(DTYPE_INT32)
+    out.push_byte(2u8)
+    out.push_u32_be(rows)
+    out.push_u32_be(cols)
+    out.push_u32_be((vals.len() * 4u64).to_u32())
+    push_i32_le_bulk(mut out, vals)
+}
+
+priv fn effective_h_codec(shape: [u32], mode: WireMode) -> WireMode {
+    if shape.len() < 2u64 {
+        return .Raw
+    }
+    let last_dim: u32 = shape[shape.len() - 1u64]
+    if last_dim == 0u32 || (last_dim % 64u32) != 0u32 {
+        return .Raw
+    }
+    match mode {
+        .Int8 => .Int8,
+        .Wht6 => .Wht6,
+        .Wht5 => .Wht5,
+        _ => .Raw,
+    }
+}
+
+priv fn prepare_h_header(
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+    batch_items: Option<[BatchItem]>,
+) -> (std.bytes.Bytes, WireMode, u64, u64, u64) fails { WireError } {
+    let n_elems: u64 = checked_num_elems(shape)?
+    if h_bf16.len() != n_elems {
+        fail .LengthMismatch { expected: n_elems, actual: h_bf16.len() }
+    }
+    let codec: WireMode = effective_h_codec(shape, quant_mode)
+    let ndim: u64 = shape.len()
+    let b_hdr_len: u64 = match batch_items {
+        .Some(items) => 4u64 + 12u64 * items.len(),
+        .None => 0u64,
+    }
+    let meta_bytes: u64 = 0u64
+    for m in meta {
+        meta_bytes = meta_bytes + 10u64 + m.key.len()
+    }
+    let ng: u64 = n_elems / 64u64
+    let (dtype_code, q_bpg, body_hdr_len, body_len) = match codec {
+        .Wht6 => (DTYPE_WHT6G64, WHT6_BYTES_PER_GROUP, 8u64, ng * (WHT6_BYTES_PER_GROUP + 2u64)),
+        .Wht5 => (DTYPE_WHT5G64, WHT5_BYTES_PER_GROUP, 8u64, ng * (WHT5_BYTES_PER_GROUP + 2u64)),
+        .Int8 => (DTYPE_INT8G64, INT8_BYTES_PER_GROUP, 8u64, ng * (INT8_BYTES_PER_GROUP + 2u64)),
+        _ => (DTYPE_BF16, 0u64, 4u64, n_elems * 2u64),
+    }
+    let total: u64 = b_hdr_len + 9u64 + 4u64 * ndim + body_hdr_len + body_len + meta_bytes
+    if total > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    match batch_items {
+        .Some(items) => write_batch_prefix(mut out, items),
+        .None => {}
+    }
+    out.push_u16_be(1u16)
+    out.push_u16_be(meta.len().to_u16())
+    out.push_u16_be(1u16)
+    out.push_byte(104u8)
+    out.push_byte(dtype_code)
+    out.push_byte(ndim.to_u8())
+    for d in shape {
+        out.push_u32_be(d)
+    }
+    if q_bpg == 0u64 {
+        out.push_u32_be(body_len.to_u32())
+    } else {
+        out.push_u32_be((ng * q_bpg).to_u32())
+        out.push_u32_be((ng * 2u64).to_u32())
+    }
+    (move out, codec, ng, q_bpg, body_len)
+}
+
+priv fn pack_h_payload_serial(
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+    batch_items: Option<[BatchItem]>,
+) -> Vec<u8> fails { WireError } {
+    let (out, codec, ng, q_bpg, _body_len) = prepare_h_header(h_bf16, shape, quant_mode, meta, batch_items)?
+    if q_bpg == 0u64 {
+        push_u16_le_bulk(mut out, h_bf16)
+    } else {
+        push_compressed_h_serial(mut out, h_bf16, ng, codec, q_bpg)
+    }
+    write_meta_entries(mut out, meta)
+    out.into_vec()
+}
+
+priv fn pack_h_payload_par(
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+    batch_items: Option<[BatchItem]>,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { WireError } {
+    let (out, codec, ng, q_bpg, body_len) = prepare_h_header(h_bf16, shape, quant_mode, meta, batch_items)?
+    if q_bpg == 0u64 {
+        push_u16_le_bulk(mut out, h_bf16)
+    } else if ng < PAR_MIN_GROUPS {
+        push_compressed_h_serial(mut out, h_bf16, ng, codec, q_bpg)
+    } else {
+        let data_start: u64 = out.len()
+        out.resize(data_start + body_len, 0u8)
+        match codec {
+            .Wht6 => encode_wht6_g64_contig_par(h_bf16, ng, mut out.slice_mut(data_start, data_start + body_len)),
+            .Wht5 => encode_wht5_g64_contig_par(h_bf16, ng, mut out.slice_mut(data_start, data_start + body_len)),
+            _ => encode_int8_g64_contig_par(h_bf16, ng, mut out.slice_mut(data_start, data_start + body_len)),
+        }
+    }
+    write_meta_entries(mut out, meta)
+    out.into_vec()
+}
+
+/// Pack a `MSG_STEP` activation payload (`h` BF16 tensor + metadata) without pre-zero-fill.
+pub fn pack_step_payload(
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+) -> Vec<u8> fails { WireError } {
+    pack_h_payload_serial(h_bf16, shape, quant_mode, meta, .None)?
+}
+
+/// Pack a `MSG_STEP_BATCH` activation payload (batch items + `h` BF16 tensor + metadata).
+pub fn pack_batch_payload(
+    items: [BatchItem],
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+) -> Vec<u8> fails { WireError } {
+    pack_h_payload_serial(h_bf16, shape, quant_mode, meta, .Some(items))?
+}
+
+/// Parallel `MSG_STEP` activation packer: uses `encode_*_g64_contig_par` for large prefill chunks (`ng >= 1024`),
+/// zero-fill-free `write_spare` path for raw BF16 & small decode steps.
+pub fn pack_step_payload_par(
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+) -> Vec<u8> needs { std.tasks.Tasks } fails { WireError } {
+    pack_h_payload_par(h_bf16, shape, quant_mode, meta, .None)?
+}
+
+/// Parallel `MSG_STEP_BATCH` activation packer (`ng >= 1024` fans out across coarse worker chunks).
+pub fn pack_batch_payload_par(
+    items: [BatchItem],
+    h_bf16: [u16],
+    shape: [u32],
+    quant_mode: WireMode,
+    meta: [WireMeta],
+) -> Vec<u8> needs { std.tasks.Tasks } fails { WireError } {
+    pack_h_payload_par(h_bf16, shape, quant_mode, meta, .Some(items))?
+}
+
+/// Pack a `MSG_STEP` int32 token payload (`tokens` `[1, L]` + optional `next_tokens` `[1, L2]`).
+pub fn pack_tokens_step_payload(tokens: [i32], next_tokens: Option<[i32]>) -> Vec<u8> fails { WireError } {
+    let n_t: u16 = match next_tokens { .Some(_) => 2u16, .None => 1u16 }
+    let extra: u64 = match next_tokens { .Some(nt) => 27u64 + nt.len() * 4u64, .None => 0u64 }
+    let total: u64 = 26u64 + tokens.len() * 4u64 + extra
+    if total > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_be(n_t)
+    out.push_u16_be(0u16)
+    write_i32_tensor(mut out, "tokens", 1u32, tokens.len().to_u32(), tokens)
+    match next_tokens {
+        .Some(nt) => write_i32_tensor(mut out, "next_tokens", 1u32, nt.len().to_u32(), nt),
+        .None => {}
+    }
+    out.into_vec()
+}
+
+/// Pack a `MSG_STEP_BATCH` int32 token payload (`tokens` `[B, seq_len]` flattened row-major).
+pub fn pack_tokens_batch_payload(
+    items: [BatchItem],
+    tokens_flat: [i32],
+    batch_size: u32,
+    seq_len: u32,
+) -> Vec<u8> fails { WireError } {
+    let expected: u64 = batch_size.to_u64() * seq_len.to_u64()
+    if tokens_flat.len() != expected {
+        fail .LengthMismatch { expected: expected, actual: tokens_flat.len() }
+    }
+    let total: u64 = 4u64 + 12u64 * items.len() + 26u64 + expected * 4u64
+    if total > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    write_batch_prefix(mut out, items)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    write_i32_tensor(mut out, "tokens", batch_size, seq_len, tokens_flat)
+    out.into_vec()
+}
+
+/// Build zero-copy scatter-gather `RawFrameEnvelope` with the 18B `FrameHeader` merged directly
+/// into `header_prefix[0..18]` so `[header_prefix, raw_tensor_bytes, suffix]` sends in ONE atomic
+/// `writev(2)` syscall (zero runt TCP packets, zero payload copy).
+pub fn pack_frame_parts(
+    msg_type: u8,
+    flags: u8,
+    req_id: u32,
+    step_id: u32,
+    aux: u32,
+    tensor_name: str,
+    dtype_code: u8,
+    shape: [u32],
+    raw_byte_len: u64,
+    meta: [WireMeta],
+    batch_items: Option<[BatchItem]>,
+) -> RawFrameEnvelope fails { WireError } {
+    let n_elems: u64 = checked_num_elems(shape)?
+    let elem_size: u64 = if dtype_code == DTYPE_BF16 {
+        2u64
+    } else if dtype_code == DTYPE_FP32 || dtype_code == DTYPE_INT32 {
+        4u64
+    } else {
+        fail .InvalidDtype { code: dtype_code }
+    }
+    if raw_byte_len != n_elems * elem_size {
+        fail .LengthMismatch { expected: n_elems * elem_size, actual: raw_byte_len }
+    }
+    let nb: [u8] = tensor_name
+    let b_hdr_len: u64 = match batch_items { .Some(items) => 4u64 + 12u64 * items.len(), .None => 0u64 }
+    let prefix_only_len: u64 = b_hdr_len + 12u64 + nb.len() + 4u64 * shape.len()
+    let hp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + prefix_only_len)
+    // Reserve 18 bytes at [0..18] for FrameHeader, filled once total_payload is known
+    let zero_hdr: [u8; 18] = [0u8; 18]
+    hp.push_bytes(zero_hdr)
+    match batch_items {
+        .Some(items) => write_batch_prefix(mut hp, items),
+        .None => {}
+    }
+    hp.push_u16_be(1u16)
+    hp.push_u16_be(meta.len().to_u16())
+    hp.push_u16_be(nb.len().to_u16())
+    hp.push_bytes(nb)
+    hp.push_byte(dtype_code)
+    hp.push_byte(shape.len().to_u8())
+    for d in shape {
+        hp.push_u32_be(d)
+    }
+    hp.push_u32_be(raw_byte_len.to_u32())
+
+    let meta_cap: u64 = 0u64
+    for m in meta {
+        meta_cap = meta_cap + 10u64 + m.key.len()
+    }
+    let suffix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(meta_cap)
+    write_meta_entries(mut suffix, meta)
+
+    let total_payload: u64 = (hp.len() - FRAME_HEADER_LEN) + raw_byte_len + suffix.len()
+    if total_payload > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: total_payload, max: MAX_FRAME_BYTES }
+    }
+    let hdr_arr: [u8; 18] = pack_header(FrameHeader {
+        msg_type: msg_type,
+        flags: flags,
+        req_id: req_id,
+        step_id: step_id,
+        aux: aux,
+        payload_len: total_payload.to_u32(),
+    })
+    hp.copy_from_slice(0u64, hdr_arr, 0u64, FRAME_HEADER_LEN)
+    RawFrameEnvelope {
+        header: hdr_arr,
+        header_prefix: hp.into_vec(),
+        suffix: suffix.into_vec(),
+    }
+}
+
+/// Stack-only (0 heap alloc!) header+prefix builder for raw BF16 `MSG_STEP` (`h`, no meta/batch).
+/// Writes `18 + 13 + 4*ndim` bytes (<= 55 bytes for `ndim <= 6`) into `dst` and returns length.
+@overflow(wrap)
+pub fn pack_raw_bf16_step_header_stack(
+    flags: u8,
+    req_id: u32,
+    step_id: u32,
+    aux: u32,
+    shape: [u32],
+    raw_byte_len: u64,
+    mut dst: [u8],
+) -> u64 fails { WireError } {
+    let n_elems: u64 = checked_num_elems(shape)?
+    if raw_byte_len != n_elems * 2u64 {
+        fail .LengthMismatch { expected: n_elems * 2u64, actual: raw_byte_len }
+    }
+    let ndim: u64 = shape.len()
+    let prefix_len: u64 = 13u64 + 4u64 * ndim
+    let total_hdr: u64 = FRAME_HEADER_LEN + prefix_len
+    if dst.len() < total_hdr {
+        fail .Truncated { expected: total_hdr, actual: dst.len() }
+    }
+    let total_payload: u64 = prefix_len + raw_byte_len
+    if total_payload > MAX_FRAME_BYTES {
+        fail .FrameTooLarge { len: total_payload, max: MAX_FRAME_BYTES }
+    }
+    dst[0u64] = MSG_STEP
+    dst[1u64] = flags
+    std.bytes.store_u32_be_slice(mut dst, 2u64, req_id)
+    std.bytes.store_u32_be_slice(mut dst, 6u64, step_id)
+    std.bytes.store_u32_be_slice(mut dst, 10u64, aux)
+    std.bytes.store_u32_be_slice(mut dst, 14u64, total_payload.to_u32())
+    // Payload prefix: n_t=1, n_m=0, nlen=1, 'h', DTYPE_BF16, ndim, shape..., dlen
+    std.bytes.store_u16_be_slice(mut dst, 18u64, 1u16)
+    std.bytes.store_u16_be_slice(mut dst, 20u64, 0u16)
+    std.bytes.store_u16_be_slice(mut dst, 22u64, 1u16)
+    dst[24u64] = 104u8
+    dst[25u64] = DTYPE_BF16
+    dst[26u64] = ndim.to_u8()
+    let off: u64 = 27u64
+    for d in shape {
+        std.bytes.store_u32_be_slice(mut dst, off, d)
+        off = off + 4u64
+    }
+    std.bytes.store_u32_be_slice(mut dst, off, raw_byte_len.to_u32())
+    total_hdr
+}
+
+priv fn read_utf8_at(buf: [u8], mut off: u64) -> str fails { WireError } {
+    let buf_len: u64 = buf.len()
+    if off + 2u64 > buf_len {
+        fail .Truncated { expected: off + 2u64, actual: buf_len }
+    }
+    let nlen: u64 = std.bytes.load_u16_be(buf, off).to_u64()
+    off = off + 2u64
+    if off + nlen > buf_len {
+        fail .Truncated { expected: off + nlen, actual: buf_len }
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(buf[off..off + nlen])?
+    } catch {
+        _ => fail .MalformedUtf8,
+    }
+    off = off + nlen
+    move s
+}
+
+/// Bulk unpack little-endian BF16 bytes into `Vec<u16>` using 64-bit word loads (4 elements/load).
+@overflow(wrap)
+priv fn unpack_bf16_le_bulk(buf: [u8], start: u64, n_elems: u64) -> Vec<u16> {
+    let vals: Vec<u16> = Vec.filled<u16>(n_elems, 0u16)
+    let buf_len: u64 = buf.len()
+    let i: u64 = 0u64
+    let off: u64 = start
+    while n_elems - i >= 4u64 && off <= buf_len && buf_len - off >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(buf, off)
+        vals[i] = (w & 0xFFFFu64).to_u16()
+        vals[i + 1u64] = ((w >> 16u64) & 0xFFFFu64).to_u16()
+        vals[i + 2u64] = ((w >> 32u64) & 0xFFFFu64).to_u16()
+        vals[i + 3u64] = ((w >> 48u64) & 0xFFFFu64).to_u16()
+        i = i + 4u64
+        off = off + 8u64
+    }
+    while i < n_elems && off <= buf_len && buf_len - off >= 2u64 {
+        vals[i] = std.bytes.load_u16_le(buf, off)
+        i = i + 1u64
+        off = off + 2u64
+    }
+    move vals
+}
+
+priv fn decode_tensor_at(buf: [u8], mut off: u64, move name: str) -> WireTensor fails { WireError } {
+    let buf_len: u64 = buf.len()
+    if off + 2u64 > buf_len {
+        fail .Truncated { expected: off + 2u64, actual: buf_len }
+    }
+    let code: u8 = buf[off]
+    let ndim: u8 = buf[off + 1u64]
+    off = off + 2u64
+    if ndim < 1u8 || ndim > 6u8 {
+        fail .InvalidNdim { ndim: ndim }
+    }
+    let shape_bytes: u64 = ndim.to_u64() * 4u64
+    if off + shape_bytes > buf_len {
+        fail .Truncated { expected: off + shape_bytes, actual: buf_len }
+    }
+    let shape: Vec<u32> = Vec.with_capacity<u32>(ndim.to_u64())
+    let n_elems: u64 = 1u64
+    for _i in 0u64..ndim.to_u64() {
+        let dim: u32 = std.bytes.load_u32_be(buf, off)
+        off = off + 4u64
+        if dim.to_u64() > MAX_FRAME_BYTES {
+            fail .InvalidShape { reason: "tensor dim exceeds MAX_FRAME_BYTES" }
+        }
+        n_elems = n_elems * dim.to_u64()
+        if n_elems > MAX_FRAME_BYTES {
+            fail .InvalidShape { reason: "tensor size exceeds MAX_FRAME_BYTES" }
+        }
+        shape.push(dim)
+    }
+
+    if code == DTYPE_WHT6G64 || code == DTYPE_WHT5G64 || code == DTYPE_INT8G64 {
+        if off + 8u64 > buf_len {
+            fail .Truncated { expected: off + 8u64, actual: buf_len }
+        }
+        let q_len: u64 = std.bytes.load_u32_be(buf, off).to_u64()
+        let s_len: u64 = std.bytes.load_u32_be(buf, off + 4u64).to_u64()
+        off = off + 8u64
+        if ndim < 2u8 {
+            fail .InvalidShape { reason: "compressed tensor requires ndim >= 2" }
+        }
+        let last_dim: u32 = shape[ndim.to_u64() - 1u64]
+        if last_dim == 0u32 || (last_dim % 64u32) != 0u32 {
+            fail .InvalidShape { reason: "compressed tensor last dim must be non-zero multiple of 64" }
+        }
+        let ng: u64 = n_elems / 64u64
+        let q_bpg: u64 = if code == DTYPE_WHT6G64 { WHT6_BYTES_PER_GROUP } else if code == DTYPE_WHT5G64 { WHT5_BYTES_PER_GROUP } else { INT8_BYTES_PER_GROUP }
+        if q_len != ng * q_bpg {
+            fail .LengthMismatch { expected: ng * q_bpg, actual: q_len }
+        }
+        if s_len != ng * 2u64 {
+            fail .LengthMismatch { expected: ng * 2u64, actual: s_len }
+        }
+        if off + q_len + s_len > buf_len {
+            fail .Truncated { expected: off + q_len + s_len, actual: buf_len }
+        }
+        let q_slice: [u8] = buf[off..off + q_len]
+        let s_slice: [u8] = buf[off + q_len..off + q_len + s_len]
+        off = off + q_len + s_len
+        let out_bf16: Vec<u16> = Vec.filled<u16>(n_elems, 0u16)
+        if code == DTYPE_WHT6G64 {
+            decode_wht6_g64(q_slice, s_slice, ng, mut out_bf16)
+        } else if code == DTYPE_WHT5G64 {
+            decode_wht5_g64(q_slice, s_slice, ng, mut out_bf16)
+        } else {
+            decode_int8_g64(q_slice, s_slice, ng, mut out_bf16)
+        }
+        return WireTensor {
+            name: move name,
+            dtype: DTYPE_BF16,
+            wire_dtype: code,
+            shape: move shape,
+            data: .Bf16 { values: move out_bf16 },
+        }
+    }
+
+    if off + 4u64 > buf_len {
+        fail .Truncated { expected: off + 4u64, actual: buf_len }
+    }
+    let dlen: u64 = std.bytes.load_u32_be(buf, off).to_u64()
+    off = off + 4u64
+    let elem_size: u64 = if code == DTYPE_BF16 {
+        2u64
+    } else if code == DTYPE_INT32 || code == DTYPE_FP32 {
+        4u64
+    } else {
+        fail .InvalidDtype { code: code }
+    }
+    if dlen != n_elems * elem_size {
+        fail .LengthMismatch { expected: n_elems * elem_size, actual: dlen }
+    }
+    if off + dlen > buf_len {
+        fail .Truncated { expected: off + dlen, actual: buf_len }
+    }
+    let data: TensorData = if code == DTYPE_BF16 {
+        .Bf16 { values: unpack_bf16_le_bulk(buf, off, n_elems) }
+    } else if code == DTYPE_INT32 {
+        let vals: Vec<i32> = Vec.filled<i32>(n_elems, 0i32)
+        for i in 0u64..n_elems {
+            vals[i] = std.bytes.load_u32_le(buf, off + i * 4u64).to_i32()
+        }
+        .Int32 { values: move vals }
+    } else {
+        let vals: Vec<f32> = Vec.filled<f32>(n_elems, 0.0f32)
+        for i in 0u64..n_elems {
+            vals[i] = std.f32.from_bits(std.bytes.load_u32_le(buf, off + i * 4u64))
+        }
+        .Fp32 { values: move vals }
+    }
+    off = off + dlen
+    WireTensor { name: move name, dtype: code, wire_dtype: code, shape: move shape, data: move data }
+}
+
+/// Unpack a wire payload buffer according to `msg_type`.
+pub fn unpack_payload(msg_type: u8, payload: [u8]) -> DecodedPayload fails { WireError } {
+    let batch_items: Vec<BatchItem> = []
+    let tensors: Vec<WireTensor> = []
+    let meta: Vec<WireMeta> = []
+    let buf_len: u64 = payload.len()
+    if buf_len == 0u64 {
+        return DecodedPayload { batch_items: move batch_items, tensors: move tensors, meta: move meta }
+    }
+    let off: u64 = 0u64
+    if msg_type == MSG_STEP_BATCH {
+        if off + 4u64 > buf_len {
+            fail .Truncated { expected: 4u64, actual: buf_len }
+        }
+        let b_cnt: u64 = std.bytes.load_u32_be(payload, off).to_u64()
+        off = off + 4u64
+        if off + b_cnt * 12u64 > buf_len {
+            fail .Truncated { expected: off + b_cnt * 12u64, actual: buf_len }
+        }
+        for _i in 0u64..b_cnt {
+            batch_items.push(BatchItem {
+                req_id: std.bytes.load_u32_be(payload, off),
+                step_id: std.bytes.load_u32_be(payload, off + 4u64),
+                aux: std.bytes.load_u32_be(payload, off + 8u64),
+            })
+            off = off + 12u64
+        }
+    }
+    if off + 4u64 > buf_len {
+        fail .Truncated { expected: off + 4u64, actual: buf_len }
+    }
+    let n_t: u64 = std.bytes.load_u16_be(payload, off).to_u64()
+    let n_m: u64 = std.bytes.load_u16_be(payload, off + 2u64).to_u64()
+    off = off + 4u64
+
+    for _i in 0u64..n_t {
+        let name: str = read_utf8_at(payload, mut off)?
+        tensors.push(decode_tensor_at(payload, mut off, move name)?)
+    }
+    for _i in 0u64..n_m {
+        let key: str = read_utf8_at(payload, mut off)?
+        if off + 8u64 > buf_len {
+            fail .Truncated { expected: off + 8u64, actual: buf_len }
+        }
+        let val: f64 = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
+        off = off + 8u64
+        meta.push(WireMeta { key: move key, value: val })
+    }
+    DecodedPayload { batch_items: move batch_items, tensors: move tensors, meta: move meta }
+}
+
+/// Unpack a complete wire frame (18-byte header + payload bytes) into a `DecodedFrame`.
+pub fn unpack_frame(raw: [u8]) -> DecodedFrame fails { WireError } {
+    let hdr: FrameHeader = unpack_header(raw)?
+    let plen: u64 = hdr.payload_len.to_u64()
+    if raw.len() < FRAME_HEADER_LEN + plen {
+        fail .Truncated { expected: FRAME_HEADER_LEN + plen, actual: raw.len() }
+    }
+    let dec: DecodedPayload = unpack_payload(hdr.msg_type, raw[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen])?
+    DecodedFrame {
+        header: hdr,
+        batch_items: move dec.batch_items,
+        tensors: move dec.tensors,
+        meta: move dec.meta,
+    }
+}

@@ -1,0 +1,888 @@
+namespace qwen4_tokenizer
+
+// ASCII byte class table for O(1) pre-tokenizer dispatch:
+//   1 = letter (A-Z, a-z), 2 = digit (0-9), 3 = newline (\r, \n),
+//   4 = horizontal/other ASCII ws (' ', \t, \v, \f), 5 = punctuation/symbol.
+const ASCII_CLASS: [u8; 128] = [
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 4u8, 3u8, 4u8, 4u8, 3u8, 5u8, 5u8,
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    4u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+]
+
+const DEFAULT_QWEN4_SPECIALS: [str; 33] = [
+    "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
+    "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>",
+    "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>",
+    "</tool_call>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>",
+    "<|repo_name|>", "<|file_sep|>", "<tool_response>", "</tool_response>", "<think>",
+    "</think>", "<|audio_start|>", "<|audio_end|>", "<tts_pad>", "<tts_text_bos>",
+    "<tts_text_eod>", "<tts_text_bos_single>", "<|audio_pad|>",
+]
+
+pub fn base64_decode(input: [u8]) -> Vec<u8> fails { TokError } {
+    std.enc.base64_decode_vec(input, .Standard) catch { _ => fail .BadFormat { msg: "invalid standard base64 payload" } }
+}
+
+@overflow(wrap)
+priv fn parse_ascii_u32(slice: [u8]) -> u32 fails { TokError } {
+    if slice.len() == 0u64 { fail .BadFormat { msg: "empty integer rank in tiktoken.model" } }
+    let acc: u64 = 0u64
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b < 48u8 || b > 57u8 { fail .BadFormat { msg: "non-digit in tiktoken rank" } }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > std.u32.MAX_U64 { fail .BadFormat { msg: "rank overflows u32" } }
+    }
+    acc.to_u32()
+}
+
+@derive(Copy, Eq, Show)
+priv struct TrieEdge { priv byte: u8, priv next: u32 }
+
+priv struct SpecialTrieNode { priv edges: Vec<TrieEdge>, priv token_id: i32 }
+
+@derive(Copy, Eq, Show)
+priv struct SpecialMatch { priv len: u64, priv token_id: i32 }
+
+priv fn trie_insert(mut nodes: Vec<SpecialTrieNode>, bytes: [u8], token_id: i32) {
+    if bytes.len() == 0u64 { return }
+    let cur: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let found: i64 = -1i64
+        for e in 0u64..nodes[cur].edges.len() {
+            if nodes[cur].edges[e].byte == b { found = nodes[cur].edges[e].next.to_i64(); break }
+        }
+        if found >= 0i64 {
+            cur = found.to_u64()
+        } else {
+            let next_idx = nodes.len().to_u32()
+            nodes.push(SpecialTrieNode { edges: [], token_id: -1i32 })
+            nodes[cur].edges.push(TrieEdge { byte: b, next: next_idx })
+            cur = next_idx.to_u64()
+        }
+    }
+    nodes[cur].token_id = token_id
+}
+
+@overflow(wrap)
+priv fn trie_match_longest(nodes: [SpecialTrieNode], bytes: [u8], pos: u64) -> SpecialMatch {
+    let cur: u64 = 0u64
+    let best_len: u64 = 0u64
+    let best_id: i32 = -1i32
+    let i = pos
+    while i < bytes.len() && cur < nodes.len() {
+        let b = bytes[i]
+        let found: i64 = -1i64
+        let edges = nodes[cur].edges.view_of()
+        for e in 0u64..edges.len() {
+            if edges[e].byte == b { found = edges[e].next.to_i64(); break }
+        }
+        if found < 0i64 { break }
+        cur = found.to_u64()
+        i += 1u64
+        if cur < nodes.len() && nodes[cur].token_id >= 0i32 {
+            best_len = i - pos
+            best_id = nodes[cur].token_id
+        }
+    }
+    SpecialMatch { len: best_len, token_id: best_id }
+}
+
+pub struct Tokenizer {
+    priv encoder: Map<Vec<u8>, u32>
+    priv decoder_bytes: Vec<u8>
+    priv decoder_spans: Vec<std.bytes.Span>
+    priv special_encoder: Map<str, u32>
+    priv is_special: Vec<u8>
+    priv single_byte_rank: [u32; 256]
+    priv special_start_mask: [u8; 256]
+    priv single_special_lead: i32
+    priv special_trie: Vec<SpecialTrieNode>
+    pub num_base_tokens: u64
+    pub eos_id: i32
+    pub pad_id: i32
+    pub im_start_id: i32
+    pub im_end_id: i32
+    pub think_open_id: i32
+    pub think_close_id: i32
+    pub tool_call_open_id: i32
+    pub tool_call_close_id: i32
+}
+
+priv struct AddedTokenEntry { priv content: str, priv special: bool }
+
+priv fn parse_added_tokens_config(config_json: str) -> Map<u64, AddedTokenEntry> fails { TokError } {
+    let out: Map<u64, AddedTokenEntry> = Map.new()
+    let raw: [u8] = config_json
+    let atd_opt = std.json.Cursor.new(raw).opt_field("added_tokens_decoder") catch { e => fail .InvalidConfig { msg: e.format() } }
+    let .Some(atd) = atd_opt else { return out }
+    let obj = atd
+    while (obj.next_field() catch { e => fail .InvalidConfig { msg: e.format() } }) is .Some(f) {
+        let id_str = f.key_str() catch { e => fail .InvalidConfig { msg: e.format() } }
+        let tid = std.num.parse_u64(id_str) catch { _ => fail .InvalidConfig { msg: "invalid added_tokens_decoder key: $id_str" } }
+        let c_cur = f.value.field("content") catch { e => fail .InvalidConfig { msg: e.format() } }
+        let content = c_cur.as_str() catch { e => fail .InvalidConfig { msg: e.format() } }
+        let is_sp = f.value.bool_or("special", true) catch { e => fail .InvalidConfig { msg: e.format() } }
+        out.insert(tid, AddedTokenEntry { content: move content, special: is_sp })
+    }
+    out
+}
+
+priv fn lookup_special_id_or(m: Map<str, u32>, key: str, fallback: i32) -> i32 {
+    match m.index_of_str_opt(key) {
+        .Some(idx) => m.values_view()[idx].to_i32()
+        .None => fallback
+    }
+}
+
+pub fn Tokenizer.from_parts(
+    tiktoken_bytes: [u8],
+    config_json: Option<str>,
+    num_reserved_special: u64,
+) -> Tokenizer fails { TokError } {
+    let total_len = tiktoken_bytes.len()
+    let est = (total_len / 18u64) + 16u64
+    let encoder = Map.with_capacity<Vec<u8>, u32>(est)
+    let dec_buf = std.bytes.Bytes.with_capacity((total_len / 2u64) + 4096u64)
+    let decoder_spans = Vec.with_capacity<std.bytes.Span>(est + num_reserved_special)
+    let single_byte_rank: [u32; 256] = [std.u32.MAX; 256]
+    let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let max_rank: u64 = 0u64
+    let parsed_count: u64 = 0u64
+
+    let p: u64 = 0u64
+    while p < total_len {
+        let ls = p
+        while p < total_len && tiktoken_bytes[p] != 10u8 { p += 1u64 }
+        let line = std.bytes.trim_ascii(tiktoken_bytes[ls..p])
+        if p < total_len { p += 1u64 }
+        if line.len() == 0u64 { continue }
+        let sep: u64 = 0u64
+        while sep < line.len() && line[sep] != 32u8 && line[sep] != 9u8 { sep += 1u64 }
+        if sep >= line.len() { fail .BadFormat { msg: "missing space separator in tiktoken.model line" } }
+        let rank_slice = std.bytes.trim_ascii_start(line[(sep + 1u64)..line.len()])
+        let token_bytes = base64_decode(line[0u64..sep])?
+        let rank = parse_ascii_u32(rank_slice)?
+        let rank_u64 = rank.to_u64()
+        let tlen = token_bytes.len()
+        if tlen == 1u64 { single_byte_rank[token_bytes[0u64].to_u64()] = rank }
+        let off = dec_buf.len().to_u32()
+        dec_buf.push_bytes(token_bytes.view_of())
+        if decoder_spans.len() <= rank_u64 {
+            decoder_spans.reserve((rank_u64 + 1u64) - decoder_spans.len())
+            while decoder_spans.len() <= rank_u64 { decoder_spans.push(empty_span) }
+        }
+        decoder_spans[rank_u64] = std.bytes.Span { off: off, len: tlen.to_u32() }
+        encoder.insert(move token_bytes, rank)
+        if rank_u64 >= max_rank { max_rank = rank_u64 + 1u64 }
+        parsed_count += 1u64
+    }
+
+    let num_base = if parsed_count == 0u64 { 0u64 } else { max_rank }
+    let known_specials: Map<u64, AddedTokenEntry> = match config_json {
+        .Some(cfg) => parse_added_tokens_config(cfg)?
+        .None => {
+            let m: Map<u64, AddedTokenEntry> = Map.new()
+            if num_base == BASE_VOCAB_SIZE && num_reserved_special == NUM_RESERVED_SPECIAL_TOKENS {
+                for i in 0u64..33u64 {
+                    m.insert(BASE_VOCAB_SIZE + i, AddedTokenEntry { content: DEFAULT_QWEN4_SPECIALS[i].clone(), special: i < 16u64 || i > 21u64 })
+                }
+            }
+            m
+        }
+    }
+
+    let final_vocab = num_base + num_reserved_special
+    known_specials.for_each { tid, _e => if tid + 1u64 > final_vocab { final_vocab = tid + 1u64 } }
+    if decoder_spans.len() < final_vocab {
+        decoder_spans.reserve(final_vocab - decoder_spans.len())
+        while decoder_spans.len() < final_vocab { decoder_spans.push(empty_span) }
+    }
+
+    let is_special = Vec.filled<u8>(final_vocab, 0u8)
+    let special_encoder = Map.with_capacity<str, u32>(final_vocab - num_base)
+    let special_start_mask: [u8; 256] = [0u8; 256]
+    let special_trie: Vec<SpecialTrieNode> = [SpecialTrieNode { edges: [], token_id: -1i32 }]
+    let single_lead: i32 = -2i32
+
+    for tid in num_base..final_vocab {
+        let content: str = ""
+        let sp_flag = true
+        if known_specials.get_view(tid) is .Some(entry) {
+            content = entry.content.clone()
+            sp_flag = entry.special
+        } else {
+            content = "<|reserved_token_$tid|>"
+        }
+        let raw: [u8] = content
+        if raw.len() > 0u64 {
+            let lead = raw[0u64].to_i32()
+            special_start_mask[raw[0u64].to_u64()] = 1u8
+            single_lead = if single_lead == -2i32 { lead } else if single_lead == lead { lead } else { -1i32 }
+            trie_insert(mut special_trie, raw, tid.to_i32())
+        }
+        let off = dec_buf.len().to_u32()
+        dec_buf.push_bytes(raw)
+        decoder_spans[tid] = std.bytes.Span { off: off, len: raw.len().to_u32() }
+        if sp_flag { is_special[tid] = 1u8 }
+        special_encoder.insert(move content, tid.to_u32())
+    }
+    if single_lead == -2i32 { single_lead = -1i32 }
+
+    let im_end_id = lookup_special_id_or(special_encoder, TOK_IM_END, -1i32)
+    Tokenizer {
+        encoder: move encoder,
+        decoder_bytes: dec_buf.into_vec(),
+        decoder_spans: move decoder_spans,
+        special_encoder: move special_encoder,
+        is_special: move is_special,
+        single_byte_rank: single_byte_rank,
+        special_start_mask: special_start_mask,
+        single_special_lead: single_lead,
+        special_trie: move special_trie,
+        num_base_tokens: num_base,
+        eos_id: im_end_id,
+        pad_id: lookup_special_id_or(special_encoder, TOK_ENDOFTEXT, -1i32),
+        im_start_id: lookup_special_id_or(special_encoder, TOK_IM_START, -1i32),
+        im_end_id: im_end_id,
+        think_open_id: lookup_special_id_or(special_encoder, TOK_THINK_OPEN, -1i32),
+        think_close_id: lookup_special_id_or(special_encoder, TOK_THINK_CLOSE, -1i32),
+        tool_call_open_id: lookup_special_id_or(special_encoder, TOK_TOOL_CALL_OPEN, -1i32),
+        tool_call_close_id: lookup_special_id_or(special_encoder, TOK_TOOL_CALL_CLOSE, -1i32),
+    }
+}
+
+pub fn Tokenizer.load_from_dir(dir: str) -> Tokenizer needs { std.sys.Fs } fails { TokError } {
+    let model_path = std.path.join(dir, "tiktoken.model")
+    let model_bytes = std.sys.Fs.read(model_path) catch { e => fail .Io { msg: "failed to read $model_path: ${std.text.show(e)}" } }
+    let cfg_path = std.path.join(dir, "tokenizer_config.json")
+    let has_cfg = std.sys.Fs.exists(cfg_path) catch { e => fail .Io { msg: "failed to stat $cfg_path: ${std.text.show(e)}" } }
+    let cfg_opt: Option<str> = if has_cfg {
+        let txt = std.sys.Fs.read_text(cfg_path) catch {
+            std.sys.IoError { .. } => fail .Io { msg: "failed to read $cfg_path" }
+            std.Malformed { .. } => fail .InvalidConfig { msg: "invalid UTF-8 in $cfg_path" }
+        }
+        .Some(move txt)
+    } else {
+        .None
+    }
+    Tokenizer.from_parts(model_bytes.view_of(), cfg_opt, NUM_RESERVED_SPECIAL_TOKENS)?
+}
+
+pub fn Tokenizer.vocab_size(tok: Tokenizer) -> u64 { tok.decoder_spans.len() }
+
+pub fn Tokenizer.is_special_id(tok: Tokenizer, id: i32) -> bool {
+    id >= 0i32 && id.to_u64() < tok.is_special.len() && tok.is_special[id.to_u64()] != 0u8
+}
+
+pub fn Tokenizer.token_to_id(tok: Tokenizer, token: str) -> Option<i32> {
+    if tok.special_encoder.index_of_str_opt(token) is .Some(idx) {
+        return .Some(tok.special_encoder.values_view()[idx].to_i32())
+    }
+    let raw: [u8] = token
+    match tok.encoder.index_of_slice_opt(raw) {
+        .Some(idx) => .Some(tok.encoder.values_view()[idx].to_i32())
+        .None => .None
+    }
+}
+
+pub fn Tokenizer.id_to_bytes(tok: Tokenizer, id: i32) -> [u8] from { tok } {
+    let all = tok.decoder_bytes.view_of()
+    if id < 0i32 || id.to_u64() >= tok.decoder_spans.len() { return all[0u64..0u64] }
+    let sp = tok.decoder_spans[id.to_u64()]
+    let lo = sp.off.to_u64()
+    let hi = lo + sp.len.to_u64()
+    if hi <= all.len() { all[lo..hi] } else { all[0u64..0u64] }
+}
+
+// =========================================================================
+// SIMD u8x16 ASCII Fast-Path Scanners (100% Prover Bounds-Check Clean)
+// =========================================================================
+
+@overflow(wrap)
+priv fn simd_scan_ascii_letters(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let cur = if start <= n { start } else { n }
+    let bit5 = std.simd.u8x16.splat(32u8)
+    while n - cur >= 16u64 {
+        let v = std.simd.u8x16.load_slice(bytes, cur)
+        let mask = std.simd.u8x16.in_range(v | bit5, 97u8, 122u8).bitmask()
+        if mask == 0xFFFFu32 { cur += 16u64 } else { return cur + std.u32.trailing_zeros(mask ^ 0xFFFFu32).to_u64() }
+    }
+    while cur < n {
+        let lo = bytes[cur] | 32u8
+        if lo >= 97u8 && lo <= 122u8 { cur += 1u64 } else { break }
+    }
+    cur
+}
+
+@overflow(wrap)
+priv fn simd_scan_ascii_punct(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let cur = if start <= n { start } else { n }
+    let v32 = std.simd.u8x16.splat(32u8)
+    let hi_ascii = std.simd.u8x16.splat(128u8)
+    while n - cur >= 16u64 {
+        let v = std.simd.u8x16.load_slice(bytes, cur)
+        let is_ascii = (v < hi_ascii).bitmask()
+        let is_non_punct = std.simd.u8x16.in_range(v | v32, 97u8, 122u8).bitmask()
+            | std.simd.u8x16.in_range(v, 48u8, 57u8).bitmask()
+            | (v == v32).bitmask()
+            | std.simd.u8x16.in_range(v, 9u8, 13u8).bitmask()
+        let punct = is_ascii & (is_non_punct ^ 0xFFFFu32)
+        if punct == 0xFFFFu32 { cur += 16u64 } else { return cur + std.u32.trailing_zeros(punct ^ 0xFFFFu32).to_u64() }
+    }
+    while cur < n {
+        let b = bytes[cur]
+        if b < 128u8 && ASCII_CLASS[b.to_u64()] == 5u8 { cur += 1u64 } else { break }
+    }
+    cur
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsScan { priv end: u64, priv last_nl_end: u64 }
+
+@overflow(wrap)
+priv fn simd_scan_ascii_ws(bytes: [u8], start: u64) -> WsScan {
+    let n = bytes.len()
+    let cur = if start <= n { start } else { n }
+    let last_nl: u64 = 0u64
+    let sp = std.simd.u8x16.splat(32u8)
+    let lf = std.simd.u8x16.splat(10u8)
+    let cr = std.simd.u8x16.splat(13u8)
+    while n - cur >= 16u64 {
+        let v = std.simd.u8x16.load_slice(bytes, cur)
+        let ws = (v == sp).bitmask() | std.simd.u8x16.in_range(v, 9u8, 13u8).bitmask()
+        let nl = (v == lf).bitmask() | (v == cr).bitmask()
+        if ws == 0xFFFFu32 {
+            if nl != 0u32 { last_nl = cur + (32u32 - std.u32.leading_zeros(nl)).to_u64() }
+            cur += 16u64
+        } else {
+            let step = std.u32.trailing_zeros(ws ^ 0xFFFFu32).to_u64()
+            if nl != 0u32 && step > 0u64 {
+                let valid_nl = nl & ((1u32 << step.to_u32()) - 1u32)
+                if valid_nl != 0u32 { last_nl = cur + (32u32 - std.u32.leading_zeros(valid_nl)).to_u64() }
+            }
+            return WsScan { end: cur + step, last_nl_end: last_nl }
+        }
+    }
+    while cur < n {
+        let b = bytes[cur]
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            cur += 1u64
+            if b == 10u8 || b == 13u8 { last_nl = cur }
+        } else {
+            break
+        }
+    }
+    WsScan { end: cur, last_nl_end: last_nl }
+}
+
+@overflow(wrap)
+priv fn simd_find_byte(bytes: [u8], start: u64, needle: u8) -> u64 {
+    let n = bytes.len()
+    let cur = if start <= n { start } else { n }
+    let pat = std.simd.u8x16.splat(needle)
+    while n - cur >= 16u64 {
+        let m = (std.simd.u8x16.load_slice(bytes, cur) == pat).bitmask()
+        if m != 0u32 { return cur + std.u32.trailing_zeros(m).to_u64() }
+        cur += 16u64
+    }
+    while cur < n {
+        if bytes[cur] == needle { return cur }
+        cur += 1u64
+    }
+    n
+}
+
+// =========================================================================
+// Qwen4 Pre-Tokenizer (exact `tokenization_qwen4.py` `pat_str` parity)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+priv struct DecodedCp { priv cp: u32, priv ch: std.text.Char, priv len: u64, priv valid: bool }
+
+@overflow(wrap)
+priv fn decode_cp_at(bytes: [u8], pos: u64) -> DecodedCp {
+    if pos >= bytes.len() { return DecodedCp { cp: 0u32, ch: std.text.Char(0u32), len: 0u64, valid: false } }
+    let b0 = bytes[pos]
+    if b0 < 128u8 {
+        let u = b0.to_u32()
+        return DecodedCp { cp: u, ch: std.text.Char(u), len: 1u64, valid: true }
+    }
+    match (try std.bytes.decode_utf8_at(bytes, pos)) {
+        .Ok(d) => DecodedCp { cp: d.c, ch: d.c, len: d.len, valid: true }
+        .Err(_) => DecodedCp { cp: b0.to_u32(), ch: std.text.Char(0u32), len: 1u64, valid: false }
+    }
+}
+
+priv fn is_unicode_mark(cp: u32) -> bool {
+    if cp < 0x0300u32 { return false }
+    (cp <= 0x036Fu32) || (cp >= 0x0483u32 && cp <= 0x0489u32) || (cp >= 0x0591u32 && cp <= 0x05BDu32)
+        || cp == 0x05BFu32 || cp == 0x05C1u32 || cp == 0x05C2u32 || cp == 0x05C4u32 || cp == 0x05C5u32 || cp == 0x05C7u32
+        || (cp >= 0x0610u32 && cp <= 0x061Au32) || (cp >= 0x064Bu32 && cp <= 0x065Fu32)
+        || cp == 0x0670u32 || (cp >= 0x06D6u32 && cp <= 0x06DCu32) || (cp >= 0x06DFu32 && cp <= 0x06E4u32)
+        || cp == 0x06E7u32 || cp == 0x06E8u32 || (cp >= 0x06EAu32 && cp <= 0x06EDu32)
+        || (cp >= 0x0900u32 && cp <= 0x0903u32) || (cp >= 0x093Au32 && cp <= 0x094Fu32)
+        || (cp >= 0x0951u32 && cp <= 0x0957u32) || cp == 0x0962u32 || cp == 0x0963u32
+        || cp == 0x0E31u32 || (cp >= 0x0E34u32 && cp <= 0x0E3Au32) || (cp >= 0x0E47u32 && cp <= 0x0E4Eu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32) || (cp >= 0x302Au32 && cp <= 0x302Fu32)
+        || cp == 0x3099u32 || cp == 0x309Au32
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+}
+
+priv fn is_unicode_number(d: DecodedCp) -> bool {
+    if d.cp < 128u32 { return d.cp >= 48u32 && d.cp <= 57u32 }
+    if !d.valid { return false }
+    if std.text.is_alphanumeric(d.ch) && !std.text.is_alphabetic(d.ch) { return true }
+    d.cp == 0x00B2u32 || d.cp == 0x00B3u32 || d.cp == 0x00B9u32 || (d.cp >= 0x00BCu32 && d.cp <= 0x00BEu32)
+        || (d.cp >= 0x2070u32 && d.cp <= 0x2089u32 && d.cp != 0x2071u32 && d.cp != 0x207Fu32)
+        || (d.cp >= 0x2150u32 && d.cp <= 0x2189u32) || (d.cp >= 0x2460u32 && d.cp <= 0x249Bu32)
+        || (d.cp >= 0xFF10u32 && d.cp <= 0xFF19u32)
+}
+
+priv fn is_unicode_letter_or_mark(d: DecodedCp) -> bool {
+    if d.cp < 128u32 { let lo = d.cp | 32u32; return lo >= 97u32 && lo <= 122u32 }
+    d.valid && (is_unicode_mark(d.cp) || std.text.is_alphabetic(d.ch))
+}
+
+priv fn is_unicode_ws(d: DecodedCp) -> bool {
+    if d.cp < 128u32 { return d.cp == 32u32 || (d.cp >= 9u32 && d.cp <= 13u32) }
+    d.valid && std.text.is_whitespace(d.ch)
+}
+
+priv fn is_punct_or_symbol(d: DecodedCp) -> bool {
+    !is_unicode_ws(d) && !is_unicode_letter_or_mark(d) && !is_unicode_number(d)
+}
+
+@cold @overflow(wrap)
+priv fn scan_unicode_run(bytes: [u8], start: u64, letters: bool) -> u64 {
+    let n = bytes.len()
+    let cur = start
+    while cur < n {
+        if bytes[cur] < 128u8 {
+            let next = if letters { simd_scan_ascii_letters(bytes, cur) } else { simd_scan_ascii_punct(bytes, cur) }
+            if next == cur { break }
+            cur = next
+            continue
+        }
+        let d = decode_cp_at(bytes, cur)
+        let keep = if letters { is_unicode_letter_or_mark(d) } else { is_punct_or_symbol(d) }
+        if !keep { break }
+        cur += d.len
+    }
+    cur
+}
+
+@cold @overflow(wrap)
+priv fn next_pretoken_unicode(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let d0 = decode_cp_at(bytes, pos)
+    if is_unicode_letter_or_mark(d0) { return scan_unicode_run(bytes, pos + d0.len, true) }
+    if d0.cp != 10u32 && d0.cp != 13u32 && !is_unicode_number(d0) && pos + d0.len < n {
+        let d1 = decode_cp_at(bytes, pos + d0.len)
+        if is_unicode_letter_or_mark(d1) { return scan_unicode_run(bytes, pos + d0.len + d1.len, true) }
+    }
+    if is_unicode_number(d0) { return pos + d0.len }
+    if is_punct_or_symbol(d0) {
+        let cur = scan_unicode_run(bytes, pos + d0.len, false)
+        while cur < n && (bytes[cur] == 13u8 || bytes[cur] == 10u8) { cur += 1u64 }
+        return cur
+    }
+    if d0.cp == 32u32 && pos + 1u64 < n {
+        let d1 = decode_cp_at(bytes, pos + 1u64)
+        if is_punct_or_symbol(d1) {
+            let cur = scan_unicode_run(bytes, pos + 1u64 + d1.len, false)
+            while cur < n && (bytes[cur] == 13u8 || bytes[cur] == 10u8) { cur += 1u64 }
+            return cur
+        }
+    }
+    if is_unicode_ws(d0) {
+        let cur = pos
+        let last_nl_end: u64 = 0u64
+        let prev_ws_start = pos
+        let ws_count: u64 = 0u64
+        while cur < n {
+            let d = decode_cp_at(bytes, cur)
+            if !is_unicode_ws(d) { break }
+            prev_ws_start = cur
+            ws_count += 1u64
+            cur += d.len
+            if d.cp == 10u32 || d.cp == 13u32 { last_nl_end = cur }
+        }
+        if last_nl_end > 0u64 { return last_nl_end }
+        if cur == n || ws_count < 2u64 { return cur }
+        return prev_ws_start
+    }
+    pos + d0.len
+}
+
+@overflow(wrap)
+priv fn match_contraction(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    if n - pos < 2u64 || bytes[pos] != 39u8 { return 0u64 }
+    let c1 = bytes[pos + 1u64] | 32u8
+    if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 { return 2u64 }
+    if n - pos >= 3u64 {
+        let c2 = bytes[pos + 2u64] | 32u8
+        if (c1 == 114u8 && c2 == 101u8) || (c1 == 118u8 && c2 == 101u8) || (c1 == 108u8 && c2 == 108u8) { return 3u64 }
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn next_pretoken_end(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    if pos >= n { return n }
+    let b0 = bytes[pos]
+    if b0 >= 128u8 { return next_pretoken_unicode(bytes, pos) }
+    if b0 == 39u8 {
+        let clen = match_contraction(bytes, pos)
+        if clen > 0u64 { return pos + clen }
+    }
+    let c0 = ASCII_CLASS[b0.to_u64()]
+    if c0 == 1u8 {
+        let cur = simd_scan_ascii_letters(bytes, pos + 1u64)
+        return if cur < n && bytes[cur] >= 128u8 { scan_unicode_run(bytes, cur, true) } else { cur }
+    }
+    if c0 == 2u8 { return pos + 1u64 }
+    if c0 == 4u8 || c0 == 5u8 {
+        if pos + 1u64 < n {
+            let b1 = bytes[pos + 1u64]
+            if b1 >= 128u8 { return next_pretoken_unicode(bytes, pos) }
+            let c1 = ASCII_CLASS[b1.to_u64()]
+            if c1 == 1u8 {
+                let cur = simd_scan_ascii_letters(bytes, pos + 2u64)
+                return if cur < n && bytes[cur] >= 128u8 { scan_unicode_run(bytes, cur, true) } else { cur }
+            }
+            if c0 == 5u8 || (b0 == 32u8 && c1 == 5u8) {
+                let start = if c0 == 5u8 { pos + 1u64 } else { pos + 2u64 }
+                let cur = simd_scan_ascii_punct(bytes, start)
+                if cur < n && bytes[cur] >= 128u8 { cur = scan_unicode_run(bytes, cur, false) }
+                while cur < n && (bytes[cur] == 13u8 || bytes[cur] == 10u8) { cur += 1u64 }
+                return cur
+            }
+        } else if c0 == 5u8 {
+            return pos + 1u64
+        }
+    }
+    let ws = simd_scan_ascii_ws(bytes, pos)
+    if ws.end < n && bytes[ws.end] >= 128u8 { return next_pretoken_unicode(bytes, pos) }
+    if ws.last_nl_end > 0u64 { return ws.last_nl_end }
+    if ws.end == n || ws.end - pos <= 1u64 { return ws.end }
+    ws.end - 1u64
+}
+
+// =========================================================================
+// Zero-Allocation Byte-Pair Merge (100% Prover Bounds-Check Clean)
+// =========================================================================
+
+@overflow(wrap)
+priv fn lookup_piece_rank(tok: Tokenizer, piece: [u8]) -> u32 {
+    if piece.len() == 1u64 { return tok.single_byte_rank[piece[0u64].to_u64()] }
+    match tok.encoder.index_of_slice_opt(piece) {
+        .Some(idx) => tok.encoder.values_view()[idx]
+        .None => std.u32.MAX
+    }
+}
+
+@overflow(wrap)
+priv fn bpe_encode_chunk(
+    tok: Tokenizer,
+    piece: [u8],
+    mut starts: Vec<u64>,
+    mut ranks: Vec<u32>,
+    mut out: Vec<i32>,
+) {
+    let n = piece.len()
+    if n == 0u64 { return }
+    let whole = lookup_piece_rank(tok, piece)
+    if whole != std.u32.MAX { out.push(whole.to_i32()); return }
+    if n == 1u64 { return }
+
+    starts.clear()
+    ranks.clear()
+    for i in 0u64..=n {
+        starts.push(i)
+        ranks.push(if i + 2u64 <= n { lookup_piece_rank(tok, piece[i..(i + 2u64)]) } else { std.u32.MAX })
+    }
+
+    let m = n + 1u64
+    while m > 2u64 {
+        let min_rank = std.u32.MAX
+        let min_idx: u64 = 0u64
+        let r_view = ranks.view_of()
+        let limit = if m - 2u64 <= r_view.len() { m - 2u64 } else { r_view.len() }
+        for i in 0u64..limit {
+            let r = r_view[i]
+            if r < min_rank { min_rank = r; min_idx = i }
+        }
+        if min_rank == std.u32.MAX { break }
+        let del = min_idx + 1u64
+        if m <= starts.len() && m <= ranks.len() {
+            for j in del..(m - 1u64) {
+                starts[j] = starts[j + 1u64]
+                ranks[j] = ranks[j + 1u64]
+            }
+        }
+        m -= 1u64
+        starts.truncate(m)
+        ranks.truncate(m)
+
+        let sv = starts.view_of()
+        let slen = sv.len()
+        let next_rank = if min_idx < slen && min_idx + 2u64 < slen {
+            let lo = sv[min_idx]
+            let hi = sv[min_idx + 2u64]
+            if lo <= hi && hi <= n { lookup_piece_rank(tok, piece[lo..hi]) } else { std.u32.MAX }
+        } else {
+            std.u32.MAX
+        }
+        if min_idx < ranks.len() {
+            ranks[min_idx] = next_rank
+        }
+        if min_idx > 0u64 {
+            let prev = min_idx - 1u64
+            let prev_rank = if prev < slen && min_idx + 1u64 < slen {
+                let lo = sv[prev]
+                let hi = sv[min_idx + 1u64]
+                if lo <= hi && hi <= n { lookup_piece_rank(tok, piece[lo..hi]) } else { std.u32.MAX }
+            } else {
+                std.u32.MAX
+            }
+            if prev < ranks.len() {
+                ranks[prev] = prev_rank
+            }
+        }
+    }
+
+    let s_view = starts.view_of()
+    let part_count = if m > 1u64 && m <= s_view.len() { m - 1u64 } else { 0u64 }
+    for i in 0u64..part_count {
+        let lo = s_view[i]
+        let hi = s_view[i + 1u64]
+        if lo <= hi && hi <= n {
+            let r = lookup_piece_rank(tok, piece[lo..hi])
+            if r != std.u32.MAX { out.push(r.to_i32()) }
+        }
+    }
+}
+
+priv fn encode_ordinary_slice(tok: Tokenizer, seg: [u8], mut starts: Vec<u64>, mut ranks: Vec<u32>, mut out: Vec<i32>) {
+    let n = seg.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let next = next_pretoken_end(seg, pos)
+        let clamped = if next > pos && next <= n { next } else { pos + 1u64 }
+        bpe_encode_chunk(tok, seg[pos..clamped], mut starts, mut ranks, mut out)
+        pos = clamped
+    }
+}
+
+@overflow(wrap)
+pub fn encode_into(tok: Tokenizer, text: str, allow_special: bool, mut out: Vec<i32>) {
+    if text.is_empty() { return }
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let starts = Vec.with_capacity<u64>(64u64)
+    let ranks = Vec.with_capacity<u32>(64u64)
+
+    if !allow_special || tok.special_trie.len() <= 1u64 {
+        encode_ordinary_slice(tok, bytes, mut starts, mut ranks, mut out)
+        return
+    }
+
+    let trie = tok.special_trie.view_of()
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    let fast_lead = tok.single_special_lead
+    while pos < n {
+        if fast_lead >= 0i32 {
+            pos = simd_find_byte(bytes, pos, fast_lead.to_u8())
+            if pos >= n { break }
+        } else if tok.special_start_mask[bytes[pos].to_u64()] == 0u8 {
+            pos += 1u64
+            continue
+        }
+        let m = trie_match_longest(trie, bytes, pos)
+        if m.len > 0u64 && m.token_id >= 0i32 && m.len <= n - pos {
+            if pos > seg_start { encode_ordinary_slice(tok, bytes[seg_start..pos], mut starts, mut ranks, mut out) }
+            out.push(m.token_id)
+            pos += m.len
+            seg_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if seg_start < n { encode_ordinary_slice(tok, bytes[seg_start..n], mut starts, mut ranks, mut out) }
+}
+
+pub fn encode_with_special(tok: Tokenizer, text: str, allow_special: bool) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>((text.len() >> 2u64) + 8u64)
+    encode_into(tok, text, allow_special, mut out)
+    out
+}
+
+pub fn encode(tok: Tokenizer, text: str) -> Vec<i32> { encode_with_special(tok, text, true) }
+pub fn encode_ordinary(tok: Tokenizer, text: str) -> Vec<i32> { encode_with_special(tok, text, false) }
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<i32> { encode_with_special(tok, text, true) }
+pub fn Tokenizer.encode_ordinary(tok: Tokenizer, text: str) -> Vec<i32> { encode_with_special(tok, text, false) }
+
+priv fn append_token_bytes(tok: Tokenizer, id: i32, skip_special: bool, mut out: std.bytes.Bytes) {
+    if id < 0i32 { return }
+    let idx = id.to_u64()
+    if idx >= tok.decoder_spans.len() { return }
+    if skip_special && idx < tok.is_special.len() && tok.is_special[idx] != 0u8 { return }
+    let sp = tok.decoder_spans[idx]
+    let lo = sp.off.to_u64()
+    let hi = lo + sp.len.to_u64()
+    let all = tok.decoder_bytes.view_of()
+    if hi <= all.len() { out.push_bytes(all[lo..hi]) }
+}
+
+priv fn decode_impl(tok: Tokenizer, ids: [i32], skip_special: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+    for i in 0u64..ids.len() { append_token_bytes(tok, ids[i], skip_special, mut out) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn decode(tok: Tokenizer, ids: [i32]) -> str { decode_impl(tok, ids, false) }
+pub fn decode_skip_special(tok: Tokenizer, ids: [i32]) -> str { decode_impl(tok, ids, true) }
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [i32]) -> str { decode_impl(tok, ids, false) }
+pub fn Tokenizer.decode_skip_special(tok: Tokenizer, ids: [i32]) -> str { decode_impl(tok, ids, true) }
+
+// Builds the vocab-sized DRY breaker table matching `sampling.py`:
+// 1u8 for any token containing `\n`, `:`, `"`, or `*`, else 0u8.
+@overflow(wrap)
+pub fn dry_breaker_mask(tok: Tokenizer) -> Vec<u8> {
+    let spans = tok.decoder_spans.view_of()
+    let all = tok.decoder_bytes.view_of()
+    let vlen = spans.len()
+    let mask = Vec.filled<u8>(vlen, 0u8)
+    let v_nl = std.simd.u8x16.splat(10u8)
+    let v_col = std.simd.u8x16.splat(58u8)
+    let v_qt = std.simd.u8x16.splat(34u8)
+    let v_st = std.simd.u8x16.splat(42u8)
+    for tid in 0u64..vlen {
+        let sp = spans[tid]
+        let lo = sp.off.to_u64()
+        let hi = lo + sp.len.to_u64()
+        if hi > all.len() { continue }
+        let bs = all[lo..hi]
+        let n = bs.len()
+        let j: u64 = 0u64
+        let hit = false
+        while n - j >= 16u64 {
+            let v = std.simd.u8x16.load_slice(bs, j)
+            let m = (v == v_nl).bitmask() | (v == v_col).bitmask() | (v == v_qt).bitmask() | (v == v_st).bitmask()
+            if m != 0u32 { hit = true; break }
+            j += 16u64
+        }
+        if !hit {
+            while j < n {
+                let b = bs[j]
+                if b == 10u8 || b == 58u8 || b == 34u8 || b == 42u8 { hit = true; break }
+                j += 1u64
+            }
+        }
+        if hit { mask[tid] = 1u8 }
+    }
+    mask
+}
+
+pub fn Tokenizer.dry_breaker_mask(tok: Tokenizer) -> Vec<u8> { dry_breaker_mask(tok) }
+
+// =========================================================================
+// StreamDecoder: Incremental UTF-8 safe streaming detokenizer
+// =========================================================================
+
+pub struct StreamDecoder {
+    priv pending: std.bytes.Bytes
+    pub skip_special: bool
+}
+
+pub fn StreamDecoder.new() -> StreamDecoder { StreamDecoder.with_skip_special(false) }
+
+pub fn StreamDecoder.with_skip_special(skip_special: bool) -> StreamDecoder {
+    StreamDecoder { pending: std.bytes.Bytes.with_capacity(16u64), skip_special: skip_special }
+}
+
+pub fn StreamDecoder.has_pending(dec: StreamDecoder) -> bool { !dec.pending.is_empty() }
+pub fn StreamDecoder.clear(mut dec: StreamDecoder) { dec.pending.clear() }
+
+@overflow(wrap)
+priv fn utf8_ready_prefix_len(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let hi_ascii = std.simd.u8x16.splat(128u8)
+    let i: u64 = 0u64
+    while i < n {
+        while n - i >= 16u64 {
+            let mask = (std.simd.u8x16.load_slice(bytes, i) < hi_ascii).bitmask()
+            if mask == 0xFFFFu32 { i += 16u64 } else { i += std.u32.trailing_zeros(mask ^ 0xFFFFu32).to_u64(); break }
+        }
+        if i >= n { break }
+        let b0 = bytes[i]
+        if b0 < 0x80u8 { i += 1u64; continue }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if n - i < 2u64 { return i }
+            i += if (bytes[i + 1u64] & 0xC0u8) == 0x80u8 { 2u64 } else { 1u64 }
+            continue
+        }
+        if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if n - i < 2u64 { return i }
+            let b1 = bytes[i + 1u64]
+            let ok1 = if b0 == 0xE0u8 { b1 >= 0xA0u8 && b1 <= 0xBFu8 } else if b0 == 0xEDu8 { b1 >= 0x80u8 && b1 <= 0x9Fu8 } else { (b1 & 0xC0u8) == 0x80u8 }
+            if !ok1 { i += 1u64; continue }
+            if n - i < 3u64 { return i }
+            i += if (bytes[i + 2u64] & 0xC0u8) == 0x80u8 { 3u64 } else { 2u64 }
+            continue
+        }
+        if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if n - i < 2u64 { return i }
+            let b1 = bytes[i + 1u64]
+            let ok1 = if b0 == 0xF0u8 { b1 >= 0x90u8 && b1 <= 0xBFu8 } else if b0 == 0xF4u8 { b1 >= 0x80u8 && b1 <= 0x8Fu8 } else { (b1 & 0xC0u8) == 0x80u8 }
+            if !ok1 { i += 1u64; continue }
+            if n - i < 3u64 { return i }
+            if (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { i += 2u64; continue }
+            if n - i < 4u64 { return i }
+            i += if (bytes[i + 3u64] & 0xC0u8) == 0x80u8 { 4u64 } else { 3u64 }
+            continue
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn drain_ready_utf8(mut dec: StreamDecoder) -> str {
+    if dec.pending.is_empty() { return "" }
+    let ready = utf8_ready_prefix_len(dec.pending.view_of())
+    if ready == 0u64 { return "" }
+    let out = std.text.from_utf8_lossy(dec.pending.view_range(0u64, ready))
+    dec.pending.consume(ready)
+    out
+}
+
+pub fn StreamDecoder.push(mut dec: StreamDecoder, tok: Tokenizer, id: i32) -> str {
+    append_token_bytes(tok, id, dec.skip_special, mut dec.pending)
+    drain_ready_utf8(mut dec)
+}
+
+pub fn StreamDecoder.push_many(mut dec: StreamDecoder, tok: Tokenizer, ids: [i32]) -> str {
+    for i in 0u64..ids.len() { append_token_bytes(tok, ids[i], dec.skip_special, mut dec.pending) }
+    drain_ready_utf8(mut dec)
+}
+
+pub fn StreamDecoder.flush(mut dec: StreamDecoder) -> str {
+    if dec.pending.is_empty() { return "" }
+    let out = std.text.from_utf8_lossy(dec.pending.view_of())
+    dec.pending.clear()
+    out
+}

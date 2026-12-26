@@ -1,0 +1,873 @@
+namespace qwen4_prefix_disk
+
+/// Deterministic SplitMix64 generator producing incompressible pseudo-random bytes.
+@overflow(wrap)
+priv fn gen_incompressible_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let state = seed
+    let i: u64 = 0u64
+    while i < len {
+        state = state + 0x9E37_79B9_7F4A_7C15u64
+        let z = state
+        z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+        z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+        z = z ^ (z >> 31u64)
+        let rem = len - i
+        let take = if rem < 8u64 { rem } else { 8u64 }
+        for b in 0u64..take {
+            out.push_byte(((z >> (b * 8u64)) & 0xFFu64).to_u8())
+        }
+        i += take
+    }
+    out.into_vec()
+}
+
+/// Generates repetitive compressible bytes resembling quantized KV blocks.
+priv fn gen_compressible_bytes(len: u64, pattern_tag: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let v: u8 = if (i & 31u64) == 0u64 { pattern_tag } else { (i & 7u64).to_u8() }
+        out.push_byte(v)
+    }
+    out.into_vec()
+}
+
+/// Builds a rich `PrefixMeta` covering QSA quantized+RingTail, QSA full+linear, GDN/PLE `arr`, MTP, and PLE history.
+priv fn sample_full_meta(rank: u32, kv_bits: u32) -> (PrefixMeta, Vec<u8>) fails { PrefixError } {
+    let k_w = TensorDesc.from_shape([1u64, 2u64, 16u64, 32u64], .U32)?
+    let k_s = TensorDesc.from_shape([1u64, 2u64, 16u64, 4u64], .Bf16)?
+    let k_b = TensorDesc.from_shape([1u64, 2u64, 16u64, 4u64], .Bf16)?
+    let v_w = TensorDesc.from_shape([1u64, 2u64, 16u64, 16u64], .U32)?
+    let v_s = TensorDesc.from_shape([1u64, 2u64, 16u64, 4u64], .Bf16)?
+    let v_b = TensorDesc.from_shape([1u64, 2u64, 16u64, 4u64], .Bf16)?
+    let pk = TensorDesc.from_shape([1u64, 3u64, 128u64], .Bf16)?
+    let tk = TensorDesc.from_shape([1u64, 4u64, 128u64], .Bf16)?
+    let tp = TensorDesc.from_shape([1u64, 4u64], .I32)?
+
+    let qsa_q = QsaLayerMeta {
+        quantized: true,
+        offset: 16u64,
+        k_bits: 8u32,
+        v_bits: 4u32,
+        group_size: 64u32,
+        keys: [move k_w, move k_s, move k_b],
+        values: [move v_w, move v_s, move v_b],
+        ring_tail: .Some(RingTailMeta {
+            pooled_blocks: 3u64,
+            raw_base_offset: 12u64,
+            index_offset: 16u64,
+            pooled_keys: .Some(move pk),
+            tail_keys: .Some(move tk),
+            tail_pos: .Some(move tp),
+        }),
+        linear_index: .None,
+    }
+
+    let fk = TensorDesc.from_shape([1u64, 2u64, 8u64, 16u64], .Bf16)?
+    let fv = TensorDesc.from_shape([1u64, 2u64, 8u64, 16u64], .Bf16)?
+    let ik = TensorDesc.from_shape([1u64, 8u64, 16u64], .Bf16)?
+    let ip = TensorDesc.from_shape([1u64, 8u64], .I32)?
+    let qsa_f = QsaLayerMeta {
+        quantized: false,
+        offset: 8u64,
+        keys: [move fk],
+        values: [move fv],
+        ring_tail: .None,
+        linear_index: .Some(LinearIndexMeta {
+            index_offset: 8u64,
+            index_keys: .Some(move ik),
+            index_pos: .Some(move ip),
+        }),
+    }
+
+    let gdn_conv = TensorDesc.from_shape([1u64, 3u64, 64u64], .Bf16)?
+    let gdn_state = TensorDesc.from_shape([1u64, 4u64, 16u64, 16u64], .F32)?
+    let arr_layer = ArrLayerMeta {
+        slots: [.Some(move gdn_conv), .None, .Some(move gdn_state)],
+    }
+
+    let mtp_k = TensorDesc.from_shape([1u64, 2u64, 4u64, 16u64], .Bf16)?
+    let mtp_v = TensorDesc.from_shape([1u64, 2u64, 4u64, 16u64], .Bf16)?
+    let mtp_layer = QsaLayerMeta {
+        quantized: false,
+        offset: 4u64,
+        keys: [move mtp_k],
+        values: [move mtp_v],
+        ring_tail: .None,
+        linear_index: .None,
+    }
+    let mtp_hid = TensorDesc.from_shape([1u64, 1u64, 32u64], .Bf16)?
+
+    let meta = PrefixMeta {
+        rank,
+        kv_bits,
+        layers: [.Qsa(move qsa_q), .Qsa(move qsa_f), .Arr(move arr_layer)],
+        mtp_layers: [move mtp_layer],
+        mtp_snap_offset: 4u64,
+        mtp_pending_hidden: .Some(move mtp_hid),
+        ple_history: [101i64, 202i64],
+    }
+    let total_bytes = meta.expected_raw_bytes()?
+    let payload = gen_compressible_bytes(total_bytes, 0x5Au8)
+    (move meta, move payload)
+}
+
+test "header matches Python struct.pack !4sBBIIIQQ byte-for-byte" {
+    // Authoritative vector from Python:
+    // struct.pack("!4sBBIIIQQ", b"Q4PX", 1, 1, 2, 84, 0xCBF43926, 123, 65536)
+    let hdr = PrefixHeader {
+        version: 1u8,
+        codec: CODEC_LZ4,
+        rank: 2u32,
+        kv_bits: 84u32,
+        crc32: 0xCBF4_3926u32,
+        meta_len: 123u64,
+        raw_len: 65536u64,
+    }
+    let wire = encode_header(hdr)
+    assert wire.len() == 34u64
+    assert wire.len() == HEADER_SIZE
+    let expected: [u8; 34] = [
+        81u8, 52u8, 80u8, 88u8,
+        1u8, 1u8,
+        0u8, 0u8, 0u8, 2u8,
+        0u8, 0u8, 0u8, 84u8,
+        203u8, 244u8, 57u8, 38u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 123u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    ]
+    for i in 0u64..34u64 {
+        assert wire[i] == expected[i]
+    }
+    let parsed = decode_header(wire.view_of())?
+    assert parsed == hdr
+    assert std.hash.crc32("123456789") == 0xCBF4_3926u32
+}
+
+test "lz4 roundtrip with full PrefixMeta and zero-alloc scratch reuse" {
+    let (meta, payload) = sample_full_meta(0u32, 84u32)?
+    let enc = PrefixEncoder.with_capacity(payload.len())
+
+    // First encode warms buffers.
+    let info1 = enc.encode_prefix(meta, payload.view_of())?
+    assert info1.codec == CODEC_LZ4
+    assert info1.raw_len == payload.len()
+    assert info1.payload_len < info1.raw_len
+    assert info1.crc32 == std.hash.crc32(payload.view_of())
+
+    let decoded = decode_prefix(enc.bytes(), 0u32, 84u32)?
+    assert decoded.header.codec == CODEC_LZ4
+    assert decoded.header.crc32 == info1.crc32
+    assert decoded.meta == meta
+    assert decoded.raw_payload.len() == payload.len()
+    assert std.bytes.cmp(decoded.raw_payload.view_of(), payload.view_of()) == .Equal
+
+    // Second encode with warmed PrefixEncoder reuses lz4.CompressScratch and all byte buffers (0 heap allocs).
+    let allocs_before = std.perf.heap_allocs()
+    let info2 = enc.encode_prefix(meta, payload.view_of())?
+    let allocs_after = std.perf.heap_allocs()
+    assert info2 == info1
+    assert allocs_after == allocs_before
+}
+
+test "incompressible payload falls back to CODEC_RAW and roundtrips" {
+    let raw = gen_incompressible_bytes(16384u64, 0x1234_5678_9ABC_DEF0u64)
+    let meta = PrefixMeta.raw_blob(3u32, 4u32, raw.len())
+    let enc = PrefixEncoder.new()
+    let info = enc.encode_prefix(meta, raw.view_of())?
+    assert info.codec == CODEC_RAW
+    assert info.payload_len == raw.len()
+
+    let decoded = decode_prefix(enc.bytes(), 3u32, 4u32)?
+    assert decoded.header.codec == CODEC_RAW
+    assert decoded.meta == meta
+    assert std.bytes.cmp(decoded.raw_payload.view_of(), raw.view_of()) == .Equal
+}
+
+test "empty payload roundtrips cleanly as CODEC_RAW with zero CRC" {
+    let empty: Vec<u8> = []
+    let meta = PrefixMeta.raw_blob(1u32, 8u32, 0u64)
+    let scratch = lz4.CompressScratch.new()
+    let blob = encode_prefix(meta, empty.view_of(), mut scratch)?
+    let decoded = decode_prefix(blob.view_of(), 1u32, 8u32)?
+    assert decoded.header.codec == CODEC_RAW
+    assert decoded.header.raw_len == 0u64
+    assert decoded.header.crc32 == 0u32
+    assert decoded.raw_payload.len() == 0u64
+}
+
+test "CRC corruption and header tampering are rejected fail-closed" {
+    // 1. Raw payload single-bit flip triggers CrcMismatch.
+    let raw = gen_incompressible_bytes(4096u64, 0xCAFE_BABEu64)
+    let meta_raw = PrefixMeta.raw_blob(2u32, 4u32, raw.len())
+    let scratch = lz4.CompressScratch.new()
+    let blob_raw = encode_prefix(meta_raw, raw.view_of(), mut scratch)?
+    let last_idx = blob_raw.len() - 1u64
+    blob_raw.items.set(last_idx, blob_raw[last_idx] ^ 0x01u8)
+    let res_raw = try decode_prefix(blob_raw.view_of(), 2u32, 4u32)
+    assert (res_raw is .Err(.CrcMismatch { .. }))
+
+    // 2. Compressed payload header CRC flip triggers CrcMismatch.
+    let comp = gen_compressible_bytes(8192u64, 0x77u8)
+    let meta_comp = PrefixMeta.raw_blob(2u32, 8u32, comp.len())
+    let blob_comp = encode_prefix(meta_comp, comp.view_of(), mut scratch)?
+    assert blob_comp[5u64] == CODEC_LZ4
+    blob_comp.items.set(17u64, blob_comp[17u64] ^ 0x80u8)
+    let res_crc_hdr = try decode_prefix(blob_comp.view_of(), 2u32, 8u32)
+    assert (res_crc_hdr is .Err(.CrcMismatch { .. }))
+
+    // 3. Compressed payload byte corruption fails closed (DecompressFailed, LengthMismatch, or CrcMismatch).
+    let blob_comp2 = encode_prefix(PrefixMeta.raw_blob(2u32, 8u32, comp.len()), comp.view_of(), mut scratch)?
+    let mid = blob_comp2.len() - 3u64
+    blob_comp2.items.set(mid, blob_comp2[mid] ^ 0xFFu8)
+    let res_corrupt_lz4 = try decode_prefix(blob_comp2.view_of(), 2u32, 8u32)
+    assert (res_corrupt_lz4 is .Err(.DecompressFailed) | .Err(.LengthMismatch { .. }) | .Err(.CrcMismatch { .. }))
+
+    // 4. Bad magic, bad version, rank mismatch, kv_bits mismatch, and payload size mismatch.
+    let valid_blob = encode_prefix(PrefixMeta.raw_blob(1u32, 8u32, comp.len()), comp.view_of(), mut scratch)?
+    assert ((try decode_prefix(valid_blob.view_of(), 0u32, 8u32)) is .Err(.RankMismatch { .. }))
+    assert ((try decode_prefix(valid_blob.view_of(), 1u32, 4u32)) is .Err(.KvBitsMismatch { .. }))
+
+    let bad_magic_blob = valid_blob.clone()
+    bad_magic_blob.items.set(0u64, 'X')
+    assert ((try decode_prefix(bad_magic_blob.view_of(), 1u32, 8u32)) is .Err(.InvalidMagic))
+
+    let bad_ver_blob = valid_blob.clone()
+    bad_ver_blob.items.set(4u64, 2u8)
+    assert ((try decode_prefix(bad_ver_blob.view_of(), 1u32, 8u32)) is .Err(.UnsupportedVersion { got: 2u8 }))
+
+    let bad_len = try encode_prefix(PrefixMeta.raw_blob(1u32, 8u32, 9999u64), comp.view_of(), mut scratch)
+    assert (bad_len is .Err(.LengthMismatch { expected: 9999u64, actual: 8192u64 }))
+}
+
+test "Python prefix_disk.py RingTail JSON without raw_base_offset decodes with pooled_blocks*4 default" {
+    let py_json = "{\"rank\":0,\"kv_bits\":84,\"layers\":[{\"kind\":\"qsa_f\",\"offset\":16,\"keys\":[[1,2,16,8],\"bf16\",512],\"values\":[[1,2,16,8],\"bf16\",512],\"ring_tail\":true,\"pooled_blocks\":3,\"index_offset\":16,\"pooled_keys\":[[1,3,16],\"bf16\",96],\"tail_keys\":[[1,4,16],\"bf16\",128],\"tail_pos\":[[1,4],\"i32\",16]}]}"
+    let meta = PrefixMeta.decode_json(py_json)?
+    assert meta.rank == 0u32
+    assert meta.kv_bits == 84u32
+    assert meta.expected_raw_bytes()? == 1264u64
+    match meta.layers[0u64] {
+        .Qsa(q) => {
+            match q.ring_tail {
+                .Some(rt) => {
+                    assert rt.pooled_blocks == 3u64
+                    assert rt.raw_base_offset == 12u64
+                    assert rt.index_offset == 16u64
+                }
+                .None => assert false,
+            }
+        }
+        .Arr(_) => assert false,
+    }
+}
+
+test "WriteBudgetGuard enforces rolling 1-hour cap, ring growth, and window expiry" {
+    let default_guard = WriteBudgetGuard.new()
+    assert default_guard.max_bytes_per_hour() == 4_294_967_296u64
+    assert default_guard.window_ns() == 3_600_000_000_000u64
+
+    let g = WriteBudgetGuard.new(1000u64)
+    let t0: u64 = 10_000_000_000u64
+    assert g.allow_write(1000u64, t0)
+    assert !g.allow_write(1001u64, t0)
+    assert !g.allow_write(std.u64.MAX, t0)
+
+    g.record_write(600u64, t0)
+    assert g.bytes_written_last_hour(t0) == 600u64
+    assert g.allow_write(400u64, t0 + 1_000_000_000u64)
+    assert !g.allow_write(401u64, t0 + 1_000_000_000u64)
+
+    g.record_write(400u64, t0 + 1_000_000_000u64)
+    assert g.bytes_written_last_hour(t0 + 1_000_000_000u64) == 1000u64
+    assert !g.allow_write(1u64, t0 + DEFAULT_WINDOW_NS - 1u64)
+
+    // Exactly 3,600 seconds after t0: first 600B write expires, second 400B remains.
+    let t_exp1 = t0 + DEFAULT_WINDOW_NS
+    assert g.bytes_written_last_hour(t_exp1) == 400u64
+    assert g.allow_write(600u64, t_exp1)
+    assert !g.allow_write(601u64, t_exp1)
+
+    // 1 second later: second write expires too.
+    let t_exp2 = t0 + 1_000_000_000u64 + DEFAULT_WINDOW_NS
+    assert g.bytes_written_last_hour(t_exp2) == 0u64
+    assert g.allow_write(1000u64, t_exp2)
+
+    // Zero cap always rejects.
+    let zero_g = WriteBudgetGuard.new(0u64)
+    assert !zero_g.allow_write(0u64, t0)
+    assert !zero_g.allow_write(1u64, t0)
+
+    // Ring buffer growth past 64 events + reconcile.
+    let grow_g = WriteBudgetGuard.new(100_000u64)
+    for i in 0u64..150u64 {
+        grow_g.record_write(100u64, t0 + i * 1_000_000u64)
+    }
+    assert grow_g.bytes_written_last_hour(t0 + 200_000_000u64) == 15_000u64
+    let r_id = grow_g.try_reserve(1000u64, t0 + 300_000_000u64) ?? 0u64
+    assert r_id != 0u64
+    assert grow_g.bytes_written_last_hour(t0 + 300_000_000u64) == 16_000u64
+    grow_g.reconcile(r_id, 250u64, t0 + 300_000_000u64)
+    assert grow_g.bytes_written_last_hour(t0 + 300_000_000u64) == 15_250u64
+}
+
+test "DiskPrefixStore atomic save, multi-hit load, and corruption rejection on TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = DiskPrefixConfig {
+            cache_dir: tmp.path(),
+            rank: 0u32,
+            kv_bits: 84u32,
+            max_disk_bytes: 16_777_216u64,
+            max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
+        }
+        let store = DiskPrefixStore.open(cfg)?
+        let (meta, payload) = sample_full_meta(0u32, 84u32)?
+
+        let out = store.save_at(42u64, meta, payload.view_of(), 1_000_000u64)?
+        let wrote_bytes = match out {
+            .Written { disk_bytes, codec, .. } => {
+                assert codec == CODEC_LZ4
+                disk_bytes
+            }
+            .BudgetExceeded => 0u64,
+        }
+        assert wrote_bytes > HEADER_SIZE
+        assert store.contains(42u64)
+        assert store.total_disk_bytes() == wrote_bytes
+
+        // Verify no stray temp files remain alongside the committed `.q4pfx`.
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "r0_42.q4pfx"
+
+        // Multi-hit reusable load (file stays intact on disk).
+        let hit1 = store.load(42u64)?
+        assert hit1.meta == meta
+        assert std.bytes.cmp(hit1.raw_payload.view_of(), payload.view_of()) == .Equal
+        let hit2 = store.load_at(42u64)?
+        assert std.bytes.cmp(hit2.raw_payload.view_of(), payload.view_of()) == .Equal
+
+        // Corrupt the on-disk file and verify load rejects fail-closed.
+        let path = store.path_for(42u64)
+        let on_disk = std.sys.Fs.read(path)?
+        let tail = on_disk.len() - 1u64
+        on_disk.items.set(tail, on_disk[tail] ^ 0x55u8)
+        std.sys.Fs.write(path, on_disk)?
+
+        let load_res = try store.load_at(42u64)
+        assert (load_res is .Err(.CrcMismatch { .. }) | .Err(.DecompressFailed) | .Err(.LengthMismatch { .. }))
+
+        // Evict and clear remove files cleanly.
+        store.evict(42u64)
+        assert !store.contains(42u64)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "DiskPrefixStore enforces LRU directory quota and write wear-cap on TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_lru")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Each incompressible 1024-byte payload produces ~1120 bytes on disk.
+        // A 2600-byte disk quota fits 2 files, forcing LRU eviction on the 3rd.
+        let cfg = DiskPrefixConfig {
+            cache_dir: tmp.path(),
+            rank: 1u32,
+            kv_bits: 8u32,
+            max_disk_bytes: 2600u64,
+            max_write_bytes_per_hour: 4000u64,
+        }
+        let store = DiskPrefixStore.open(cfg)?
+
+        let p1 = gen_incompressible_bytes(1024u64, 1u64)
+        let p2 = gen_incompressible_bytes(1024u64, 2u64)
+        let p3 = gen_incompressible_bytes(1024u64, 3u64)
+        let p4 = gen_incompressible_bytes(1024u64, 4u64)
+
+        let m1 = PrefixMeta.raw_blob(1u32, 8u32, 1024u64)
+        let t0: u64 = 100_000_000u64
+
+        assert (store.save_at(1u64, m1, p1.view_of(), t0)? is .Written { .. })
+        assert (store.save_at(2u64, m1, p2.view_of(), t0 + 1_000u64)? is .Written { .. })
+        assert store.entry_count() == 2u64
+
+        // Touch rid=1 via load so rid=2 becomes the LRU victim!
+        let loaded1 = store.load_at(1u64)?
+        assert std.bytes.cmp(loaded1.raw_payload.view_of(), p1.view_of()) == .Equal
+
+        // Saving rid=3 exceeds 2600B disk cap -> evicts rid=2 (LRU), keeping rid=1 and rid=3.
+        assert (store.save_at(3u64, m1, p3.view_of(), t0 + 2_000u64)? is .Written { .. })
+        assert store.entry_count() == 2u64
+        assert store.contains(1u64)
+        assert !store.contains(2u64)
+        assert store.contains(3u64)
+        assert !std.sys.Fs.exists(store.path_for(2u64))?
+        assert store.total_disk_bytes() <= 2600u64
+
+        // 4th write within the same hour exceeds the 4000B/hr SSD wear cap -> BudgetExceeded.
+        let skipped = store.save_at(4u64, m1, p4.view_of(), t0 + 3_000u64)?
+        assert skipped == .BudgetExceeded
+        assert !store.contains(4u64)
+
+        // After 1 hour elapses, write budget resets and rid=4 succeeds.
+        let after_hr = t0 + DEFAULT_WINDOW_NS + 10_000u64
+        assert (store.save_at(4u64, m1, p4.view_of(), after_hr)? is .Written { .. })
+        assert store.contains(4u64)
+        assert store.total_disk_bytes() <= 2600u64
+
+        let st = store.stats(after_hr)
+        assert st.entries == 2u64
+        assert st.spills == 4u64
+        assert st.budget_skips == 1u64
+
+        // Re-opening a store in the same directory discovers existing `.q4pfx` files.
+        let reopened = DiskPrefixStore.open(DiskPrefixConfig {
+            cache_dir: tmp.path(),
+            rank: 1u32,
+            kv_bits: 8u32,
+            max_disk_bytes: 2600u64,
+            max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
+        })?
+        assert reopened.entry_count() == 2u64
+        let reloaded4 = reopened.load_at(4u64)?
+        assert std.bytes.cmp(reloaded4.raw_payload.view_of(), p4.view_of()) == .Equal
+        reopened.clear()
+        assert reopened.entry_count() == 0u64
+    }
+}
+
+test "DiskPrefixConfig.with_gb and owned run_spill_worker over Channel<SpillJob>" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_owned")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = tmp.path()
+        let cfg = DiskPrefixConfig.with_gb(dir, 2u32, 4u32, 0.5f64, 4.0f64)
+        assert cfg.max_disk_bytes == 536_870_912u64
+        assert cfg.max_write_bytes_per_hour == 4_294_967_296u64
+
+        let ch = std.sync.Channel.new<SpillJob>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+
+        let p7 = gen_compressible_bytes(2048u64, 0x07u8)
+        let (store_out, stats) = scope {
+            let worker = fork {
+                let s = DiskPrefixStore.open(DiskPrefixConfig.with_gb(dir, 2u32, 4u32, 0.5f64, 4.0f64))?
+                run_spill_worker(ch, move s)
+            }
+            let send_res = sink.send(SpillJob {
+                rid: 7u64,
+                meta: PrefixMeta.raw_blob(2u32, 4u32, p7.len()),
+                raw_payload: p7.clone(),
+                now_ns: 5_000_000u64,
+            })
+            assert (send_res is .Ok(_))
+            std.sync.Sink.release(move sink)
+            match std.tasks.Task.join(move worker) {
+                .Ok(pair) => pair,
+                .Err(e) => fail e,
+            }
+        }
+        assert stats.written == 1u64
+        assert stats.failed == 0u64
+        let loaded = store_out.load_at(7u64)?
+        assert std.bytes.cmp(loaded.raw_payload.view_of(), p7.view_of()) == .Equal
+    }
+}
+
+test "async background writer via Channel<SpillJob> persists snapshots cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_async")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = DiskPrefixStore.open(DiskPrefixConfig {
+            cache_dir: tmp.path(),
+            rank: 0u32,
+            kv_bits: 8u32,
+            max_disk_bytes: 16_777_216u64,
+            max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
+        })?
+        let shared_store = Shared.new_mutex(move store)
+        defer Shared.release_mutex(move shared_store)
+        let ch = std.sync.Channel.new<SpillJob>(8u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+
+        let p10 = gen_compressible_bytes(4096u64, 0x10u8)
+        let p20 = gen_incompressible_bytes(2048u64, 0x20u64)
+
+        let worker_stats = scope {
+            let worker = fork {
+                let s_ref = shared_store.share()
+                defer Shared.release_mutex(move s_ref)
+                run_spill_worker_shared(ch, s_ref)
+            }
+            let r1 = sink.send(SpillJob {
+                rid: 10u64,
+                meta: PrefixMeta.raw_blob(0u32, 8u32, p10.len()),
+                raw_payload: p10.clone(),
+                now_ns: 1_000_000u64,
+            })
+            assert (r1 is .Ok(_))
+            let r2 = sink.send(SpillJob {
+                rid: 20u64,
+                meta: PrefixMeta.raw_blob(0u32, 8u32, p20.len()),
+                raw_payload: p20.clone(),
+                now_ns: 2_000_000u64,
+            })
+            assert (r2 is .Ok(_))
+            std.sync.Sink.release(move sink)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        assert worker_stats.written == 2u64
+        assert worker_stats.budget_skipped == 0u64
+        assert worker_stats.failed == 0u64
+
+        let (ok10, ok20, entries_cnt) = Shared.with_mutex(shared_store) { mut s =>
+            let l10 = s.load_at(10u64)?
+            let l20 = s.load_at(20u64)?
+            let m10 = std.bytes.cmp(l10.raw_payload.view_of(), p10.view_of()) == .Equal
+            let m20 = std.bytes.cmp(l20.raw_payload.view_of(), p20.view_of()) == .Equal
+            (m10, m20, s.entry_count())
+        }
+        assert ok10
+        assert ok20
+        assert entries_cnt == 2u64
+    }
+}
+
+/// Fast generator for incompressible bytes (`> 64 KiB` LZ4 max match distance period).
+priv fn gen_fast_incompressible(len: u64, seed: u64) -> Vec<u8> {
+    let chunk_len = if len < 131_072u64 { len } else { 131_072u64 }
+    let chunk = gen_incompressible_bytes(chunk_len, seed)
+    let out = std.bytes.Bytes.with_capacity(len)
+    let remaining = len
+    while remaining > 0u64 {
+        let take = if remaining < chunk_len { remaining } else { chunk_len }
+        out.push_bytes(chunk.view_of()[0u64..take])
+        remaining -= take
+    }
+    out.into_vec()
+}
+
+/// Fast generator for repetitive compressible bytes of arbitrary size.
+priv fn gen_fast_compressible(len: u64, pattern_tag: u8) -> Vec<u8> {
+    let chunk_len = if len < 65_536u64 { len } else { 65_536u64 }
+    let chunk = gen_compressible_bytes(chunk_len, pattern_tag)
+    let out = std.bytes.Bytes.with_capacity(len)
+    let remaining = len
+    while remaining > 0u64 {
+        let take = if remaining < chunk_len { remaining } else { chunk_len }
+        out.push_bytes(chunk.view_of()[0u64..take])
+        remaining -= take
+    }
+    out.into_vec()
+}
+
+test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc" {
+    assert MAX_RETAINED_ENCODER_BYTES == 8_388_608u64
+
+    // 1. Oversized hint in with_capacity does not pre-retain oversized buffers.
+    let hinted = PrefixEncoder.with_capacity(20_000_000u64)
+    assert hinted.comp_capacity() == 0u64
+    assert hinted.out_capacity() == 0u64
+
+    let enc = PrefixEncoder.new()
+
+    // 2. Normal <= 8 MiB spill (256 KiB): stays warmed across release_oversized and is 0-alloc.
+    let small_raw = gen_fast_compressible(262_144u64, 0x22u8)
+    let small_meta = PrefixMeta.raw_blob(0u32, 84u32, small_raw.len())
+    let info_s1 = enc.encode_prefix(small_meta, small_raw.view_of())?
+    assert info_s1.codec == CODEC_LZ4
+    let comp_cap_s = enc.comp_capacity()
+    let out_cap_s = enc.out_capacity()
+    assert comp_cap_s > 0u64 && comp_cap_s <= MAX_RETAINED_ENCODER_BYTES
+    assert out_cap_s > 0u64 && out_cap_s <= MAX_RETAINED_ENCODER_BYTES
+    enc.release_oversized()
+    assert enc.comp_capacity() == comp_cap_s
+    assert enc.out_capacity() == out_cap_s
+
+    let allocs_before_small = std.perf.heap_allocs()
+    let info_s2 = enc.encode_prefix(small_meta, small_raw.view_of())?
+    let allocs_after_small = std.perf.heap_allocs()
+    assert info_s2 == info_s1
+    assert allocs_after_small == allocs_before_small
+
+    // 3. Exact 8 MiB compressible spill stays within watermark and hits 0-alloc on steady state.
+    let exact8_raw = gen_fast_compressible(MAX_RETAINED_ENCODER_BYTES, 0x33u8)
+    let exact8_meta = PrefixMeta.raw_blob(0u32, 84u32, exact8_raw.len())
+    let info_8a = enc.encode_prefix(exact8_meta, exact8_raw.view_of())?
+    assert info_8a.codec == CODEC_LZ4
+    enc.release_oversized()
+    assert enc.comp_capacity() > 0u64 && enc.comp_capacity() <= MAX_RETAINED_ENCODER_BYTES
+    assert enc.out_capacity() > 0u64 && enc.out_capacity() <= MAX_RETAINED_ENCODER_BYTES
+    let allocs_before_8m = std.perf.heap_allocs()
+    let info_8b = enc.encode_prefix(exact8_meta, exact8_raw.view_of())?
+    let allocs_after_8m = std.perf.heap_allocs()
+    assert info_8b == info_8a
+    assert allocs_after_8m == allocs_before_8m
+
+    // 4. Oversized (> 8 MiB) incompressible spill (9 MiB): comp_buf freed immediately,
+    //    bytes() still valid for caller, and release_oversized() frees out_buf to 0.
+    let big_incomp = gen_fast_incompressible(9_437_184u64, 0x55AA_1234u64)
+    let big_incomp_meta = PrefixMeta.raw_blob(1u32, 4u32, big_incomp.len())
+    let info_big_raw = enc.encode_prefix(big_incomp_meta, big_incomp.view_of())?
+    assert info_big_raw.codec == CODEC_RAW
+    assert enc.comp_capacity() == 0u64
+    assert enc.out_capacity() > MAX_RETAINED_ENCODER_BYTES
+    let dec_big_raw = decode_prefix(enc.bytes(), 1u32, 4u32)?
+    assert dec_big_raw.raw_payload.len() == big_incomp.len()
+    assert std.bytes.cmp(dec_big_raw.raw_payload.view_of(), big_incomp.view_of()) == .Equal
+    enc.release_oversized()
+    assert enc.comp_capacity() == 0u64
+    assert enc.out_capacity() == 0u64
+    assert enc.retained_bytes() <= MAX_RETAINED_ENCODER_BYTES
+
+    // 5. Oversized (> 8 MiB) compressible spill (10 MiB): comp_buf freed immediately, LZ4 roundtrips.
+    let big_comp = gen_fast_compressible(10_485_760u64, 0x44u8)
+    let big_comp_meta = PrefixMeta.raw_blob(1u32, 8u32, big_comp.len())
+    let info_big_lz4 = enc.encode_prefix(big_comp_meta, big_comp.view_of())?
+    assert info_big_lz4.codec == CODEC_LZ4
+    assert enc.comp_capacity() == 0u64
+    let dec_big_lz4 = decode_prefix(enc.bytes(), 1u32, 8u32)?
+    assert std.bytes.cmp(dec_big_lz4.raw_payload.view_of(), big_comp.view_of()) == .Equal
+    enc.release_oversized()
+    assert enc.comp_capacity() == 0u64
+    assert enc.out_capacity() <= MAX_RETAINED_ENCODER_BYTES
+
+    // 6. Direct caller omitting release_oversized() after > 8 MiB encode still shrinks on next small encode.
+    let _ = enc.encode_prefix(big_incomp_meta, big_incomp.view_of())?
+    assert enc.out_capacity() > MAX_RETAINED_ENCODER_BYTES
+    let _ = enc.encode_prefix(small_meta, small_raw.view_of())?
+    assert enc.comp_capacity() <= MAX_RETAINED_ENCODER_BYTES
+    assert enc.out_capacity() <= MAX_RETAINED_ENCODER_BYTES
+    let allocs_before_re = std.perf.heap_allocs()
+    let _ = enc.encode_prefix(small_meta, small_raw.view_of())?
+    let allocs_after_re = std.perf.heap_allocs()
+    assert allocs_after_re == allocs_before_re
+
+    // 7. DiskPrefixStore.save_at reclaims oversized encoder buffers on both Written and BudgetExceeded.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_shrink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = DiskPrefixStore.open(DiskPrefixConfig {
+            cache_dir: tmp.path(),
+            rank: 1u32,
+            kv_bits: 4u32,
+            max_disk_bytes: 33_554_432u64,
+            max_write_bytes_per_hour: 12_000_000u64,
+        })?
+        let out_ok = store.save_at(10u64, big_incomp_meta, big_incomp.view_of(), 1_000_000u64)?
+        assert (out_ok is .Written { .. })
+        assert store.encoder_retained_bytes() <= 4096u64
+        let reloaded = store.load_at(10u64)?
+        assert std.bytes.cmp(reloaded.raw_payload.view_of(), big_incomp.view_of()) == .Equal
+
+        // Second 9 MiB spill exceeds 12 MB/hr wear cap -> BudgetExceeded and still 0 oversized retention.
+        let out_skip = store.save_at(11u64, big_incomp_meta, big_incomp.view_of(), 2_000_000u64)?
+        assert out_skip == .BudgetExceeded
+        assert store.encoder_retained_bytes() <= 4096u64
+    }
+}
+
+test "SpillQueue bounds in-flight bytes under try_send, backpressure, oversized job, and close" {
+    assert DEFAULT_MAX_INFLIGHT_SPILL_BYTES == 268_435_456u64
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_spillq")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. try_send rejects second 200 KiB job under a 256 KiB in-flight byte cap, accepts 32 KiB.
+        let cap_bytes: u64 = 262_144u64
+        let (ch1, sink1) = open_spill_queue(cap_bytes, 8u64)
+        defer release_spill_channel(move ch1)
+
+        let p200a = gen_fast_incompressible(204_800u64, 0xA1u64)
+        let p200b = gen_fast_incompressible(204_800u64, 0xA2u64)
+        let p32 = gen_fast_compressible(32_768u64, 0xA3u8)
+
+        let r_a = sink1.try_send(SpillJob {
+            rid: 1u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p200a.len()),
+            raw_payload: p200a.clone(),
+            now_ns: 1_000_000u64,
+        })
+        assert (r_a is .Ok(_))
+        assert sink1.inflight_bytes() == 204_800u64
+        assert ch1.len() == 1u64
+
+        let r_b = sink1.try_send(SpillJob {
+            rid: 2u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p200b.len()),
+            raw_payload: p200b.clone(),
+            now_ns: 1_000_001u64,
+        })
+        match r_b {
+            .Err(.Full { job }) => {
+                assert job.rid == 2u64
+                assert job.raw_payload.len() == 204_800u64
+            }
+            _ => assert false,
+        }
+        assert sink1.inflight_bytes() == 204_800u64
+
+        let r_c = sink1.try_send(SpillJob {
+            rid: 3u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p32.len()),
+            raw_payload: p32.clone(),
+            now_ns: 1_000_002u64,
+        })
+        assert (r_c is .Ok(_))
+        assert sink1.inflight_bytes() == 237_568u64
+
+        let dir1 = tmp.path()
+        let (store1, st1) = scope {
+            let worker = fork {
+                let s = DiskPrefixStore.open(DiskPrefixConfig {
+                    cache_dir: dir1.clone(),
+                    rank: 0u32,
+                    kv_bits: 4u32,
+                    max_disk_bytes: 16_777_216u64,
+                    max_write_bytes_per_hour: DEFAULT_MAX_WRITE_BYTES_PER_HOUR,
+                })?
+                run_spill_queue_worker(ch1, move s)
+            }
+            SpillSink.release(move sink1)
+            match std.tasks.Task.join(move worker) {
+                .Ok(pair) => pair,
+                .Err(e) => fail e,
+            }
+        }
+        assert st1.written == 2u64
+        assert st1.failed == 0u64
+        assert st1.peak_inflight_bytes == 237_568u64
+        assert st1.peak_inflight_bytes <= cap_bytes
+        assert std.bytes.cmp(store1.load_at(1u64)?.raw_payload.view_of(), p200a.view_of()) == .Equal
+        assert std.bytes.cmp(store1.load_at(3u64)?.raw_payload.view_of(), p32.view_of()) == .Equal
+
+        // 2. Backpressured send serializes 4 x 200 KiB jobs under 256 KiB budget (peak never stacks 2x).
+        let shared_store = Shared.new_mutex(move store1)
+        defer Shared.release_mutex(move shared_store)
+        let (ch2, sink2) = open_spill_queue(cap_bytes, 8u64)
+        defer release_spill_channel(move ch2)
+
+        let st2 = scope {
+            let worker = fork {
+                let s_ref = shared_store.share()
+                defer Shared.release_mutex(move s_ref)
+                run_spill_queue_worker_shared(ch2, s_ref)
+            }
+            for i in 0u64..4u64 {
+                let payload = gen_fast_incompressible(204_800u64, 0xB0u64 + i)
+                let send_ok = sink2.send(SpillJob {
+                    rid: 10u64 + i,
+                    meta: PrefixMeta.raw_blob(0u32, 4u32, payload.len()),
+                    raw_payload: move payload,
+                    now_ns: 2_000_000u64 + i,
+                })
+                assert (send_ok is .Ok(_))
+            }
+            SpillSink.release(move sink2)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert st2.written == 4u64
+        assert st2.failed == 0u64
+        assert st2.peak_inflight_bytes <= cap_bytes
+
+        // 3. Single oversized job (> max_inflight_bytes) drains prior jobs and completes without deadlock.
+        let (ch3, sink3) = open_spill_queue(cap_bytes, 8u64)
+        defer release_spill_channel(move ch3)
+        let p300 = gen_fast_incompressible(307_200u64, 0xC1u64)
+        let st3 = scope {
+            let worker = fork {
+                let s_ref = shared_store.share()
+                defer Shared.release_mutex(move s_ref)
+                run_spill_queue_worker_shared(ch3, s_ref)
+            }
+            assert (sink3.send(SpillJob {
+                rid: 20u64,
+                meta: PrefixMeta.raw_blob(0u32, 4u32, p200a.len()),
+                raw_payload: p200a.clone(),
+                now_ns: 3_000_000u64,
+            }) is .Ok(_))
+            assert (sink3.send(SpillJob {
+                rid: 21u64,
+                meta: PrefixMeta.raw_blob(0u32, 4u32, p300.len()),
+                raw_payload: p300.clone(),
+                now_ns: 3_000_001u64,
+            }) is .Ok(_))
+            assert (sink3.send(SpillJob {
+                rid: 22u64,
+                meta: PrefixMeta.raw_blob(0u32, 4u32, p32.len()),
+                raw_payload: p32.clone(),
+                now_ns: 3_000_002u64,
+            }) is .Ok(_))
+            SpillSink.release(move sink3)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert st3.written == 3u64
+        assert st3.failed == 0u64
+        assert st3.peak_inflight_bytes == 307_200u64
+        let ok_21 = Shared.with_mutex(shared_store) { mut s =>
+            let loaded = s.load_at(21u64)?
+            std.bytes.cmp(loaded.raw_payload.view_of(), p300.view_of()) == .Equal
+        }
+        assert ok_21
+
+        // 4. Closing a spill channel drains buffered jobs, zeroes inflight_bytes, and rejects new sends.
+        let (ch4, sink4) = open_spill_queue(cap_bytes, 4u64)
+        defer release_spill_channel(move ch4)
+        assert (sink4.try_send(SpillJob {
+            rid: 30u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p32.len()),
+            raw_payload: p32.clone(),
+            now_ns: 4_000_000u64,
+        }) is .Ok(_))
+        assert sink4.inflight_bytes() == 32_768u64
+        close_spill_channel(ch4)
+        assert sink4.inflight_bytes() == 0u64
+        assert (sink4.try_send(SpillJob {
+            rid: 31u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p32.len()),
+            raw_payload: p32.clone(),
+            now_ns: 4_000_001u64,
+        }) is .Err(.Closed { .. }))
+        assert (sink4.send(SpillJob {
+            rid: 32u64,
+            meta: PrefixMeta.raw_blob(0u32, 4u32, p32.len()),
+            raw_payload: p32.clone(),
+            now_ns: 4_000_002u64,
+        }) is .Err(.Closed { .. }))
+        SpillSink.release(move sink4)
+    }
+}
+
+test "zero-copy decode_prefix rejects inflated raw_len header fail-closed" {
+    let payload = gen_compressible_bytes(4096u64, 0x66u8)
+    let meta = PrefixMeta.raw_blob(0u32, 8u32, payload.len())
+    let scratch = lz4.CompressScratch.new()
+    let blob = encode_prefix(meta, payload.view_of(), mut scratch)?
+    assert blob[5u64] == CODEC_LZ4
+
+    // Tamper header raw_len ([26..34] BE) to 1 GiB (0x4000_0000) on a tiny compressed payload.
+    blob.items.set(26u64, 0u8)
+    blob.items.set(27u64, 0u8)
+    blob.items.set(28u64, 0u8)
+    blob.items.set(29u64, 0u8)
+    blob.items.set(30u64, 0x40u8)
+    blob.items.set(31u64, 0u8)
+    blob.items.set(32u64, 0u8)
+    blob.items.set(33u64, 0u8)
+
+    let res_pfx = try decode_prefix(blob.view_of(), 0u32, 8u32)
+    assert (res_pfx is .Err(.LengthMismatch { expected: 4096u64, actual: 1_073_741_824u64 }))
+
+    let res_frm = try decode_frame(blob.view_of(), 0u32, 8u32)
+    assert (res_frm is .Err(.LengthMismatch { .. }) | .Err(.DecompressFailed))
+}

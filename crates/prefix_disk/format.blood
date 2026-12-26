@@ -1,0 +1,1248 @@
+namespace qwen4_prefix_disk
+
+/// Big-endian 34-byte `.q4pfx` v1 header matching Python `struct.pack("!4sBBIIIQQ", ...)`.
+///
+/// Layout:
+/// - `[0..4]`   magic (`"Q4PX"`)
+/// - `[4]`      version (`1`)
+/// - `[5]`      codec (`0` = raw, `1` = LZ4)
+/// - `[6..10]`  rank (`u32` BE)
+/// - `[10..14]` kv_bits (`u32` BE)
+/// - `[14..18]` crc32 (`u32` BE, IEEE CRC-32 over uncompressed raw payload)
+/// - `[18..26]` meta_len (`u64` BE, UTF-8 JSON metadata byte length)
+/// - `[26..34]` raw_len (`u64` BE, uncompressed payload byte length)
+@derive(Copy, Eq, Show)
+pub struct PrefixHeader {
+    pub version: u8
+    pub codec: u8
+    pub rank: u32
+    pub kv_bits: u32
+    pub crc32: u32
+    pub meta_len: u64
+    pub raw_len: u64
+}
+
+/// Supported tensor element types matching `_MX_TO_TAG` in `prefix_disk.py`.
+@derive(Copy, Eq, Show)
+pub enum TensorDType {
+    Bf16
+    F32
+    F16
+    I32
+    I64
+    U32
+    U16
+    U8
+}
+
+/// Wire tag string used in `.q4pfx` JSON metadata (`"bf16"`, `"f32"`, etc.).
+pub fn TensorDType.tag(dt: TensorDType) -> str {
+    match dt {
+        .Bf16 => "bf16",
+        .F32 => "f32",
+        .F16 => "f16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U32 => "u32",
+        .U16 => "u16",
+        .U8 => "u8",
+    }
+}
+
+/// Byte width of one element of `dt`.
+pub fn TensorDType.elem_bytes(dt: TensorDType) -> u64 {
+    match dt {
+        .Bf16 => 2u64,
+        .F32 => 4u64,
+        .F16 => 2u64,
+        .I32 => 4u64,
+        .I64 => 8u64,
+        .U32 => 4u64,
+        .U16 => 2u64,
+        .U8 => 1u64,
+    }
+}
+
+/// Parses a dtype tag byte slice (`"bf16"`, `"f32"`, ...).
+pub fn TensorDType.from_tag_bytes(tag: [u8]) -> TensorDType fails { PrefixError } {
+    if std.bytes.cmp(tag, "bf16") == .Equal { return .Bf16 }
+    if std.bytes.cmp(tag, "f32") == .Equal { return .F32 }
+    if std.bytes.cmp(tag, "f16") == .Equal { return .F16 }
+    if std.bytes.cmp(tag, "i32") == .Equal { return .I32 }
+    if std.bytes.cmp(tag, "i64") == .Equal { return .I64 }
+    if std.bytes.cmp(tag, "u32") == .Equal { return .U32 }
+    if std.bytes.cmp(tag, "u16") == .Equal { return .U16 }
+    if std.bytes.cmp(tag, "u8") == .Equal { return .U8 }
+    fail PrefixError.InvalidMeta { detail: "unknown tensor dtype tag" }
+}
+
+/// Descriptor for one contiguous tensor slice in the uncompressed payload (`[shape, tag, byte_len]`).
+@derive(Eq, Show)
+pub struct TensorDesc {
+    pub shape: Vec<u64>
+    pub dtype: TensorDType
+    pub byte_len: u64
+}
+
+/// Constructs a validated `TensorDesc` computing `byte_len = product(shape) * elem_bytes`.
+pub fn TensorDesc.from_shape(move shape: Vec<u64>, dtype: TensorDType) -> TensorDesc fails { PrefixError } {
+    let nbytes = compute_tensor_bytes(shape.view_of(), dtype)?
+    TensorDesc { shape, dtype, byte_len: nbytes }
+}
+
+/// Verifies that `product(shape) * elem_bytes == byte_len` without overflow.
+pub fn TensorDesc.validate(td: TensorDesc) fails { PrefixError } {
+    let expected = compute_tensor_bytes(td.shape.view_of(), td.dtype)?
+    if expected != td.byte_len {
+        fail PrefixError.LengthMismatch { expected, actual: td.byte_len }
+    }
+}
+
+/// Ring-tail sparse indexer metadata for a QSA layer.
+@derive(Eq, Show)
+pub struct RingTailMeta {
+    pub pooled_blocks: u64
+    pub raw_base_offset: u64
+    pub index_offset: u64
+    pub pooled_keys: Option<TensorDesc> = .None
+    pub tail_keys: Option<TensorDesc> = .None
+    pub tail_pos: Option<TensorDesc> = .None
+}
+
+/// Linear (non-ring-tail) indexer metadata for a QSA layer.
+@derive(Eq, Show)
+pub struct LinearIndexMeta {
+    pub index_offset: u64
+    pub index_keys: Option<TensorDesc> = .None
+    pub index_pos: Option<TensorDesc> = .None
+}
+
+/// QSA KV cache layer metadata (`kind = "qsa_q"` when `quantized == true`, `"qsa_f"` otherwise).
+@derive(Eq, Show)
+pub struct QsaLayerMeta {
+    pub quantized: bool
+    pub offset: u64
+    pub k_bits: u32 = 0u32
+    pub v_bits: u32 = 0u32
+    pub group_size: u32 = 0u32
+    pub keys: Vec<TensorDesc>
+    pub values: Vec<TensorDesc>
+    pub ring_tail: Option<RingTailMeta> = .None
+    pub linear_index: Option<LinearIndexMeta> = .None
+}
+
+/// ArraysCache layer metadata (`kind = "arr"`), covering GDN conv/state tensors and PLE slots.
+@derive(Eq, Show)
+pub struct ArrLayerMeta {
+    pub slots: Vec<Option<TensorDesc>>
+}
+
+/// Per-layer metadata entry inside `PrefixMeta.layers`.
+@derive(Eq, Show)
+pub enum LayerMeta {
+    Qsa(QsaLayerMeta)
+    Arr(ArrLayerMeta)
+}
+
+/// Top-level UTF-8 JSON metadata block embedded in `.q4pfx` v1 files.
+@derive(Eq, Show)
+pub struct PrefixMeta {
+    pub rank: u32
+    pub kv_bits: u32
+    pub layers: Vec<LayerMeta>
+    pub mtp_layers: Vec<QsaLayerMeta> = []
+    pub mtp_snap_offset: u64 = 0u64
+    pub mtp_pending_hidden: Option<TensorDesc> = .None
+    pub ple_history: Vec<i64> = []
+}
+
+/// Convenience `PrefixMeta` wrapping a single contiguous `u8` payload blob of `byte_len` bytes.
+pub fn PrefixMeta.raw_blob(rank: u32, kv_bits: u32, byte_len: u64) -> PrefixMeta {
+    if byte_len == 0u64 {
+        return PrefixMeta { rank, kv_bits, layers: [] }
+    }
+    let sh: Vec<u64> = [byte_len]
+    let td = TensorDesc { shape: move sh, dtype: .U8, byte_len }
+    let slots: Vec<Option<TensorDesc>> = [.Some(move td)]
+    let layers: Vec<LayerMeta> = [.Arr(ArrLayerMeta { slots: move slots })]
+    PrefixMeta { rank, kv_bits, layers: move layers }
+}
+
+/// Summary of an encoded `.q4pfx` v1 frame.
+@derive(Copy, Eq, Show)
+pub struct EncodedFrameInfo {
+    pub codec: u8
+    pub crc32: u32
+    pub meta_len: u64
+    pub raw_len: u64
+    pub payload_len: u64
+    pub total_len: u64
+}
+
+/// Decoded low-level `.q4pfx` v1 frame (header + verified raw metadata bytes + verified raw payload).
+pub struct DecodedFrame {
+    pub header: PrefixHeader
+    pub meta_json: Vec<u8>
+    pub raw_payload: Vec<u8>
+}
+
+/// Decoded high-level `.q4pfx` v1 prefix snapshot (validated header + parsed `PrefixMeta` + raw payload).
+pub struct DecodedPrefix {
+    pub header: PrefixHeader
+    pub meta: PrefixMeta
+    pub raw_payload: Vec<u8>
+}
+
+/// Maximum per-buffer retained capacity (8 MiB) kept warm across spills in `PrefixEncoder`.
+///
+/// Normal spills (`<= 8 MiB`) keep `comp_buf` and `out_buf` warmed for the zero-allocation fast
+/// path. After any oversized spill (`> 8 MiB`), oversized buffers are reset back to empty
+/// `std.bytes.Bytes.new()` so dirty RSS is reclaimed immediately on 8 GB hosts.
+pub const MAX_RETAINED_ENCODER_BYTES: u64 = 8_388_608u64
+
+/// Reusable encoder keeping `lz4.CompressScratch` and scratch buffers across saves (zero-alloc after warmup).
+pub struct PrefixEncoder {
+    priv lz4_scratch: lz4.CompressScratch
+    priv comp_buf: std.bytes.Bytes
+    priv meta_buf: std.bytes.Bytes
+    priv out_buf: std.bytes.Bytes
+}
+
+/// Creates a fresh `PrefixEncoder`.
+pub fn PrefixEncoder.new() -> PrefixEncoder {
+    PrefixEncoder {
+        lz4_scratch: lz4.CompressScratch.new(),
+        comp_buf: std.bytes.Bytes.new(),
+        meta_buf: std.bytes.Bytes.new(),
+        out_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Creates a `PrefixEncoder` pre-sized for payloads around `raw_hint` bytes.
+///
+/// Hints exceeding `MAX_RETAINED_ENCODER_BYTES` start with empty scratch/output buffers so
+/// oversized transient allocations are never pre-retained across spills.
+pub fn PrefixEncoder.with_capacity(raw_hint: u64) -> PrefixEncoder {
+    if raw_hint == 0u64 || raw_hint > MAX_RETAINED_ENCODER_BYTES {
+        return PrefixEncoder {
+            lz4_scratch: lz4.CompressScratch.new(),
+            comp_buf: std.bytes.Bytes.new(),
+            meta_buf: std.bytes.Bytes.with_capacity(4096u64),
+            out_buf: std.bytes.Bytes.new(),
+        }
+    }
+    let comp_cap = if raw_hint > MAX_RETAINED_ENCODER_BYTES - 64u64 {
+        MAX_RETAINED_ENCODER_BYTES
+    } else {
+        raw_hint + 64u64
+    }
+    let out_overhead = HEADER_SIZE + 4096u64
+    let out_cap = if raw_hint > MAX_RETAINED_ENCODER_BYTES - out_overhead {
+        MAX_RETAINED_ENCODER_BYTES
+    } else {
+        out_overhead + raw_hint
+    }
+    PrefixEncoder {
+        lz4_scratch: lz4.CompressScratch.new(),
+        comp_buf: std.bytes.Bytes.with_capacity(comp_cap),
+        meta_buf: std.bytes.Bytes.with_capacity(4096u64),
+        out_buf: std.bytes.Bytes.with_capacity(out_cap),
+    }
+}
+
+/// Borrows the most recently encoded `.q4pfx` wire bytes without copying.
+pub fn PrefixEncoder.bytes(enc: PrefixEncoder) -> [u8] from { enc } {
+    enc.out_buf.view_of()
+}
+
+/// Releases any internal scratch/output buffer whose capacity exceeds `MAX_RETAINED_ENCODER_BYTES`,
+/// keeping `<= 8 MiB` buffers warmed for the zero-allocation fast path.
+pub fn PrefixEncoder.release_oversized(mut enc: PrefixEncoder) {
+    if enc.comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        enc.comp_buf = std.bytes.Bytes.new()
+    }
+    if enc.out_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        enc.out_buf = std.bytes.Bytes.new()
+    }
+    if enc.meta_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        enc.meta_buf = std.bytes.Bytes.new()
+    }
+}
+
+/// Current backing capacity of the internal LZ4 scratch buffer in bytes.
+pub fn PrefixEncoder.comp_capacity(enc: PrefixEncoder) -> u64 {
+    enc.comp_buf.cap()
+}
+
+/// Current backing capacity of the internal encoded frame buffer in bytes.
+pub fn PrefixEncoder.out_capacity(enc: PrefixEncoder) -> u64 {
+    enc.out_buf.cap()
+}
+
+/// Total backing capacity retained across `comp_buf`, `meta_buf`, and `out_buf` in bytes.
+pub fn PrefixEncoder.retained_bytes(enc: PrefixEncoder) -> u64 {
+    enc.comp_buf.cap().wrapping_add(enc.meta_buf.cap()).wrapping_add(enc.out_buf.cap())
+}
+
+/// Encodes raw metadata JSON bytes + raw payload into `enc`'s internal buffers (reusing `lz4.CompressScratch`).
+pub fn PrefixEncoder.encode_frame(
+    mut enc: PrefixEncoder,
+    rank: u32,
+    kv_bits: u32,
+    meta_json: [u8],
+    raw_payload: [u8],
+) -> EncodedFrameInfo fails { PrefixError } {
+    encode_frame_into(
+        rank,
+        kv_bits,
+        meta_json,
+        raw_payload,
+        mut enc.lz4_scratch,
+        mut enc.comp_buf,
+        mut enc.out_buf,
+    )?
+}
+
+/// Validates `meta`, serializes it to compact UTF-8 JSON, and encodes a `.q4pfx` v1 frame into `enc`.
+pub fn PrefixEncoder.encode_prefix(
+    mut enc: PrefixEncoder,
+    meta: PrefixMeta,
+    raw_payload: [u8],
+) -> EncodedFrameInfo fails { PrefixError } {
+    let expected = meta.expected_raw_bytes()?
+    if expected != raw_payload.len() {
+        fail PrefixError.LengthMismatch { expected, actual: raw_payload.len() }
+    }
+    if enc.meta_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        enc.meta_buf = std.bytes.Bytes.new()
+    } else {
+        enc.meta_buf.clear()
+    }
+    let json_res = try meta.encode_json_into(mut enc.meta_buf)
+    match json_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if enc.meta_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+                enc.meta_buf = std.bytes.Bytes.new()
+            }
+            fail e
+        }
+    }
+    let frame_res = try encode_frame_into(
+        meta.rank,
+        meta.kv_bits,
+        enc.meta_buf.view_of(),
+        raw_payload,
+        mut enc.lz4_scratch,
+        mut enc.comp_buf,
+        mut enc.out_buf,
+    )
+    if enc.meta_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        enc.meta_buf = std.bytes.Bytes.new()
+    }
+    match frame_res {
+        .Ok(info) => info,
+        .Err(e) => fail e,
+    }
+}
+
+/// Appends the exact 34-byte big-endian `.q4pfx` v1 header (`!4sBBIIIQQ`) to `out`.
+pub fn encode_header_into(hdr: PrefixHeader, mut out: std.bytes.Bytes) {
+    out.push_byte(MAGIC_B0)
+    out.push_byte(MAGIC_B1)
+    out.push_byte(MAGIC_B2)
+    out.push_byte(MAGIC_B3)
+    out.push_byte(hdr.version)
+    out.push_byte(hdr.codec)
+    out.push_u32_be(hdr.rank)
+    out.push_u32_be(hdr.kv_bits)
+    out.push_u32_be(hdr.crc32)
+    out.push_u64_be(hdr.meta_len)
+    out.push_u64_be(hdr.raw_len)
+}
+
+/// Encodes `hdr` into a freshly allocated 34-byte `Vec<u8>`.
+pub fn encode_header(hdr: PrefixHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    encode_header_into(hdr, mut out)
+    out.into_vec()
+}
+
+/// Decodes and validates the 34-byte big-endian `.q4pfx` v1 header at the start of `src`.
+pub fn decode_header(src: [u8]) -> PrefixHeader fails { PrefixError } {
+    if src.len() < HEADER_SIZE {
+        fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    }
+    if src[0u64] != MAGIC_B0 || src[1u64] != MAGIC_B1 || src[2u64] != MAGIC_B2 || src[3u64] != MAGIC_B3 {
+        fail PrefixError.InvalidMagic
+    }
+    let r = std.bytes.Reader.new(src[4u64..HEADER_SIZE])
+    let version = r.u8() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let codec = r.u8() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let rank = r.u32_be() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let kv_bits = r.u32_be() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let crc32 = r.u32_be() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let meta_len = r.u64_be() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+    let raw_len = r.u64_be() ?? fail PrefixError.Truncated { expected: HEADER_SIZE, actual: src.len() }
+
+    if version != VERSION {
+        fail PrefixError.UnsupportedVersion { got: version }
+    }
+    if codec != CODEC_RAW && codec != CODEC_LZ4 {
+        fail PrefixError.UnsupportedCodec { got: codec }
+    }
+    PrefixHeader { version, codec, rank, kv_bits, crc32, meta_len, raw_len }
+}
+
+/// Encodes a `.q4pfx` v1 frame into caller-owned buffers using hardware CRC-32 and `lz4.compress_block_slice`.
+/// Falls back to `CODEC_RAW` when `raw_payload` is empty, larger than `MAX_LZ4_RAW_BYTES`, or incompressible.
+pub fn encode_frame_into(
+    rank: u32,
+    kv_bits: u32,
+    meta_json: [u8],
+    raw_payload: [u8],
+    mut scratch: lz4.CompressScratch,
+    mut comp_buf: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) -> EncodedFrameInfo fails { PrefixError } {
+    let raw_len = raw_payload.len()
+    let meta_len = meta_json.len()
+    let hdr_plus_meta = checked_add_u64(HEADER_SIZE, meta_len)?
+    let crc = std.hash.crc32(raw_payload)
+
+    let codec: u8 = CODEC_RAW
+    let payload_len: u64 = raw_len
+
+    if raw_len > 1u64 && raw_len <= MAX_LZ4_RAW_BYTES {
+        let cap_need: u64 = if raw_len > MAX_RETAINED_ENCODER_BYTES - 32u64 && raw_len <= MAX_RETAINED_ENCODER_BYTES {
+            MAX_RETAINED_ENCODER_BYTES
+        } else {
+            raw_len + 32u64
+        }
+        if comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+            comp_buf = std.bytes.Bytes.zeroed(cap_need)
+        } else if comp_buf.len() < cap_need {
+            if comp_buf.cap() < cap_need && cap_need > MAX_RETAINED_ENCODER_BYTES / 2u64 {
+                comp_buf = std.bytes.Bytes.zeroed(cap_need)
+            } else {
+                comp_buf.resize(cap_need, 0u8)
+            }
+        }
+        let empty_dict: [u8] = raw_payload[0u64..0u64]
+        let c_len: u64 = match (try lz4.compress_block_slice_with_dict_accel(raw_payload, empty_dict, mut comp_buf.slice_mut(0u64, cap_need), 4u32, mut scratch)) {
+            .Ok(n) => n,
+            .Err(lz4.Error.OutputTooLarge) => 0u64,
+            .Err(_) => 0u64,
+        }
+        if c_len > 0u64 && c_len < raw_len {
+            codec = CODEC_LZ4
+            payload_len = c_len
+        } else if comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+            // Incompressible oversized payload: free comp_buf BEFORE allocating out_buf to halve peak RSS.
+            comp_buf = std.bytes.Bytes.new()
+        }
+    } else if comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        comp_buf = std.bytes.Bytes.new()
+    }
+
+    let total_len = match (try checked_add_u64(hdr_plus_meta, payload_len)) {
+        .Ok(n) => n,
+        .Err(e) => {
+            if comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+                comp_buf = std.bytes.Bytes.new()
+            }
+            fail e
+        }
+    }
+
+    if out.cap() > MAX_RETAINED_ENCODER_BYTES {
+        out = std.bytes.Bytes.with_capacity(total_len)
+    } else if out.cap() < total_len {
+        if total_len > MAX_RETAINED_ENCODER_BYTES / 2u64 {
+            out = std.bytes.Bytes.with_capacity(total_len)
+        } else {
+            out.clear()
+            out.reserve(total_len)
+        }
+    } else {
+        out.clear()
+    }
+
+    let hdr = PrefixHeader {
+        version: VERSION,
+        codec,
+        rank,
+        kv_bits,
+        crc32: crc,
+        meta_len,
+        raw_len,
+    }
+    encode_header_into(hdr, mut out)
+    out.push_bytes(meta_json)
+    if codec == CODEC_LZ4 {
+        out.push_bytes(comp_buf.view_range(0u64, payload_len))
+    } else {
+        out.push_bytes(raw_payload)
+    }
+
+    // Immediately release oversized LZ4 scratch buffer once compressed bytes are copied into `out`.
+    if comp_buf.cap() > MAX_RETAINED_ENCODER_BYTES {
+        comp_buf = std.bytes.Bytes.new()
+    }
+
+    EncodedFrameInfo {
+        codec,
+        crc32: crc,
+        meta_len,
+        raw_len,
+        payload_len,
+        total_len,
+    }
+}
+
+/// Convenience one-shot low-level `.q4pfx` frame encoder.
+pub fn encode_frame(
+    rank: u32,
+    kv_bits: u32,
+    meta_json: [u8],
+    raw_payload: [u8],
+    mut scratch: lz4.CompressScratch,
+) -> Vec<u8> fails { PrefixError } {
+    let comp_buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let _ = encode_frame_into(rank, kv_bits, meta_json, raw_payload, mut scratch, mut comp_buf, mut out)?
+    out.into_vec()
+}
+
+/// Convenience one-shot typed `.q4pfx` prefix encoder.
+pub fn encode_prefix(
+    meta: PrefixMeta,
+    raw_payload: [u8],
+    mut scratch: lz4.CompressScratch,
+) -> Vec<u8> fails { PrefixError } {
+    let expected = meta.expected_raw_bytes()?
+    if expected != raw_payload.len() {
+        fail PrefixError.LengthMismatch { expected, actual: raw_payload.len() }
+    }
+    let meta_buf = std.bytes.Bytes.with_capacity(512u64)
+    meta.encode_json_into(mut meta_buf)?
+    encode_frame(meta.rank, meta.kv_bits, meta_buf.view_of(), raw_payload, mut scratch)?
+}
+
+/// Decodes a low-level `.q4pfx` v1 frame, validating magic, version, rank, kv_bits, LZ4, and CRC-32.
+pub fn decode_frame(
+    blob: [u8],
+    expected_rank: u32,
+    expected_kv_bits: u32,
+) -> DecodedFrame fails { PrefixError } {
+    let hdr = decode_header(blob)?
+    if hdr.rank != expected_rank {
+        fail PrefixError.RankMismatch { expected: expected_rank, got: hdr.rank }
+    }
+    if hdr.kv_bits != expected_kv_bits {
+        fail PrefixError.KvBitsMismatch { expected: expected_kv_bits, got: hdr.kv_bits }
+    }
+    decode_frame_body(blob, hdr)?
+}
+
+/// Decodes a low-level `.q4pfx` v1 frame without checking rank or kv_bits (still validates magic, version, codec, LZ4, and CRC-32).
+pub fn decode_frame_any_owner(blob: [u8]) -> DecodedFrame fails { PrefixError } {
+    let hdr = decode_header(blob)?
+    decode_frame_body(blob, hdr)?
+}
+
+/// Decodes and strictly validates a typed `.q4pfx` v1 prefix snapshot (header + JSON metadata + payload layout + CRC-32).
+pub fn decode_prefix(
+    blob: [u8],
+    expected_rank: u32,
+    expected_kv_bits: u32,
+) -> DecodedPrefix fails { PrefixError } {
+    let hdr = decode_header(blob)?
+    if hdr.rank != expected_rank {
+        fail PrefixError.RankMismatch { expected: expected_rank, got: hdr.rank }
+    }
+    if hdr.kv_bits != expected_kv_bits {
+        fail PrefixError.KvBitsMismatch { expected: expected_kv_bits, got: hdr.kv_bits }
+    }
+    if blob.len() < HEADER_SIZE {
+        fail PrefixError.Truncated { expected: HEADER_SIZE, actual: blob.len() }
+    }
+    let rem = blob.len() - HEADER_SIZE
+    if hdr.meta_len > rem {
+        let exp = HEADER_SIZE.wrapping_add(hdr.meta_len)
+        fail PrefixError.Truncated { expected: exp, actual: blob.len() }
+    }
+    let meta_end = HEADER_SIZE + hdr.meta_len
+    let meta_slice = blob[HEADER_SIZE..meta_end]
+    let payload_slice = blob[meta_end..blob.len()]
+
+    // Parse & validate metadata directly on `blob[34..meta_end]` (zero-copy) before allocating payload.
+    let meta = PrefixMeta.decode_json(meta_slice)?
+    if meta.rank != expected_rank {
+        fail PrefixError.RankMismatch { expected: expected_rank, got: meta.rank }
+    }
+    if meta.kv_bits != expected_kv_bits {
+        fail PrefixError.KvBitsMismatch { expected: expected_kv_bits, got: meta.kv_bits }
+    }
+    let expected_bytes = meta.expected_raw_bytes()?
+    if expected_bytes != hdr.raw_len {
+        fail PrefixError.LengthMismatch { expected: expected_bytes, actual: hdr.raw_len }
+    }
+
+    let raw_payload = decode_payload_only(payload_slice, hdr)?
+    DecodedPrefix {
+        header: hdr,
+        meta,
+        raw_payload: move raw_payload,
+    }
+}
+
+/// Validates every tensor descriptor in `m` and computes the exact total uncompressed payload byte length.
+pub fn PrefixMeta.expected_raw_bytes(m: PrefixMeta) -> u64 fails { PrefixError } {
+    let total: u64 = 0u64
+    for layer in m.layers {
+        match layer {
+            .Qsa(q) => {
+                total = checked_add_u64(total, qsa_expected_bytes(q)?)?
+            }
+            .Arr(a) => {
+                for slot in a.slots {
+                    match slot {
+                        .Some(td) => {
+                            td.validate()?
+                            total = checked_add_u64(total, td.byte_len)?
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    for mc in m.mtp_layers {
+        total = checked_add_u64(total, qsa_expected_bytes(mc)?)?
+    }
+    match m.mtp_pending_hidden {
+        .Some(td) => {
+            td.validate()?
+            total = checked_add_u64(total, td.byte_len)?
+        }
+        .None => {}
+    }
+    total
+}
+
+/// Serializes `PrefixMeta` into compact UTF-8 JSON matching `prefix_disk.py` field conventions.
+pub fn PrefixMeta.encode_json_into(m: PrefixMeta, mut out: std.bytes.Bytes) fails { PrefixError } {
+    out.push_str("{\"rank\":")
+    out.push_u64(m.rank.to_u64())
+    out.push_str(",\"kv_bits\":")
+    out.push_u64(m.kv_bits.to_u64())
+    out.push_str(",\"layers\":[")
+    for i in 0u64..m.layers.len() {
+        if i > 0u64 { out.push_byte(',') }
+        match m.layers[i] {
+            .Qsa(q) => write_qsa_json(q, mut out)?,
+            .Arr(a) => write_arr_json(a, mut out)?,
+        }
+    }
+    out.push_byte(']')
+    if m.mtp_layers.len() > 0u64 {
+        out.push_str(",\"mtp_layers\":[")
+        for i in 0u64..m.mtp_layers.len() {
+            if i > 0u64 { out.push_byte(',') }
+            write_qsa_json(m.mtp_layers[i], mut out)?
+        }
+        out.push_str("],\"mtp_snap_offset\":")
+        out.push_u64(m.mtp_snap_offset)
+    }
+    match m.mtp_pending_hidden {
+        .Some(td) => {
+            out.push_str(",\"mtp_pending_hidden\":")
+            write_tensor_desc_json(td, mut out)?
+        }
+        .None => {}
+    }
+    if m.ple_history.len() > 0u64 {
+        out.push_str(",\"ple_history\":[")
+        for i in 0u64..m.ple_history.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_i64(m.ple_history[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+/// Serializes `PrefixMeta` into an owned compact UTF-8 JSON `str`.
+pub fn PrefixMeta.encode_json(m: PrefixMeta) -> str fails { PrefixError } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    m.encode_json_into(mut out)?
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail PrefixError.InvalidMeta { detail: "non-utf8 metadata json" }
+    }
+}
+
+/// Parses and validates a `PrefixMeta` from UTF-8 JSON bytes using zero-alloc `std.json.Cursor`.
+pub fn PrefixMeta.decode_json(bytes: [u8]) -> PrefixMeta fails { PrefixError } {
+    try {
+        let end_check = std.json.Cursor.new(bytes)
+        end_check.skip_value()?
+        if !end_check.at_end() {
+            fail PrefixError.InvalidMeta { detail: "trailing bytes after metadata json" }
+        }
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? != .Object {
+            fail PrefixError.InvalidMeta { detail: "metadata root must be json object" }
+        }
+        let rank_u64 = root.field("rank")?.as_u64()?
+        let kv_bits_u64 = root.field("kv_bits")?.as_u64()?
+        let rank = checked_u32(rank_u64)?
+        let kv_bits = checked_u32(kv_bits_u64)?
+
+        let layers_cur = root.field("layers")?
+        if layers_cur.kind()? != .Array {
+            fail PrefixError.InvalidMeta { detail: "layers must be json array" }
+        }
+        let layers: Vec<LayerMeta> = []
+        loop {
+            match layers_cur.next_elem()? {
+                .Some(elem) => layers.push(parse_layer_meta(elem)?),
+                .None => break,
+            }
+        }
+
+        let mtp_layers: Vec<QsaLayerMeta> = []
+        match root.opt_field("mtp_layers")? {
+            .Some(mc) => {
+                let mcur = mc
+                if mcur.kind()? != .Array {
+                    fail PrefixError.InvalidMeta { detail: "mtp_layers must be json array" }
+                }
+                loop {
+                    match mcur.next_elem()? {
+                        .Some(elem) => mtp_layers.push(parse_qsa_layer_meta(elem)?),
+                        .None => break,
+                    }
+                }
+            }
+            .None => {}
+        }
+        let mtp_snap_offset = root.opt_u64("mtp_snap_offset")? ?? 0u64
+        let mtp_pending_hidden: Option<TensorDesc> = match root.opt_field("mtp_pending_hidden")? {
+            .Some(hc) => .Some(parse_tensor_desc(hc)?),
+            .None => .None,
+        }
+        let ple_history: Vec<i64> = []
+        match root.opt_field("ple_history")? {
+            .Some(pc) => {
+                let pcur = pc
+                if pcur.kind()? != .Array {
+                    fail PrefixError.InvalidMeta { detail: "ple_history must be json array" }
+                }
+                loop {
+                    match pcur.next_elem()? {
+                        .Some(elem) => ple_history.push(elem.as_i64()?),
+                        .None => break,
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        PrefixMeta {
+            rank,
+            kv_bits,
+            layers: move layers,
+            mtp_layers: move mtp_layers,
+            mtp_snap_offset,
+            mtp_pending_hidden: move mtp_pending_hidden,
+            ple_history: move ple_history,
+        }
+    } catch {
+        std.json.Bad { .. } => fail PrefixError.InvalidMeta { detail: "malformed metadata json" }
+        e => fail e
+    }
+}
+
+priv fn decode_payload_only(payload_slice: [u8], hdr: PrefixHeader) -> Vec<u8> fails { PrefixError } {
+    if hdr.codec == CODEC_RAW {
+        if payload_slice.len() != hdr.raw_len {
+            fail PrefixError.LengthMismatch { expected: hdr.raw_len, actual: payload_slice.len() }
+        }
+        let actual_crc = std.hash.crc32(payload_slice)
+        if actual_crc != hdr.crc32 {
+            fail PrefixError.CrcMismatch { expected: hdr.crc32, actual: actual_crc }
+        }
+        let out = std.bytes.Bytes.with_capacity(hdr.raw_len)
+        out.push_bytes(payload_slice)
+        return out.into_vec()
+    }
+    if hdr.raw_len > MAX_LZ4_RAW_BYTES {
+        fail PrefixError.LengthMismatch { expected: MAX_LZ4_RAW_BYTES, actual: hdr.raw_len }
+    }
+    if hdr.raw_len == 0u64 {
+        let empty = std.bytes.Bytes.new()
+        let dec = try {
+            lz4.decompress_block_slice(payload_slice, mut empty.slice_mut(0u64, 0u64))?
+        } catch {
+            _ => fail PrefixError.DecompressFailed
+        }
+        if dec != 0u64 {
+            fail PrefixError.LengthMismatch { expected: 0u64, actual: dec }
+        }
+        let actual_crc = std.hash.crc32(empty.view_of())
+        if actual_crc != hdr.crc32 {
+            fail PrefixError.CrcMismatch { expected: hdr.crc32, actual: actual_crc }
+        }
+        return empty.into_vec()
+    }
+    // Fail closed before allocating if a corrupt header claims more bytes than LZ4 can expand.
+    if payload_slice.len() == 0u64 {
+        fail PrefixError.LengthMismatch { expected: hdr.raw_len, actual: 0u64 }
+    }
+    if payload_slice.len() <= 8_388_608u64 {
+        let max_expand = payload_slice.len() * 255u64 + 64u64
+        if hdr.raw_len > max_expand {
+            fail PrefixError.DecompressFailed
+        }
+    }
+    let out = std.bytes.Bytes.zeroed(hdr.raw_len)
+    let dec = try {
+        lz4.decompress_block_slice(payload_slice, mut out.slice_mut(0u64, hdr.raw_len))?
+    } catch {
+        _ => fail PrefixError.DecompressFailed
+    }
+    if dec != hdr.raw_len {
+        fail PrefixError.LengthMismatch { expected: hdr.raw_len, actual: dec }
+    }
+    let actual_crc = std.hash.crc32(out.view_of())
+    if actual_crc != hdr.crc32 {
+        fail PrefixError.CrcMismatch { expected: hdr.crc32, actual: actual_crc }
+    }
+    out.into_vec()
+}
+
+priv fn decode_frame_body(blob: [u8], hdr: PrefixHeader) -> DecodedFrame fails { PrefixError } {
+    if blob.len() < HEADER_SIZE {
+        fail PrefixError.Truncated { expected: HEADER_SIZE, actual: blob.len() }
+    }
+    let rem = blob.len() - HEADER_SIZE
+    if hdr.meta_len > rem {
+        let exp = HEADER_SIZE.wrapping_add(hdr.meta_len)
+        fail PrefixError.Truncated { expected: exp, actual: blob.len() }
+    }
+    let meta_end = HEADER_SIZE + hdr.meta_len
+    let meta_slice = blob[HEADER_SIZE..meta_end]
+    let payload_slice = blob[meta_end..blob.len()]
+
+    let raw_payload = decode_payload_only(payload_slice, hdr)?
+
+    let meta_copy = std.bytes.Bytes.with_capacity(hdr.meta_len)
+    meta_copy.push_bytes(meta_slice)
+    DecodedFrame {
+        header: hdr,
+        meta_json: meta_copy.into_vec(),
+        raw_payload: move raw_payload,
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { PrefixError } {
+    if a > std.u64.MAX - b { fail PrefixError.Overflow }
+    a + b
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { PrefixError } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { fail PrefixError.Overflow }
+    a * b
+}
+
+priv fn checked_u32(v: u64) -> u32 fails { PrefixError } {
+    if v > 4_294_967_295u64 { fail PrefixError.Overflow }
+    v.to_u32()
+}
+
+priv fn compute_tensor_bytes(shape: [u64], dtype: TensorDType) -> u64 fails { PrefixError } {
+    let elems: u64 = 1u64
+    for d in shape {
+        elems = checked_mul_u64(elems, d)?
+    }
+    checked_mul_u64(elems, dtype.elem_bytes())?
+}
+
+priv fn qsa_expected_bytes(q: QsaLayerMeta) -> u64 fails { PrefixError } {
+    if q.quantized {
+        if q.keys.len() == 0u64 || q.values.len() == 0u64 {
+            fail PrefixError.InvalidMeta { detail: "quantized qsa requires non-empty keys and values" }
+        }
+    } else {
+        if q.keys.len() != 1u64 || q.values.len() != 1u64 {
+            fail PrefixError.InvalidMeta { detail: "full-precision qsa requires 1 key and 1 value tensor" }
+        }
+    }
+    let total: u64 = 0u64
+    for td in q.keys {
+        td.validate()?
+        total = checked_add_u64(total, td.byte_len)?
+    }
+    for td in q.values {
+        td.validate()?
+        total = checked_add_u64(total, td.byte_len)?
+    }
+    match q.ring_tail {
+        .Some(rt) => {
+            if rt.pooled_blocks > 0u64 {
+                match rt.pooled_keys {
+                    .Some(pk) => {
+                        pk.validate()?
+                        total = checked_add_u64(total, pk.byte_len)?
+                    }
+                    .None => fail PrefixError.InvalidMeta { detail: "ring_tail with pooled_blocks > 0 requires pooled_keys" }
+                }
+            } else {
+                match rt.pooled_keys {
+                    .Some(pk) => {
+                        pk.validate()?
+                        total = checked_add_u64(total, pk.byte_len)?
+                    }
+                    .None => {}
+                }
+            }
+            let has_tk = match rt.tail_keys { .Some(_) => true, .None => false }
+            let has_tp = match rt.tail_pos { .Some(_) => true, .None => false }
+            if has_tk != has_tp {
+                fail PrefixError.InvalidMeta { detail: "ring_tail tail_keys and tail_pos must both be present or absent" }
+            }
+            match rt.tail_keys {
+                .Some(tk) => {
+                    tk.validate()?
+                    total = checked_add_u64(total, tk.byte_len)?
+                }
+                .None => {}
+            }
+            match rt.tail_pos {
+                .Some(tp) => {
+                    tp.validate()?
+                    total = checked_add_u64(total, tp.byte_len)?
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            match q.linear_index {
+                .Some(li) => {
+                    let has_ik = match li.index_keys { .Some(_) => true, .None => false }
+                    let has_ip = match li.index_pos { .Some(_) => true, .None => false }
+                    if has_ik != has_ip {
+                        fail PrefixError.InvalidMeta { detail: "linear index_keys and index_pos must both be present or absent" }
+                    }
+                    match li.index_keys {
+                        .Some(ik) => {
+                            ik.validate()?
+                            total = checked_add_u64(total, ik.byte_len)?
+                        }
+                        .None => {}
+                    }
+                    match li.index_pos {
+                        .Some(ip) => {
+                            ip.validate()?
+                            total = checked_add_u64(total, ip.byte_len)?
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    total
+}
+
+priv fn write_tensor_desc_json(td: TensorDesc, mut out: std.bytes.Bytes) fails { PrefixError } {
+    td.validate()?
+    out.push_str("[[")
+    for i in 0u64..td.shape.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(td.shape[i])
+    }
+    out.push_str("],\"")
+    out.push_str(td.dtype.tag())
+    out.push_str("\",")
+    out.push_u64(td.byte_len)
+    out.push_byte(']')
+}
+
+priv fn write_qsa_json(q: QsaLayerMeta, mut out: std.bytes.Bytes) fails { PrefixError } {
+    out.push_str("{\"kind\":\"")
+    if q.quantized { out.push_str("qsa_q") } else { out.push_str("qsa_f") }
+    out.push_str("\",\"offset\":")
+    out.push_u64(q.offset)
+    if q.quantized {
+        out.push_str(",\"k_bits\":")
+        out.push_u64(q.k_bits.to_u64())
+        out.push_str(",\"v_bits\":")
+        out.push_u64(q.v_bits.to_u64())
+        out.push_str(",\"group_size\":")
+        out.push_u64(q.group_size.to_u64())
+        out.push_str(",\"keys\":[")
+        for i in 0u64..q.keys.len() {
+            if i > 0u64 { out.push_byte(',') }
+            write_tensor_desc_json(q.keys[i], mut out)?
+        }
+        out.push_str("],\"values\":[")
+        for i in 0u64..q.values.len() {
+            if i > 0u64 { out.push_byte(',') }
+            write_tensor_desc_json(q.values[i], mut out)?
+        }
+        out.push_byte(']')
+    } else {
+        if q.keys.len() != 1u64 || q.values.len() != 1u64 {
+            fail PrefixError.InvalidMeta { detail: "full-precision qsa requires 1 key and 1 value tensor" }
+        }
+        out.push_str(",\"keys\":")
+        write_tensor_desc_json(q.keys[0u64], mut out)?
+        out.push_str(",\"values\":")
+        write_tensor_desc_json(q.values[0u64], mut out)?
+    }
+    match q.ring_tail {
+        .Some(rt) => {
+            out.push_str(",\"ring_tail\":true,\"pooled_blocks\":")
+            out.push_u64(rt.pooled_blocks)
+            out.push_str(",\"raw_base_offset\":")
+            out.push_u64(rt.raw_base_offset)
+            out.push_str(",\"index_offset\":")
+            out.push_u64(rt.index_offset)
+            match rt.pooled_keys {
+                .Some(pk) => {
+                    out.push_str(",\"pooled_keys\":")
+                    write_tensor_desc_json(pk, mut out)?
+                }
+                .None => {}
+            }
+            match rt.tail_keys {
+                .Some(tk) => {
+                    out.push_str(",\"tail_keys\":")
+                    write_tensor_desc_json(tk, mut out)?
+                }
+                .None => {}
+            }
+            match rt.tail_pos {
+                .Some(tp) => {
+                    out.push_str(",\"tail_pos\":")
+                    write_tensor_desc_json(tp, mut out)?
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            match q.linear_index {
+                .Some(li) => {
+                    out.push_str(",\"index_offset\":")
+                    out.push_u64(li.index_offset)
+                    match li.index_keys {
+                        .Some(ik) => {
+                            out.push_str(",\"index_keys\":")
+                            write_tensor_desc_json(ik, mut out)?
+                        }
+                        .None => {}
+                    }
+                    match li.index_pos {
+                        .Some(ip) => {
+                            out.push_str(",\"index_pos\":")
+                            write_tensor_desc_json(ip, mut out)?
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {
+                    out.push_str(",\"index_offset\":0")
+                }
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn write_arr_json(a: ArrLayerMeta, mut out: std.bytes.Bytes) fails { PrefixError } {
+    out.push_str("{\"kind\":\"arr\",\"slots\":[")
+    for i in 0u64..a.slots.len() {
+        if i > 0u64 { out.push_byte(',') }
+        match a.slots[i] {
+            .Some(td) => write_tensor_desc_json(td, mut out)?,
+            .None => out.push_str("null"),
+        }
+    }
+    out.push_str("]}")
+}
+
+priv fn parse_tensor_desc(c: std.json.Cursor) -> TensorDesc fails { PrefixError, std.json.Bad } {
+    if c.kind()? != .Array {
+        fail PrefixError.InvalidMeta { detail: "tensor descriptor must be 3-element array" }
+    }
+    let arr = c
+    let shape_cur = arr.next_elem()? ?? fail PrefixError.InvalidMeta { detail: "tensor descriptor missing shape" }
+    if shape_cur.kind()? != .Array {
+        fail PrefixError.InvalidMeta { detail: "tensor shape must be array" }
+    }
+    let shape: Vec<u64> = []
+    loop {
+        match shape_cur.next_elem()? {
+            .Some(dim) => shape.push(dim.as_u64()?),
+            .None => break,
+        }
+    }
+    let tag_cur = arr.next_elem()? ?? fail PrefixError.InvalidMeta { detail: "tensor descriptor missing dtype tag" }
+    let dtype = TensorDType.from_tag_bytes(tag_cur.as_str_raw()?)?
+    let len_cur = arr.next_elem()? ?? fail PrefixError.InvalidMeta { detail: "tensor descriptor missing byte_len" }
+    let byte_len = len_cur.as_u64()?
+    if (arr.next_elem()? is .Some(_)) {
+        fail PrefixError.InvalidMeta { detail: "tensor descriptor has extra elements" }
+    }
+    let td = TensorDesc { shape: move shape, dtype, byte_len }
+    td.validate()?
+    td
+}
+
+priv fn parse_tensor_desc_list(c: std.json.Cursor) -> Vec<TensorDesc> fails { PrefixError, std.json.Bad } {
+    if c.kind()? != .Array {
+        fail PrefixError.InvalidMeta { detail: "expected array of tensor descriptors" }
+    }
+    let arr = c
+    let out: Vec<TensorDesc> = []
+    loop {
+        match arr.next_elem()? {
+            .Some(elem) => out.push(parse_tensor_desc(elem)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_qsa_layer_meta(c: std.json.Cursor) -> QsaLayerMeta fails { PrefixError, std.json.Bad } {
+    if c.kind()? != .Object {
+        fail PrefixError.InvalidMeta { detail: "qsa layer must be object" }
+    }
+    let kind_raw = c.field("kind")?.as_str_raw()?
+    let quantized = if std.bytes.cmp(kind_raw, "qsa_q") == .Equal {
+        true
+    } else if std.bytes.cmp(kind_raw, "qsa_f") == .Equal {
+        false
+    } else {
+        fail PrefixError.InvalidMeta { detail: "expected qsa_q or qsa_f layer kind" }
+    }
+    let offset = c.field("offset")?.as_u64()?
+    let k_bits: u32 = if quantized { checked_u32(c.field("k_bits")?.as_u64()?)? } else { 0u32 }
+    let v_bits: u32 = if quantized { checked_u32(c.field("v_bits")?.as_u64()?)? } else { 0u32 }
+    let group_size: u32 = if quantized { checked_u32(c.field("group_size")?.as_u64()?)? } else { 0u32 }
+
+    let keys: Vec<TensorDesc> = if quantized {
+        parse_tensor_desc_list(c.field("keys")?)?
+    } else {
+        [parse_tensor_desc(c.field("keys")?)?]
+    }
+    let values: Vec<TensorDesc> = if quantized {
+        parse_tensor_desc_list(c.field("values")?)?
+    } else {
+        [parse_tensor_desc(c.field("values")?)?]
+    }
+
+    let is_ring_tail = c.opt_bool("ring_tail")? ?? false
+    if is_ring_tail {
+        let pooled_blocks = c.opt_u64("pooled_blocks")? ?? 0u64
+        let default_raw_base = checked_mul_u64(pooled_blocks, 4u64)?
+        let raw_base_offset = c.opt_u64("raw_base_offset")? ?? default_raw_base
+        let index_offset = c.opt_u64("index_offset")? ?? offset
+        let pooled_keys: Option<TensorDesc> = match c.opt_field("pooled_keys")? {
+            .Some(pk) => .Some(parse_tensor_desc(pk)?),
+            .None => .None,
+        }
+        let tail_keys: Option<TensorDesc> = match c.opt_field("tail_keys")? {
+            .Some(tk) => .Some(parse_tensor_desc(tk)?),
+            .None => .None,
+        }
+        let tail_pos: Option<TensorDesc> = match c.opt_field("tail_pos")? {
+            .Some(tp) => .Some(parse_tensor_desc(tp)?),
+            .None => .None,
+        }
+        let rt = RingTailMeta {
+            pooled_blocks,
+            raw_base_offset,
+            index_offset,
+            pooled_keys: move pooled_keys,
+            tail_keys: move tail_keys,
+            tail_pos: move tail_pos,
+        }
+        return QsaLayerMeta {
+            quantized,
+            offset,
+            k_bits,
+            v_bits,
+            group_size,
+            keys: move keys,
+            values: move values,
+            ring_tail: .Some(move rt),
+            linear_index: .None,
+        }
+    }
+
+    let index_offset = c.opt_u64("index_offset")? ?? 0u64
+    let index_keys: Option<TensorDesc> = match c.opt_field("index_keys")? {
+        .Some(ik) => .Some(parse_tensor_desc(ik)?),
+        .None => .None,
+    }
+    let index_pos: Option<TensorDesc> = match c.opt_field("index_pos")? {
+        .Some(ip) => .Some(parse_tensor_desc(ip)?),
+        .None => .None,
+    }
+    let has_lin = index_offset > 0u64 || (index_keys is .Some(_)) || (index_pos is .Some(_))
+    let lin: Option<LinearIndexMeta> = if has_lin {
+        .Some(LinearIndexMeta {
+            index_offset,
+            index_keys: move index_keys,
+            index_pos: move index_pos,
+        })
+    } else {
+        .None
+    }
+    QsaLayerMeta {
+        quantized,
+        offset,
+        k_bits,
+        v_bits,
+        group_size,
+        keys: move keys,
+        values: move values,
+        ring_tail: .None,
+        linear_index: move lin,
+    }
+}
+
+priv fn parse_layer_meta(c: std.json.Cursor) -> LayerMeta fails { PrefixError, std.json.Bad } {
+    if c.kind()? != .Object {
+        fail PrefixError.InvalidMeta { detail: "layer entry must be json object" }
+    }
+    let kind_raw = c.field("kind")?.as_str_raw()?
+    if std.bytes.cmp(kind_raw, "arr") == .Equal {
+        let slots_cur = c.field("slots")?
+        if slots_cur.kind()? != .Array {
+            fail PrefixError.InvalidMeta { detail: "arr layer slots must be json array" }
+        }
+        let slots: Vec<Option<TensorDesc>> = []
+        loop {
+            match slots_cur.next_elem()? {
+                .Some(elem) => {
+                    if elem.kind()? == .Null {
+                        slots.push(.None)
+                    } else {
+                        slots.push(.Some(parse_tensor_desc(elem)?))
+                    }
+                }
+                .None => break,
+            }
+        }
+        return .Arr(ArrLayerMeta { slots: move slots })
+    }
+    .Qsa(parse_qsa_layer_meta(c)?)
+}

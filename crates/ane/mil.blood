@@ -1,0 +1,522 @@
+namespace qwen4_ane
+
+pub const BLOB_MAGIC: u32 = 0xDEADBEEFu32
+pub const BLOB_DTYPE_FP16: u32 = 2u32
+pub const BLOB_DTYPE_UINT4: u32 = 8u32
+pub const BLOB_FILE_HEADER_BYTES: u64 = 64u64
+pub const BLOB_CHUNK_HEADER_BYTES: u64 = 64u64
+
+@overflow(wrap)
+priv fn align64(n: u64) -> u64 {
+    (n + 63u64) & 0xFFFF_FFFF_FFFF_FFC0u64
+}
+
+@overflow(wrap)
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let words = count >> 3u64
+    for _ in 0u64..words {
+        out.push_u64_le(0u64)
+    }
+    let rem = count & 7u64
+    for _ in 0u64..rem {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_blob_file_header(mut out: std.bytes.Bytes) {
+    // 64-byte weight.bin file header: buf[0] = 1, buf[4] = 2, rest 0.
+    out.push_u32_le(1u32)
+    out.push_u32_le(2u32)
+    push_zeros(mut out, 56u64)
+}
+
+priv fn push_chunk_header(mut out: std.bytes.Bytes, dtype: u32, data_bytes: u64, data_offset: u64) {
+    out.push_u32_le(BLOB_MAGIC)
+    out.push_u32_le(dtype)
+    out.push_u64_le(data_bytes)
+    out.push_u64_le(data_offset)
+    push_zeros(mut out, 40u64)
+}
+
+@overflow(wrap)
+priv fn push_u16_le_slice(mut out: std.bytes.Bytes, data: [u16]) {
+    for i in 0u64..data.len() {
+        out.push_u16_le(data[i])
+    }
+}
+
+priv fn push_mil_header(mut out: std.bytes.Bytes, cin: u64, seq: u64) {
+    out.push_str("program(1.3)\n")
+    out.push_str("[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n")
+    out.push_str("{\n")
+    out.push_str("    func main<ios18>(tensor<fp16, [1, ")
+    out.push_u64(cin)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> x) {\n")
+    out.push_str("        string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n")
+    out.push_str("        tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n")
+    out.push_str("        tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n")
+    out.push_str("        tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n")
+    out.push_str("        int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n")
+}
+
+priv fn push_y_name(mut out: std.bytes.Bytes, k: u64) {
+    out.push_str("y")
+    if k < 10u64 {
+        out.push_str("0")
+    }
+    out.push_u64(k)
+}
+
+/// Builds a single-tensor FP16 weight.bin blob matching ane_bridge.m `make_fp16_blob` byte-for-byte.
+@overflow(wrap)
+pub fn build_linear_blob(w_f16: [u16]) -> Vec<u8> {
+    let nbytes = w_f16.len() * 2u64
+    let total = 128u64 + nbytes
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_blob_file_header(mut out)
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, nbytes, 128u64)
+    push_u16_le_slice(mut out, w_f16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds the MIL program(1.3) text for a 1x1 FP16 linear conv `[1, Cin, 1, S] -> [1, Cout, 1, S]`.
+pub fn build_linear_mil(cin: u64, cout: u64, seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    push_mil_header(mut out, cin, seq)
+    out.push_str("        tensor<fp16, [")
+    out.push_u64(cout)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]> W = const()[name=string(\"W\"), val=tensor<fp16, [")
+    out.push_u64(cout)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(64)))];\n")
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(cout)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=W, x=x)[name=string(\"c\")];\n")
+    out.push_str("    } -> (y);\n")
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+pub struct SharedExpertBlob {
+    pub blob: Vec<u8>
+    pub offsets: [u64; 4]
+}
+
+/// Builds the 4-weight fused SharedExpert weight.bin blob with 64-byte-aligned tensor chunks.
+@overflow(wrap)
+pub fn build_shared_expert_blob(
+    cin: u64,
+    ch: u64,
+    wg_f16: [u16],
+    wu_f16: [u16],
+    wd_f16: [u16],
+    ws_f16: [u16],
+) -> SharedExpertBlob fails { AneError } {
+    let expected_g = ch * cin
+    let expected_d = cin * ch
+    if wg_f16.len() != expected_g || wu_f16.len() != expected_g || wd_f16.len() != expected_d || ws_f16.len() != cin {
+        fail .InvalidArgs { detail: "shared expert weight slice length mismatch" }
+    }
+    let sz0 = expected_g * 2u64
+    let sz1 = expected_g * 2u64
+    let sz2 = expected_d * 2u64
+    let sz3 = cin * 2u64
+
+    let off0 = 64u64
+    let end0 = align64(off0 + 64u64 + sz0)
+    let off1 = end0
+    let end1 = align64(off1 + 64u64 + sz1)
+    let off2 = end1
+    let end2 = align64(off2 + 64u64 + sz2)
+    let off3 = end2
+    let total = align64(off3 + 64u64 + sz3)
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_blob_file_header(mut out)
+
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, sz0, off0 + 64u64)
+    push_u16_le_slice(mut out, wg_f16)
+    push_zeros(mut out, end0 - (off0 + 64u64 + sz0))
+
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, sz1, off1 + 64u64)
+    push_u16_le_slice(mut out, wu_f16)
+    push_zeros(mut out, end1 - (off1 + 64u64 + sz1))
+
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, sz2, off2 + 64u64)
+    push_u16_le_slice(mut out, wd_f16)
+    push_zeros(mut out, end2 - (off2 + 64u64 + sz2))
+
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, sz3, off3 + 64u64)
+    push_u16_le_slice(mut out, ws_f16)
+    push_zeros(mut out, total - (off3 + 64u64 + sz3))
+
+    SharedExpertBlob {
+        blob: std.bytes.Bytes.into_vec(move out),
+        offsets: [off0, off1, off2, off3],
+    }
+}
+
+/// Builds the MIL program(1.3) text for fused `mul(conv(Wd, mul(silu(conv(Wg, x)), conv(Wu, x))), sigmoid(conv(Ws, x)))`.
+pub fn build_shared_expert_mil(cin: u64, ch: u64, seq: u64, offsets: [u64; 4]) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    push_mil_header(mut out, cin, seq)
+
+    out.push_str("        tensor<fp16, [")
+    out.push_u64(ch)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]> Wg = const()[name=string(\"Wg\"), val=tensor<fp16, [")
+    out.push_u64(ch)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+    out.push_u64(offsets[0u64])
+    out.push_str(")))];\n")
+
+    out.push_str("        tensor<fp16, [")
+    out.push_u64(ch)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [")
+    out.push_u64(ch)
+    out.push_str(", ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+    out.push_u64(offsets[1u64])
+    out.push_str(")))];\n")
+
+    out.push_str("        tensor<fp16, [")
+    out.push_u64(cin)
+    out.push_str(", ")
+    out.push_u64(ch)
+    out.push_str(", 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [")
+    out.push_u64(cin)
+    out.push_str(", ")
+    out.push_u64(ch)
+    out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+    out.push_u64(offsets[2u64])
+    out.push_str(")))];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]> Ws = const()[name=string(\"Ws\"), val=tensor<fp16, [1, ")
+    out.push_u64(cin)
+    out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+    out.push_u64(offsets[3u64])
+    out.push_str(")))];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(ch)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> g0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wg, x=x)[name=string(\"g0\")];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(ch)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> u0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"u0\")];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(ch)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> sg = silu(x=g0)[name=string(\"sg\")];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(ch)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> mid = mul(x=sg, y=u0)[name=string(\"mid\")];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(cin)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> d0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=mid)[name=string(\"d0\")];\n")
+
+    out.push_str("        tensor<fp16, [1, 1, 1, ")
+    out.push_u64(seq)
+    out.push_str("]> sc0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Ws, x=x)[name=string(\"sc0\")];\n")
+
+    out.push_str("        tensor<fp16, [1, 1, 1, ")
+    out.push_u64(seq)
+    out.push_str("]> sc1 = sigmoid(x=sc0)[name=string(\"sc1\")];\n")
+
+    out.push_str("        tensor<fp16, [1, ")
+    out.push_u64(cin)
+    out.push_str(", 1, ")
+    out.push_u64(seq)
+    out.push_str("]> y = mul(x=d0, y=sc1)[name=string(\"y\")];\n")
+
+    out.push_str("    } -> (y);\n")
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+pub struct VocabLut4PartBlob {
+    pub blob: Vec<u8>
+    pub off_lut: u64
+    pub off_idx: Vec<u64>
+    pub off_sc: Vec<u64>
+}
+
+/// Builds the weight.bin blob for one LUT4 vocab part (lut16 fp16 + n_chunks * (uint4 idx, fp16 sc)).
+@overflow(wrap)
+pub fn build_vocab_lut4_part_blob(
+    cin: u64,
+    chunk_cout: u64,
+    n_chunks: u64,
+    row_offset: u64,
+    vocab_rows: u64,
+    idx_all: [u8],
+    lut16_f16: [u16],
+    sc_all_f16: [u16],
+) -> VocabLut4PartBlob fails { AneError } {
+    if n_chunks == 0u64 || n_chunks > 16u64 || (cin & 1u64) != 0u64 || lut16_f16.len() != 16u64 {
+        fail .InvalidArgs { detail: "invalid LUT4 vocab part parameters" }
+    }
+    let row_idx_bytes = cin >> 1u64
+    if idx_all.len() < vocab_rows * row_idx_bytes || sc_all_f16.len() < vocab_rows {
+        fail .InvalidArgs { detail: "LUT4 idx/scale slice shorter than vocab_rows" }
+    }
+    let idx_bytes = chunk_cout * row_idx_bytes
+    let sc_bytes = chunk_cout * 2u64
+    let lut_bytes = 32u64
+
+    let pos: u64 = 64u64
+    let off_lut = pos
+    pos = align64(pos + 64u64 + lut_bytes)
+
+    let off_idx = Vec.with_capacity<u64>(n_chunks)
+    let off_sc = Vec.with_capacity<u64>(n_chunks)
+    for _ in 0u64..n_chunks {
+        off_idx.push(pos)
+        pos = align64(pos + 64u64 + idx_bytes)
+        off_sc.push(pos)
+        pos = align64(pos + 64u64 + sc_bytes)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(pos)
+    push_blob_file_header(mut out)
+
+    // LUT16 chunk (dtype = 2, fp16)
+    push_chunk_header(mut out, BLOB_DTYPE_FP16, lut_bytes, off_lut + 64u64)
+    push_u16_le_slice(mut out, lut16_f16)
+    let after_lut = off_lut + 64u64 + lut_bytes
+    push_zeros(mut out, align64(after_lut) - after_lut)
+
+    for k in 0u64..n_chunks {
+        let r0 = row_offset + k * chunk_cout
+        let valid_rows = if r0 >= vocab_rows {
+            0u64
+        } else {
+            let rem = vocab_rows - r0
+            if rem > chunk_cout { chunk_cout } else { rem }
+        }
+
+        // Packed uint4 indices chunk (dtype = 8)
+        let oi = off_idx[k]
+        push_chunk_header(mut out, BLOB_DTYPE_UINT4, idx_bytes, oi + 64u64)
+        let valid_idx_bytes = valid_rows * row_idx_bytes
+        if valid_idx_bytes > 0u64 {
+            let src_off = r0 * row_idx_bytes
+            out.push_bytes(idx_all[src_off..(src_off + valid_idx_bytes)])
+        }
+        if idx_bytes > valid_idx_bytes {
+            push_zeros(mut out, idx_bytes - valid_idx_bytes)
+        }
+        let after_idx = oi + 64u64 + idx_bytes
+        push_zeros(mut out, align64(after_idx) - after_idx)
+
+        // Per-row fp16 scales chunk (dtype = 2)
+        let os = off_sc[k]
+        push_chunk_header(mut out, BLOB_DTYPE_FP16, sc_bytes, os + 64u64)
+        if valid_rows > 0u64 {
+            push_u16_le_slice(mut out, sc_all_f16[r0..(r0 + valid_rows)])
+        }
+        let valid_sc_bytes = valid_rows * 2u64
+        if sc_bytes > valid_sc_bytes {
+            push_zeros(mut out, sc_bytes - valid_sc_bytes)
+        }
+        let after_sc = os + 64u64 + sc_bytes
+        push_zeros(mut out, align64(after_sc) - after_sc)
+    }
+
+    VocabLut4PartBlob {
+        blob: std.bytes.Bytes.into_vec(move out),
+        off_lut,
+        off_idx,
+        off_sc,
+    }
+}
+
+/// Builds the MIL program(1.3) text for `constexpr_lut_to_dense(uint4, lut) -> conv(S=32) -> mul(sc)`.
+pub fn build_vocab_lut4_mil(
+    cin: u64,
+    chunk_cout: u64,
+    n_chunks: u64,
+    seq: u64,
+    off_lut: u64,
+    off_idx: [u64],
+    off_sc: [u64],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + n_chunks * 512u64)
+    push_mil_header(mut out, cin, seq)
+    out.push_str("        tensor<fp16, [1, 1, 1, 1, 16, 1]> lut = const()[name=string(\"lut\"), val=tensor<fp16, [1, 1, 1, 1, 16, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+    out.push_u64(off_lut)
+    out.push_str(")))];\n")
+
+    for k in 0u64..n_chunks {
+        out.push_str("        tensor<uint4, [")
+        out.push_u64(chunk_cout)
+        out.push_str(", ")
+        out.push_u64(cin)
+        out.push_str(", 1, 1]> idx")
+        out.push_u64(k)
+        out.push_str(" = const()[name=string(\"idx")
+        out.push_u64(k)
+        out.push_str("\"), val=tensor<uint4, [")
+        out.push_u64(chunk_cout)
+        out.push_str(", ")
+        out.push_u64(cin)
+        out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+        out.push_u64(off_idx[k])
+        out.push_str(")))];\n")
+
+        out.push_str("        tensor<fp16, [1, ")
+        out.push_u64(chunk_cout)
+        out.push_str(", 1, 1]> sc")
+        out.push_u64(k)
+        out.push_str(" = const()[name=string(\"sc")
+        out.push_u64(k)
+        out.push_str("\"), val=tensor<fp16, [1, ")
+        out.push_u64(chunk_cout)
+        out.push_str(", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(")
+        out.push_u64(off_sc[k])
+        out.push_str(")))];\n")
+
+        out.push_str("        tensor<fp16, [")
+        out.push_u64(chunk_cout)
+        out.push_str(", ")
+        out.push_u64(cin)
+        out.push_str(", 1, 1]> W")
+        out.push_u64(k)
+        out.push_str(" = constexpr_lut_to_dense(indices=idx")
+        out.push_u64(k)
+        out.push_str(", lut=lut)[name=string(\"W")
+        out.push_u64(k)
+        out.push_str("\")];\n")
+
+        out.push_str("        tensor<fp16, [1, ")
+        out.push_u64(chunk_cout)
+        out.push_str(", 1, ")
+        out.push_u64(seq)
+        out.push_str("]> c")
+        out.push_u64(k)
+        out.push_str(" = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=W")
+        out.push_u64(k)
+        out.push_str(", x=x)[name=string(\"c")
+        out.push_u64(k)
+        out.push_str("\")];\n")
+
+        out.push_str("        tensor<fp16, [1, ")
+        out.push_u64(chunk_cout)
+        out.push_str(", 1, ")
+        out.push_u64(seq)
+        out.push_str("]> ")
+        push_y_name(mut out, k)
+        out.push_str(" = mul(x=c")
+        out.push_u64(k)
+        out.push_str(", y=sc")
+        out.push_u64(k)
+        out.push_str(")[name=string(\"")
+        push_y_name(mut out, k)
+        out.push_str("\")];\n")
+    }
+
+    out.push_str("    } -> (")
+    for k in 0u64..n_chunks {
+        if k > 0u64 {
+            out.push_str(", ")
+        }
+        push_y_name(mut out, k)
+    }
+    out.push_str(");\n")
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VocabPartSpec {
+    pub chunk_cout: u64
+    pub n_chunks: u64
+    pub row_offset: u64
+}
+
+pub struct VocabTierCandidate {
+    pub tier: u32
+    pub fast_path: bool
+    pub mode_label: str
+    pub parts: Vec<VocabPartSpec>
+}
+
+/// Returns the 4-tier OS probe candidates matching `ane_build_vocab_lut4` order:
+/// 1) 1 x vocab_rows (macOS 27+ single-conv full-vocab)
+/// 2) 2 x (vocab_rows / 2) (macOS 27+ 2-part single-conv)
+/// 3) 1 x (ceil(V/16384) x 16384) (macOS 15/26 1-dispatch 16-chunk)
+/// 4) N x (<=8 x 16384) (macOS 15/26 multi-part fallback, N <= 4)
+pub fn vocab_tier_candidates(vocab_rows: u64) -> Vec<VocabTierCandidate> {
+    let out = Vec.with_capacity<VocabTierCandidate>(4u64)
+    if vocab_rows == 0u64 {
+        return out
+    }
+
+    // Tier 1: 1 x vocab_rows (e.g. 1 x 248320)
+    if (vocab_rows & 15u64) == 0u64 && vocab_rows <= 262144u64 {
+        let parts = Vec.with_capacity<VocabPartSpec>(1u64)
+        parts.push(VocabPartSpec { chunk_cout: vocab_rows, n_chunks: 1u64, row_offset: 0u64 })
+        out.push(VocabTierCandidate { tier: 1u32, fast_path: true, mode_label: "1x248k", parts })
+    }
+
+    // Tier 2: 2 x half_rows (e.g. 2 x 124160)
+    let half_rows = (vocab_rows + 1u64) / 2u64
+    if half_rows > 0u64 && (half_rows & 15u64) == 0u64 && half_rows <= 131072u64 {
+        let parts = Vec.with_capacity<VocabPartSpec>(2u64)
+        parts.push(VocabPartSpec { chunk_cout: half_rows, n_chunks: 1u64, row_offset: 0u64 })
+        parts.push(VocabPartSpec { chunk_cout: half_rows, n_chunks: 1u64, row_offset: half_rows })
+        out.push(VocabTierCandidate { tier: 2u32, fast_path: true, mode_label: "2x124k", parts })
+    }
+
+    // Tier 3: 1 x (total_16k x 16384)
+    let total_16k = (vocab_rows + 16383u64) / 16384u64
+    if total_16k >= 1u64 && total_16k <= 16u64 {
+        let parts = Vec.with_capacity<VocabPartSpec>(1u64)
+        parts.push(VocabPartSpec { chunk_cout: 16384u64, n_chunks: total_16k, row_offset: 0u64 })
+        out.push(VocabTierCandidate { tier: 3u32, fast_path: false, mode_label: "1x16x16k", parts })
+    }
+
+    // Tier 4: N parts of <=8 x 16384 (131072 rows/part, N <= 4)
+    let rows_per_part = 8u64 * 16384u64
+    let n_parts = (vocab_rows + rows_per_part - 1u64) / rows_per_part
+    if n_parts >= 1u64 && n_parts <= 4u64 {
+        let parts = Vec.with_capacity<VocabPartSpec>(n_parts)
+        for p in 0u64..n_parts {
+            let r0 = p * rows_per_part
+            let rem = vocab_rows - r0
+            let n_ch_raw = (rem + 16383u64) / 16384u64
+            let n_ch = if n_ch_raw > 8u64 { 8u64 } else { n_ch_raw }
+            parts.push(VocabPartSpec { chunk_cout: 16384u64, n_chunks: n_ch, row_offset: r0 })
+        }
+        out.push(VocabTierCandidate { tier: 4u32, fast_path: false, mode_label: "Nx8x16k", parts })
+    }
+
+    out
+}

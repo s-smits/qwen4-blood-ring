@@ -1,0 +1,370 @@
+namespace qwen4_cli
+
+// Pure Blood 8 GB survival soak harness (`qwen4-blood soak-8gb`) matching `bench_8gb_soak.py`.
+//
+// Target mandatory profiles on 8 GB Apple Silicon M1 MacBook Airs (R2/R3):
+//   1. `--conc 8 --conc-n 65536  --kv-bits 84`  (512K active tokens, asymmetric K8/V4 g64)
+//   2. `--conc 4 --conc-n 131072 --kv-bits 4`   (512K active tokens, Q4 g64)
+//
+// Pass criteria:
+//   - `max_peak_gib < 5.75` (configurable via `--max-peak-gib`)
+//   - `soak_swap_delta_mib < 100.0` (configurable via `--max-swap-delta-mib`)
+// Reports BOTH `load_swap_delta_mib` (cold mmap load) AND `soak_swap_delta_mib` (fill + decode soak).
+
+pub const BYTES_PER_GIB_F64: f64 = 1073741824.0
+pub const MIB_PER_GIB_F64: f64 = 1024.0
+
+/// One 8 GB survival soak run specification.
+@derive(Eq, Show)
+pub struct SoakSpec {
+    pub name: str,
+    pub rank: u32,
+    pub conc: u32,
+    pub conc_n: u32,
+    pub kv_bits: u32,
+    pub prefill_chunk: u32,
+    pub decode_steps: u32,
+    pub max_peak_gib: f64,
+    pub max_swap_delta_mib: f64,
+}
+
+/// Measured telemetry & pass/fail verdict from one 8 GB soak run.
+@derive(Show)
+pub struct SoakResult {
+    pub swap_init_mib: f64,
+    pub swap_post_load_mib: f64,
+    pub load_swap_delta_mib: f64,
+    pub swap_post_soak_mib: f64,
+    pub soak_swap_delta_mib: f64,
+    pub total_swap_delta_mib: f64,
+    pub metal_peak_gib: f64,
+    pub rss_peak_gib: f64,
+    pub max_peak_gib: f64,
+    pub decode_median_ms: f64,
+    pub passed: bool,
+}
+
+/// Evaluate hard 8 GB survival thresholds.
+pub fn evaluate_soak_gate(
+    max_peak_gib: f64,
+    soak_swap_delta_mib: f64,
+    limit_peak_gib: f64,
+    limit_swap_delta_mib: f64,
+) -> bool {
+    max_peak_gib < limit_peak_gib && soak_swap_delta_mib < limit_swap_delta_mib
+}
+
+/// Build the list of `SoakSpec` runs from CLI options (`--preset both|8x64k|4x128k` or explicit flags).
+pub fn resolve_soak_specs(opts: Soak8gbOpts, default_kv_bits: u32) -> Vec<SoakSpec> {
+    if opts.preset == "both" {
+        return [
+            SoakSpec {
+                name: "8x64k_kv84",
+                rank: opts.rank,
+                conc: 8u32,
+                conc_n: 65536u32,
+                kv_bits: 84u32,
+                prefill_chunk: opts.prefill_chunk,
+                decode_steps: opts.decode_steps,
+                max_peak_gib: opts.max_peak_gib,
+                max_swap_delta_mib: opts.max_swap_delta_mib,
+            },
+            SoakSpec {
+                name: "4x128k_kv4",
+                rank: opts.rank,
+                conc: 4u32,
+                conc_n: 131072u32,
+                kv_bits: 4u32,
+                prefill_chunk: opts.prefill_chunk,
+                decode_steps: opts.decode_steps,
+                max_peak_gib: opts.max_peak_gib,
+                max_swap_delta_mib: opts.max_swap_delta_mib,
+            },
+        ]
+    }
+    if opts.preset == "8x64k" {
+        return [
+            SoakSpec {
+                name: "8x64k_kv84",
+                rank: opts.rank,
+                conc: 8u32,
+                conc_n: 65536u32,
+                kv_bits: 84u32,
+                prefill_chunk: opts.prefill_chunk,
+                decode_steps: opts.decode_steps,
+                max_peak_gib: opts.max_peak_gib,
+                max_swap_delta_mib: opts.max_swap_delta_mib,
+            },
+        ]
+    }
+    if opts.preset == "4x128k" {
+        return [
+            SoakSpec {
+                name: "4x128k_kv4",
+                rank: opts.rank,
+                conc: 4u32,
+                conc_n: 131072u32,
+                kv_bits: 4u32,
+                prefill_chunk: opts.prefill_chunk,
+                decode_steps: opts.decode_steps,
+                max_peak_gib: opts.max_peak_gib,
+                max_swap_delta_mib: opts.max_swap_delta_mib,
+            },
+        ]
+    }
+    let kv: u32 = if opts.common.kv_bits >= 0i32 { opts.common.kv_bits.to_u32() } else { default_kv_bits }
+    [
+        SoakSpec {
+            name: "${opts.conc}x${opts.conc_n}_kv$kv",
+            rank: opts.rank,
+            conc: opts.conc,
+            conc_n: opts.conc_n,
+            kv_bits: kv,
+            prefill_chunk: opts.prefill_chunk,
+            decode_steps: opts.decode_steps,
+            max_peak_gib: opts.max_peak_gib,
+            max_swap_delta_mib: opts.max_swap_delta_mib,
+        },
+    ]
+}
+
+priv fn print_soak_report(spec: SoakSpec, res: SoakResult) needs { std.sys.Stdio } {
+    let verdict: str = if res.passed { "PASS" } else { "FAIL" }
+    out_line("--- soak-8gb [${spec.name}] verdict=$verdict ---")
+    out_line("  swap_init       : ${fmt_f64(res.swap_init_mib, 1u32)} MiB")
+    out_line("  swap_post_load  : ${fmt_f64(res.swap_post_load_mib, 1u32)} MiB  (load_swap_delta=${fmt_signed_f64(res.load_swap_delta_mib, 1u32)} MiB)")
+    out_line("  swap_post_soak  : ${fmt_f64(res.swap_post_soak_mib, 1u32)} MiB  (soak_swap_delta=${fmt_signed_f64(res.soak_swap_delta_mib, 1u32)} MiB, limit < ${fmt_f64(spec.max_swap_delta_mib, 1u32)} MiB)")
+    out_line("  total_swap_delta: ${fmt_signed_f64(res.total_swap_delta_mib, 1u32)} MiB")
+    out_line("  peak_memory     : max_peak=${fmt_f64(res.max_peak_gib, 3u32)} GiB (metal=${fmt_f64(res.metal_peak_gib, 3u32)} GiB, rss=${fmt_f64(res.rss_peak_gib, 3u32)} GiB, limit < ${fmt_f64(spec.max_peak_gib, 2u32)} GiB)")
+    out_line("  full_ctx_decode : ${fmt_f64(res.decode_median_ms, 2u32)} ms/step")
+}
+
+/// Run one 8 GB survival soak specification (`conc` slots filled to `conc_n` tokens + full-ctx decode).
+priv fn execute_one_soak(
+    stage_dir: str,
+    shaders_dir: str,
+    ane_mode: str,
+    sp: SoakSpec,
+) -> SoakResult
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Threads,
+        std.Unsafe,
+        std.tasks.Tasks,
+        qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys,
+        qwen4_ane.AneSys,
+        qwen4_runtime.SysmonSys,
+    }
+    fails { CliError }
+{
+    let sw0: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
+    let swap_init: f64 = if sw0.valid { sw0.used_mb } else { 0.0 }
+
+    let model: qwen4_model.StageModel = try {
+        qwen4_model.StageModel.load(stage_dir, shaders_dir, sp.rank, sp.kv_bits, ane_mode, 0u64)?
+    } catch {
+        e => fail CliError.RuntimeFailed { detail: "StageModel.load failed: $e" },
+    }
+    defer model.close()
+
+    let sw1: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
+    let swap_telemetry_ok: bool = sw0.valid && sw1.valid
+    let swap_post_load: f64 = if sw1.valid { sw1.used_mb } else { swap_init }
+    let peak_swap_mib: f64 = if swap_post_load > swap_init { swap_post_load } else { swap_init }
+    let load_swap_delta: f64 = swap_post_load - swap_init
+    let stream_w: u64 = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
+
+    let metal_peak_gib: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
+    let rss_peak_gib: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
+
+    let caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(sp.conc.to_u64())
+    for _s in 0u64..sp.conc.to_u64() {
+        let c_res = try model.make_cache()
+        match move c_res {
+            .Ok(c) => caches.push(move c),
+            .Err(e) => {
+                free_cache_vec(move caches)
+                fail CliError.RuntimeFailed { detail: "make_cache(soak) failed: $e" }
+            }
+        }
+    }
+
+    let chunk: u32 = if sp.prefill_chunk > 0u32 { sp.prefill_chunk } else { 256u32 }
+    let h_chunk: Vec<u16> = synth_det_bf16(chunk.to_u64() * stream_w, 55001u64, 0.25f32)
+    let toks_chunk: Vec<i32> = Vec.with_capacity<i32>(chunk.to_u64())
+    for i in 0u64..chunk.to_u64() {
+        toks_chunk.push((1000u64 + (i % 4096u64)).to_i32())
+    }
+
+    // Fill each concurrent slot sequentially up to `sp.conc_n` tokens (matching `bench_8gb_soak.py:fill_to`).
+    for slot_i in 0u64..caches.len() {
+        let filled: u32 = 0u32
+        while filled < sp.conc_n {
+            let step: u32 = if sp.conc_n - filled < chunk { sp.conc_n - filled } else { chunk }
+            let single_sl: [qwen4_model.SequenceCache] = caches.items.slice_mut(slot_i, slot_i + 1u64)
+            let step_res = try bench_stage_dispatch(
+                mut model,
+                mut single_sl,
+                1u32,
+                step,
+                h_chunk.view_of()[0u64..(step.to_u64() * stream_w)],
+                toks_chunk.view_of()[0u64..step.to_u64()],
+                false,
+                true,
+                true,
+            )
+            match move step_res {
+                .Ok(_) => (),
+                .Err(e) => {
+                    free_cache_vec(move caches)
+                    fail e
+                }
+            }
+            filled += step
+
+            let cur_metal: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
+            let cur_rss: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
+            if cur_metal > metal_peak_gib { metal_peak_gib = cur_metal }
+            if cur_rss > rss_peak_gib { rss_peak_gib = cur_rss }
+            let sw_step: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
+            if sw_step.valid {
+                if sw_step.used_mb > peak_swap_mib { peak_swap_mib = sw_step.used_mb }
+            } else {
+                swap_telemetry_ok = false
+            }
+            if (filled % 16384u32) == 0u32 || filled == sp.conc_n {
+                let d_sw: f64 = if sw_step.valid { sw_step.used_mb - swap_init } else { -1.0 }
+                out_line("  [${sp.name}] slot ${slot_i + 1u64}/${sp.conc} filled=${filled}/${sp.conc_n} | metal=${fmt_f64(cur_metal, 3u32)} GiB | peak_rss=${fmt_f64(cur_rss, 3u32)} GiB | total_swap=${fmt_signed_f64(d_sw, 1u32)} MiB")
+            }
+        }
+    }
+
+    // Steady-state full-context batched decode soak (micro-batches of up to 4).
+    let mb_max: u64 = if caches.len() < 4u64 { caches.len() } else { 4u64 }
+    let h_dec: Vec<u16> = synth_det_bf16(mb_max * stream_w, 66001u64, 0.25f32)
+    let toks_dec: Vec<i32> = Vec.filled<i32>(mb_max, 2048i32)
+    let dec_ms: Vec<f64> = Vec.with_capacity<f64>(sp.decode_steps.to_u64())
+
+    for _st in 0u64..sp.decode_steps.to_u64() {
+        let off: u64 = 0u64
+        while off < caches.len() {
+            let b_cnt: u64 = if caches.len() - off < mb_max { caches.len() - off } else { mb_max }
+            let sub_caches: [qwen4_model.SequenceCache] = caches.items.slice_mut(off, off + b_cnt)
+            let t0: u64 = std.perf.now_ns()
+            let dres = try bench_stage_dispatch(
+                mut model,
+                mut sub_caches,
+                b_cnt.to_u32(),
+                1u32,
+                h_dec.view_of()[0u64..(b_cnt * stream_w)],
+                toks_dec.view_of()[0u64..b_cnt],
+                false,
+                false,
+                false,
+            )
+            let t1: u64 = std.perf.now_ns()
+            match move dres {
+                .Ok(_) => (),
+                .Err(e) => {
+                    free_cache_vec(move caches)
+                    fail e
+                }
+            }
+            dec_ms.push((t1 - t0).to_f64() / 1_000_000.0)
+            let cur_metal: f64 = model.ctx.current_allocated_size().to_f64() / BYTES_PER_GIB_F64
+            let cur_rss: f64 = qwen4_runtime.read_peak_rss_mb() / MIB_PER_GIB_F64
+            if cur_metal > metal_peak_gib { metal_peak_gib = cur_metal }
+            if cur_rss > rss_peak_gib { rss_peak_gib = cur_rss }
+            let sw_dec: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
+            if sw_dec.valid {
+                if sw_dec.used_mb > peak_swap_mib { peak_swap_mib = sw_dec.used_mb }
+            } else {
+                swap_telemetry_ok = false
+            }
+            off += b_cnt
+        }
+    }
+
+    let sw2: qwen4_runtime.SwapUsage = qwen4_runtime.read_swap_usage()
+    if !sw2.valid { swap_telemetry_ok = false }
+    let swap_post_soak: f64 = if sw2.valid { sw2.used_mb } else { swap_post_load }
+    if sw2.valid && swap_post_soak > peak_swap_mib { peak_swap_mib = swap_post_soak }
+    let soak_swap_delta: f64 = swap_post_soak - swap_post_load
+    let total_swap_delta: f64 = peak_swap_mib - swap_init
+    let max_peak_gib: f64 = if metal_peak_gib > rss_peak_gib { metal_peak_gib } else { rss_peak_gib }
+    let dec_stats: BenchStats = summarize_ms(dec_ms.view_of(), Vec.new<f64>().view_of(), mb_max)
+    let passed: bool = swap_telemetry_ok
+        && evaluate_soak_gate(max_peak_gib, total_swap_delta, sp.max_peak_gib, sp.max_swap_delta_mib)
+
+    free_cache_vec(move caches)
+
+    SoakResult {
+        swap_init_mib: swap_init,
+        swap_post_load_mib: swap_post_load,
+        load_swap_delta_mib: load_swap_delta,
+        swap_post_soak_mib: swap_post_soak,
+        soak_swap_delta_mib: soak_swap_delta,
+        total_swap_delta_mib: total_swap_delta,
+        metal_peak_gib,
+        rss_peak_gib,
+        max_peak_gib,
+        decode_median_ms: dec_stats.wall_median_ms,
+        passed,
+    }
+}
+
+/// Execute `qwen4-blood soak-8gb`.
+pub fn run_soak_8gb(opts: Soak8gbOpts) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Threads,
+        std.Unsafe,
+        std.tasks.Tasks,
+        qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys,
+        qwen4_ane.AneSys,
+        qwen4_runtime.SysmonSys,
+    }
+    fails { CliError }
+{
+    let cfg: qwen4_config.ClusterProfile = resolve_profile(opts.common)?
+    let stage_dir: str = resolve_stage_dir(opts.common.stage_dir, cfg, opts.rank)
+    let shaders_dir: str = resolve_shaders_dir(opts.common.shaders_dir)
+    let ane_mode: str = cfg.ane.prefill_mode.clone()
+    let specs: Vec<SoakSpec> = resolve_soak_specs(opts, cfg.kv_bits_for_rank(opts.rank))
+
+    let snap0: qwen4_runtime.SysSnapshot = qwen4_runtime.read_sys_snapshot()
+    let wired_s: str = match snap0.wired_limit_mb {
+        .Some(mb) => "${mb} MiB",
+        .None => "n/a",
+    }
+    out_line("==============================================================================")
+    out_line("qwen4-blood soak-8gb | rank=${opts.rank} | stage_dir=$stage_dir | shaders=$shaders_dir | ane=$ane_mode")
+    out_line("  host_mem : ${snap0.hw_memsize_mb} MiB | wired_limit=$wired_s | thermal=${snap0.thermal_level} | swap0=${fmt_f64(snap0.swap.used_mb, 1u32)} MiB")
+    for i in 0u64..specs.len() {
+        let sp: SoakSpec = specs[i]
+        let total_toks: u64 = sp.conc.to_u64() * sp.conc_n.to_u64()
+        out_line("  plan[${i}]  : ${sp.name} (conc=${sp.conc} x ${sp.conc_n} = ${total_toks} toks, kv_bits=${sp.kv_bits}, chunk=${sp.prefill_chunk}, limit peak<${fmt_f64(sp.max_peak_gib, 2u32)} GiB & swap_delta<${fmt_f64(sp.max_swap_delta_mib, 1u32)} MiB)")
+    }
+    out_line("==============================================================================")
+
+    if !path_exists(stage_dir) {
+        fail CliError.IoFailed { path: move stage_dir, detail: "stage directory does not exist" }
+    }
+
+    let all_passed: bool = true
+    for i in 0u64..specs.len() {
+        let sp: SoakSpec = specs[i]
+        let res: SoakResult = execute_one_soak(stage_dir, shaders_dir, ane_mode, sp)?
+        print_soak_report(sp, res)
+        if !res.passed {
+            all_passed = false
+        }
+    }
+    if all_passed { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,436 @@
+namespace qwen4_ane
+
+priv fn read_u32_le_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_at(b: [u8], off: u64) -> u64 {
+    read_u32_le_at(b, off).to_u64() | (read_u32_le_at(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn read_u16_le_at(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+test "weight.bin linear header and chunk layout byte-exact" {
+    let w = Vec.with_capacity<u16>(8u64)
+    for i in 0u64..8u64 {
+        w.push(f32_to_f16_bits((i + 1u64).to_f32() * 0.5f32))
+    }
+    let blob = build_linear_blob(w)
+    assert blob.len() == 128u64 + 16u64
+
+    // 64-byte file header: buf[0]=1, buf[4]=2, all other bytes 0
+    assert blob[0u64] == 1u8
+    assert blob[4u64] == 2u8
+    for i in 0u64..64u64 {
+        if i != 0u64 && i != 4u64 {
+            assert blob[i] == 0u8
+        }
+    }
+
+    // Chunk header at offset 64: 0xDEADBEEF, dtype=2 (fp16), data_bytes=16, data_offset=128
+    assert read_u32_le_at(blob, 64u64) == 0xDEADBEEFu32
+    assert read_u32_le_at(blob, 68u64) == 2u32
+    assert read_u64_le_at(blob, 72u64) == 16u64
+    assert read_u64_le_at(blob, 80u64) == 128u64
+    for i in 88u64..128u64 {
+        assert blob[i] == 0u8
+    }
+
+    // Payload matches w little-endian
+    for i in 0u64..8u64 {
+        assert read_u16_le_at(blob, 128u64 + i * 2u64) == w[i]
+    }
+}
+
+test "weight.bin shared expert 4-chunk 64-byte alignment and MIL text" {
+    let cin = 16u64
+    let ch = 8u64
+    let wg = Vec.filled<u16>(ch * cin, f32_to_f16_bits(0.25f32))
+    let wu = Vec.filled<u16>(ch * cin, f32_to_f16_bits(0.5f32))
+    let wd = Vec.filled<u16>(cin * ch, f32_to_f16_bits(-0.25f32))
+    let ws = Vec.filled<u16>(cin, f32_to_f16_bits(1.0f32))
+
+    let se = build_shared_expert_blob(cin, ch, wg, wu, wd, ws)?
+    assert se.offsets[0u64] == 64u64
+    assert (se.offsets[1u64] & 63u64) == 0u64
+    assert (se.offsets[2u64] & 63u64) == 0u64
+    assert (se.offsets[3u64] & 63u64) == 0u64
+    assert (se.blob.len() & 63u64) == 0u64
+
+    // Check all 4 chunk headers
+    let expected_sz: [u64; 4] = [256u64, 256u64, 256u64, 32u64]
+    for k in 0u64..4u64 {
+        let off = se.offsets[k]
+        assert read_u32_le_at(se.blob, off) == 0xDEADBEEFu32
+        assert read_u32_le_at(se.blob, off + 4u64) == 2u32
+        assert read_u64_le_at(se.blob, off + 8u64) == expected_sz[k]
+        assert read_u64_le_at(se.blob, off + 16u64) == off + 64u64
+    }
+
+    let mil = build_shared_expert_mil(cin, ch, 256u64, se.offsets)
+    assert mil.contains("program(1.3)")
+    assert mil.contains("func main<ios18>(tensor<fp16, [1, 16, 1, 256]> x)")
+    assert mil.contains("silu(x=g0)")
+    assert mil.contains("sigmoid(x=sc0)")
+    assert mil.contains("offset=uint64(${se.offsets[3u64]})")
+}
+
+test "weight.bin vocab LUT4 uint4 dtype=8 and 4-tier OS probe candidates" {
+    let cin = 16u64
+    let vocab_rows = 40u64
+    let lut16 = Vec.filled<u16>(16u64, f32_to_f16_bits(0.125f32))
+    let sc = Vec.filled<u16>(vocab_rows, f32_to_f16_bits(1.0f32))
+    let idx = Vec.filled<u8>(vocab_rows * (cin / 2u64), 0x35u8)
+
+    let pb = build_vocab_lut4_part_blob(cin, 32u64, 2u64, 0u64, vocab_rows, idx, lut16, sc)?
+    assert pb.off_lut == 64u64
+    assert read_u32_le_at(pb.blob, pb.off_lut) == 0xDEADBEEFu32
+    assert read_u32_le_at(pb.blob, pb.off_lut + 4u64) == 2u32
+    assert read_u64_le_at(pb.blob, pb.off_lut + 8u64) == 32u64
+
+    // Chunk 0 idx has dtype=8 (uint4), chunk 1 idx has rows 32..40 filled and 40..64 zero-padded
+    assert read_u32_le_at(pb.blob, pb.off_idx[0u64] + 4u64) == 8u32
+    assert read_u32_le_at(pb.blob, pb.off_idx[1u64] + 4u64) == 8u32
+    let c1_data = pb.off_idx[1u64] + 64u64
+    assert pb.blob[c1_data] == 0x35u8
+    assert pb.blob[c1_data + 8u64 * 8u64 - 1u64] == 0x35u8
+    assert pb.blob[c1_data + 8u64 * 8u64] == 0u8
+
+    let mil = build_vocab_lut4_mil(cin, 32u64, 2u64, 32u64, pb.off_lut, pb.off_idx, pb.off_sc)
+    assert mil.contains("constexpr_lut_to_dense(indices=idx0, lut=lut)")
+    assert mil.contains("} -> (y00, y01);")
+
+    // Verify 4-tier OS probe for Qwen4 VOCAB_SIZE = 248,320
+    let tiers = vocab_tier_candidates(248320u64)
+    assert tiers.len() == 4u64
+    assert tiers[0u64].tier == 1u32 && tiers[0u64].fast_path && tiers[0u64].parts.len() == 1u64 && tiers[0u64].parts[0u64].chunk_cout == 248320u64
+    assert tiers[1u64].tier == 2u32 && tiers[1u64].fast_path && tiers[1u64].parts.len() == 2u64 && tiers[1u64].parts[0u64].chunk_cout == 124160u64
+    assert tiers[2u64].tier == 3u32 && !tiers[2u64].fast_path && tiers[2u64].parts.len() == 1u64 && tiers[2u64].parts[0u64].n_chunks == 16u64
+    assert tiers[3u64].tier == 4u32 && !tiers[3u64].fast_path && tiers[3u64].parts.len() == 2u64 && tiers[3u64].parts[0u64].n_chunks == 8u64
+}
+
+test "SIMD 8x8 BF16 <-> FP16 transpose exact roundtrip and T..S zero padding" {
+    // Test both 8-aligned (T=24, C=32, S=32) and non-multiple-of-8 tail (T=19, C=21, S=32)
+    let cases: [(u64, u64, u64); 2] = [(24u64, 32u64, 32u64), (19u64, 21u64, 32u64)]
+    for ci in 0u64..2u64 {
+        let (t_len, c_len, seq) = cases[ci]
+        let in_bf16 = Vec.with_capacity<u16>(t_len * c_len)
+        for t in 0u64..t_len {
+            for c in 0u64..c_len {
+                // Exact dyadic rationals representable losslessly in both BF16 and FP16
+                let sign = if ((t + c) & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+                let mag = ((t * 7u64 + c * 3u64) % 64u64).to_f32() * 0.25f32
+                in_bf16.push(f32_to_bf16_rne(sign * mag))
+            }
+        }
+        // Pre-fill out_fp16 with sentinel non-zero bits to prove T..S zero-padding works
+        let mid_fp16 = Vec.filled<u16>(c_len * seq, 0x3C00u16)
+        bf16_to_fp16_transpose_8x8(in_bf16, t_len, c_len, seq, mut mid_fp16)
+
+        // Check transpose values and T..S zero padding
+        for c in 0u64..c_len {
+            for t in 0u64..t_len {
+                let got = f16_bits_to_f32(mid_fp16[c * seq + t])
+                let want = bf16_to_f32(in_bf16[t * c_len + c])
+                assert got == want
+            }
+            for t in t_len..seq {
+                assert mid_fp16[c * seq + t] == 0u16
+            }
+        }
+
+        let roundtrip = Vec.filled<u16>(t_len * c_len, 0u16)
+        fp16_to_bf16_transpose_8x8(mid_fp16, t_len, c_len, seq, mut roundtrip)
+        for i in 0u64..(t_len * c_len) {
+            assert roundtrip[i] == in_bf16[i]
+        }
+    }
+}
+
+test "LUT4 k-means-16 quantizer, cache roundtrip, and SIMD FP16 vocab argmax" {
+    provide { std.sys.Host } {
+        let rows = 64u64
+        let cols = 32u64
+        let w = Vec.with_capacity<u16>(rows * cols)
+        for r in 0u64..rows {
+            for c in 0u64..cols {
+                let v = (((r * 13u64 + c * 7u64) % 31u64).to_i64() - 15i64).to_f32() * 0.1f32
+                w.push(f32_to_f16_bits(v))
+            }
+        }
+        let lut_data = build_lut4_vocab_from_f16(w, rows, cols)?
+        assert lut_data.sc_f16.len() == rows
+        assert lut_data.idx_packed.len() == rows * (cols / 2u64)
+        // Centroids must be sorted ascending
+        for i in 0u64..15u64 {
+            assert f16_bits_to_f32(lut_data.lut16_f16[i]) <= f16_bits_to_f32(lut_data.lut16_f16[i + 1u64])
+        }
+
+        // Save and reload cache file atomically
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_ane_lut4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fname = lut4_cache_filename(rows, cols, w[0u64..cols], w[(rows - 1u64) * cols..rows * cols])
+        assert fname.starts_with("ane_dlm_km16_64x32_") && fname.ends_with(".bin")
+        let cpath = std.path.join(tmp.path(), fname)
+        save_lut4_cache(cpath, lut_data)?
+        let loaded_opt = load_lut4_cache(cpath, rows, cols)?
+        let .Some(loaded) = loaded_opt else {
+            assert false
+            return
+        }
+        assert loaded.from_cache
+        for i in 0u64..16u64 {
+            assert loaded.lut16_f16[i] == lut_data.lut16_f16[i]
+        }
+        assert loaded.sc_f16 == lut_data.sc_f16
+        assert loaded.idx_packed == lut_data.idx_packed
+
+        // Test SIMD FP16 vocab argmax for B=20 <= 32, seq=32
+        let v_rows = 128u64
+        let seq = 32u64
+        let batch = 20u64
+        let logits = Vec.filled<u16>(v_rows * seq, f32_to_f16_bits(-2.0f32))
+        for b in 0u64..batch {
+            let win_row = (b * 5u64 + 7u64) % v_rows
+            logits[win_row * seq + b] = f32_to_f16_bits(12.5f32 + b.to_f32() * 0.25f32)
+        }
+        let best_val: [f32; 32] = [0.0f32; 32]
+        let best_idx: [i32; 32] = [0i32; 32]
+        fp16_vocab_argmax_rows(logits, v_rows, seq, batch, 1000i32, mut best_val, mut best_idx)
+        for b in 0u64..batch {
+            let expected = 1000i32 + ((b * 5u64 + 7u64) % v_rows).to_i32()
+            assert best_idx[b] == expected
+            assert best_val[b] == 12.5f32 + b.to_f32() * 0.25f32
+        }
+    }
+}
+
+test "IOSurface create, lock, write, read, unlock, and release" {
+    provide { AneSys, std.Unsafe } {
+        assert std.mem.size_of<ObjcHandle>() == 8u64
+        assert std.mem.size_of<IoSurfaceHandle>() == 8u64
+
+        let bytes = 4096u64
+        let surf = make_iosurface(bytes)?
+        assert iosurface_bytes_per_row(surf) >= bytes
+        assert iosurface_alloc_size(surf) >= bytes
+
+        zero_iosurface(surf, bytes)
+        let rc_l = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_RW, .None)
+        assert rc_l == 0i32
+        let base = AneSys.iosurface_get_base_address(surf)
+        assert !base.is_null()
+        let p16 = std.ffi.MutPtr.from_raw<u16>(base.raw())
+        for i in 0u64..64u64 {
+            assert p16.read_at(i) == 0u16
+            p16.write_at(i, (0x1200u64 + i).to_u16())
+        }
+        let rc_u = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_RW, .None)
+        assert rc_u == 0i32
+
+        let rc_lr = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+        assert rc_lr == 0i32
+        let base_r = AneSys.iosurface_get_base_address(surf)
+        let pr16 = std.ffi.Ptr.from_raw<u16>(base_r.raw())
+        for i in 0u64..64u64 {
+            assert pr16.read_at(i) == (0x1200u64 + i).to_u16()
+        }
+        let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+        release_iosurface(surf)
+    }
+}
+
+priv fn cpu_silu(x: f32) -> f32 {
+    x / (1.0f32 + (-x).exp())
+}
+
+priv fn cpu_sigmoid(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + (-x).exp())
+}
+
+test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, pool refcount, and ping-pong overlap" {
+    provide { AneSys, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+        let ctx_res = try AneContext.init()
+        let ctx = match move ctx_res {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[ane-live] AppleNeuralEngine framework unavailable: ${e}")
+                assert true
+                return
+            },
+        }
+        defer AneContext.close(move ctx)
+
+        // 1) AneLinear(64, 64, 32) with W = 2*I + second instance verifying surface pool refcounting
+        let cin = 64u64
+        let cout = 64u64
+        let seq = 32u64
+        let w = Vec.filled<u16>(cout * cin, 0u16)
+        let two_f16 = f32_to_f16_bits(2.0f32)
+        for c in 0u64..cin {
+            w[c * cin + c] = two_f16
+        }
+
+        let lin_res = try AneLinear.build(ctx, cin, cout, seq, w)
+        match move lin_res {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[ane-live] ANE compile/load restricted: ${e}")
+                assert true
+                return
+            },
+            .Ok(lin) => {
+                let (s1, r1) = AneContext.pool_stats(ctx)
+                assert s1 == 1u64 && r1 == 1u64
+
+                // Second identical-shape linear shares the same 2x ping-pong surface pool slot (refcount=2)
+                let lin2 = AneLinear.build(ctx, cin, cout, seq, w)?
+                let (s2, r2) = AneContext.pool_stats(ctx)
+                assert s2 == 1u64 && r2 == 2u64
+                AneLinear.close(ctx, move lin2)
+                let (s3, r3) = AneContext.pool_stats(ctx)
+                assert s3 == 1u64 && r3 == 1u64
+
+                // 1a) eval_sync with T=16 (< seq=32)
+                let t_sync = 16u64
+                let in_bf16 = Vec.with_capacity<u16>(t_sync * cin)
+                for t in 0u64..t_sync {
+                    for c in 0u64..cin {
+                        let v = ((t + c) % 16u64).to_f32() * 0.25f32 - 1.5f32
+                        in_bf16.push(f32_to_bf16_rne(v))
+                    }
+                }
+                let out_bf16 = Vec.filled<u16>(t_sync * cout, 0u16)
+                AneLinear.eval_sync(ctx, lin, in_bf16, mut out_bf16, t_sync)?
+                for i in 0u64..(t_sync * cout) {
+                    let expected = bf16_to_f32(in_bf16[i]) * 2.0f32
+                    let got = bf16_to_f32(out_bf16[i])
+                    assert (got - expected).abs() <= 0.05f32
+                }
+
+                // 1b) eval_chunks_async with multi-chunk total_t = 48 (> seq=32)
+                let t_multi = 48u64
+                let in_multi = Vec.with_capacity<u16>(t_multi * cin)
+                for t in 0u64..t_multi {
+                    for c in 0u64..cin {
+                        let v = ((t * 3u64 + c) % 12u64).to_f32() * 0.25f32 - 1.0f32
+                        in_multi.push(f32_to_bf16_rne(v))
+                    }
+                }
+                let pending = AneLinear.eval_chunks_async(ctx, lin, in_multi, t_multi)?
+                let out_multi = AneEvalHandle.wait(move pending)?
+                assert out_multi.len() == t_multi * cout
+                for i in 0u64..(t_multi * cout) {
+                    let expected = bf16_to_f32(in_multi[i]) * 2.0f32
+                    let got = bf16_to_f32(out_multi[i])
+                    assert (got - expected).abs() <= 0.05f32
+                }
+
+                // 1c) eval_chunks_ptr_async with 3 chunks (total_t = 96 = 3 * 32) exercising double-buffered ping-pong IO thread overlap
+                let t_ptr = 96u64
+                let in_surf = make_iosurface(t_ptr * cin * 2u64)?
+                let out_surf = make_iosurface(t_ptr * cout * 2u64)?
+                let _ = AneSys.iosurface_lock(in_surf, IOSURFACE_LOCK_RW, .None)
+                let _ = AneSys.iosurface_lock(out_surf, IOSURFACE_LOCK_RW, .None)
+                let in_raw = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(in_surf).raw())
+                let out_raw = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(out_surf).raw())
+                for i in 0u64..(t_ptr * cin) {
+                    let v = ((i % 13u64).to_f32() - 6.0f32) * 0.25f32
+                    in_raw.write_at(i, f32_to_bf16_rne(v))
+                    out_raw.write_at(i, 0u16)
+                }
+                let ptr_h = AneLinear.eval_chunks_ptr_async(ctx, lin, std.ffi.Ptr.as_const(in_raw), out_raw, t_ptr)?
+                AnePtrWaitHandle.wait(move ptr_h)?
+                for i in 0u64..(t_ptr * cout) {
+                    let expected = bf16_to_f32(in_raw.read_at(i)) * 2.0f32
+                    let got = bf16_to_f32(out_raw.read_at(i))
+                    assert (got - expected).abs() <= 0.05f32
+                }
+                let _ = AneSys.iosurface_unlock(out_surf, IOSURFACE_LOCK_RW, .None)
+                let _ = AneSys.iosurface_unlock(in_surf, IOSURFACE_LOCK_RW, .None)
+                release_iosurface(out_surf)
+                release_iosurface(in_surf)
+
+                AneLinear.close(ctx, move lin)
+                let (after_slots, after_refs) = AneContext.pool_stats(ctx)
+                assert after_slots == 0u64 && after_refs == 0u64
+            },
+        }
+
+        // 2) Live AneSharedExpert(64, 32, 32): constant uniform weights so analytic reference is simple & exact
+        let se_cin = 64u64
+        let se_ch = 32u64
+        let se_seq = 32u64
+        // Wg = 0.0625 everywhere, Wu = 0.03125 everywhere, Wd = 0.0625 everywhere, Ws = 0.03125 everywhere
+        // For uniform x = 1.0: g0 = 64*0.0625 = 4.0, u0 = 64*0.03125 = 2.0,
+        // mid = silu(4.0) * 2.0, d0 = 32 * 0.0625 * mid = 2.0 * mid,
+        // sc0 = 64 * 0.03125 = 2.0, y = d0 * sigmoid(2.0)
+        let wg = Vec.filled<u16>(se_ch * se_cin, f32_to_f16_bits(0.0625f32))
+        let wu = Vec.filled<u16>(se_ch * se_cin, f32_to_f16_bits(0.03125f32))
+        let wd = Vec.filled<u16>(se_cin * se_ch, f32_to_f16_bits(0.0625f32))
+        let ws = Vec.filled<u16>(se_cin, f32_to_f16_bits(0.03125f32))
+        let se = AneSharedExpert.build(ctx, se_cin, se_ch, se_seq, wg, wu, wd, ws)?
+        let se_in = Vec.filled<u16>(16u64 * se_cin, f32_to_bf16_rne(1.0f32))
+        let se_out = Vec.filled<u16>(16u64 * se_cin, 0u16)
+        AneSharedExpert.eval_sync(ctx, se, se_in, mut se_out, 16u64)?
+        let expected_se = 2.0f32 * (cpu_silu(4.0f32) * 2.0f32) * cpu_sigmoid(2.0f32)
+        for i in 0u64..(16u64 * se_cin) {
+            let got = bf16_to_f32(se_out[i])
+            assert (got - expected_se).abs() <= 0.25f32
+        }
+        AneSharedExpert.close(ctx, move se)
+        let (se_slots, se_refs) = AneContext.pool_stats(ctx)
+        assert se_slots == 0u64 && se_refs == 0u64
+
+        // 3) Live AneVocabLut4(64, 128) with 4-tier OS probe + argmax_async + pool isolation check
+        let v_cin = 64u64
+        let v_rows = 128u64
+        let v_w = Vec.filled<u16>(v_rows * v_cin, f32_to_f16_bits(-0.125f32))
+        // Make specific rows strongly positive on distinct input groups so argmax is unambiguous
+        let batch_n = 8u64
+        for b in 0u64..batch_n {
+            let target_row = b * 13u64 + 5u64
+            let c_start = b * 8u64
+            for dc in 0u64..8u64 {
+                v_w[target_row * v_cin + c_start + dc] = f32_to_f16_bits(2.0f32)
+            }
+        }
+        let lut_vocab = build_lut4_vocab_from_f16(v_w, v_rows, v_cin)?
+        let vocab = AneVocabLut4.build(
+            ctx, v_cin, v_rows, lut_vocab.idx_packed, lut_vocab.lut16_f16, lut_vocab.sc_f16,
+        )?
+        // AneVocabLut4 MUST NEVER touch AneSurfacePool!
+        let (vp_slots, vp_refs) = AneContext.pool_stats(ctx)
+        assert vp_slots == 0u64 && vp_refs == 0u64
+
+        let vx = Vec.filled<u16>(batch_n * v_cin, 0u16)
+        let one_bf16 = f32_to_bf16_rne(1.0f32)
+        for b in 0u64..batch_n {
+            let c_start = b * 8u64
+            for dc in 0u64..8u64 {
+                vx[b * v_cin + c_start + dc] = one_bf16
+            }
+        }
+        let vh = AneVocabLut4.argmax_async(ctx, vocab, vx, batch_n)?
+        let ids = AneVocabWaitHandle.wait(move vh)?
+        assert ids.len() == batch_n
+        for b in 0u64..batch_n {
+            assert ids[b] == (b * 13u64 + 5u64).to_i32()
+        }
+        let vocab_mode = vocab.mode_label.clone()
+        let vocab_tier = vocab.tier
+        AneVocabLut4.close(ctx, move vocab)
+
+        // 4) Verify staging directory /tmp/qwen4_blood_ane has no leftover temp dirs
+        let leftover = try std.sys.Fs.list("/tmp/qwen4_blood_ane")
+        if leftover is .Ok(entries) {
+            assert entries.is_empty()
+        }
+
+        std.sys.Stdio.eprintln("[ane-live] PASS: real Apple Neural Engine verified AneLinear(64,64,32) [sync+async+3-chunk ping-pong ptr+pool refcount], AneSharedExpert(64,32,32), and AneVocabLut4(64,128) [tier=${vocab_tier} ${vocab_mode}, B=8 exact argmax, isolated surfaces]!")
+    }
+}

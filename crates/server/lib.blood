@@ -1,0 +1,83 @@
+namespace qwen4_server
+
+// Crate facade and 1-call HTTP/SSE server entrypoints for `crates/cli/` and `crates/runtime/`.
+// Pure Blood over `pkg/http` (`http.Exchange`, `Outcome.Pull`, `ServerHandle.wake()`, Cancel-Preserve).
+
+pub const SERVER_NAME: str = "qwen4-blood"
+pub const SERVER_VERSION: str = "0.1.0"
+pub const DEFAULT_HTTP_BIND: str = "0.0.0.0"
+pub const DEFAULT_HTTP_PORT: u16 = qwen4_runtime.DEFAULT_PORT
+pub const DEFAULT_JOB_QUEUE_CAP: u64 = 64u64
+
+/// Complete handle bundle returned by [[open_http_server]] for 1-call startup from
+/// `crates/cli/` or `crates/runtime/`. Structurally non-`Discard`: run `server` via
+/// [[run_http_server]], drain `jobs` in the coordinator loop, and release `handle`/`backend`.
+pub struct ServerBundle {
+    pub server: http.BoundServer
+    pub handle: http.ServerHandle
+    pub backend: ServerBackend
+    pub jobs: std.sync.Channel<InferenceJob>
+}
+
+/// Maps `qwen4_runtime.SysSnapshot.thermal_level` (`0..=4`) to the `/health` JSON label.
+pub fn thermal_level_label(level: i32) -> str {
+    match level {
+        0i32 => "nominal",
+        1i32 => "moderate",
+        2i32 => "heavy",
+        3i32 => "trapping",
+        _ => "sleeping",
+    }
+}
+
+/// Updates `swap_mb` and `thermal` in `b`'s `/health` snapshot from a `qwen4_runtime.SysSnapshot`.
+pub fn ServerBackend.sync_sys_snapshot(b: ServerBackend, snap: qwen4_runtime.SysSnapshot) {
+    let swap_mb: f64 = if snap.swap.valid { snap.swap.used_mb } else { 0.0f64 }
+    b.set_system_telemetry(swap_mb, thermal_level_label(snap.thermal_level))
+}
+
+/// 1-call server opener for `crates/cli/` and `crates/runtime/`: allocates the bounded
+/// `Channel<InferenceJob>`, builds `ServerBackend` from `cfg` + `rank`, binds TCP with
+/// `Config.max_body = 32 MiB`, and wires the reactor wake handle into `backend`.
+pub fn open_http_server(
+    bind_addr: str,
+    port: u16,
+    cfg: qwen4_config.ClusterProfile,
+    rank: u32,
+    queue_cap: u64 = DEFAULT_JOB_QUEUE_CAP,
+) -> ServerBundle needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let cap: u64 = if queue_cap == 0u64 { DEFAULT_JOB_QUEUE_CAP } else { queue_cap }
+    let jobs: std.sync.Channel<InferenceJob> = std.sync.Channel.new<InferenceJob>(cap)
+    let backend: ServerBackend = ServerBackend.from_profile(cfg, rank, std.sys.Clock.now())
+    let (server, handle): (http.BoundServer, http.ServerHandle) = try {
+        start_http_server(bind_addr, port, jobs.sink(), backend)?
+    } catch {
+        err => {
+            backend.release()
+            jobs.close_drain(|move j: InferenceJob| { j.release() })
+            fail err
+        },
+    }
+    ServerBundle { server: move server, handle: move handle, backend: move backend, jobs: move jobs }
+}
+
+/// Convenience binder for callers that already own a `Sink<InferenceJob>`: initializes
+/// `ServerBackend.from_profile` and binds `bind_addr:port` with 32 MiB `max_body`.
+pub fn serve_profile(
+    bind_addr: str,
+    port: u16,
+    cfg: qwen4_config.ClusterProfile,
+    rank: u32,
+    move job_sink: std.sync.Sink<InferenceJob>,
+) -> (http.BoundServer, http.ServerHandle, ServerBackend) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let backend: ServerBackend = ServerBackend.from_profile(cfg, rank, std.sys.Clock.now())
+    let (server, handle): (http.BoundServer, http.ServerHandle) = try {
+        start_http_server(bind_addr, port, move job_sink, backend)?
+    } catch {
+        err => {
+            backend.release()
+            fail err
+        },
+    }
+    (move server, move handle, move backend)
+}

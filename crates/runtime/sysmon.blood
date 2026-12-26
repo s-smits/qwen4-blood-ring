@@ -1,0 +1,354 @@
+namespace qwen4_runtime
+
+// Pure Blood macOS system telemetry monitor:
+// - vm.swapusage via sysctlbyname (XswUsage 32-byte Darwin struct)
+// - iogpu.wired_limit_mb and hw.memsize via sysctlbyname
+// - vm.memory_pressure via sysctlbyname
+// - thermal pressure level via sysctlbyname / bounded notifyutil with safe fallback 0
+// - current & peak process RSS in MiB via std.perf (Darwin proc_pid_rusage / getrusage)
+
+pub const BYTES_PER_MIB_U64: u64 = 1_048_576u64
+pub const BYTES_PER_MIB_F64: f64 = 1048576.0
+
+/// Bound on `notifyutil -g` subprocess wait (250 ms) so telemetry never blocks.
+pub const THERMAL_NOTIFYUTIL_TIMEOUT_NS: u64 = 250_000_000u64
+
+/// Darwin `<sys/sysctl.h>` `struct xsw_usage` (exact 32 bytes).
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct XswUsage {
+    pub xsu_total: u64,
+    pub xsu_avail: u64,
+    pub xsu_used: u64,
+    pub xsu_pagesize: u32,
+    pub xsu_encrypted: i32,
+}
+
+/// C `size_t` in/out length wrapper for `sysctlbyname`.
+@derive(Copy, Eq)
+@repr(C)
+pub struct SysctlSize {
+    pub len: u64,
+}
+
+/// Decoded macOS swap usage in MiB (1 MiB = 1,048,576 bytes).
+@derive(Copy, Show)
+pub struct SwapUsage {
+    pub total_mb: f64,
+    pub used_mb: f64,
+    pub avail_mb: f64,
+    pub encrypted: bool = false,
+    pub valid: bool = false,
+}
+
+/// Combined host & process telemetry snapshot for cluster runtime scheduling.
+@derive(Show)
+pub struct SysSnapshot {
+    pub swap: SwapUsage,
+    pub rss_mb: f64,
+    pub peak_rss_mb: f64,
+    pub hw_memsize_mb: u64,
+    pub wired_limit_mb: Option<u64>,
+    pub memory_pressure: i32,
+    pub thermal_level: i32,
+}
+
+/// Low-level Darwin `sysctlbyname` FFI service.
+/// Symbol `"sysctlbyname"` is declared in `crates/runtime/package.blood` `ffi.symbols`.
+pub shareable extern service SysmonSys {
+    fn sysctlbyname_xsw(
+        name: std.ffi.CStr,
+        mut oldp: XswUsage,
+        mut oldlenp: SysctlSize,
+        newp: Option<std.ffi.Ptr<u8>>,
+        newlen: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctlbyname";
+
+    fn sysctlbyname_bytes(
+        name: std.ffi.CStr,
+        @ptr mut oldp: [u8],
+        mut oldlenp: SysctlSize,
+        newp: Option<std.ffi.Ptr<u8>>,
+        newlen: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctlbyname";
+}
+
+/// Decode a little-endian `u32` from `b[0..4]`.
+priv fn sysmon_le_u32(b: [u8]) -> u32 {
+    b[0u64].to_u32()
+        | (b[1u64].to_u32() << 8u32)
+        | (b[2u64].to_u32() << 16u32)
+        | (b[3u64].to_u32() << 24u32)
+}
+
+/// Decode a little-endian `u64` from `b[0..8]`.
+priv fn sysmon_le_u64(b: [u8]) -> u64 {
+    b[0u64].to_u64()
+        | (b[1u64].to_u64() << 8u64)
+        | (b[2u64].to_u64() << 16u64)
+        | (b[3u64].to_u64() << 24u64)
+        | (b[4u64].to_u64() << 32u64)
+        | (b[5u64].to_u64() << 40u64)
+        | (b[6u64].to_u64() << 48u64)
+        | (b[7u64].to_u64() << 56u64)
+}
+
+/// Read an unsigned 32-bit or 64-bit integer sysctl by NUL-terminated C name.
+priv fn sysmon_read_u64_sysctl(name: std.ffi.CStr) -> Option<u64> needs { SysmonSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    let sz: SysctlSize = SysctlSize { len: 8u64 }
+    let ok: bool = try {
+        let _ = SysmonSys.sysctlbyname_bytes(name, mut buf, mut sz, .None, 0u64)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    if sz.len == 8u64 {
+        .Some(sysmon_le_u64(buf))
+    } else if sz.len == 4u64 {
+        .Some(sysmon_le_u32(buf).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Read a signed 32-bit (or 64-bit narrowed) integer sysctl by NUL-terminated C name.
+priv fn sysmon_read_i32_sysctl(name: std.ffi.CStr) -> Option<i32> needs { SysmonSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    let sz: SysctlSize = SysctlSize { len: 8u64 }
+    let ok: bool = try {
+        let _ = SysmonSys.sysctlbyname_bytes(name, mut buf, mut sz, .None, 0u64)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    if sz.len == 4u64 {
+        .Some(sysmon_le_u32(buf).to_i32())
+    } else if sz.len == 8u64 {
+        .Some(sysmon_le_u64(buf).to_i32())
+    } else {
+        .None
+    }
+}
+
+/// Read the raw 32-byte Darwin `struct xsw_usage` from `vm.swapusage`.
+pub fn read_swap_usage_raw() -> Option<XswUsage> needs { SysmonSys } {
+    let raw: XswUsage = XswUsage {
+        xsu_total: 0u64,
+        xsu_avail: 0u64,
+        xsu_used: 0u64,
+        xsu_pagesize: 0u32,
+        xsu_encrypted: 0i32,
+    }
+    let sz: SysctlSize = SysctlSize { len: std.mem.size_of<XswUsage>() }
+    let ok: bool = try {
+        let _ = SysmonSys.sysctlbyname_xsw(c"vm.swapusage", mut raw, mut sz, .None, 0u64)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if ok && sz.len >= 24u64 {
+        .Some(raw)
+    } else {
+        .None
+    }
+}
+
+/// Read macOS `vm.swapusage` via `sysctlbyname` and convert to MiB (`total_mb`, `used_mb`, `avail_mb`).
+pub fn read_swap_usage() -> SwapUsage needs { SysmonSys } {
+    match read_swap_usage_raw() {
+        .Some(raw) => SwapUsage {
+            total_mb: raw.xsu_total.to_f64() / BYTES_PER_MIB_F64,
+            used_mb: raw.xsu_used.to_f64() / BYTES_PER_MIB_F64,
+            avail_mb: raw.xsu_avail.to_f64() / BYTES_PER_MIB_F64,
+            encrypted: raw.xsu_encrypted != 0i32,
+            valid: true,
+        },
+        .None => SwapUsage {
+            total_mb: 0.0,
+            used_mb: 0.0,
+            avail_mb: 0.0,
+            encrypted: false,
+            valid: false,
+        },
+    }
+}
+
+/// Convenience helper returning `vm.swapusage` used MiB, or `-1.0` on failure
+/// (matches `protocol.py:read_swap_used_mb`).
+pub fn read_swap_used_mb() -> f64 needs { SysmonSys } {
+    let sw: SwapUsage = read_swap_usage()
+    if sw.valid { sw.used_mb } else { -1.0 }
+}
+
+/// Read Apple Silicon GPU wired memory limit (`iogpu.wired_limit_mb`) via `sysctlbyname`.
+/// Returns `.Some(0)` when the sysctl exists and uses the system default, or `.None` if unsupported.
+pub fn read_wired_limit_mb() -> Option<u64> needs { SysmonSys } {
+    sysmon_read_u64_sysctl(c"iogpu.wired_limit_mb")
+}
+
+/// Read total physical RAM in MiB via `sysctlbyname("hw.memsize")` (`bytes / 1048576`).
+/// Returns `0` if unavailable.
+pub fn read_hw_memsize_mb() -> u64 needs { SysmonSys } {
+    match sysmon_read_u64_sysctl(c"hw.memsize") {
+        .Some(bytes) => bytes / BYTES_PER_MIB_U64,
+        .None => 0u64,
+    }
+}
+
+/// Read macOS kernel VM memory pressure level (`vm.memory_pressure`, `0` = normal, `1` = warn, `2` = critical).
+/// Returns `0` when unavailable.
+pub fn read_memory_pressure() -> i32 needs { SysmonSys } {
+    sysmon_read_i32_sysctl(c"vm.memory_pressure") ?? 0i32
+}
+
+/// Parse trailing integer value from `notifyutil -g <key>` output
+/// (e.g. `"com.apple.system.thermalpressurelevel 0\n"` -> `.Some(0)`).
+priv fn sysmon_parse_trailing_i32(bytes: [u8]) -> Option<i32> {
+    let end: u64 = bytes.len()
+    while end > 0u64 {
+        let c: u8 = bytes[end - 1u64]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let start: u64 = end
+    while start > 0u64 {
+        let c: u8 = bytes[start - 1u64]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            break
+        }
+        start -= 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    let neg: bool = false
+    let pos: u64 = start
+    if bytes[pos] == '-' {
+        neg = true
+        pos += 1u64
+    } else if bytes[pos] == '+' {
+        pos += 1u64
+    }
+    if pos >= end {
+        return .None
+    }
+    let acc: i64 = 0i64
+    while pos < end {
+        let c: u8 = bytes[pos]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit: i64 = (c - '0').to_i64()
+        if acc > 214_748_364i64 {
+            return .None
+        }
+        acc = acc * 10i64 + digit
+        pos += 1u64
+    }
+    let signed: i64 = if neg { -acc } else { acc }
+    if signed < -2_147_483_648i64 || signed > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(signed.to_i32())
+}
+
+/// Parse the thermal pressure integer from `notifyutil -g com.apple.system.thermalpressurelevel` stdout.
+pub fn parse_notifyutil_level(stdout: str) -> Option<i32> {
+    sysmon_parse_trailing_i32(stdout)
+}
+
+/// Non-blocking `sysctlbyname`-only thermal level probe (zero subprocesses; ~5 us).
+/// Reads `machdep.xcpm.cpu_thermal_level` where supported, otherwise returns `0`.
+pub fn read_thermal_level_fast() -> i32 needs { SysmonSys } {
+    sysmon_read_i32_sysctl(c"machdep.xcpm.cpu_thermal_level") ?? 0i32
+}
+
+/// Read macOS thermal pressure level (`0` = nominal, `1` = moderate, `2` = heavy, `3` = trapping, `4` = sleeping).
+/// Probes `sysctlbyname("machdep.xcpm.cpu_thermal_level")` first, then runs bounded
+/// `/usr/bin/notifyutil -g com.apple.system.thermalpressurelevel` (250 ms cap) on macOS,
+/// falling back safely to `0` on any error or timeout without blocking.
+pub fn read_thermal_level() -> i32 needs { SysmonSys, std.sys.Process } {
+    if sysmon_read_i32_sysctl(c"machdep.xcpm.cpu_thermal_level") is .Some(lvl) {
+        return lvl
+    }
+    if !std.os.macos() {
+        return 0i32
+    }
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/notifyutil")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "com.apple.system.thermalpressurelevel")
+    std.sys.timeout(mut cmd, THERMAL_NOTIFYUTIL_TIMEOUT_NS)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if out_opt is .Some(out) {
+        if !out.timed_out && out.status is .Code { code: 0u8 } {
+            if parse_notifyutil_level(out.stdout) is .Some(lvl) {
+                return lvl
+            }
+        }
+    }
+    0i32
+}
+
+/// Read current resident set size (RSS) of this process in MiB.
+/// Uses Darwin `proc_pid_rusage` (`RUSAGE_INFO_V4.ri_resident_size`) via `std.perf.rss_bytes()`,
+/// falling back to `getrusage(RUSAGE_SELF).ru_maxrss` via `std.perf.peak_rss_bytes()`.
+pub fn read_rss_mb() -> f64 {
+    match std.perf.rss_bytes() {
+        .Some(bytes) => bytes.to_f64() / BYTES_PER_MIB_F64,
+        .None => match std.perf.peak_rss_bytes() {
+            .Some(bytes) => bytes.to_f64() / BYTES_PER_MIB_F64,
+            .None => 0.0,
+        },
+    }
+}
+
+/// Read peak resident set size (`getrusage(RUSAGE_SELF).ru_maxrss`) of this process in MiB.
+pub fn read_peak_rss_mb() -> f64 {
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => bytes.to_f64() / BYTES_PER_MIB_F64,
+        .None => 0.0,
+    }
+}
+
+/// Collect a full host & process telemetry snapshot (including `notifyutil` thermal level).
+pub fn read_sys_snapshot() -> SysSnapshot needs { SysmonSys, std.sys.Process } {
+    SysSnapshot {
+        swap: read_swap_usage(),
+        rss_mb: read_rss_mb(),
+        peak_rss_mb: read_peak_rss_mb(),
+        hw_memsize_mb: read_hw_memsize_mb(),
+        wired_limit_mb: read_wired_limit_mb(),
+        memory_pressure: read_memory_pressure(),
+        thermal_level: read_thermal_level(),
+    }
+}
+
+/// Collect a fast zero-subprocess telemetry snapshot (safe for tight decode-step loops).
+pub fn read_sys_snapshot_fast() -> SysSnapshot needs { SysmonSys } {
+    SysSnapshot {
+        swap: read_swap_usage(),
+        rss_mb: read_rss_mb(),
+        peak_rss_mb: read_peak_rss_mb(),
+        hw_memsize_mb: read_hw_memsize_mb(),
+        wired_limit_mb: read_wired_limit_mb(),
+        memory_pressure: read_memory_pressure(),
+        thermal_level: read_thermal_level_fast(),
+    }
+}

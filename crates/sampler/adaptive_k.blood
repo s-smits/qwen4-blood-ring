@@ -1,0 +1,431 @@
+namespace qwen4_sampler
+
+/// Wire-aware speculative-decoding policy tuning for `AdaptiveKTracker` (24 B, `@derive(Copy)`).
+/// Distinguishes high-airtime Wi-Fi (`~12 ms` wire tax) from `raw` BF16 wired
+/// 2.5GbE + 2x2 USB4 Pairing 1 (`< 1.0 ms` ring wire tax), where verify width is
+/// purely GPU compute-bound inside OXIL's 32-row 1-TG MoE pack invariant.
+@derive(Copy, Show)
+pub struct AdaptiveKConfig {
+    pub wire_tax_ms: f32,
+    pub k3_ema_thresh: f32,
+    pub k2_ema_thresh: f32,
+    pub k1_ema_thresh: f32,
+    pub warmup_rounds: u8,
+    pub max_k_single: u8,
+    pub batch_draft_k: u8,
+    pub k_pl_single: u8,
+    pub k_pl_batch: u8,
+    pub m_tot_b2: u8,
+    pub m_tot_b4: u8,
+    pub m_tot_max: u8,
+}
+
+/// Legacy / Wi-Fi defaults matching original `coordinator.py` / `inferrax` thresholds.
+pub fn AdaptiveKConfig.legacy() -> AdaptiveKConfig {
+    AdaptiveKConfig {
+        wire_tax_ms: WIFI_RING_TAX_MS.to_f32(),
+        k3_ema_thresh: 0.78f32,
+        k2_ema_thresh: 0.45f32,
+        k1_ema_thresh: 0.0f32,
+        warmup_rounds: 2u8,
+        max_k_single: 3u8,
+        batch_draft_k: 1u8,
+        k_pl_single: 5u8,
+        k_pl_batch: 4u8,
+        m_tot_b2: 6u8,
+        m_tot_b4: 8u8,
+        m_tot_max: 16u8,
+    }
+}
+
+/// Wire-aware decode configuration tuned for `raw` BF16 wired rings:
+/// - `wire_tax_ms <= 1.0`: 2.5GbE + 2x2 USB4 Pairing 1 (sub-ms ring tax -> aggressive `K=3`/`K=2`,
+///   1-round warmup, full 32-row OXIL 1-TG batch verify budget, `batch_draft_k = 2`).
+/// - `wire_tax_ms <= 2.0`: 2.5GbE switched Ethernet (`~1.0-1.3 ms` ring tax -> `K=3` at 0.68,
+///   `M_tot_max = 24`, `batch_draft_k = 2`).
+/// - `wire_tax_ms > 2.0`: falls back to conservative Wi-Fi/legacy thresholds.
+pub fn AdaptiveKConfig.wired_ring(wire_tax_ms: f64) -> AdaptiveKConfig {
+    let tax: f64 = if wire_tax_ms < 0.0f64 || wire_tax_ms != wire_tax_ms {
+        WIRED_USB4_RING_TAX_MS
+    } else {
+        wire_tax_ms
+    }
+    if tax <= 1.0f64 {
+        AdaptiveKConfig {
+            wire_tax_ms: tax.to_f32(),
+            k3_ema_thresh: 0.62f32,
+            k2_ema_thresh: 0.32f32,
+            k1_ema_thresh: 0.14f32,
+            warmup_rounds: 1u8,
+            max_k_single: 3u8,
+            batch_draft_k: 2u8,
+            k_pl_single: 5u8,
+            k_pl_batch: 4u8,
+            m_tot_b2: BATCH_SPEC_DEFAULT_M_TOT_B2.to_u8(),
+            m_tot_b4: BATCH_SPEC_DEFAULT_M_TOT_B4.to_u8(),
+            m_tot_max: BATCH_SPEC_MAX_ROWS.to_u8(),
+        }
+    } else if tax <= 2.0f64 {
+        AdaptiveKConfig {
+            wire_tax_ms: tax.to_f32(),
+            k3_ema_thresh: 0.68f32,
+            k2_ema_thresh: 0.36f32,
+            k1_ema_thresh: 0.16f32,
+            warmup_rounds: 2u8,
+            max_k_single: 3u8,
+            batch_draft_k: 2u8,
+            k_pl_single: 5u8,
+            k_pl_batch: 4u8,
+            m_tot_b2: BATCH_SPEC_DEFAULT_M_TOT_B2.to_u8(),
+            m_tot_b4: BATCH_SPEC_DEFAULT_M_TOT_B4.to_u8(),
+            m_tot_max: 24u8,
+        }
+    } else {
+        AdaptiveKConfig { wire_tax_ms: tax.to_f32(), ..AdaptiveKConfig.legacy() }
+    }
+}
+
+/// Shorthand for 2.5GbE + 2x2 USB4 Pairing 1 (`0.75 ms` ring wire tax, `raw` BF16).
+pub fn AdaptiveKConfig.wired_usb4() -> AdaptiveKConfig {
+    AdaptiveKConfig.wired_ring(WIRED_USB4_RING_TAX_MS)
+}
+
+/// Returns `true` iff this configuration targets a low-latency wired ring (`<= 2.0 ms`).
+@inline
+pub fn AdaptiveKConfig.is_wired(c: AdaptiveKConfig) -> bool {
+    c.wire_tax_ms <= 2.0f32
+}
+
+/// Per-slot `LaneSpecState.accept_ema` (`1.0..=4.0`) threshold required for `K_b = 3`.
+@inline
+pub fn AdaptiveKConfig.slot_k3_ema(c: AdaptiveKConfig) -> f64 {
+    1.0f64 + 2.5f64 * c.k3_ema_thresh.to_f64()
+}
+
+/// Per-slot `LaneSpecState.accept_ema` (`1.0..=4.0`) threshold required for `K_b = 2`.
+@inline
+pub fn AdaptiveKConfig.slot_k2_ema(c: AdaptiveKConfig) -> f64 {
+    1.0f64 + 2.0f64 * c.k2_ema_thresh.to_f64()
+}
+
+@inline
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// EWMA speculative-decoding draft-length controller (`K in {0, 1, 2, 3}`) + `k_pl = 5`
+/// prompt-lookup policy + zero-allocation `RaggedBatchPlan` wired-ring integration.
+/// Compact 64-byte `@derive(Copy)` layout (single cache line).
+@derive(Copy, Show)
+pub struct AdaptiveKTracker {
+    pub accept_ema: f64,
+    pub rounds: u64,
+    pub total_accepted: u64,
+    pub total_proposed: u64,
+    pub batch_draft_k: i32,
+    pub k_pl_single: i32,
+    pub config: AdaptiveKConfig,
+}
+
+/// Construct a tracker from an explicit `AdaptiveKConfig`.
+pub fn AdaptiveKTracker.with_config(cfg: AdaptiveKConfig) -> AdaptiveKTracker {
+    let bk: i32 = clamp_i32(cfg.batch_draft_k.to_i32(), 0i32, 4i32)
+    let kpl: i32 = clamp_i32(cfg.k_pl_single.to_i32(), 1i32, 8i32)
+    let clean_cfg: AdaptiveKConfig = AdaptiveKConfig {
+        batch_draft_k: bk.to_u8(),
+        k_pl_single: kpl.to_u8(),
+        ..cfg
+    }
+    AdaptiveKTracker {
+        accept_ema: 0.75f64,
+        rounds: 0u64,
+        total_accepted: 0u64,
+        total_proposed: 0u64,
+        batch_draft_k: bk,
+        k_pl_single: kpl,
+        config: clean_cfg,
+    }
+}
+
+/// Default backwards-compatible tracker (exact `coordinator.py` / `inferrax` thresholds).
+pub fn AdaptiveKTracker.new() -> AdaptiveKTracker {
+    AdaptiveKTracker.with_config(AdaptiveKConfig.legacy())
+}
+
+/// Backwards-compatible tracker overriding `batch_draft_k` (`0..=4`) on legacy thresholds.
+pub fn AdaptiveKTracker.with_batch_draft_k(batch_draft_k: i32) -> AdaptiveKTracker {
+    let cfg: AdaptiveKConfig = AdaptiveKConfig {
+        batch_draft_k: clamp_i32(batch_draft_k, 0i32, 4i32).to_u8(),
+        ..AdaptiveKConfig.legacy()
+    }
+    AdaptiveKTracker.with_config(cfg)
+}
+
+/// Wire-aware tracker tuned for `raw` BF16 2.5GbE / 2x2 USB4 Pairing 1 ring hops.
+pub fn AdaptiveKTracker.for_wired_ring(wire_tax_ms: f64) -> AdaptiveKTracker {
+    AdaptiveKTracker.with_config(AdaptiveKConfig.wired_ring(wire_tax_ms))
+}
+
+/// Wire-aware tracker tuned specifically for 2.5GbE + 2x2 USB4 Pairing 1 (`< 1.0 ms` ring tax).
+pub fn AdaptiveKTracker.for_wired_usb4() -> AdaptiveKTracker {
+    AdaptiveKTracker.with_config(AdaptiveKConfig.wired_usb4())
+}
+
+/// Update EWMA acceptance rate (`0.75 * ema + 0.25 * (accepted / proposed)`) and round counter.
+@overflow(wrap)
+pub fn AdaptiveKTracker.update(mut t: AdaptiveKTracker, accepted: i32, proposed: i32) {
+    t.rounds += 1u64
+    if proposed > 0i32 {
+        let acc: i32 = clamp_i32(accepted, 0i32, proposed)
+        t.total_accepted += acc.to_u64()
+        t.total_proposed += proposed.to_u64()
+        let rate: f64 = acc.to_f64() / proposed.to_f64()
+        t.accept_ema = 0.75f64 * t.accept_ema + 0.25f64 * rate
+    }
+}
+
+/// Choose the effective speculative draft length `K in {0, 1, 2, 3}` for the next round.
+/// - Legacy (`AdaptiveKTracker.new()`): preserves exact `> 0.78 -> 3`, `< 0.45 -> 1`, else `2`
+///   after 2 warmup rounds, and caps to `batch_draft_k` when `active_reqs >= adaptive_k0_at`.
+/// - Wired (`for_wired_ring` / `for_wired_usb4`): lowers promotion thresholds for `< 1.0 ms`
+///   ring wire tax (`> 0.62 -> 3`, `>= 0.32 -> 2`, `>= 0.14 -> 1`, `< 0.14 -> 0`) and allows
+///   higher batch speculation depth (`batch_draft_k = 2`) when acceptance stays healthy.
+pub fn AdaptiveKTracker.next_k(
+    t: AdaptiveKTracker,
+    active_reqs: i32,
+    adaptive_k0_at: i32,
+    default_k: i32,
+) -> i32 {
+    if default_k <= 0i32 { return 0i32 }
+    let k: i32 = if default_k > 6i32 { 6i32 } else { default_k }
+    let cfg: AdaptiveKConfig = t.config
+    let warmup: u64 = cfg.warmup_rounds.to_u64()
+    let k1_thr: f64 = cfg.k1_ema_thresh.to_f64()
+    let k2_thr: f64 = cfg.k2_ema_thresh.to_f64()
+    let k3_thr: f64 = cfg.k3_ema_thresh.to_f64()
+    let allow_k0: bool = k1_thr > 0.0f64
+
+    if adaptive_k0_at > 0i32 && active_reqs >= adaptive_k0_at {
+        if t.batch_draft_k <= 0i32 { return 0i32 }
+        let cap: i32 = if k < t.batch_draft_k { k } else { t.batch_draft_k }
+        if allow_k0 && t.rounds >= warmup {
+            if t.accept_ema < k1_thr {
+                return 0i32
+            }
+            if t.accept_ema < k2_thr {
+                return if cap < 1i32 { cap } else { 1i32 }
+            }
+        }
+        return cap
+    }
+
+    if t.rounds >= warmup {
+        if allow_k0 && t.accept_ema < k1_thr {
+            return 0i32
+        }
+        if k >= 2i32 {
+            if t.accept_ema > k3_thr {
+                let top: i32 = clamp_i32(cfg.max_k_single.to_i32(), 1i32, 3i32)
+                if k < top { k } else { top }
+            } else if t.accept_ema < k2_thr {
+                1i32
+            } else {
+                if k < 2i32 { k } else { 2i32 }
+            }
+        } else {
+            k
+        }
+    } else {
+        k
+    }
+}
+
+/// Wire-aware total verify token budget `M_tot_max` (clamped to `BATCH_SPEC_MAX_ROWS = 32`)
+/// for `active_lanes` concurrent micro-batch slots.
+pub fn AdaptiveKTracker.recommended_m_tot(t: AdaptiveKTracker, active_lanes: u32) -> u32 {
+    if active_lanes == 0u32 { return 0u32 }
+    let cfg: AdaptiveKConfig = t.config
+    let raw_budget: u32 = if active_lanes <= 1u32 {
+        BATCH_SPEC_MAX_VERIFY_WIDTH
+    } else if active_lanes <= 2u32 {
+        cfg.m_tot_b2.to_u32()
+    } else if active_lanes <= 4u32 {
+        cfg.m_tot_b4.to_u32()
+    } else if cfg.is_wired() {
+        cfg.m_tot_max.to_u32()
+    } else {
+        active_lanes
+    }
+    let cap: u32 = if raw_budget > BATCH_SPEC_MAX_ROWS { BATCH_SPEC_MAX_ROWS } else { raw_budget }
+    if cap < active_lanes && active_lanes <= BATCH_SPEC_MAX_ROWS {
+        active_lanes
+    } else {
+        cap
+    }
+}
+
+/// Per-slot speculative draft depth `K_b in {0, 1, 2, 3}` for an individual `LaneSpecState`,
+/// honoring wire-aware acceptance thresholds, grammar/EOS constraints, and `remaining_tokens`.
+pub fn AdaptiveKTracker.slot_draft_k(
+    t: AdaptiveKTracker,
+    lane: LaneSpecState,
+    active_reqs: i32,
+    default_k: i32,
+) -> i32 {
+    if default_k <= 0i32 || !lane.is_eligible() { return 0i32 }
+    let cfg: AdaptiveKConfig = t.config
+    let max_k0: i32 = clamp_i32(default_k, 0i32, clamp_i32(cfg.max_k_single.to_i32(), 0i32, 3i32))
+    let rem_k: i32 = if lane.remaining_tokens <= 1u32 {
+        0i32
+    } else if lane.remaining_tokens >= 4u32 {
+        3i32
+    } else {
+        (lane.remaining_tokens - 1u32).to_i32()
+    }
+    let k_cap: i32 = if max_k0 < rem_k { max_k0 } else { rem_k }
+    if k_cap <= 0i32 { return 0i32 }
+
+    // On Wi-Fi (> 2 ms wire tax), throttle per-slot draft depth when B >= 3.
+    let conc_cap: i32 = if !cfg.is_wired() && active_reqs >= 3i32 {
+        let bk: i32 = if t.batch_draft_k < 0i32 { 0i32 } else { t.batch_draft_k }
+        if k_cap < bk { k_cap } else { bk }
+    } else {
+        k_cap
+    }
+    if conc_cap <= 0i32 { return 0i32 }
+
+    if lane.rounds < cfg.warmup_rounds.to_u64() {
+        return conc_cap
+    }
+    if lane.accept_ema >= cfg.slot_k3_ema() {
+        conc_cap
+    } else if lane.accept_ema >= cfg.slot_k2_ema() {
+        if conc_cap < 2i32 { conc_cap } else { 2i32 }
+    } else {
+        1i32
+    }
+}
+
+/// Zero-allocation integration with `RaggedBatchPlan` (`batch_spec.blood`): computes per-slot
+/// verify widths `L_b in 1..=4` (`K_b = L_b - 1 in {0, 1, 2, 3}`) under the wire-aware
+/// `recommended_m_tot(B)` budget, honoring per-lane eligibility and trimming lowest-EMA lanes first.
+@overflow(wrap)
+pub fn AdaptiveKTracker.plan_batch(
+    t: AdaptiveKTracker,
+    lanes: [LaneSpecState],
+    default_k: i32,
+) -> RaggedBatchPlan {
+    let b: u64 = lanes.len()
+    if b == 0u64 { return RaggedBatchPlan.empty() }
+    let b_u32: u32 = if b > BATCH_SPEC_MAX_LANES.to_u64() { BATCH_SPEC_MAX_LANES } else { b.to_u32() }
+    if default_k <= 0i32 {
+        return RaggedBatchPlan.plan(lanes, b_u32, 0u32)
+    }
+
+    let max_k_u32: u32 = if b == 1u64 {
+        let sk: i32 = t.slot_draft_k(lanes[0u64], 1i32, default_k)
+        let nk: i32 = t.next_k(1i32, 0i32, default_k)
+        let eff: i32 = if sk < nk { sk } else { nk }
+        if eff <= 0i32 { 0u32 } else if eff > 3i32 { 3u32 } else { eff.to_u32() }
+    } else {
+        clamp_i32(default_k, 0i32, clamp_i32(t.config.max_k_single.to_i32(), 0i32, 3i32)).to_u32()
+    }
+    let m_tot: u32 = t.recommended_m_tot(b_u32)
+    RaggedBatchPlan.plan(lanes, m_tot, max_k_u32)
+}
+
+/// Write per-slot draft depths `K_b in {0, 1, 2, 3}` into `out_k` using zero heap allocations,
+/// combining the `RaggedBatchPlan` wire budget with per-slot EMA depth `slot_draft_k`.
+/// Returns total draft tokens planned across all written slots (`sum(K_b)`).
+@overflow(wrap)
+pub fn AdaptiveKTracker.plan_batch_draft_k_into(
+    t: AdaptiveKTracker,
+    lanes: [LaneSpecState],
+    default_k: i32,
+    mut out_k: [i32],
+) -> u32 {
+    let n0: u64 = if lanes.len() < out_k.len() { lanes.len() } else { out_k.len() }
+    if n0 == 0u64 { return 0u32 }
+    let plan: RaggedBatchPlan = t.plan_batch(lanes, default_k)
+    let active_reqs: i32 = if lanes.len() > 32u64 { 32i32 } else { lanes.len().to_i32() }
+    let total_k: u32 = 0u32
+    for i in 0u64..n0 {
+        let plan_k: i32 = plan.draft_k(i).to_i32()
+        let slot_k: i32 = t.slot_draft_k(lanes[i], active_reqs, default_k)
+        let eff_k: i32 = if plan_k < slot_k { plan_k } else { slot_k }
+        out_k[i] = eff_k
+        if eff_k > 0i32 {
+            total_k += eff_k.to_u32()
+        }
+    }
+    total_k
+}
+
+/// Uniform-`L` pipeline-hop fallback planner driven by the tracker's wire-aware budget.
+pub fn AdaptiveKTracker.plan_batch_uniform_k(
+    t: AdaptiveKTracker,
+    lanes: [LaneSpecState],
+    default_k: i32,
+) -> u32 {
+    let b: u64 = lanes.len()
+    if b == 0u64 || b > BATCH_SPEC_MAX_LANES.to_u64() || default_k <= 0i32 {
+        return 0u32
+    }
+    let cap: u32 = clamp_i32(default_k, 0i32, clamp_i32(t.config.max_k_single.to_i32(), 0i32, 3i32)).to_u32()
+    let m_tot: u32 = t.recommended_m_tot(b.to_u32())
+    plan_uniform_batch_k(lanes, m_tot, cap)
+}
+
+/// Prompt-lookup draft width: `max(default_k, k_pl_single)` (`k_pl = 5`) for single-stream decode,
+/// capped to `min(default_k, k_pl_batch)` (`<= 4`) in multi-stream batches.
+pub fn AdaptiveKTracker.prompt_lookup_k(
+    t: AdaptiveKTracker,
+    active_reqs: i32,
+    default_k: i32,
+) -> i32 {
+    if default_k <= 0i32 { return 0i32 }
+    let k: i32 = if default_k > 6i32 { 6i32 } else { default_k }
+    if active_reqs <= 1i32 {
+        if k > t.k_pl_single { k } else { t.k_pl_single }
+    } else {
+        let bcap: i32 = if t.config.k_pl_batch == 0u8 { 4i32 } else { t.config.k_pl_batch.to_i32() }
+        if k < bcap { k } else { bcap }
+    }
+}
+
+/// Per-slot prompt-lookup helper (`min_n=4, max_n=6`, `k_pl=5` single-stream, `<=4` multi-stream).
+/// Returns number of draft tokens written to `out` iff `got >= min(2, k)`, else `0`.
+pub fn AdaptiveKTracker.try_prompt_lookup_slot(
+    t: AdaptiveKTracker,
+    tokens: [i32],
+    active_reqs: i32,
+    default_k: i32,
+    mut out: [i32],
+) -> i32 {
+    if default_k <= 0i32 { return 0i32 }
+    let k: i32 = if default_k > 6i32 { 6i32 } else { default_k }
+    let k_pl: i32 = t.prompt_lookup_k(active_reqs, k)
+    let got: i32 = prompt_lookup_draft(tokens, 4i32, 6i32, k_pl, mut out)
+    let min_accept: i32 = if k < 2i32 { k } else { 2i32 }
+    if got >= min_accept { got } else { 0i32 }
+}
+
+/// Single-stream prompt-lookup helper (`min_n=4, max_n=6, k_pl=max(k, 5)`).
+/// Returns number of draft tokens written to `out` iff `got >= min(2, k)`, else `0`.
+pub fn AdaptiveKTracker.try_prompt_lookup_single(
+    t: AdaptiveKTracker,
+    tokens: [i32],
+    default_k: i32,
+    mut out: [i32],
+) -> i32 {
+    t.try_prompt_lookup_slot(tokens, 1i32, default_k, mut out)
+}
+
+/// Cumulative empirical acceptance rate across all tracked proposals (falls back to `accept_ema`).
+pub fn AdaptiveKTracker.acceptance_rate(t: AdaptiveKTracker) -> f64 {
+    if t.total_proposed == 0u64 {
+        t.accept_ema
+    } else {
+        t.total_accepted.to_f64() / t.total_proposed.to_f64()
+    }
+}

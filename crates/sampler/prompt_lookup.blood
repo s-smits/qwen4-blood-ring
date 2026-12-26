@@ -1,0 +1,257 @@
+namespace qwen4_sampler
+
+/// Cold match verifier for a single `tokens[end_pos] == t_last` hit.
+/// Kept out-of-line (`@inline(never)`) so the hot SIMD backwards scan keeps zero stack spills.
+/// Returns the longest valid match length `L in min_n..=max_n` strictly exceeding `best_len`
+/// whose start index `cur = end_pos + 1 - L` falls inside the exact recent/header window for `L`,
+/// or `0` if no better match exists at `end_pos`.
+@inline(never)
+@overflow(wrap)
+priv fn eval_suffix_hit(
+    tokens: [i32],
+    end_pos: u64,
+    min_n: u64,
+    max_n: u64,
+    t_prev: i32,
+    is_header: bool,
+    best_len: u64,
+) -> u64 {
+    let len: u64 = tokens.len()
+    if end_pos == 0u64 || end_pos >= len || end_pos + 1u64 >= len || min_n < 2u64 || max_n < min_n {
+        return 0u64
+    }
+    if tokens[end_pos - 1u64] != t_prev {
+        return 0u64
+    }
+    let cap0: u64 = end_pos + 1u64
+    let cap: u64 = if cap0 < max_n { cap0 } else { max_n }
+    if cap < min_n || cap <= best_len {
+        return 0u64
+    }
+
+    // Compare backwards from `end_pos - 2` against `len - 3` using prover-checked sub-slices.
+    let cmp_len: u64 = cap - 2u64
+    let mlen: u64 = 2u64
+    if cmp_len > 0u64 {
+        let a_lo: u64 = end_pos + 1u64 - cap
+        let a_hi: u64 = end_pos - 1u64
+        let b_lo: u64 = len - cap
+        let b_hi: u64 = len - 2u64
+        if a_lo <= a_hi && a_hi <= len && b_lo <= b_hi && b_hi <= len {
+            let a_pre: [i32] = tokens[a_lo..a_hi]
+            let b_pre: [i32] = tokens[b_lo..b_hi]
+            let n_pre: u64 = if a_pre.len() < b_pre.len() { a_pre.len() } else { b_pre.len() }
+            let k: u64 = n_pre
+            while k > 0u64 {
+                k -= 1u64
+                if a_pre[k] != b_pre[k] {
+                    break
+                }
+                mlen += 1u64
+            }
+        }
+    }
+    if mlen < min_n || mlen <= best_len {
+        return 0u64
+    }
+
+    // Enforce exact per-`L` recent / header window boundaries matching `fast_wire.c`:
+    //   hi_L = len - L - 1, lo_L = max(0, hi_L - 65536), head_hi_L = min(8192, lo_L - 1).
+    let l: u64 = mlen
+    while l >= min_n && l > best_len {
+        let cur: u64 = end_pos + 1u64 - l
+        let hi_l: u64 = len - l - 1u64
+        let lo_l: u64 = if hi_l > 65_536u64 { hi_l - 65_536u64 } else { 0u64 }
+        if !is_header {
+            if cur >= lo_l && cur <= hi_l {
+                return l
+            }
+        } else if lo_l > 0u64 {
+            let head_hi: u64 = if lo_l - 1u64 > 8_192u64 { 8_192u64 } else { lo_l - 1u64 }
+            if cur <= head_hi {
+                return l
+            }
+        }
+        l -= 1u64
+    }
+    0u64
+}
+
+/// Single-pass backwards SIMD scan (`2x std.simd.i32x16` = 32 `i32`s = 128 B / iter)
+/// combining `(v1 == v_last) | (v0 == v_last)` into ONE `bitmask` check per cache line.
+/// Eliminates the 3x redundant 256 KiB scans and all inner-loop register spills.
+@overflow(wrap)
+priv fn scan_window_single_pass(
+    tokens: [i32],
+    win_lo: u64,
+    win_hi: u64,
+    min_n: u64,
+    max_n: u64,
+    t_last: i32,
+    t_prev: i32,
+    is_header: bool,
+    mut best_len: u64,
+    mut best_end: u64,
+) {
+    let len: u64 = tokens.len()
+    if win_lo >= win_hi || win_hi > len { return }
+    let win: [i32] = tokens[win_lo..win_hi]
+    let v_last: simd<i32, 16> = std.simd.i32x16.splat(t_last)
+    let pos: u64 = win.len()
+
+    // 2x unrolled 16-wide SIMD backwards scan (32 x i32 = 128 B = 1 M1 cache line / iter).
+    while pos >= 32u64 {
+        let base: u64 = pos - 32u64
+        let v1: simd<i32, 16> = std.simd.i32x16.load_slice(win, base + 16u64)
+        let v0: simd<i32, 16> = std.simd.i32x16.load_slice(win, base)
+        let c1: simd<bool, 16> = v1 == v_last
+        let c0: simd<bool, 16> = v0 == v_last
+        if std.simd.boolx16.bitmask(c1 | c0) != 0u32 {
+            // Check higher (more recent) 16-lane half first, highest bit down to 0.
+            let m1: u32 = std.simd.boolx16.bitmask(c1)
+            while m1 != 0u32 {
+                let j: u64 = (31u32 - m1.leading_zeros()).to_u64() & 15u64
+                m1 = m1 ^ (1u32 << j.to_u32())
+                let ep: u64 = win_lo + base + 16u64 + j
+                let got: u64 = eval_suffix_hit(tokens, ep, min_n, max_n, t_prev, is_header, best_len)
+                if got > best_len {
+                    best_len = got
+                    best_end = ep
+                    if best_len == max_n { return }
+                }
+            }
+            let m0: u32 = std.simd.boolx16.bitmask(c0)
+            while m0 != 0u32 {
+                let j: u64 = (31u32 - m0.leading_zeros()).to_u64() & 15u64
+                m0 = m0 ^ (1u32 << j.to_u32())
+                let ep: u64 = win_lo + base + j
+                let got: u64 = eval_suffix_hit(tokens, ep, min_n, max_n, t_prev, is_header, best_len)
+                if got > best_len {
+                    best_len = got
+                    best_end = ep
+                    if best_len == max_n { return }
+                }
+            }
+        }
+        pos = base
+    }
+
+    while pos >= 16u64 {
+        let base: u64 = pos - 16u64
+        let v0: simd<i32, 16> = std.simd.i32x16.load_slice(win, base)
+        let m0: u32 = std.simd.boolx16.bitmask(v0 == v_last)
+        if m0 != 0u32 {
+            while m0 != 0u32 {
+                let j: u64 = (31u32 - m0.leading_zeros()).to_u64() & 15u64
+                m0 = m0 ^ (1u32 << j.to_u32())
+                let ep: u64 = win_lo + base + j
+                let got: u64 = eval_suffix_hit(tokens, ep, min_n, max_n, t_prev, is_header, best_len)
+                if got > best_len {
+                    best_len = got
+                    best_end = ep
+                    if best_len == max_n { return }
+                }
+            }
+        }
+        pos = base
+    }
+
+    // Scalar tail (< 16 elements).
+    while pos > 0u64 {
+        pos -= 1u64
+        if win[pos] == t_last {
+            let ep: u64 = win_lo + pos
+            let got: u64 = eval_suffix_hit(tokens, ep, min_n, max_n, t_prev, is_header, best_len)
+            if got > best_len {
+                best_len = got
+                best_end = ep
+                if best_len == max_n { return }
+            }
+        }
+    }
+}
+
+/// CPU prompt-lookup suffix drafter.
+/// Performs a single backwards SIMD pass over the recent 65,536-token window (plus one header
+/// pass over `0..=8192` when `tokens.len() > 65537 + min_n` and no `max_n`-gram matched),
+/// selecting the longest n-gram suffix match (`n = min(max_n, 16)` down to `min_n >= 2`),
+/// breaking ties by most recent position. Copies up to `min(k_out, out.len())` following
+/// tokens into `out` and returns the count copied.
+@overflow(wrap)
+pub fn prompt_lookup_draft(
+    tokens: [i32],
+    min_n: i32,
+    max_n: i32,
+    k_out: i32,
+    mut out: [i32],
+) -> i32 {
+    if k_out <= 0i32 || min_n < 2i32 || out.len() == 0u64 { return 0i32 }
+    let len: u64 = tokens.len()
+    let min_u: u64 = min_n.to_u64()
+    if len < min_u + 1u64 { return 0i32 }
+    let eff_max_i: i32 = if max_n < min_n { min_n } else { max_n }
+    if eff_max_i > 16i32 { eff_max_i = 16i32 }
+    let max_u0: u64 = eff_max_i.to_u64()
+    let max_u: u64 = if max_u0 > len - 1u64 { len - 1u64 } else { max_u0 }
+    let k_eff: u64 = if k_out.to_u64() < out.len() { k_out.to_u64() } else { out.len() }
+
+    let t_last: i32 = tokens[len - 1u64]
+    let t_prev: i32 = tokens[len - 2u64]
+
+    // Recent window spans end_pos in [rec_lo, len - 1).
+    let rec_lo: u64 = if len > 65_537u64 + max_u {
+        len - 65_538u64
+    } else {
+        min_u - 1u64
+    }
+    let rec_hi: u64 = len - 1u64
+
+    let best_len: u64 = 0u64
+    let best_end: u64 = 0u64
+    scan_window_single_pass(
+        tokens, rec_lo, rec_hi, min_u, max_u, t_last, t_prev, false, mut best_len, mut best_end,
+    )
+
+    // Header fallback only if some L in [min_u, max_u] has lo_L > 0 and best_len < max_u.
+    if best_len < max_u && len > 65_537u64 + min_u {
+        let head_lo: u64 = min_u - 1u64
+        let head_hi0: u64 = len - 65_538u64
+        let head_cap: u64 = 8_192u64 + max_u
+        let head_hi: u64 = if head_hi0 < head_cap { head_hi0 } else { head_cap }
+        if head_lo < head_hi {
+            scan_window_single_pass(
+                tokens, head_lo, head_hi, min_u, max_u, t_last, t_prev, true, mut best_len, mut best_end,
+            )
+        }
+    }
+
+    if best_len == 0u64 || best_end + 1u64 >= len { return 0i32 }
+    let copy_start: u64 = best_end + 1u64
+    let avail: u64 = len - copy_start
+    let take0: u64 = if avail < k_eff { avail } else { k_eff }
+    let take: u64 = if take0 < out.len() { take0 } else { out.len() }
+    let copy_end: u64 = copy_start + take
+    if copy_end < copy_start || copy_end > len { return 0i32 }
+    let src: [i32] = tokens[copy_start..copy_end]
+    for j in 0u64..take {
+        out[j] = src[j]
+    }
+    take.to_i32()
+}
+
+/// Benchmark 65k-token prompt-lookup worst-case miss scan (`n = 6..4`).
+@overflow(wrap)
+pub fn bench_prompt_lookup_65k(mut b: std.perf.Bencher) -> u64 {
+    let toks: Vec<i32> = Vec.with_capacity<i32>(65_540u64)
+    for i in 0u64..65_540u64 {
+        toks.push((10_000u64 + i).to_i32())
+    }
+    let out: [i32; 8] = [0i32; 8]
+    b.set_bytes_per_iter(65_536u64 * 4u64 * 3u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let got: i32 = prompt_lookup_draft(toks.view_of(), 4i32, 6i32, 5i32, mut out)
+        acc = acc + got.to_u64()
+    }
+    acc
+}

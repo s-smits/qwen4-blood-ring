@@ -1,0 +1,1345 @@
+namespace qwen4_model
+
+/// Maximum single zero-copy Metal weight chunk size (1.5 GiB, 16 KiB page-aligned).
+pub const MAX_WEIGHT_CHUNK_BYTES: u64 = 1_610_612_736u64
+
+/// Errors raised while loading and validating zero-copy Safetensors stage weights.
+@derive(Eq, Show)
+pub enum WeightsError {
+    Safetensors { err: qwen4_safetensors.SafetensorsError },
+    Metal { err: qwen4_metal.MetalError },
+    MissingTensor { name: str },
+    InvalidTensorShape { name: str, msg: str },
+    InvalidTensorDType {
+        name: str,
+        expected: qwen4_safetensors.DType,
+        actual: qwen4_safetensors.DType,
+    },
+    InvalidQuantFormat { name: str, msg: str },
+    InvalidConfig { msg: str },
+}
+
+/// Affine quantized (or dense BF16 when `bits == 16 && gs == 0`) linear weight bank.
+/// Every `BufferRef` points directly into a zero-copy `mmap` Metal weight chunk.
+@derive(Copy, Eq, Show)
+pub struct QLinearWeights {
+    pub w: qwen4_metal.BufferRef,
+    pub s: qwen4_metal.BufferRef,
+    pub b: qwen4_metal.BufferRef,
+    pub n: u32,
+    pub k: u32,
+    pub bits: u32,
+    pub gs: u32,
+}
+
+/// Hyper-connection residual mixer weights (4-stream `hc_norm`, low-rank `down`/`up`,
+/// and optional `block_inject_weight` omitted on the final stage / MTP mixers).
+@derive(Copy, Eq, Show)
+pub struct HcWeights {
+    pub norm: qwen4_metal.BufferRef,
+    pub down: QLinearWeights,
+    pub up: QLinearWeights,
+    pub inject: Option<QLinearWeights>,
+}
+
+/// Gated DeltaNet (`linear_attention`) layer weights.
+/// Note: `norm_w` (`linear_attn.norm.weight`) is 1-centered (`scale = w`), unlike all
+/// other Qwen4 RMSNorm weights (`scale = 1.0 + w` unless `manifest.rmsnorm_ones_centered`).
+@derive(Copy, Eq, Show)
+pub struct GdnLayerWeights {
+    pub in_proj_qkv: QLinearWeights,
+    pub in_proj_z: QLinearWeights,
+    pub in_proj_b: QLinearWeights,
+    pub in_proj_a: QLinearWeights,
+    pub out_proj: QLinearWeights,
+    pub conv1d_w: qwen4_metal.BufferRef,
+    pub a_log: qwen4_metal.BufferRef,
+    pub dt_bias: qwen4_metal.BufferRef,
+    pub norm_w: qwen4_metal.BufferRef,
+}
+
+/// Qwen Sparse Attention (`qwen_sparse_attention`) layer weights.
+@derive(Copy, Eq, Show)
+pub struct QsaLayerWeights {
+    pub q_proj: QLinearWeights,
+    pub k_proj: QLinearWeights,
+    pub v_proj: QLinearWeights,
+    pub index_qk_proj: QLinearWeights,
+    pub o_proj: QLinearWeights,
+    pub q_norm: qwen4_metal.BufferRef,
+    pub k_norm: qwen4_metal.BufferRef,
+    pub idx_q_norm: qwen4_metal.BufferRef,
+    pub idx_k_norm: qwen4_metal.BufferRef,
+}
+
+/// Sparse MoE (`256` experts, `top_k = 8`) + shared expert + router weights.
+/// `sw_gate`, `sw_up`, `sw_down` hold 3D stacked `[num_experts, n, k_packed]` zero-copy buffers.
+@derive(Copy, Eq, Show)
+pub struct MoeLayerWeights {
+    pub gate_bf16: qwen4_metal.BufferRef,
+    pub sw_gate: QLinearWeights,
+    pub sw_up: QLinearWeights,
+    pub sw_down: QLinearWeights,
+    pub se_gate: QLinearWeights,
+    pub se_up: QLinearWeights,
+    pub se_down: QLinearWeights,
+    pub se_router_gate: QLinearWeights,
+}
+
+/// Per-Layer Embedding (PLE) GPU projection, gating norm, and dilated conv1d weights.
+/// The 11.92 GiB n-gram embedding table stays on SSD via `qwen4_ple.PleStore`.
+@derive(Copy, Eq, Show)
+pub struct PleLayerWeights {
+    pub key_proj: QLinearWeights,
+    pub value_proj: QLinearWeights,
+    pub norm_key: qwen4_metal.BufferRef,
+    pub norm_query: qwen4_metal.BufferRef,
+    pub norm_conv: qwen4_metal.BufferRef,
+    pub conv1d_w: qwen4_metal.BufferRef,
+}
+
+/// Native Qwen4 Lightning Multi-Token Prediction (MTP) draft module weights (Rank 0).
+@derive(Copy, Eq, Show)
+pub struct MtpWeights {
+    pub pre_fc_norm_embed: qwen4_metal.BufferRef,
+    pub pre_fc_norm_hidden: qwen4_metal.BufferRef,
+    pub fc_embed: QLinearWeights,
+    pub fc_hidden: QLinearWeights,
+    pub attn_hc: HcWeights,
+    pub mlp_hc: HcWeights,
+    pub final_mixer: HcWeights,
+    pub qsa: QsaLayerWeights,
+    pub moe: MoeLayerWeights,
+}
+
+/// Resolved weights for a single Qwen4 decoder layer (`0..40`).
+pub struct LayerWeights {
+    pub layer_idx: u32,
+    pub is_linear: bool,
+    pub attn_hc: HcWeights,
+    pub mlp_hc: HcWeights,
+    pub gdn: Option<GdnLayerWeights>,
+    pub qsa: Option<QsaLayerWeights>,
+    pub moe: MoeLayerWeights,
+    pub ple: Option<PleLayerWeights>,
+}
+
+/// Complete zero-copy weight bank for a single pipeline-parallel rank.
+/// Owns the underlying `PROT_READ` `mmap` mapping (`safetensors`); all `BufferRef`s
+/// point directly into `ctx.weight_chunks` registered via `newBufferWithBytesNoCopy:`.
+pub struct StageWeights {
+    pub safetensors: qwen4_safetensors.SafetensorsFile,
+    pub manifest: qwen4_safetensors.StageManifest,
+    pub config: qwen4_safetensors.ModelTextConfig,
+    pub embed_tokens: Option<QLinearWeights>,
+    pub final_mixer: Option<HcWeights>,
+    pub lm_head: Option<QLinearWeights>,
+    pub mtp: Option<MtpWeights>,
+    pub layers: Vec<LayerWeights>,
+}
+
+/// True when `q` is affine quantized (`bits < 16` and `gs > 0`).
+pub fn QLinearWeights.is_quantized(q: QLinearWeights) -> bool {
+    q.bits < 16u32 && q.gs > 0u32
+}
+
+/// Row stride in `u32` words for quantized weights, or elements for dense BF16.
+pub fn QLinearWeights.w_stride(q: QLinearWeights) -> u32 {
+    if q.bits == 16u32 {
+        q.k
+    } else {
+        (q.k * q.bits) / 32u32
+    }
+}
+
+/// Number of quantization groups per row (`0` for dense BF16).
+pub fn QLinearWeights.g_stride(q: QLinearWeights) -> u32 {
+    if q.gs == 0u32 {
+        0u32
+    } else {
+        q.k / q.gs
+    }
+}
+
+/// Number of decoder layers owned by this pipeline stage.
+pub fn StageWeights.layer_count(sw: StageWeights) -> u64 {
+    sw.layers.len()
+}
+
+/// Finds the local index in `sw.layers` matching global `layer_idx`, if owned by this rank.
+pub fn StageWeights.find_layer(sw: StageWeights, layer_idx: u32) -> Option<u64> {
+    for i in 0u64..sw.layers.len() {
+        if sw.layers[i].layer_idx == layer_idx {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Total mapped Safetensors shard size in bytes.
+pub fn StageWeights.total_weight_bytes(sw: StageWeights) -> u64 {
+    sw.safetensors.file_len
+}
+
+/// Whether this checkpoint's Qwen4 RMSNorm weights are ones-centered (`scale = w`)
+/// rather than zero-centered (`scale = 1.0 + w`).
+pub fn StageWeights.rmsnorm_ones_centered(sw: StageWeights) -> bool {
+    sw.manifest.rmsnorm_ones_centered
+}
+
+/// Releases all registered Metal weight chunks from `ctx` and then unmaps `sw.safetensors`.
+/// Guarantees Metal buffers referencing the `mmap` are released strictly before `munmap(2)`.
+pub fn free_stage_weights(
+    move sw: StageWeights,
+    mut ctx: qwen4_metal.MetalContext,
+) needs { std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } {
+    for chunk in ctx.weight_chunks {
+        if !chunk.is_null() {
+            qwen4_metal.MetalSys.release(chunk)
+        }
+    }
+    ctx.weight_chunks.clear()
+    qwen4_safetensors.close_safetensors(move sw.safetensors)
+}
+
+/// Companion dot-call release helper on `StageWeights`.
+pub fn StageWeights.free(
+    move sw: StageWeights,
+    mut ctx: qwen4_metal.MetalContext,
+) needs { std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } {
+    free_stage_weights(move sw, mut ctx)
+}
+
+priv fn empty_buf_ref() -> qwen4_metal.BufferRef {
+    qwen4_metal.BufferRef.new(qwen4_metal.ObjcHandle.zero(), 0u64, 0u64)
+}
+
+priv fn tensor_to_buf_ref(
+    info: qwen4_safetensors.TensorInfo,
+    chunk_handles: [qwen4_metal.ObjcHandle],
+) -> qwen4_metal.BufferRef fails { WeightsError } {
+    let cidx: u64 = info.chunk_idx.to_u64()
+    if cidx >= chunk_handles.len() {
+        fail .InvalidTensorShape {
+            name: info.name.clone(),
+            msg: "chunk index $cidx out of bounds (${chunk_handles.len()} chunks)",
+        }
+    }
+    qwen4_metal.BufferRef.new(chunk_handles[cidx], info.chunk_rel_offset, info.byte_len)
+}
+
+priv fn require_tensor(
+    sf: qwen4_safetensors.SafetensorsFile,
+    name: str,
+) -> qwen4_safetensors.TensorInfo fails { WeightsError } {
+    let .Some(info) = sf.get_tensor(name) else {
+        fail .MissingTensor { name: name.clone() }
+    }
+    info
+}
+
+priv fn check_dtype(
+    info: qwen4_safetensors.TensorInfo,
+    expected: qwen4_safetensors.DType,
+) fails { WeightsError } {
+    if info.dtype != expected {
+        fail .InvalidTensorDType {
+            name: info.name.clone(),
+            expected,
+            actual: info.dtype,
+        }
+    }
+}
+
+priv fn resolve_bf16_1d(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    name: str,
+    expected_len: u32,
+) -> qwen4_metal.BufferRef fails { WeightsError } {
+    let info = require_tensor(sf, name)?
+    check_dtype(info, .BF16)?
+    if info.ndim != 1u8 {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected 1D BF16 tensor, got ndim=${info.ndim}",
+        }
+    }
+    if expected_len > 0u32 && info.shape[0] != expected_len.to_u64() {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected length $expected_len, got ${info.shape[0]}",
+        }
+    }
+    tensor_to_buf_ref(info, chunks)?
+}
+
+/// Resolves 1D `A_log` accepting BOTH real-checkpoint `DType.F32` (`[32]`, 128 B)
+/// and synthetic-test `DType.BF16` (`[32]`, 64 B).
+priv fn resolve_a_log_1d(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    name: str,
+    expected_len: u32,
+) -> qwen4_metal.BufferRef fails { WeightsError } {
+    let info = require_tensor(sf, name)?
+    if info.dtype != .F32 && info.dtype != .BF16 {
+        fail .InvalidTensorDType {
+            name: name.clone(),
+            expected: .F32,
+            actual: info.dtype,
+        }
+    }
+    if info.ndim != 1u8 {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected 1D tensor, got ndim=${info.ndim}",
+        }
+    }
+    if expected_len > 0u32 && info.shape[0] != expected_len.to_u64() {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected length $expected_len, got ${info.shape[0]}",
+        }
+    }
+    tensor_to_buf_ref(info, chunks)?
+}
+
+priv fn resolve_bf16_2d(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    name: str,
+    expected_rows: u32,
+    expected_cols: u32,
+) -> qwen4_metal.BufferRef fails { WeightsError } {
+    let info = require_tensor(sf, name)?
+    check_dtype(info, .BF16)?
+    if info.ndim != 2u8 {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected 2D BF16 tensor, got ndim=${info.ndim}",
+        }
+    }
+    if expected_rows > 0u32 && info.shape[0] != expected_rows.to_u64() {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected rows=$expected_rows, got ${info.shape[0]}",
+        }
+    }
+    if expected_cols > 0u32 && info.shape[1] != expected_cols.to_u64() {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected cols=$expected_cols, got ${info.shape[1]}",
+        }
+    }
+    tensor_to_buf_ref(info, chunks)?
+}
+
+/// Resolves depthwise `conv1d.weight` accepting `[C, K]`, `[C, K, 1]`, or `[C, 1, K]`
+/// (all three share identical flat row-major `[C, K]` BF16 memory layout).
+priv fn resolve_conv1d_bf16(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    name: str,
+    expected_channels: u32,
+    expected_kernel: u32,
+) -> qwen4_metal.BufferRef fails { WeightsError } {
+    let info = require_tensor(sf, name)?
+    check_dtype(info, .BF16)?
+    let ch: u64 = expected_channels.to_u64()
+    let k: u64 = expected_kernel.to_u64()
+    let ok_shape: bool = if info.ndim == 2u8 {
+        info.shape[0] == ch && (k == 0u64 || info.shape[1] == k)
+    } else if info.ndim == 3u8 {
+        info.shape[0] == ch && (
+            (info.shape[2] == 1u64 && (k == 0u64 || info.shape[1] == k))
+            || (info.shape[1] == 1u64 && (k == 0u64 || info.shape[2] == k))
+        )
+    } else {
+        false
+    }
+    if !ok_shape {
+        fail .InvalidTensorShape {
+            name: name.clone(),
+            msg: "expected conv1d BF16 shape [$ch, $k, 1] or [$ch, 1, $k] or [$ch, $k]",
+        }
+    }
+    tensor_to_buf_ref(info, chunks)?
+}
+
+priv fn validate_quant_pair(name: str, bits: u32, gs: u32) fails { WeightsError } {
+    let valid_bits: bool = bits == 2u32 || bits == 3u32 || bits == 4u32
+        || bits == 5u32 || bits == 6u32 || bits == 8u32
+    let valid_gs: bool = gs == 32u32 || gs == 64u32 || gs == 128u32
+    if !valid_bits || !valid_gs {
+        fail .InvalidQuantFormat {
+            name: name.clone(),
+            msg: "unsupported affine quantization (bits=$bits, gs=$gs)",
+        }
+    }
+}
+
+/// Resolves a 2D (`expected_outer == 0`) or 3D stacked (`expected_outer == num_experts`)
+/// affine quantized linear layer (`weight` U32 + `scales`/`biases` BF16), or dense BF16
+/// linear layer (`bits = 16, gs = 0`) when `.scales` is absent.
+priv fn resolve_qlinear(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    expected_outer: u32,
+    expected_n: u32,
+    expected_k: u32,
+) -> QLinearWeights fails { WeightsError } {
+    let w_name: str = "$prefix.weight"
+    let s_name: str = "$prefix.scales"
+    let b_name: str = "$prefix.biases"
+
+    let w_info = require_tensor(sf, w_name)?
+    let exp_ndim: u8 = if expected_outer > 0u32 { 3u8 } else { 2u8 }
+    if w_info.ndim != exp_ndim {
+        fail .InvalidTensorShape {
+            name: w_name,
+            msg: "expected ndim=$exp_ndim, got ${w_info.ndim}",
+        }
+    }
+
+    let n_axis: u64 = if expected_outer > 0u32 { 1u64 } else { 0u64 }
+    let k_axis: u64 = if expected_outer > 0u32 { 2u64 } else { 1u64 }
+    if expected_outer > 0u32 && w_info.shape[0] != expected_outer.to_u64() {
+        fail .InvalidTensorShape {
+            name: w_name,
+            msg: "expected outer dim $expected_outer, got ${w_info.shape[0]}",
+        }
+    }
+
+    let n_u64: u64 = w_info.shape[n_axis]
+    if expected_n > 0u32 && n_u64 != expected_n.to_u64() {
+        fail .InvalidTensorShape {
+            name: w_name,
+            msg: "expected output dim N=$expected_n, got $n_u64",
+        }
+    }
+    if n_u64 == 0u64 || n_u64 > 4_294_967_295u64 {
+        fail .InvalidTensorShape {
+            name: w_name,
+            msg: "invalid output dim N=$n_u64",
+        }
+    }
+
+    let opt_scales = sf.get_tensor(s_name)
+    if opt_scales is .None {
+        // Dense BF16 fallback (bits=16, gs=0)
+        check_dtype(w_info, .BF16)?
+        let k_u64: u64 = w_info.shape[k_axis]
+        if expected_k > 0u32 && k_u64 != expected_k.to_u64() {
+            fail .InvalidTensorShape {
+                name: w_name,
+                msg: "expected BF16 input dim K=$expected_k, got $k_u64",
+            }
+        }
+        if k_u64 == 0u64 || k_u64 > 4_294_967_295u64 {
+            fail .InvalidTensorShape {
+                name: w_name,
+                msg: "invalid BF16 input dim K=$k_u64",
+            }
+        }
+        let w_ref = tensor_to_buf_ref(w_info, chunks)?
+        return QLinearWeights {
+            w: w_ref,
+            s: empty_buf_ref(),
+            b: empty_buf_ref(),
+            n: n_u64.to_u32(),
+            k: k_u64.to_u32(),
+            bits: 16u32,
+            gs: 0u32,
+        }
+    }
+
+    // Affine quantized weight (U32 packed + BF16 scales + BF16 biases)
+    let .Some(s_info) = opt_scales else {
+        fail .MissingTensor { name: s_name }
+    }
+    let b_info = require_tensor(sf, b_name)?
+    check_dtype(w_info, .U32)?
+    check_dtype(s_info, .BF16)?
+    check_dtype(b_info, .BF16)?
+
+    if s_info.ndim != exp_ndim || b_info.ndim != exp_ndim {
+        fail .InvalidTensorShape {
+            name: prefix.clone(),
+            msg: "scales/biases ndim must match weight ndim=$exp_ndim",
+        }
+    }
+    for ax in 0u64..exp_ndim.to_u64() {
+        if s_info.shape[ax] != b_info.shape[ax] {
+            fail .InvalidTensorShape {
+                name: b_name,
+                msg: "biases shape axis $ax (${b_info.shape[ax]}) != scales (${s_info.shape[ax]})",
+            }
+        }
+    }
+    if expected_outer > 0u32 && s_info.shape[0] != expected_outer.to_u64() {
+        fail .InvalidTensorShape {
+            name: s_name,
+            msg: "scales outer dim ${s_info.shape[0]} != $expected_outer",
+        }
+    }
+    if s_info.shape[n_axis] != n_u64 {
+        fail .InvalidTensorShape {
+            name: s_name,
+            msg: "scales N=${s_info.shape[n_axis]} != weight N=$n_u64",
+        }
+    }
+
+    let w_cols: u64 = w_info.shape[k_axis]
+    let g_cols: u64 = s_info.shape[k_axis]
+    if w_cols == 0u64 || g_cols == 0u64 {
+        fail .InvalidQuantFormat {
+            name: prefix.clone(),
+            msg: "zero packed weight or group columns (w_cols=$w_cols, g_cols=$g_cols)",
+        }
+    }
+
+    let k_u64: u64 = expected_k.to_u64()
+    if k_u64 == 0u64 {
+        fail .InvalidQuantFormat {
+            name: prefix.clone(),
+            msg: "expected_k must be > 0 to infer (bits, gs)",
+        }
+    }
+    if k_u64 % g_cols != 0u64 {
+        fail .InvalidQuantFormat {
+            name: prefix.clone(),
+            msg: "K=$k_u64 not divisible by scales group count $g_cols",
+        }
+    }
+    let gs_u64: u64 = k_u64 / g_cols
+    let total_bits: u64 = w_cols * 32u64
+    if total_bits % k_u64 != 0u64 {
+        fail .InvalidQuantFormat {
+            name: prefix.clone(),
+            msg: "packed bits ($total_bits) not divisible by K=$k_u64",
+        }
+    }
+    let bits_u64: u64 = total_bits / k_u64
+    let bits_u32: u32 = bits_u64.to_u32()
+    let gs_u32: u32 = gs_u64.to_u32()
+    validate_quant_pair(prefix, bits_u32, gs_u32)?
+
+    let w_ref = tensor_to_buf_ref(w_info, chunks)?
+    let s_ref = tensor_to_buf_ref(s_info, chunks)?
+    let b_ref = tensor_to_buf_ref(b_info, chunks)?
+    QLinearWeights {
+        w: w_ref,
+        s: s_ref,
+        b: b_ref,
+        n: n_u64.to_u32(),
+        k: expected_k,
+        bits: bits_u32,
+        gs: gs_u32,
+    }
+}
+
+priv fn load_hc_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    cfg: qwen4_safetensors.ModelTextConfig,
+    has_inject: bool,
+) -> HcWeights fails { WeightsError } {
+    let stream_width: u32 = cfg.hc_count * cfg.hidden_size
+    let norm = resolve_bf16_1d(sf, chunks, "$prefix.hc_norm.weight", stream_width)?
+    let down = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.input_mix_weight_down",
+        0u32,
+        cfg.hc_lowrank,
+        stream_width,
+    )?
+    let up = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.input_mix_weight_up",
+        0u32,
+        stream_width,
+        cfg.hc_lowrank,
+    )?
+    let inject: Option<QLinearWeights> = if has_inject {
+        .Some(resolve_qlinear(
+            sf,
+            chunks,
+            "$prefix.block_inject_weight",
+            0u32,
+            cfg.hc_count,
+            stream_width,
+        )?)
+    } else {
+        .None
+    }
+    HcWeights { norm, down, up, inject }
+}
+
+priv fn load_gdn_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    cfg: qwen4_safetensors.ModelTextConfig,
+) -> GdnLayerWeights fails { WeightsError } {
+    let hk: u32 = cfg.linear_num_key_heads
+    let hv: u32 = cfg.linear_num_value_heads
+    let dk: u32 = cfg.linear_key_head_dim
+    let dv: u32 = cfg.linear_value_head_dim
+    let key_dim: u32 = hk * dk
+    let val_dim: u32 = hv * dv
+    let conv_dim: u32 = 2u32 * key_dim + val_dim
+
+    let in_proj_qkv = resolve_qlinear(sf, chunks, "$prefix.in_proj_qkv", 0u32, conv_dim, cfg.hidden_size)?
+    let in_proj_z = resolve_qlinear(sf, chunks, "$prefix.in_proj_z", 0u32, val_dim, cfg.hidden_size)?
+    let in_proj_b = resolve_qlinear(sf, chunks, "$prefix.in_proj_b", 0u32, hv, cfg.hidden_size)?
+    let in_proj_a = resolve_qlinear(sf, chunks, "$prefix.in_proj_a", 0u32, hv, cfg.hidden_size)?
+    let out_proj = resolve_qlinear(sf, chunks, "$prefix.out_proj", 0u32, cfg.hidden_size, val_dim)?
+    let conv1d_w = resolve_conv1d_bf16(
+        sf,
+        chunks,
+        "$prefix.conv1d.weight",
+        conv_dim,
+        cfg.linear_conv_kernel_dim,
+    )?
+    let a_log = resolve_a_log_1d(sf, chunks, "$prefix.A_log", hv)?
+    let dt_bias = resolve_bf16_1d(sf, chunks, "$prefix.dt_bias", hv)?
+    let norm_w = resolve_bf16_1d(sf, chunks, "$prefix.norm.weight", dv)?
+
+    GdnLayerWeights {
+        in_proj_qkv,
+        in_proj_z,
+        in_proj_b,
+        in_proj_a,
+        out_proj,
+        conv1d_w,
+        a_log,
+        dt_bias,
+        norm_w,
+    }
+}
+
+priv fn load_qsa_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    cfg: qwen4_safetensors.ModelTextConfig,
+) -> QsaLayerWeights fails { WeightsError } {
+    let q_out_dim: u32 = cfg.num_attention_heads * cfg.head_dim
+    let kv_out_dim: u32 = cfg.num_key_value_heads * cfg.head_dim
+
+    // q_proj outputs concatenated [Q, Gate] = 2 * num_attention_heads * head_dim
+    let q_proj = resolve_qlinear(sf, chunks, "$prefix.q_proj", 0u32, 2u32 * q_out_dim, cfg.hidden_size)?
+    let k_proj = resolve_qlinear(sf, chunks, "$prefix.k_proj", 0u32, kv_out_dim, cfg.hidden_size)?
+    let v_proj = resolve_qlinear(sf, chunks, "$prefix.v_proj", 0u32, kv_out_dim, cfg.hidden_size)?
+    let o_proj = resolve_qlinear(sf, chunks, "$prefix.o_proj", 0u32, cfg.hidden_size, q_out_dim)?
+
+    let q_norm = resolve_bf16_1d(sf, chunks, "$prefix.q_norm.weight", cfg.head_dim)?
+    let k_norm = resolve_bf16_1d(sf, chunks, "$prefix.k_norm.weight", cfg.head_dim)?
+
+    // Derive indexer head dim directly from indexer norm weights (128 in Qwen4-35B-A3B).
+    let idx_k_info = require_tensor(sf, "$prefix.indexer.k_layernorm.weight")?
+    check_dtype(idx_k_info, .BF16)?
+    if idx_k_info.ndim != 1u8 || idx_k_info.shape[0] == 0u64 {
+        fail .InvalidTensorShape {
+            name: "$prefix.indexer.k_layernorm.weight",
+            msg: "expected non-empty 1D BF16 indexer k_layernorm.weight",
+        }
+    }
+    let idx_head_dim: u32 = idx_k_info.shape[0].to_u32()
+    let idx_q_norm = resolve_bf16_1d(sf, chunks, "$prefix.indexer.q_layernorm.weight", idx_head_dim)?
+    let idx_k_norm = tensor_to_buf_ref(idx_k_info, chunks)?
+
+    let index_qk_proj = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.indexer.index_qk_proj",
+        0u32,
+        0u32,
+        cfg.hidden_size,
+    )?
+    if index_qk_proj.n % idx_head_dim != 0u32 {
+        fail .InvalidTensorShape {
+            name: "$prefix.indexer.index_qk_proj.weight",
+            msg: "index_qk_proj N=${index_qk_proj.n} not divisible by idx_head_dim=$idx_head_dim",
+        }
+    }
+
+    QsaLayerWeights {
+        q_proj,
+        k_proj,
+        v_proj,
+        index_qk_proj,
+        o_proj,
+        q_norm,
+        k_norm,
+        idx_q_norm,
+        idx_k_norm,
+    }
+}
+
+priv fn load_moe_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    cfg: qwen4_safetensors.ModelTextConfig,
+) -> MoeLayerWeights fails { WeightsError } {
+    let gate_bf16 = resolve_bf16_2d(
+        sf,
+        chunks,
+        "$prefix.gate.weight",
+        cfg.num_experts,
+        cfg.hidden_size,
+    )?
+    let sw_gate = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.switch_mlp.gate_proj",
+        cfg.num_experts,
+        cfg.moe_intermediate_size,
+        cfg.hidden_size,
+    )?
+    let sw_up = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.switch_mlp.up_proj",
+        cfg.num_experts,
+        cfg.moe_intermediate_size,
+        cfg.hidden_size,
+    )?
+    let sw_down = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.switch_mlp.down_proj",
+        cfg.num_experts,
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+    )?
+    let se_gate = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.shared_expert.gate_proj",
+        0u32,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+    )?
+    let se_up = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.shared_expert.up_proj",
+        0u32,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+    )?
+    let se_down = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.shared_expert.down_proj",
+        0u32,
+        cfg.hidden_size,
+        cfg.shared_expert_intermediate_size,
+    )?
+    let se_router_gate = resolve_qlinear(
+        sf,
+        chunks,
+        "$prefix.shared_expert_gate",
+        0u32,
+        1u32,
+        cfg.hidden_size,
+    )?
+    let se_gate_is_bf16: bool = se_router_gate.bits == 16u32 && se_router_gate.gs == 0u32
+    let se_gate_is_q8_g64: bool = se_router_gate.bits == 8u32 && se_router_gate.gs == 64u32
+    if !se_gate_is_bf16 && !se_gate_is_q8_g64 {
+        fail WeightsError.InvalidQuantFormat {
+            name: "$prefix.shared_expert_gate",
+            msg: "zinc MoE requires BF16 or Q8 g64 shared_expert_gate (got bits=${se_router_gate.bits} gs=${se_router_gate.gs})",
+        }
+    }
+
+    MoeLayerWeights {
+        gate_bf16,
+        sw_gate,
+        sw_up,
+        sw_down,
+        se_gate,
+        se_up,
+        se_down,
+        se_router_gate,
+    }
+}
+
+priv fn load_ple_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    prefix: str,
+    cfg: qwen4_safetensors.ModelTextConfig,
+) -> PleLayerWeights fails { WeightsError } {
+    let stream_width: u32 = cfg.hc_count * cfg.hidden_size
+    let key_proj = resolve_qlinear(sf, chunks, "$prefix.key_proj", 0u32, stream_width, cfg.hidden_size)?
+    let value_proj = resolve_qlinear(sf, chunks, "$prefix.value_proj", 0u32, cfg.hidden_size, cfg.hidden_size)?
+    let norm_key = resolve_bf16_1d(sf, chunks, "$prefix.norm_key.weight", stream_width)?
+    let norm_query = resolve_bf16_1d(sf, chunks, "$prefix.norm_query.weight", stream_width)?
+    let norm_conv = resolve_bf16_1d(sf, chunks, "$prefix.norm_conv.weight", stream_width)?
+    let conv1d_w = resolve_conv1d_bf16(sf, chunks, "$prefix.conv1d.weight", stream_width, 4u32)?
+
+    PleLayerWeights {
+        key_proj,
+        value_proj,
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv1d_w,
+    }
+}
+
+priv fn load_mtp_weights(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    cfg: qwen4_safetensors.ModelTextConfig,
+) -> MtpWeights fails { WeightsError } {
+    let stream_width: u32 = cfg.hc_count * cfg.hidden_size
+    let pre_fc_norm_embed = resolve_bf16_1d(sf, chunks, "mtp.pre_fc_norm_embedding.weight", cfg.hidden_size)?
+    let pre_fc_norm_hidden = resolve_bf16_1d(sf, chunks, "mtp.pre_fc_norm_hidden.weight", stream_width)?
+    let fc_embed = resolve_qlinear(sf, chunks, "mtp.fc_embedding", 0u32, cfg.hidden_size, cfg.hidden_size)?
+    let fc_hidden = resolve_qlinear(sf, chunks, "mtp.fc_hidden", 0u32, cfg.hidden_size, cfg.hidden_size)?
+    let attn_hc = load_hc_weights(sf, chunks, "mtp.layers.0.attn_hyper_connection", cfg, true)?
+    let mlp_hc = load_hc_weights(sf, chunks, "mtp.layers.0.mlp_hyper_connection", cfg, true)?
+    let final_mixer = load_hc_weights(sf, chunks, "mtp.hyper_connection_mixer", cfg, false)?
+    let qsa = load_qsa_weights(sf, chunks, "mtp.layers.0.self_attn", cfg)?
+    let moe = load_moe_weights(sf, chunks, "mtp.layers.0.mlp", cfg)?
+
+    MtpWeights {
+        pre_fc_norm_embed,
+        pre_fc_norm_hidden,
+        fc_embed,
+        fc_hidden,
+        attn_hc,
+        mlp_hc,
+        final_mixer,
+        qsa,
+        moe,
+    }
+}
+
+priv fn has_u32(xs: [u32], target: u32) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn release_chunks_from(
+    mut ctx: qwen4_metal.MetalContext,
+    start_len: u64,
+) needs { qwen4_metal.MetalSys } {
+    while ctx.weight_chunks.len() > start_len {
+        let popped: Option<qwen4_metal.ObjcHandle> = try {
+            .Some(ctx.weight_chunks.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if popped is .Some(h) {
+            if !h.is_null() {
+                qwen4_metal.MetalSys.release(h)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn resolve_all_stage_tensors(
+    sf: qwen4_safetensors.SafetensorsFile,
+    chunks: [qwen4_metal.ObjcHandle],
+    manifest: qwen4_safetensors.StageManifest,
+    config: qwen4_safetensors.ModelTextConfig,
+) -> (
+    Option<QLinearWeights>,
+    Option<HcWeights>,
+    Option<QLinearWeights>,
+    Option<MtpWeights>,
+    Vec<LayerWeights>,
+) fails { WeightsError } {
+    let embed_tokens: Option<QLinearWeights> = if manifest.has_embed {
+        .Some(resolve_qlinear(
+            sf,
+            chunks,
+            "language_model.model.embed_tokens",
+            0u32,
+            config.vocab_size,
+            config.hidden_size,
+        )?)
+    } else {
+        .None
+    }
+
+    let final_mixer: Option<HcWeights> = if manifest.has_head {
+        .Some(load_hc_weights(
+            sf,
+            chunks,
+            "language_model.model.hyper_connection_mixer",
+            config,
+            false,
+        )?)
+    } else {
+        .None
+    }
+
+    let lm_head: Option<QLinearWeights> = if manifest.has_head {
+        .Some(resolve_qlinear(
+            sf,
+            chunks,
+            "language_model.lm_head",
+            0u32,
+            config.vocab_size,
+            config.hidden_size,
+        )?)
+    } else {
+        .None
+    }
+
+    let mtp: Option<MtpWeights> = if manifest.has_mtp {
+        .Some(load_mtp_weights(sf, chunks, config)?)
+    } else {
+        .None
+    }
+
+    let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(manifest.layers.len())
+    for layer_idx in manifest.layers {
+        let li_u64: u64 = layer_idx.to_u64()
+        if layer_idx >= config.num_hidden_layers || li_u64 >= config.layer_types.len() {
+            fail .InvalidConfig {
+                msg: "manifest layer_idx $layer_idx out of bounds (num_hidden_layers=${config.num_hidden_layers})",
+            }
+        }
+        let is_linear: bool = config.layer_types[li_u64]
+        let lp: str = "language_model.model.layers.$layer_idx"
+
+        let attn_hc = load_hc_weights(sf, chunks, "$lp.attn_hyper_connection", config, true)?
+        let mlp_hc = load_hc_weights(sf, chunks, "$lp.mlp_hyper_connection", config, true)?
+
+        let gdn: Option<GdnLayerWeights> = if is_linear {
+            .Some(load_gdn_weights(sf, chunks, "$lp.linear_attn", config)?)
+        } else {
+            .None
+        }
+        let qsa: Option<QsaLayerWeights> = if !is_linear {
+            .Some(load_qsa_weights(sf, chunks, "$lp.self_attn", config)?)
+        } else {
+            .None
+        }
+        let moe = load_moe_weights(sf, chunks, "$lp.mlp", config)?
+
+        let ple_configured: bool = has_u32(config.ple_layer_ids.view_of(), layer_idx + 1u32)
+        let ple_present: bool = sf.get_tensor_view("$lp.ple.key_proj.weight").is_some()
+        let ple: Option<PleLayerWeights> = if manifest.has_ple && (ple_configured || ple_present) {
+            .Some(load_ple_weights(sf, chunks, "$lp.ple", config)?)
+        } else {
+            .None
+        }
+
+        layers.push(LayerWeights {
+            layer_idx,
+            is_linear,
+            attn_hc,
+            mlp_hc,
+            gdn,
+            qsa,
+            moe,
+            ple,
+        })
+    }
+
+    (embed_tokens, final_mixer, lm_head, mtp, move layers)
+}
+
+/// Opens `rank<rank>_weights.safetensors`, `stage_manifest.json`, and `config.json` from
+/// `weights_dir`, zero-copy maps every 16 KiB page-aligned chunk into `ctx.weight_chunks`
+/// via `newBufferWithBytesNoCopy:`, and resolves every Qwen4 weight tensor into `BufferRef`s.
+/// Zero duplicate weight copies are ever allocated. Cleans up Metal buffers and `mmap` on error.
+pub fn load_stage_weights(
+    mut ctx: qwen4_metal.MetalContext,
+    weights_dir: str,
+    rank: u32,
+) -> StageWeights
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { WeightsError }
+{
+    let manifest_path: str = std.path.join(weights_dir, "stage_manifest.json")
+    let manifest = try {
+        qwen4_safetensors.load_stage_manifest(manifest_path)?
+    } catch {
+        err => fail .Safetensors { err },
+    }
+    if manifest.rank != rank {
+        fail .InvalidConfig {
+            msg: "stage_manifest rank ${manifest.rank} != requested rank $rank",
+        }
+    }
+
+    let config_path: str = std.path.join(weights_dir, "config.json")
+    let config = try {
+        qwen4_safetensors.load_model_config(config_path)?
+    } catch {
+        err => fail .Safetensors { err },
+    }
+
+    let max_chunk: u64 = if ctx.max_buffer_len < MAX_WEIGHT_CHUNK_BYTES {
+        ctx.max_buffer_len
+    } else {
+        MAX_WEIGHT_CHUNK_BYTES
+    }
+    let st_path: str = std.path.join(weights_dir, "rank${rank}_weights.safetensors")
+    let sf = try {
+        qwen4_safetensors.open_safetensors(st_path, max_chunk)?
+    } catch {
+        err => fail .Safetensors { err },
+    }
+
+    let prev_chunk_len: u64 = ctx.weight_chunks.len()
+    let local_chunks: Vec<qwen4_metal.ObjcHandle> = Vec.with_capacity<qwen4_metal.ObjcHandle>(sf.chunks.len())
+
+    let map_res = try {
+        for i in 0u64..sf.chunks.len() {
+            let .Some(base_ptr) = sf.chunk_ptr(i.to_u32()) else {
+                fail WeightsError.InvalidConfig {
+                    msg: "missing mmap chunk_ptr for chunk $i",
+                }
+            }
+            let chunk_len: u64 = sf.chunks[i].byte_len
+            let reg_idx: u64 = try {
+                ctx.register_weight_chunk(base_ptr, chunk_len)?
+            } catch {
+                err => fail WeightsError.Metal { err },
+            }
+            local_chunks.push(ctx.weight_chunks[reg_idx])
+        }
+        resolve_all_stage_tensors(sf, local_chunks.view_of(), manifest, config)?
+    }
+
+    match move map_res {
+        .Ok((embed_tokens, final_mixer, lm_head, mtp, layers)) => StageWeights {
+            safetensors: move sf,
+            manifest: move manifest,
+            config: move config,
+            embed_tokens,
+            final_mixer,
+            lm_head,
+            mtp,
+            layers: move layers,
+        },
+        .Err(err) => {
+            release_chunks_from(mut ctx, prev_chunk_len)
+            qwen4_safetensors.close_safetensors(move sf)
+            fail err
+        },
+    }
+}
+
+// ============================================================================
+// Unit & Live Zero-Copy Metal Integration Tests
+// ============================================================================
+
+priv fn test_append_tensor(
+    mut hdr: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    first: bool,
+    name: str,
+    dtype: str,
+    shape_json: str,
+    nbytes: u64,
+    fill_byte: u8,
+) {
+    if !first {
+        hdr.push_byte(',')
+    }
+    let start: u64 = payload.len()
+    let end: u64 = start + nbytes
+    hdr.push_str("\"$name\":{\"dtype\":\"$dtype\",\"shape\":$shape_json,\"data_offsets\":[$start,$end]}")
+    for _ in 0u64..nbytes {
+        payload.push_byte(fill_byte)
+    }
+}
+
+priv fn test_append_qlinear(
+    mut hdr: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    mut first: bool,
+    prefix: str,
+    outer: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    gs: u32,
+    fill_byte: u8,
+) {
+    let w_cols: u64 = (k.to_u64() * bits.to_u64()) / 32u64
+    let g_cols: u64 = k.to_u64() / gs.to_u64()
+    let outer_u64: u64 = if outer > 0u32 { outer.to_u64() } else { 1u64 }
+    let w_bytes: u64 = outer_u64 * n.to_u64() * w_cols * 4u64
+    let sb_bytes: u64 = outer_u64 * n.to_u64() * g_cols * 2u64
+    let w_shape: str = if outer > 0u32 { "[$outer,$n,$w_cols]" } else { "[$n,$w_cols]" }
+    let sb_shape: str = if outer > 0u32 { "[$outer,$n,$g_cols]" } else { "[$n,$g_cols]" }
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.weight", "U32", w_shape, w_bytes, fill_byte)
+    first = false
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.scales", "BF16", sb_shape, sb_bytes, fill_byte)
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.biases", "BF16", sb_shape, sb_bytes, fill_byte)
+}
+
+priv fn test_append_hc(
+    mut hdr: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    mut first: bool,
+    prefix: str,
+    hc: u32,
+    h: u32,
+    lr: u32,
+    has_inject: bool,
+) {
+    let sw: u32 = hc * h
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.hc_norm.weight", "BF16", "[$sw]", sw.to_u64() * 2u64, 1u8)
+    first = false
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.input_mix_weight_down", 0u32, lr, sw, 8u32, 64u32, 2u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.input_mix_weight_up", 0u32, sw, lr, 8u32, 64u32, 3u8)
+    if has_inject {
+        test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.block_inject_weight", 0u32, hc, sw, 8u32, 64u32, 4u8)
+    }
+}
+
+priv fn test_append_moe(
+    mut hdr: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    mut first: bool,
+    prefix: str,
+    e: u32,
+    h: u32,
+    inter: u32,
+    se_inter: u32,
+) {
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.gate.weight", "BF16", "[$e,$h]", e.to_u64() * h.to_u64() * 2u64, 5u8)
+    first = false
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.gate_proj", e, inter, h, 4u32, 64u32, 6u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.up_proj", e, inter, h, 4u32, 64u32, 7u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.switch_mlp.down_proj", e, h, inter, 4u32, 64u32, 8u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.gate_proj", 0u32, se_inter, h, 8u32, 128u32, 9u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.up_proj", 0u32, se_inter, h, 8u32, 128u32, 10u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert.down_proj", 0u32, h, se_inter, 8u32, 128u32, 11u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.shared_expert_gate", 0u32, 1u32, h, 8u32, 64u32, 12u8)
+}
+
+priv fn test_append_qsa(
+    mut hdr: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    mut first: bool,
+    prefix: str,
+    h: u32,
+    hq: u32,
+    hkv: u32,
+    d: u32,
+    idx_d: u32,
+) {
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.q_proj", 0u32, 2u32 * hq * d, h, 6u32, 64u32, 13u8)
+    first = false
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.k_proj", 0u32, hkv * d, h, 8u32, 64u32, 14u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.v_proj", 0u32, hkv * d, h, 8u32, 64u32, 15u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.indexer.index_qk_proj", 0u32, 5u32 * idx_d, h, 8u32, 64u32, 16u8)
+    test_append_qlinear(mut hdr, mut payload, mut first, "$prefix.o_proj", 0u32, h, hq * d, 4u32, 64u32, 17u8)
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.q_norm.weight", "BF16", "[$d]", d.to_u64() * 2u64, 18u8)
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.k_norm.weight", "BF16", "[$d]", d.to_u64() * 2u64, 19u8)
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.indexer.q_layernorm.weight", "BF16", "[$idx_d]", idx_d.to_u64() * 2u64, 20u8)
+    test_append_tensor(mut hdr, mut payload, first, "$prefix.indexer.k_layernorm.weight", "BF16", "[$idx_d]", idx_d.to_u64() * 2u64, 21u8)
+}
+
+test "load_stage_weights zero-copy maps GDN + PLE + QSA + MoE + embed + head + MTP" {
+    provide { std.Unsafe, std.sys.Host, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_model_weights")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Compact Qwen4-isomorphic geometry exercising all 4 GPU quant formats:
+        // (4,64), (6,64), (8,64), (8,128), plus PLE on layer 0 and MTP on rank 0.
+        let h: u32 = 128u32
+        let hc: u32 = 4u32
+        let lr: u32 = 64u32
+        let vocab: u32 = 32u32
+        let hq: u32 = 4u32
+        let hkv: u32 = 2u32
+        let d: u32 = 64u32
+        let idx_d: u32 = 32u32
+        let hk: u32 = 2u32
+        let hv: u32 = 4u32
+        let dk: u32 = 32u32
+        let dv: u32 = 32u32
+        let conv_dim: u32 = 2u32 * hk * dk + hv * dv
+        let e: u32 = 4u32
+        let inter: u32 = 128u32
+        let se_inter: u32 = 128u32
+
+        let cfg_json: str = """
+{
+  "text_config": {
+    "vocab_size": 32,
+    "hidden_size": 128,
+    "num_hidden_layers": 2,
+    "hc_count": 4,
+    "hc_lowrank": 64,
+    "head_dim": 64,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_key_head_dim": 32,
+    "linear_value_head_dim": 32,
+    "linear_conv_kernel_dim": 4,
+    "num_experts": 4,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 128,
+    "shared_expert_intermediate_size": 128,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 10000000.0,
+    "indexer_budget": 16,
+    "indexer_compress_ratio": 4,
+    "layer_types": ["linear_attention", "qwen_sparse_attention"],
+    "ple_layer_ids": [1],
+    "eos_token_id": [248044]
+  }
+}
+"""
+        let manifest_json: str = """
+{
+  "rank": 0,
+  "topology": "F",
+  "prelude": [],
+  "coda": [0, 1],
+  "has_embed": true,
+  "has_head": true,
+  "has_mtp": true,
+  "has_ple": true,
+  "rmsnorm_ones_centered": false
+}
+"""
+        std.sys.Fs.write(td.join("config.json")?, std.bytes.of_str(cfg_json))?
+        std.sys.Fs.write(td.join("stage_manifest.json")?, std.bytes.of_str(manifest_json))?
+
+        let hdr = std.bytes.Bytes.new()
+        let payload = std.bytes.Bytes.new()
+        hdr.push_byte('{')
+        let first: bool = true
+
+        // Embed, final_mixer, lm_head
+        test_append_qlinear(mut hdr, mut payload, mut first, "language_model.model.embed_tokens", 0u32, vocab, h, 8u32, 64u32, 1u8)
+        first = false
+        test_append_hc(mut hdr, mut payload, mut first, "language_model.model.hyper_connection_mixer", hc, h, lr, false)
+        test_append_qlinear(mut hdr, mut payload, mut first, "language_model.lm_head", 0u32, vocab, h, 6u32, 64u32, 2u8)
+
+        // Layer 0: GDN + MoE + PLE
+        let l0: str = "language_model.model.layers.0"
+        test_append_hc(mut hdr, mut payload, mut first, "$l0.attn_hyper_connection", hc, h, lr, true)
+        test_append_hc(mut hdr, mut payload, mut first, "$l0.mlp_hyper_connection", hc, h, lr, true)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_qkv", 0u32, conv_dim, h, 4u32, 64u32, 3u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_z", 0u32, hv * dv, h, 4u32, 64u32, 4u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_b", 0u32, hv, h, 8u32, 64u32, 5u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.linear_attn.in_proj_a", 0u32, hv, h, 8u32, 64u32, 6u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.linear_attn.out_proj", 0u32, h, hv * dv, 4u32, 64u32, 7u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.linear_attn.conv1d.weight", "BF16", "[$conv_dim,4,1]", conv_dim.to_u64() * 8u64, 8u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.linear_attn.A_log", "BF16", "[$hv]", hv.to_u64() * 2u64, 9u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.linear_attn.dt_bias", "BF16", "[$hv]", hv.to_u64() * 2u64, 10u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.linear_attn.norm.weight", "BF16", "[$dv]", dv.to_u64() * 2u64, 11u8)
+        test_append_moe(mut hdr, mut payload, mut first, "$l0.mlp", e, h, inter, se_inter)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.ple.key_proj", 0u32, hc * h, h, 8u32, 64u32, 12u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "$l0.ple.value_proj", 0u32, h, h, 8u32, 64u32, 13u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.ple.norm_key.weight", "BF16", "[${hc * h}]", (hc * h).to_u64() * 2u64, 14u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.ple.norm_query.weight", "BF16", "[${hc * h}]", (hc * h).to_u64() * 2u64, 15u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.ple.norm_conv.weight", "BF16", "[${hc * h}]", (hc * h).to_u64() * 2u64, 16u8)
+        test_append_tensor(mut hdr, mut payload, first, "$l0.ple.conv1d.weight", "BF16", "[${hc * h},1,4]", (hc * h).to_u64() * 8u64, 17u8)
+
+        // Layer 1: QSA + MoE
+        let l1: str = "language_model.model.layers.1"
+        test_append_hc(mut hdr, mut payload, mut first, "$l1.attn_hyper_connection", hc, h, lr, true)
+        test_append_hc(mut hdr, mut payload, mut first, "$l1.mlp_hyper_connection", hc, h, lr, true)
+        test_append_qsa(mut hdr, mut payload, mut first, "$l1.self_attn", h, hq, hkv, d, idx_d)
+        test_append_moe(mut hdr, mut payload, mut first, "$l1.mlp", e, h, inter, se_inter)
+
+        // MTP
+        test_append_tensor(mut hdr, mut payload, first, "mtp.pre_fc_norm_embedding.weight", "BF16", "[$h]", h.to_u64() * 2u64, 18u8)
+        test_append_tensor(mut hdr, mut payload, first, "mtp.pre_fc_norm_hidden.weight", "BF16", "[${hc * h}]", (hc * h).to_u64() * 2u64, 19u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "mtp.fc_embedding", 0u32, h, h, 8u32, 64u32, 20u8)
+        test_append_qlinear(mut hdr, mut payload, mut first, "mtp.fc_hidden", 0u32, h, h, 8u32, 64u32, 21u8)
+        test_append_hc(mut hdr, mut payload, mut first, "mtp.layers.0.attn_hyper_connection", hc, h, lr, true)
+        test_append_hc(mut hdr, mut payload, mut first, "mtp.layers.0.mlp_hyper_connection", hc, h, lr, true)
+        test_append_hc(mut hdr, mut payload, mut first, "mtp.hyper_connection_mixer", hc, h, lr, false)
+        test_append_qsa(mut hdr, mut payload, mut first, "mtp.layers.0.self_attn", h, hq, hkv, d, idx_d)
+        test_append_moe(mut hdr, mut payload, mut first, "mtp.layers.0.mlp", e, h, inter, se_inter)
+
+        hdr.push_byte('}')
+        while hdr.len() % 8u64 != 0u64 {
+            hdr.push_byte(' ')
+        }
+
+        let st_file = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + payload.len())
+        st_file.push_u64_le(hdr.len())
+        st_file.push_bytes(hdr)
+        st_file.push_bytes(payload)
+        std.sys.Fs.write(td.join("rank0_weights.safetensors")?, std.bytes.Bytes.into_vec(move st_file))?
+
+        let ctx = qwen4_metal.MetalContext.init()?
+        let sw = load_stage_weights(mut ctx, td.path(), 0u32)?
+
+        assert ctx.weight_chunks.len() == sw.safetensors.chunks.len()
+        assert sw.layers.len() == 2u64
+        assert sw.find_layer(0u32) == .Some(0u64)
+        assert sw.find_layer(1u32) == .Some(1u64)
+        assert sw.find_layer(2u32) == .None
+
+        let .Some(emb) = sw.embed_tokens else { assert false; return }
+        assert emb.n == vocab && emb.k == h && emb.bits == 8u32 && emb.gs == 64u32
+        assert emb.w_stride() == 32u32 && emb.g_stride() == 2u32
+
+        let .Some(head) = sw.lm_head else { assert false; return }
+        assert head.n == vocab && head.k == h && head.bits == 6u32 && head.gs == 64u32
+        assert head.w_stride() == 24u32
+
+        let .Some(fm) = sw.final_mixer else { assert false; return }
+        assert fm.inject.is_none() && fm.down.bits == 8u32 && fm.down.gs == 64u32
+
+        assert sw.layers[0].is_linear
+        assert sw.layers[0].gdn.is_some() && sw.layers[0].qsa.is_none() && sw.layers[0].ple.is_some()
+        assert sw.layers[0].moe.sw_gate.bits == 4u32 && sw.layers[0].moe.sw_gate.gs == 64u32
+        assert sw.layers[0].moe.se_gate.bits == 8u32 && sw.layers[0].moe.se_gate.gs == 128u32
+        assert sw.layers[0].moe.se_router_gate.n == 1u32 && sw.layers[0].moe.se_router_gate.bits == 8u32
+
+        assert !sw.layers[1].is_linear
+        assert sw.layers[1].qsa.is_some() && sw.layers[1].gdn.is_none() && sw.layers[1].ple.is_none()
+        let .Some(qsa1) = sw.layers[1].qsa else { assert false; return }
+        assert qsa1.q_proj.n == 2u32 * hq * d && qsa1.q_proj.bits == 6u32
+        assert qsa1.index_qk_proj.n == 5u32 * idx_d
+
+        let .Some(mtp_w) = sw.mtp else { assert false; return }
+        assert mtp_w.final_mixer.inject.is_none()
+        assert mtp_w.fc_embed.n == h && mtp_w.fc_hidden.n == h
+
+        // Confirm zero-copy identity: MTLBuffer.contents == exact mmap chunk virtual base
+        let .Some(cptr) = qwen4_metal.MetalSys.buffer_contents(ctx.weight_chunks[0]) else {
+            assert false
+            return
+        }
+        assert sw.safetensors.chunk_ptr(0u32) == .Some(cptr.raw())
+        let .Some(emb_info) = sw.safetensors.get_tensor("language_model.model.embed_tokens.weight") else {
+            assert false
+            return
+        }
+        let .Some(emb_chunk_ptr) = sw.safetensors.chunk_ptr(emb_info.chunk_idx) else {
+            assert false
+            return
+        }
+        assert emb_chunk_ptr + emb.w.offset == sw.safetensors.tensor_ptr(emb_info)
+
+        sw.free(mut ctx)
+        ctx.destroy()
+    }
+}

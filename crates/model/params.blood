@@ -1,0 +1,1199 @@
+namespace qwen4_model
+
+// ============================================================================
+// Exact Little-Endian Byte Packers for Metal Kernel Parameter Structs
+//
+// Zero heap allocation: every packer returns a fixed stack array `[u8; N]`
+// matching `shaders/common.h`, `shaders/qsa_kernels.metal`, and
+// `shaders/embed_ple_mtp.metal` byte-for-byte, passing directly to
+// `qwen4_metal.CmdBatch.set_bytes(idx, params)`.
+// ============================================================================
+
+// ---- Flag Constants (aligned with shaders/*.metal) ----
+
+/// QLinearParams.flags
+pub const QL_FLAG_ACCUMULATE: u32 = 1u32
+pub const QL_FLAG_SILU: u32 = 2u32
+
+/// QLinearFused4Params.flags
+pub const QL_FUSED4_FLAG_SPLIT_OUT: u32 = 1u32
+pub const QL_FUSED4_FLAG_SWIGLU: u32 = 2u32
+
+/// ZincParams.flags (shaders/zinc_moe.metal)
+pub const ZN_FLAG_NORM_TOPK: u32 = 1u32
+pub const ZN_FLAG_ADD_SHARED: u32 = 2u32
+pub const ZN_FLAG_SHGATE_Q8: u32 = 4u32
+pub const ZN_FLAG_SHARED_PREGATED: u32 = 8u32
+pub const ZN_FLAG_SKIP_SHGATE: u32 = 16u32
+
+/// HcParams.flags (shaders/hc_kernels.metal)
+pub const HC_FLAG_ZERO_CENTERED: u32 = 1u32
+pub const HC_FLAG_PRECISE_RSQRT: u32 = 2u32
+pub const HC_FLAG_INJ_RAW: u32 = 4u32
+
+/// GdnVerifyParams.flags (shaders/common.h + shaders/gdn_kernels.metal)
+pub const GDN_FLAG_WRITE_CONV_WINDOW: u32 = 1u32
+pub const GDN_FLAG_WRITE_STEP_STATES: u32 = 2u32
+pub const GDN_FLAG_SILU_GATE: u32 = 4u32
+pub const GDN_FLAG_BA_CONTIGUOUS: u32 = 8u32
+pub const GDN_FLAG_A_LOG_F32: u32 = 16u32
+
+/// GdnWyParams.flags (shaders/common.h + shaders/gdn_kernels.metal)
+pub const GDN_WY_FLAG_HAS_INIT_STATE: u32 = 1u32
+
+/// QsaParams.flags & QsaPoolIdxKParams.flags (shaders/common.h + shaders/qsa_kernels.metal)
+pub const QSA_FLAG_SPARSE: u32 = 1u32
+pub const QSA_FLAG_CAUSAL: u32 = 2u32
+pub const QSA_FLAG_MROPE_3D: u32 = 4u32
+pub const QSA_FLAG_NORM_ONES_CENTERED: u32 = 8u32
+pub const QSA_FLAG_Q_INTERLEAVED_GATE: u32 = 16u32
+pub const QSA_FLAG_IDX_PACKED_QK: u32 = 32u32
+
+/// RmsNormParams.flags (shaders/common.h)
+pub const RMS_FLAG_SIGMOID_GATE: u32 = 1u32
+pub const RMS_FLAG_SILU_GATE: u32 = 2u32
+pub const RMS_FLAG_RESIDUAL_ADD: u32 = 4u32
+
+/// PleParams.flags (shaders/common.h)
+pub const PLE_FLAG_ADD_RESIDUAL: u32 = 1u32
+pub const PLE_FLAG_WRITE_CONV_STATE: u32 = 2u32
+pub const PLE_FLAG_MASK: u32 = 4u32
+
+/// MtpFuseParams.flags (shaders/common.h)
+pub const MTP_FLAG_ZERO_CENTERED: u32 = 1u32
+pub const MTP_FLAG_IN_PLACE: u32 = 2u32
+
+// ---- Internal Little-Endian Writers (zero-alloc, stack-buffer safe) ----
+
+@overflow(wrap)
+priv fn put_u32_le(mut buf: [u8], off: u64, v: u32)
+    requires buf.len() >= 4u64 && off <= buf.len() - 4u64
+{
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn put_f32_le(mut buf: [u8], off: u64, v: f32)
+    requires buf.len() >= 4u64 && off <= buf.len() - 4u64
+{
+    put_u32_le(mut buf, off, std.f32.to_bits(v))
+}
+
+@overflow(wrap)
+priv fn read_u32_le(buf: [u8], off: u64) -> u32
+    requires buf.len() >= 4u64 && off <= buf.len() - 4u64
+{
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+@overflow(wrap)
+priv fn read_f32_le(buf: [u8], off: u64) -> f32
+    requires buf.len() >= 4u64 && off <= buf.len() - 4u64
+{
+    std.f32.from_bits(read_u32_le(buf, off))
+}
+
+// ============================================================================
+// 1. QLinearParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct QLinearParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub bits: u32,
+    pub group_size: u32,
+    pub w_stride: u32,
+    pub g_stride: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_qlinear_params(
+    m: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    group_size: u32,
+    w_stride: u32,
+    g_stride: u32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, m)
+    put_u32_le(mut out, 4u64, n)
+    put_u32_le(mut out, 8u64, k)
+    put_u32_le(mut out, 12u64, bits)
+    put_u32_le(mut out, 16u64, group_size)
+    put_u32_le(mut out, 20u64, w_stride)
+    put_u32_le(mut out, 24u64, g_stride)
+    put_u32_le(mut out, 28u64, flags)
+    out
+}
+
+pub fn QLinearParams.pack(p: QLinearParams) -> [u8; 32] {
+    pack_qlinear_params(p.m, p.n, p.k, p.bits, p.group_size, p.w_stride, p.g_stride, p.flags)
+}
+
+// ============================================================================
+// 2. QLinearFused4Params (48 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct QLinearFused4Params {
+    pub m: u32,
+    pub k: u32,
+    pub n0: u32,
+    pub n1: u32,
+    pub n2: u32,
+    pub n3: u32,
+    pub bits: u32,
+    pub group_size: u32,
+    pub w_stride: u32,
+    pub g_stride: u32,
+    pub n_total: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_qlinear_fused4_params(
+    m: u32,
+    k: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+    bits: u32,
+    group_size: u32,
+    w_stride: u32,
+    g_stride: u32,
+    n_total: u32,
+    flags: u32,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32_le(mut out, 0u64, m)
+    put_u32_le(mut out, 4u64, k)
+    put_u32_le(mut out, 8u64, n0)
+    put_u32_le(mut out, 12u64, n1)
+    put_u32_le(mut out, 16u64, n2)
+    put_u32_le(mut out, 20u64, n3)
+    put_u32_le(mut out, 24u64, bits)
+    put_u32_le(mut out, 28u64, group_size)
+    put_u32_le(mut out, 32u64, w_stride)
+    put_u32_le(mut out, 36u64, g_stride)
+    put_u32_le(mut out, 40u64, n_total)
+    put_u32_le(mut out, 44u64, flags)
+    out
+}
+
+pub fn QLinearFused4Params.pack(p: QLinearFused4Params) -> [u8; 48] {
+    pack_qlinear_fused4_params(
+        p.m, p.k, p.n0, p.n1, p.n2, p.n3,
+        p.bits, p.group_size, p.w_stride, p.g_stride, p.n_total, p.flags,
+    )
+}
+
+// ============================================================================
+// 3. ZincParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ZincParams {
+    pub num_tokens: u32,
+    pub hidden_size: u32,
+    pub inter_size: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+    pub group_size: u32,
+    pub num_pairs: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_zinc_params(
+    num_tokens: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    num_experts: u32,
+    top_k: u32,
+    group_size: u32,
+    num_pairs: u32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, num_tokens)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, inter_size)
+    put_u32_le(mut out, 12u64, num_experts)
+    put_u32_le(mut out, 16u64, top_k)
+    put_u32_le(mut out, 20u64, group_size)
+    put_u32_le(mut out, 24u64, num_pairs)
+    put_u32_le(mut out, 28u64, flags)
+    out
+}
+
+pub fn ZincParams.pack(p: ZincParams) -> [u8; 32] {
+    pack_zinc_params(
+        p.num_tokens, p.hidden_size, p.inter_size, p.num_experts,
+        p.top_k, p.group_size, p.num_pairs, p.flags,
+    )
+}
+
+// ============================================================================
+// 4. HcParams (48 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct HcParams {
+    pub rows: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub hc_lowrank: u32,
+    pub bits_down: u32,
+    pub gs_down: u32,
+    pub bits_up: u32,
+    pub gs_up: u32,
+    pub eps: f32,
+    pub has_inject: u32,
+    pub has_write: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_hc_params(
+    rows: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    hc_lowrank: u32,
+    bits_down: u32,
+    gs_down: u32,
+    bits_up: u32,
+    gs_up: u32,
+    eps: f32,
+    has_inject: u32,
+    has_write: u32,
+    flags: u32,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32_le(mut out, 0u64, rows)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, hc_count)
+    put_u32_le(mut out, 12u64, hc_lowrank)
+    put_u32_le(mut out, 16u64, bits_down)
+    put_u32_le(mut out, 20u64, gs_down)
+    put_u32_le(mut out, 24u64, bits_up)
+    put_u32_le(mut out, 28u64, gs_up)
+    put_f32_le(mut out, 32u64, eps)
+    put_u32_le(mut out, 36u64, has_inject)
+    put_u32_le(mut out, 40u64, has_write)
+    put_u32_le(mut out, 44u64, flags)
+    out
+}
+
+pub fn HcParams.pack(p: HcParams) -> [u8; 48] {
+    pack_hc_params(
+        p.rows, p.hidden_size, p.hc_count, p.hc_lowrank,
+        p.bits_down, p.gs_down, p.bits_up, p.gs_up,
+        p.eps, p.has_inject, p.has_write, p.flags,
+    )
+}
+
+// ============================================================================
+// 5. GdnVerifyParams (48 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct GdnVerifyParams {
+    pub batch: u32,
+    pub steps: u32,
+    pub hk: u32,
+    pub hv: u32,
+    pub dk: u32,
+    pub dv: u32,
+    pub conv_dim: u32,
+    pub proj_stride: u32,
+    pub q_scale: f32,
+    pub norm_eps: f32,
+    pub l2_eps: f32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_gdn_verify_params(
+    batch: u32,
+    steps: u32,
+    hk: u32,
+    hv: u32,
+    dk: u32,
+    dv: u32,
+    conv_dim: u32,
+    proj_stride: u32,
+    q_scale: f32,
+    norm_eps: f32,
+    l2_eps: f32,
+    flags: u32,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32_le(mut out, 0u64, batch)
+    put_u32_le(mut out, 4u64, steps)
+    put_u32_le(mut out, 8u64, hk)
+    put_u32_le(mut out, 12u64, hv)
+    put_u32_le(mut out, 16u64, dk)
+    put_u32_le(mut out, 20u64, dv)
+    put_u32_le(mut out, 24u64, conv_dim)
+    put_u32_le(mut out, 28u64, proj_stride)
+    put_f32_le(mut out, 32u64, q_scale)
+    put_f32_le(mut out, 36u64, norm_eps)
+    put_f32_le(mut out, 40u64, l2_eps)
+    put_u32_le(mut out, 44u64, flags)
+    out
+}
+
+pub fn GdnVerifyParams.pack(p: GdnVerifyParams) -> [u8; 48] {
+    pack_gdn_verify_params(
+        p.batch, p.steps, p.hk, p.hv, p.dk, p.dv,
+        p.conv_dim, p.proj_stride, p.q_scale, p.norm_eps, p.l2_eps, p.flags,
+    )
+}
+
+// ============================================================================
+// 6. GdnWyParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GdnWyParams {
+    pub batch: u32,
+    pub seq_len: u32,
+    pub hk: u32,
+    pub hv: u32,
+    pub head_dim: u32,
+    pub num_blocks: u32,
+    pub sol_stride: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_gdn_wy_params(
+    batch: u32,
+    seq_len: u32,
+    hk: u32,
+    hv: u32,
+    head_dim: u32,
+    num_blocks: u32,
+    sol_stride: u32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, batch)
+    put_u32_le(mut out, 4u64, seq_len)
+    put_u32_le(mut out, 8u64, hk)
+    put_u32_le(mut out, 12u64, hv)
+    put_u32_le(mut out, 16u64, head_dim)
+    put_u32_le(mut out, 20u64, num_blocks)
+    put_u32_le(mut out, 24u64, sol_stride)
+    put_u32_le(mut out, 28u64, flags)
+    out
+}
+
+pub fn GdnWyParams.pack(p: GdnWyParams) -> [u8; 32] {
+    pack_gdn_wy_params(
+        p.batch, p.seq_len, p.hk, p.hv, p.head_dim, p.num_blocks, p.sol_stride, p.flags,
+    )
+}
+
+// ============================================================================
+// 7. QsaParams (80 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct QsaParams {
+    pub seq_len: u32,
+    pub past_len: u32,
+    pub hq: u32,
+    pub hkv: u32,
+    pub head_dim: u32,
+    pub rot_dim: u32,
+    pub idx_hq: u32,
+    pub idx_head_dim: u32,
+    pub compress_ratio: u32,
+    pub block_topk: u32,
+    pub max_blocks: u32,
+    pub max_sel: u32,
+    pub kv_capacity: u32,
+    pub n_splits: u32,
+    pub kv_mode: u32,
+    pub flags: u32,
+    pub attn_scale: f32,
+    pub idx_divisor: f32,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+}
+
+@overflow(wrap)
+pub fn pack_qsa_params(
+    seq_len: u32,
+    past_len: u32,
+    hq: u32,
+    hkv: u32,
+    head_dim: u32,
+    rot_dim: u32,
+    idx_hq: u32,
+    idx_head_dim: u32,
+    compress_ratio: u32,
+    block_topk: u32,
+    max_blocks: u32,
+    max_sel: u32,
+    kv_capacity: u32,
+    n_splits: u32,
+    kv_mode: u32,
+    flags: u32,
+    attn_scale: f32,
+    idx_divisor: f32,
+    rms_eps: f32,
+    rope_theta: f32,
+) -> [u8; 80] {
+    let out: [u8; 80] = [0u8; 80]
+    put_u32_le(mut out, 0u64, seq_len)
+    put_u32_le(mut out, 4u64, past_len)
+    put_u32_le(mut out, 8u64, hq)
+    put_u32_le(mut out, 12u64, hkv)
+    put_u32_le(mut out, 16u64, head_dim)
+    put_u32_le(mut out, 20u64, rot_dim)
+    put_u32_le(mut out, 24u64, idx_hq)
+    put_u32_le(mut out, 28u64, idx_head_dim)
+    put_u32_le(mut out, 32u64, compress_ratio)
+    put_u32_le(mut out, 36u64, block_topk)
+    put_u32_le(mut out, 40u64, max_blocks)
+    put_u32_le(mut out, 44u64, max_sel)
+    put_u32_le(mut out, 48u64, kv_capacity)
+    put_u32_le(mut out, 52u64, n_splits)
+    put_u32_le(mut out, 56u64, kv_mode)
+    put_u32_le(mut out, 60u64, flags)
+    put_f32_le(mut out, 64u64, attn_scale)
+    put_f32_le(mut out, 68u64, idx_divisor)
+    put_f32_le(mut out, 72u64, rms_eps)
+    put_f32_le(mut out, 76u64, rope_theta)
+    out
+}
+
+pub fn QsaParams.pack(p: QsaParams) -> [u8; 80] {
+    pack_qsa_params(
+        p.seq_len, p.past_len, p.hq, p.hkv, p.head_dim, p.rot_dim,
+        p.idx_hq, p.idx_head_dim, p.compress_ratio, p.block_topk,
+        p.max_blocks, p.max_sel, p.kv_capacity, p.n_splits, p.kv_mode, p.flags,
+        p.attn_scale, p.idx_divisor, p.rms_eps, p.rope_theta,
+    )
+}
+
+// ============================================================================
+// 8. QsaPoolIdxKParams (48 bytes, align 16) — shaders/qsa_kernels.metal
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct QsaPoolIdxKParams {
+    pub num_new_blocks: u32,
+    pub dst_block_start: u32,
+    pub raw_start_idx: u32,
+    pub raw_capacity: u32,
+    pub compress_ratio: u32,
+    pub idx_head_dim: u32,
+    pub rot_dim: u32,
+    pub flags: u32,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+}
+
+@overflow(wrap)
+pub fn pack_qsa_pool_idx_k_params(
+    num_new_blocks: u32,
+    dst_block_start: u32,
+    raw_start_idx: u32,
+    raw_capacity: u32,
+    compress_ratio: u32,
+    idx_head_dim: u32,
+    rot_dim: u32,
+    flags: u32,
+    rms_eps: f32,
+    rope_theta: f32,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32_le(mut out, 0u64, num_new_blocks)
+    put_u32_le(mut out, 4u64, dst_block_start)
+    put_u32_le(mut out, 8u64, raw_start_idx)
+    put_u32_le(mut out, 12u64, raw_capacity)
+    put_u32_le(mut out, 16u64, compress_ratio)
+    put_u32_le(mut out, 20u64, idx_head_dim)
+    put_u32_le(mut out, 24u64, rot_dim)
+    put_u32_le(mut out, 28u64, flags)
+    put_f32_le(mut out, 32u64, rms_eps)
+    put_f32_le(mut out, 36u64, rope_theta)
+    put_u32_le(mut out, 40u64, 0u32)
+    put_u32_le(mut out, 44u64, 0u32)
+    out
+}
+
+pub fn QsaPoolIdxKParams.pack(p: QsaPoolIdxKParams) -> [u8; 48] {
+    pack_qsa_pool_idx_k_params(
+        p.num_new_blocks, p.dst_block_start, p.raw_start_idx, p.raw_capacity,
+        p.compress_ratio, p.idx_head_dim, p.rot_dim, p.flags, p.rms_eps, p.rope_theta,
+    )
+}
+
+// ============================================================================
+// 9. RmsNormParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct RmsNormParams {
+    pub rows: u32,
+    pub dim: u32,
+    pub group_size: u32,
+    pub eps: f32,
+    pub zero_centered: u32,
+    pub weight_stride: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_rms_norm_params(
+    rows: u32,
+    dim: u32,
+    group_size: u32,
+    eps: f32,
+    zero_centered: u32,
+    weight_stride: u32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, rows)
+    put_u32_le(mut out, 4u64, dim)
+    put_u32_le(mut out, 8u64, group_size)
+    put_f32_le(mut out, 12u64, eps)
+    put_u32_le(mut out, 16u64, zero_centered)
+    put_u32_le(mut out, 20u64, weight_stride)
+    put_u32_le(mut out, 24u64, flags)
+    put_u32_le(mut out, 28u64, 0u32)
+    out
+}
+
+pub fn RmsNormParams.pack(p: RmsNormParams) -> [u8; 32] {
+    pack_rms_norm_params(
+        p.rows, p.dim, p.group_size, p.eps, p.zero_centered, p.weight_stride, p.flags,
+    )
+}
+
+// ============================================================================
+// 10. EmbedParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EmbedParams {
+    pub num_tokens: u32,
+    pub hidden_size: u32,
+    pub vocab_size: u32,
+    pub bits: u32,
+    pub group_size: u32,
+    pub w_stride: u32,
+    pub g_stride: u32,
+    pub tile_streams: u32,
+}
+
+@overflow(wrap)
+pub fn pack_embed_params(
+    num_tokens: u32,
+    hidden_size: u32,
+    vocab_size: u32,
+    bits: u32,
+    group_size: u32,
+    w_stride: u32,
+    g_stride: u32,
+    tile_streams: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, num_tokens)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, vocab_size)
+    put_u32_le(mut out, 12u64, bits)
+    put_u32_le(mut out, 16u64, group_size)
+    put_u32_le(mut out, 20u64, w_stride)
+    put_u32_le(mut out, 24u64, g_stride)
+    put_u32_le(mut out, 28u64, tile_streams)
+    out
+}
+
+pub fn EmbedParams.pack(p: EmbedParams) -> [u8; 32] {
+    pack_embed_params(
+        p.num_tokens, p.hidden_size, p.vocab_size, p.bits,
+        p.group_size, p.w_stride, p.g_stride, p.tile_streams,
+    )
+}
+
+// ============================================================================
+// 11. PleParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct PleParams {
+    pub batch: u32,
+    pub seq_len: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub conv_kernel: u32,
+    pub conv_dilation: u32,
+    pub rms_eps: f32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_ple_params(
+    batch: u32,
+    seq_len: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    conv_kernel: u32,
+    conv_dilation: u32,
+    rms_eps: f32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, batch)
+    put_u32_le(mut out, 4u64, seq_len)
+    put_u32_le(mut out, 8u64, hidden_size)
+    put_u32_le(mut out, 12u64, hc_count)
+    put_u32_le(mut out, 16u64, conv_kernel)
+    put_u32_le(mut out, 20u64, conv_dilation)
+    put_f32_le(mut out, 24u64, rms_eps)
+    put_u32_le(mut out, 28u64, flags)
+    out
+}
+
+pub fn PleParams.pack(p: PleParams) -> [u8; 32] {
+    pack_ple_params(
+        p.batch, p.seq_len, p.hidden_size, p.hc_count,
+        p.conv_kernel, p.conv_dilation, p.rms_eps, p.flags,
+    )
+}
+
+// ============================================================================
+// 12. MtpFuseParams (32 bytes, align 16) — shaders/common.h
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct MtpFuseParams {
+    pub rows: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub eps: f32,
+    pub bits: u32,
+    pub group_size: u32,
+    pub flags: u32,
+}
+
+@overflow(wrap)
+pub fn pack_mtp_fuse_params(
+    rows: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    eps: f32,
+    bits: u32,
+    group_size: u32,
+    flags: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, rows)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, hc_count)
+    put_f32_le(mut out, 12u64, eps)
+    put_u32_le(mut out, 16u64, bits)
+    put_u32_le(mut out, 20u64, group_size)
+    put_u32_le(mut out, 24u64, flags)
+    put_u32_le(mut out, 28u64, 0u32)
+    out
+}
+
+pub fn MtpFuseParams.pack(p: MtpFuseParams) -> [u8; 32] {
+    pack_mtp_fuse_params(
+        p.rows, p.hidden_size, p.hc_count, p.eps, p.bits, p.group_size, p.flags,
+    )
+}
+
+// ============================================================================
+// 13..22. Glue Parameter Packers for shaders/embed_ple_mtp.metal (Epm*Params)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EpmEmbedParams {
+    pub n_tokens: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub group_size: u32,
+    pub tile4: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_embed_params(
+    n_tokens: u32,
+    vocab_size: u32,
+    hidden_size: u32,
+    group_size: u32,
+    tile4: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, n_tokens)
+    put_u32_le(mut out, 4u64, vocab_size)
+    put_u32_le(mut out, 8u64, hidden_size)
+    put_u32_le(mut out, 12u64, group_size)
+    put_u32_le(mut out, 16u64, tile4)
+    out
+}
+
+pub fn EpmEmbedParams.pack(p: EpmEmbedParams) -> [u8; 32] {
+    pack_epm_embed_params(p.n_tokens, p.vocab_size, p.hidden_size, p.group_size, p.tile4)
+}
+
+@derive(Copy, Show)
+pub struct EpmRmsNormParams {
+    pub n_rows: u32,
+    pub dim: u32,
+    pub groups: u32,
+    pub ones_centered: u32,
+    pub eps: f32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_rmsnorm_params(
+    n_rows: u32,
+    dim: u32,
+    groups: u32,
+    ones_centered: u32,
+    eps: f32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, n_rows)
+    put_u32_le(mut out, 4u64, dim)
+    put_u32_le(mut out, 8u64, groups)
+    put_u32_le(mut out, 12u64, ones_centered)
+    put_f32_le(mut out, 16u64, eps)
+    out
+}
+
+pub fn EpmRmsNormParams.pack(p: EpmRmsNormParams) -> [u8; 32] {
+    pack_epm_rmsnorm_params(p.n_rows, p.dim, p.groups, p.ones_centered, p.eps)
+}
+
+@derive(Copy, Show)
+pub struct EpmPleGateParams {
+    pub n_tokens: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub ones_centered: u32,
+    pub eps: f32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_ple_gate_params(
+    n_tokens: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    ones_centered: u32,
+    eps: f32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, n_tokens)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, hc_count)
+    put_u32_le(mut out, 12u64, ones_centered)
+    put_f32_le(mut out, 16u64, eps)
+    out
+}
+
+pub fn EpmPleGateParams.pack(p: EpmPleGateParams) -> [u8; 32] {
+    pack_epm_ple_gate_params(p.n_tokens, p.hidden_size, p.hc_count, p.ones_centered, p.eps)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmPleConvParams {
+    pub batch: u32,
+    pub seq_len: u32,
+    pub channels: u32,
+    pub kernel_size: u32,
+    pub dilation: u32,
+    pub has_cache: u32,
+    pub update_cache: u32,
+    pub mode: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_ple_conv_params(
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    kernel_size: u32,
+    dilation: u32,
+    has_cache: u32,
+    update_cache: u32,
+    mode: u32,
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_u32_le(mut out, 0u64, batch)
+    put_u32_le(mut out, 4u64, seq_len)
+    put_u32_le(mut out, 8u64, channels)
+    put_u32_le(mut out, 12u64, kernel_size)
+    put_u32_le(mut out, 16u64, dilation)
+    put_u32_le(mut out, 20u64, has_cache)
+    put_u32_le(mut out, 24u64, update_cache)
+    put_u32_le(mut out, 28u64, mode)
+    out
+}
+
+pub fn EpmPleConvParams.pack(p: EpmPleConvParams) -> [u8; 32] {
+    pack_epm_ple_conv_params(
+        p.batch, p.seq_len, p.channels, p.kernel_size,
+        p.dilation, p.has_cache, p.update_cache, p.mode,
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmMtpFuseParams {
+    pub n_tokens: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_mtp_fuse_params(n_tokens: u32, hidden_size: u32, hc_count: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    put_u32_le(mut out, 0u64, n_tokens)
+    put_u32_le(mut out, 4u64, hidden_size)
+    put_u32_le(mut out, 8u64, hc_count)
+    out
+}
+
+pub fn EpmMtpFuseParams.pack(p: EpmMtpFuseParams) -> [u8; 16] {
+    pack_epm_mtp_fuse_params(p.n_tokens, p.hidden_size, p.hc_count)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmRowIndexParams {
+    pub num_indices: u32,
+    pub total_rows: u32,
+    pub dim: u32,
+    pub batch_stride: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_row_index_params(
+    num_indices: u32,
+    total_rows: u32,
+    dim: u32,
+    batch_stride: u32,
+) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    put_u32_le(mut out, 0u64, num_indices)
+    put_u32_le(mut out, 4u64, total_rows)
+    put_u32_le(mut out, 8u64, dim)
+    put_u32_le(mut out, 12u64, batch_stride)
+    out
+}
+
+pub fn EpmRowIndexParams.pack(p: EpmRowIndexParams) -> [u8; 16] {
+    pack_epm_row_index_params(p.num_indices, p.total_rows, p.dim, p.batch_stride)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmArgmaxParams {
+    pub batch: u32,
+    pub vocab_size: u32,
+    pub num_blocks: u32,
+    pub write_vals: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_argmax_params(
+    batch: u32,
+    vocab_size: u32,
+    num_blocks: u32,
+    write_vals: u32,
+) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    put_u32_le(mut out, 0u64, batch)
+    put_u32_le(mut out, 4u64, vocab_size)
+    put_u32_le(mut out, 8u64, num_blocks)
+    put_u32_le(mut out, 12u64, write_vals)
+    out
+}
+
+pub fn EpmArgmaxParams.pack(p: EpmArgmaxParams) -> [u8; 16] {
+    pack_epm_argmax_params(p.batch, p.vocab_size, p.num_blocks, p.write_vals)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmAddParams {
+    pub count: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_add_params(count: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    put_u32_le(mut out, 0u64, count)
+    out
+}
+
+pub fn EpmAddParams.pack(p: EpmAddParams) -> [u8; 16] {
+    pack_epm_add_params(p.count)
+}
+
+@derive(Copy, Show)
+pub struct EpmScaleAddParams {
+    pub count: u32,
+    pub alpha: f32,
+    pub beta: f32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_scale_add_params(count: u32, alpha: f32, beta: f32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    put_u32_le(mut out, 0u64, count)
+    put_f32_le(mut out, 4u64, alpha)
+    put_f32_le(mut out, 8u64, beta)
+    out
+}
+
+pub fn EpmScaleAddParams.pack(p: EpmScaleAddParams) -> [u8; 16] {
+    pack_epm_scale_add_params(p.count, p.alpha, p.beta)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpmCopyStridedParams {
+    pub n0: u32,
+    pub n1: u32,
+    pub n2: u32,
+    pub src_offset: u32,
+    pub src_s0: u32,
+    pub src_s1: u32,
+    pub src_s2: u32,
+    pub dst_offset: u32,
+    pub dst_s0: u32,
+    pub dst_s1: u32,
+    pub dst_s2: u32,
+}
+
+@overflow(wrap)
+pub fn pack_epm_copy_strided_params(
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    src_offset: u32,
+    src_s0: u32,
+    src_s1: u32,
+    src_s2: u32,
+    dst_offset: u32,
+    dst_s0: u32,
+    dst_s1: u32,
+    dst_s2: u32,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32_le(mut out, 0u64, n0)
+    put_u32_le(mut out, 4u64, n1)
+    put_u32_le(mut out, 8u64, n2)
+    put_u32_le(mut out, 12u64, src_offset)
+    put_u32_le(mut out, 16u64, src_s0)
+    put_u32_le(mut out, 20u64, src_s1)
+    put_u32_le(mut out, 24u64, src_s2)
+    put_u32_le(mut out, 28u64, dst_offset)
+    put_u32_le(mut out, 32u64, dst_s0)
+    put_u32_le(mut out, 36u64, dst_s1)
+    put_u32_le(mut out, 40u64, dst_s2)
+    put_u32_le(mut out, 44u64, 0u32)
+    out
+}
+
+pub fn EpmCopyStridedParams.pack(p: EpmCopyStridedParams) -> [u8; 48] {
+    pack_epm_copy_strided_params(
+        p.n0, p.n1, p.n2,
+        p.src_offset, p.src_s0, p.src_s1, p.src_s2,
+        p.dst_offset, p.dst_s0, p.dst_s1, p.dst_s2,
+    )
+}
+
+// ============================================================================
+// Unit Tests: Exact Byte Layout & Endianness Verification for All Packers
+// ============================================================================
+
+test "params.blood: all 12 core Metal parameter structs pack byte-exact LE" {
+    // 1. QLinearParams (32 B)
+    let ql = pack_qlinear_params(4u32, 8192u32, 2048u32, 8u32, 64u32, 512u32, 32u32, 3u32)
+    assert ql.len() == 32u64
+    assert read_u32_le(ql, 0u64) == 4u32
+    assert read_u32_le(ql, 4u64) == 8192u32
+    assert read_u32_le(ql, 8u64) == 2048u32
+    assert read_u32_le(ql, 12u64) == 8u32
+    assert read_u32_le(ql, 16u64) == 64u32
+    assert read_u32_le(ql, 20u64) == 512u32
+    assert read_u32_le(ql, 24u64) == 32u32
+    assert read_u32_le(ql, 28u64) == 3u32
+    // Verify little-endian byte order explicitly for 0x00002000 (8192)
+    assert ql[4u64] == 0x00u8
+    assert ql[5u64] == 0x20u8
+    assert ql[6u64] == 0x00u8
+    assert ql[7u64] == 0x00u8
+
+    // 2. QLinearFused4Params (48 B)
+    let qf = pack_qlinear_fused4_params(
+        2u32, 2048u32, 8192u32, 4096u32, 32u32, 32u32,
+        8u32, 64u32, 512u32, 32u32, 12352u32, 0u32,
+    )
+    assert qf.len() == 48u64
+    assert read_u32_le(qf, 0u64) == 2u32
+    assert read_u32_le(qf, 4u64) == 2048u32
+    assert read_u32_le(qf, 8u64) == 8192u32
+    assert read_u32_le(qf, 12u64) == 4096u32
+    assert read_u32_le(qf, 16u64) == 32u32
+    assert read_u32_le(qf, 20u64) == 32u32
+    assert read_u32_le(qf, 24u64) == 8u32
+    assert read_u32_le(qf, 28u64) == 64u32
+    assert read_u32_le(qf, 32u64) == 512u32
+    assert read_u32_le(qf, 36u64) == 32u32
+    assert read_u32_le(qf, 40u64) == 12352u32
+    assert read_u32_le(qf, 44u64) == 0u32
+
+    // 3. ZincParams (32 B)
+    let zp = pack_zinc_params(5u32, 2048u32, 512u32, 256u32, 8u32, 64u32, 3u32, 7u32)
+    assert zp.len() == 32u64
+    assert read_u32_le(zp, 0u64) == 5u32
+    assert read_u32_le(zp, 4u64) == 2048u32
+    assert read_u32_le(zp, 8u64) == 512u32
+    assert read_u32_le(zp, 12u64) == 256u32
+    assert read_u32_le(zp, 16u64) == 8u32
+    assert read_u32_le(zp, 20u64) == 64u32
+    assert read_u32_le(zp, 24u64) == 3u32
+    assert read_u32_le(zp, 28u64) == 7u32
+
+    // 4. HcParams (48 B)
+    let hc = pack_hc_params(
+        3u32, 2048u32, 4u32, 256u32, 8u32, 64u32, 8u32, 64u32,
+        1e-6f32, 1u32, 1u32, HC_FLAG_ZERO_CENTERED,
+    )
+    assert hc.len() == 48u64
+    assert read_u32_le(hc, 0u64) == 3u32
+    assert read_u32_le(hc, 28u64) == 64u32
+    assert read_f32_le(hc, 32u64) == 1e-6f32
+    assert read_u32_le(hc, 36u64) == 1u32
+    assert read_u32_le(hc, 40u64) == 1u32
+    assert read_u32_le(hc, 44u64) == 1u32
+
+    // 5. GdnVerifyParams (48 B)
+    let gv = pack_gdn_verify_params(
+        1u32, 4u32, 16u32, 32u32, 128u32, 128u32, 8192u32, 12352u32,
+        0.0883883476f32, 1e-6f32, 1e-6f32, 3u32,
+    )
+    assert gv.len() == 48u64
+    assert read_u32_le(gv, 28u64) == 12352u32
+    assert read_f32_le(gv, 32u64) == 0.0883883476f32
+    assert read_f32_le(gv, 36u64) == 1e-6f32
+    assert read_f32_le(gv, 40u64) == 1e-6f32
+    assert read_u32_le(gv, 44u64) == 3u32
+
+    // 6. GdnWyParams (32 B)
+    let gw = pack_gdn_wy_params(1u32, 64u32, 16u32, 32u32, 128u32, 4u32, 544u32, 1u32)
+    assert gw.len() == 32u64
+    assert read_u32_le(gw, 20u64) == 4u32
+    assert read_u32_le(gw, 24u64) == 544u32
+    assert read_u32_le(gw, 28u64) == 1u32
+
+    // 7. QsaParams (80 B)
+    let qsa = pack_qsa_params(
+        1u32, 512u32, 16u32, 2u32, 256u32, 64u32, 4u32, 128u32,
+        4u32, 512u32, 128u32, 2051u32, 4096u32, 8u32, 84u32, 3u32,
+        0.0625f32, 11.3137085f32, 1e-6f32, 1e7f32,
+    )
+    assert qsa.len() == 80u64
+    assert read_u32_le(qsa, 44u64) == 2051u32
+    assert read_u32_le(qsa, 56u64) == 84u32
+    assert read_u32_le(qsa, 60u64) == 3u32
+    assert read_f32_le(qsa, 64u64) == 0.0625f32
+    assert read_f32_le(qsa, 68u64) == 11.3137085f32
+    assert read_f32_le(qsa, 72u64) == 1e-6f32
+    assert read_f32_le(qsa, 76u64) == 1e7f32
+
+    // 8. QsaPoolIdxKParams (48 B)
+    let qp = pack_qsa_pool_idx_k_params(
+        16u32, 64u32, 0u32, 64u32, 4u32, 128u32, 64u32, 0u32, 1e-6f32, 1e7f32,
+    )
+    assert qp.len() == 48u64
+    assert read_u32_le(qp, 0u64) == 16u32
+    assert read_f32_le(qp, 32u64) == 1e-6f32
+    assert read_f32_le(qp, 36u64) == 1e7f32
+    assert read_u32_le(qp, 40u64) == 0u32
+    assert read_u32_le(qp, 44u64) == 0u32
+
+    // 9. RmsNormParams (32 B)
+    let rn = pack_rms_norm_params(4u32, 8192u32, 2048u32, 1e-6f32, 1u32, 8192u32, 0u32)
+    assert rn.len() == 32u64
+    assert read_f32_le(rn, 12u64) == 1e-6f32
+    assert read_u32_le(rn, 16u64) == 1u32
+    assert read_u32_le(rn, 28u64) == 0u32
+
+    // 10. EmbedParams (32 B)
+    let em = pack_embed_params(8u32, 2048u32, 248320u32, 8u32, 64u32, 512u32, 32u32, 4u32)
+    assert em.len() == 32u64
+    assert read_u32_le(em, 8u64) == 248320u32
+    assert read_u32_le(em, 28u64) == 4u32
+
+    // 11. PleParams (32 B)
+    let pl = pack_ple_params(1u32, 16u32, 2048u32, 4u32, 4u32, 3u32, 1e-6f32, 3u32)
+    assert pl.len() == 32u64
+    assert read_u32_le(pl, 20u64) == 3u32
+    assert read_f32_le(pl, 24u64) == 1e-6f32
+    assert read_u32_le(pl, 28u64) == 3u32
+
+    // 12. MtpFuseParams (32 B)
+    let mtp = pack_mtp_fuse_params(2u32, 2048u32, 4u32, 1e-6f32, 8u32, 64u32, 1u32)
+    assert mtp.len() == 32u64
+    assert read_f32_le(mtp, 12u64) == 1e-6f32
+    assert read_u32_le(mtp, 24u64) == 1u32
+    assert read_u32_le(mtp, 28u64) == 0u32
+
+    // 13..22. Epm*Params verification
+    let ee = EpmEmbedParams {
+        n_tokens: 4u32, vocab_size: 248320u32, hidden_size: 2048u32, group_size: 64u32, tile4: 1u32,
+    }.pack()
+    assert ee.len() == 32u64 && read_u32_le(ee, 0u64) == 4u32 && read_u32_le(ee, 16u64) == 1u32 && read_u32_le(ee, 28u64) == 0u32
+    let er = EpmRmsNormParams {
+        n_rows: 8u32, dim: 8192u32, groups: 4u32, ones_centered: 0u32, eps: 1e-6f32,
+    }.pack()
+    assert er.len() == 32u64 && read_u32_le(er, 8u64) == 4u32 && read_f32_le(er, 16u64) == 1e-6f32
+    let epg = EpmPleGateParams {
+        n_tokens: 2u32, hidden_size: 2048u32, hc_count: 4u32, ones_centered: 0u32, eps: 1e-6f32,
+    }.pack()
+    assert epg.len() == 32u64 && read_u32_le(epg, 4u64) == 2048u32 && read_f32_le(epg, 16u64) == 1e-6f32
+    let epc = EpmPleConvParams {
+        batch: 1u32, seq_len: 4u32, channels: 8192u32, kernel_size: 4u32, dilation: 3u32,
+        has_cache: 1u32, update_cache: 1u32, mode: 0u32,
+    }.pack()
+    assert epc.len() == 32u64 && read_u32_le(epc, 16u64) == 3u32 && read_u32_le(epc, 24u64) == 1u32
+    let emf = EpmMtpFuseParams { n_tokens: 3u32, hidden_size: 2048u32, hc_count: 4u32 }.pack()
+    assert emf.len() == 16u64 && read_u32_le(emf, 8u64) == 4u32 && read_u32_le(emf, 12u64) == 0u32
+    let eri = EpmRowIndexParams { num_indices: 2u32, total_rows: 16u32, dim: 2048u32, batch_stride: 8u32 }.pack()
+    assert eri.len() == 16u64 && read_u32_le(eri, 12u64) == 8u32
+    let eam = EpmArgmaxParams { batch: 1u32, vocab_size: 248320u32, num_blocks: 128u32, write_vals: 1u32 }.pack()
+    assert eam.len() == 16u64 && read_u32_le(eam, 4u64) == 248320u32 && read_u32_le(eam, 12u64) == 1u32
+    let ead = EpmAddParams { count: 8192u32 }.pack()
+    assert ead.len() == 16u64 && read_u32_le(ead, 0u64) == 8192u32 && read_u32_le(ead, 12u64) == 0u32
+    let es = EpmScaleAddParams { count: 1024u32, alpha: 0.5f32, beta: -2.0f32 }.pack()
+    assert es.len() == 16u64 && read_f32_le(es, 4u64) == 0.5f32 && read_f32_le(es, 8u64) == -2.0f32
+    let ec = EpmCopyStridedParams {
+        n0: 2u32, n1: 3u32, n2: 4u32,
+        src_offset: 10u32, src_s0: 12u32, src_s1: 4u32, src_s2: 1u32,
+        dst_offset: 20u32, dst_s0: 12u32, dst_s1: 4u32, dst_s2: 1u32,
+    }.pack()
+    assert ec.len() == 48u64 && read_u32_le(ec, 28u64) == 20u32 && read_u32_le(ec, 44u64) == 0u32
+}

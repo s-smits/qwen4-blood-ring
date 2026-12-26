@@ -1,0 +1,736 @@
+namespace qwen4_metal
+
+/// Lightweight sub-buffer reference (handle + byte offset + byte length).
+@derive(Copy, Eq, Show)
+pub struct BufferRef { pub handle: ObjcHandle, pub offset: u64, pub len: u64 }
+
+pub fn BufferRef.new(handle: ObjcHandle, offset: u64, len: u64) -> BufferRef {
+    BufferRef { handle, offset, len }
+}
+
+/// Zero-overhead checked sub-slice of a `BufferRef`.
+pub fn BufferRef.slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRef
+    requires rel_off <= r.len && sub_len <= r.len - rel_off
+{
+    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
+}
+
+/// Fallible sub-slice of a `BufferRef`.
+pub fn BufferRef.try_slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRef fails { MetalError } {
+    if rel_off > r.len || sub_len > r.len - rel_off {
+        fail MetalError.OutOfBounds { offset: rel_off, len: sub_len, capacity: r.len }
+    }
+    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
+}
+
+/// Owned shared-memory Metal buffer with direct CPU pointer.
+pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64 }
+
+pub fn GpuBuffer.as_ref(buf: GpuBuffer) -> BufferRef { BufferRef { handle: buf.handle, offset: 0u64, len: buf.len } }
+
+pub fn GpuBuffer.slice(buf: GpuBuffer, offset: u64, sub_len: u64) -> BufferRef
+    requires offset <= buf.len && sub_len <= buf.len - offset
+{
+    BufferRef { handle: buf.handle, offset, len: sub_len }
+}
+
+/// Deterministic bump-allocated unified-memory scratch arena (zero per-step Metal allocations).
+pub struct ScratchArena { pub buf: GpuBuffer, pub offset: u64, pub peak_offset: u64 }
+
+/// Metal device, command queue, compiled compute pipelines, libraries, and zero-copy weight chunks.
+pub struct MetalContext {
+    pub device: ObjcHandle,
+    pub queue: ObjcHandle,
+    pub psos: Map<str, ObjcHandle>,
+    pub libs: Vec<ObjcHandle>,
+    pub weight_chunks: Vec<ObjcHandle>,
+    pub max_buffer_len: u64,
+    pub recommended_working_set: u64,
+}
+
+priv fn release_nonnull(h: ObjcHandle) needs { MetalSys } {
+    if !h.is_null() { MetalSys.release(h) }
+}
+
+/// Initializes the default Metal device and a single command queue.
+pub fn MetalContext.init() -> MetalContext needs { MetalSys } fails { MetalError } {
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+
+    let .Some(dev) = MetalSys.default_device() else { fail MetalError.NoDevice }
+    errdefer MetalSys.release(dev)
+
+    let .Some(q) = MetalSys.new_queue(dev) else { fail MetalError.QueueCreateFailed }
+    MetalContext {
+        device: dev,
+        queue: q,
+        psos: Map.new<str, ObjcHandle>(),
+        libs: [],
+        weight_chunks: [],
+        max_buffer_len: MetalSys.max_buffer_length(dev),
+        recommended_working_set: MetalSys.recommended_max_working_set_size(dev),
+    }
+}
+
+/// Returns the Metal device name (e.g. "Apple M1" / "Apple M3 Max").
+pub fn MetalContext.device_name(ctx: MetalContext) -> str needs { MetalSys } {
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+    let .Some(ns) = MetalSys.device_name_ns(ctx.device) else { return "" }
+    nsstring_to_str(ns)
+}
+
+pub fn MetalContext.current_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } {
+    MetalSys.current_allocated_size(ctx.device)
+}
+
+pub fn MetalContext.get_pso(ctx: MetalContext, name: str) -> ObjcHandle fails { MetalError } {
+    let .Some(pso) = ctx.psos.get_view_str(name) else {
+        fail MetalError.PsoNotFound { name: name.clone() }
+    }
+    pso
+}
+
+pub fn MetalContext.pso_max_threads(ctx: MetalContext, name: str) -> u64 needs { MetalSys } fails { MetalError } {
+    MetalSys.pso_max_threads_per_tg(ctx.get_pso(name)?)
+}
+
+/// Releases all PSOs, weight chunks, shader libraries, command queue, and device.
+pub fn MetalContext.destroy(move ctx: MetalContext) needs { MetalSys } {
+    for pso in ctx.psos.values_view() { release_nonnull(pso) }
+    for chunk in ctx.weight_chunks { release_nonnull(chunk) }
+    for lib in ctx.libs { release_nonnull(lib) }
+    release_nonnull(ctx.queue)
+    release_nonnull(ctx.device)
+}
+
+/// Shared MSL + PSO compiler core, optionally backed by an `MTLBinaryArchive`.
+priv fn compile_msl_core(
+    mut ctx: MetalContext,
+    source: str,
+    kernel_names: [str],
+    archive: Option<ObjcHandle>,
+    archive_loaded: bool,
+    mut hits: u64,
+    mut misses: u64,
+)
+    needs { MetalSys, std.sys.Stdio }
+    fails { MetalError }
+{
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+
+    let .Some(opts) = MetalSys.new_compile_options(MetalSys.compile_options_cls()) else {
+        fail MetalError.CompileOptionsFailed
+    }
+    defer MetalSys.release(opts)
+    MetalSys.set_fast_math_enabled(opts, 1u8)
+    MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_1)
+
+    let src_ns = nsstring_from_str(source)?
+    let lib_err: Option<ObjcHandle> = .None
+    let .Some(lib) = MetalSys.new_library_src(ctx.device, src_ns, .Some(opts), mut lib_err) else {
+        let detail = nserror_description(lib_err)
+        std.sys.Stdio.eprintln("qwen4_metal: MSL compile error:\n${detail}")
+        fail MetalError.ShaderCompile { detail }
+    }
+    let kept: bool = false
+    defer { if !kept { MetalSys.release(lib) } }
+
+    let arch_arr: Option<ObjcHandle> = match archive {
+        .Some(arch) => MetalSys.nsarray_with_object(MetalSys.nsarray_cls(), arch),
+        .None => .None,
+    }
+    let pdesc_opt: Option<ObjcHandle> = if arch_arr.is_some() {
+        MetalSys.new_compute_pso_desc(MetalSys.compute_pso_desc_cls())
+    } else {
+        .None
+    }
+    defer { if pdesc_opt is .Some(d) { MetalSys.release(d) } }
+
+    let new_names: Vec<str> = Vec.with_capacity<str>(kernel_names.len())
+    let new_psos: Vec<ObjcHandle> = Vec.with_capacity<ObjcHandle>(kernel_names.len())
+
+    for kname in kernel_names {
+        let res = try {
+            let fn_ns = nsstring_from_str(kname)?
+            let .Some(func) = MetalSys.new_function(lib, fn_ns) else {
+                std.sys.Stdio.eprintln("qwen4_metal: kernel function not found: ${kname}")
+                fail MetalError.FunctionNotFound { name: kname.clone() }
+            }
+            defer MetalSys.release(func)
+
+            let pso_err: Option<ObjcHandle> = .None
+            let pso_opt: Option<ObjcHandle> = match (archive, pdesc_opt) {
+                (.Some(arch), .Some(pdesc)) => {
+                    MetalSys.set_pso_desc_function(pdesc, func)
+                    MetalSys.set_pso_desc_archives(pdesc, arch_arr)
+                    let hit_opt: Option<ObjcHandle> = if archive_loaded {
+                        let miss_err: Option<ObjcHandle> = .None
+                        MetalSys.new_pso_with_desc(
+                            ctx.device, pdesc, MTL_PIPELINE_OPTION_FAIL_ON_ARCHIVE_MISS, .None, mut miss_err,
+                        )
+                    } else {
+                        .None
+                    }
+                    if hit_opt.is_some() {
+                        hits += 1u64
+                        hit_opt
+                    } else {
+                        let add_err: Option<ObjcHandle> = .None
+                        let _ = MetalSys.archive_add_compute_pso(arch, pdesc, mut add_err)
+                        misses += 1u64
+                        MetalSys.new_pso_with_desc(ctx.device, pdesc, MTL_PIPELINE_OPTION_NONE, .None, mut pso_err)
+                    }
+                }
+                _ => {
+                    misses += 1u64
+                    MetalSys.new_pso(ctx.device, func, mut pso_err)
+                }
+            }
+            let .Some(pso) = pso_opt else {
+                let detail = nserror_description(pso_err)
+                std.sys.Stdio.eprintln("qwen4_metal: PSO create failed for ${kname}:\n${detail}")
+                fail MetalError.PsoCreateFailed { name: kname.clone(), detail }
+            }
+            pso
+        }
+        match res {
+            .Ok(pso) => { new_names.push(kname.clone()); new_psos.push(pso) }
+            .Err(e) => { for p in new_psos { release_nonnull(p) }; fail e }
+        }
+    }
+
+    for i in 0u64..new_names.len() {
+        let k = new_names[i].clone()
+        if ctx.psos.remove(k) is .Some(old_pso) { release_nonnull(old_pso) }
+        ctx.psos.insert(move k, new_psos[i])
+    }
+    ctx.libs.push(lib)
+    kept = true
+}
+
+/// Compiles MSL source at runtime (Metal 3.1 + fast math) and registers each named kernel PSO.
+pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names: [str])
+    needs { MetalSys, std.sys.Stdio }
+    fails { MetalError }
+{
+    let h: u64 = 0u64
+    let m: u64 = 0u64
+    compile_msl_core(mut ctx, source, kernel_names, .None, false, mut h, mut m)?
+}
+
+priv fn is_common_h_include(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("#include") && (t.contains("\"common.h\"") || t.contains("'common.h'"))
+}
+
+/// Prepends `common.h` content and strips `#include "common.h"` directives from `shader_src`.
+pub fn preprocess_msl(common_h: str, shader_src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(common_h.len() + shader_src.len() + 16u64)
+    if !common_h.is_empty() {
+        out.push_str(common_h)
+        if !common_h.ends_with("\n") { out.push_byte(10u8) }
+    }
+    for line in shader_src.lines() {
+        if !is_common_h_include(line) {
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+    }
+    let .Ok(s) = try out.to_str() else { return shader_src.clone() }
+    s
+}
+
+priv fn read_shader_text(path: str, label: str) -> str needs { std.sys.Fs } fails { MetalError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail MetalError.ShaderIo { path: path.clone(), detail: "failed to read ${label}" }
+        std.Malformed { .. } => fail MetalError.ShaderIo { path: path.clone(), detail: "${label} is not valid UTF-8" }
+    }
+}
+
+priv fn read_shader_bundle(shader_dir: str, files: [str]) -> (str, Vec<str>)
+    needs { std.sys.Fs }
+    fails { MetalError }
+{
+    let common_path = std.path.join(shader_dir, "common.h")
+    let has_common: bool = try { std.sys.Fs.exists(common_path)? } catch { std.sys.IoError { .. } => false }
+    let common_h: str = if has_common { read_shader_text(common_path, "common.h")? } else { "" }
+
+    let srcs: Vec<str> = Vec.with_capacity<str>(files.len())
+    for f in files {
+        srcs.push(read_shader_text(std.path.join(shader_dir, f), "shader file")?)
+    }
+    (move common_h, move srcs)
+}
+
+/// Loads `common.h` (if present) and compiles each listed `.metal` file via Metal's runtime compiler.
+pub fn MetalContext.load_shader_dir(
+    mut ctx: MetalContext,
+    shader_dir: str,
+    files: [str],
+    kernel_names_per_file: [Vec<str>],
+)
+    needs { std.sys.Fs, MetalSys, std.sys.Stdio }
+    fails { MetalError }
+{
+    if files.len() != kernel_names_per_file.len() {
+        fail MetalError.InvalidArgument {
+            detail: "files length (${files.len()}) != kernel_names_per_file length (${kernel_names_per_file.len()})",
+        }
+    }
+    let (common_h, srcs) = read_shader_bundle(shader_dir, files)?
+    for i in 0u64..files.len() {
+        let combined = preprocess_msl(common_h, srcs[i])
+        ctx.compile_msl(combined, kernel_names_per_file[i].view_of())?
+    }
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 0xFu64
+        b.push_byte(digits.byte(nib))
+    }
+    let .Ok(s) = try b.to_str() else { return "0000000000000000" }
+    s
+}
+
+priv fn compute_shader_cache_key(
+    device_name: str,
+    common_h: str,
+    files: [str],
+    srcs: [str],
+    kernel_names_per_file: [Vec<str>],
+) -> str {
+    let h = std.hash.Xxh64.new(0x5157_454E_3430_3031u64)
+    h.update(std.bytes.of_str(device_name).view_of())
+    h.update(std.bytes.of_str("\0mtl31_fm1\0").view_of())
+    h.update(std.bytes.of_str(common_h).view_of())
+    for i in 0u64..files.len() {
+        h.update(std.bytes.of_str("\0F:").view_of())
+        h.update(std.bytes.of_str(files[i]).view_of())
+        h.update(std.bytes.of_str("\0").view_of())
+        h.update(std.bytes.of_str(srcs[i]).view_of())
+        for k in kernel_names_per_file[i] {
+            h.update(std.bytes.of_str("\0K:").view_of())
+            h.update(std.bytes.of_str(k).view_of())
+        }
+    }
+    hex_u64(h.finish())
+}
+
+priv fn open_binary_archive(dev: ObjcHandle, archive_path: str, exists: bool) -> (Option<ObjcHandle>, bool)
+    needs { MetalSys }
+{
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+
+    let .Some(desc) = MetalSys.new_binary_archive_desc(MetalSys.binary_archive_desc_cls()) else {
+        return (.None, false)
+    }
+    defer MetalSys.release(desc)
+
+    if exists {
+        if nsurl_from_path(archive_path) is .Some(url) {
+            MetalSys.set_archive_desc_url(desc, .Some(url))
+            let err: Option<ObjcHandle> = .None
+            if MetalSys.new_binary_archive(dev, desc, mut err) is .Some(arch) {
+                return (.Some(arch), true)
+            }
+        }
+    }
+    MetalSys.set_archive_desc_url(desc, .None)
+    let err2: Option<ObjcHandle> = .None
+    (MetalSys.new_binary_archive(dev, desc, mut err2), false)
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn save_binary_archive(arch: ObjcHandle, archive_path: str) -> bool
+    needs { std.sys.Fs, MetalSys, std.sys.Stdio }
+{
+    let tmp_path = "${archive_path}.tmp"
+    let wrote: bool = {
+        let pool = MetalSys.pool_push()
+        defer MetalSys.pool_pop(pool)
+        let .Some(url) = nsurl_from_path(tmp_path) else { return false }
+        let err: Option<ObjcHandle> = .None
+        if MetalSys.archive_serialize_to_url(arch, url, mut err) != 0u8 {
+            true
+        } else {
+            let detail = nserror_description(err)
+            std.sys.Stdio.eprintln("qwen4_metal: MTLBinaryArchive serialize failed (${archive_path}): ${detail}")
+            false
+        }
+    }
+    if !wrote {
+        let _ = remove_best_effort(tmp_path)
+        return false
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, archive_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("qwen4_metal: failed to move PSO archive into place: ${archive_path}")
+            let _ = remove_best_effort(tmp_path)
+            false
+        }
+    }
+}
+
+/// Loads `common.h` and compiles each `.metal` file using a content-addressed `MTLBinaryArchive`
+/// disk cache under `cache_dir`. On warm runs matching shaders + GPU load precompiled GPU PSOs
+/// directly from disk; on cold runs or OS/driver updates it compiles and persists the archive.
+pub fn MetalContext.load_shader_dir_cached(
+    mut ctx: MetalContext,
+    shader_dir: str,
+    files: [str],
+    kernel_names_per_file: [Vec<str>],
+    cache_dir: str,
+) -> ShaderCacheStats
+    needs { std.sys.Fs, MetalSys, std.sys.Stdio }
+    fails { MetalError }
+{
+    if files.len() != kernel_names_per_file.len() {
+        fail MetalError.InvalidArgument {
+            detail: "files length (${files.len()}) != kernel_names_per_file length (${kernel_names_per_file.len()})",
+        }
+    }
+    let (common_h, srcs) = read_shader_bundle(shader_dir, files)?
+    let key = compute_shader_cache_key(ctx.device_name(), common_h, files, srcs.view_of(), kernel_names_per_file)
+    let cache_dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("qwen4_metal: cache dir unavailable (${cache_dir}), continuing uncached")
+            false
+        }
+    }
+    let archive_path = std.path.join(cache_dir, "qwen4_pso_${key}.bin.metallib")
+    let exists: bool = if cache_dir_ok {
+        try { std.sys.Fs.exists(archive_path)? } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+
+    let (archive_opt, archive_loaded): (Option<ObjcHandle>, bool) = if cache_dir_ok {
+        open_binary_archive(ctx.device, archive_path, exists)
+    } else {
+        (Option<ObjcHandle>.None, false)
+    }
+    defer { if archive_opt is .Some(a) { MetalSys.release(a) } }
+
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    for i in 0u64..files.len() {
+        let combined = preprocess_msl(common_h, srcs[i])
+        compile_msl_core(
+            mut ctx,
+            combined,
+            kernel_names_per_file[i].view_of(),
+            archive_opt,
+            archive_loaded,
+            mut hits,
+            mut misses,
+        )?
+    }
+
+    let archive_saved: bool = match archive_opt {
+        .Some(arch) if cache_dir_ok && (!archive_loaded || misses > 0u64) => save_binary_archive(arch, archive_path),
+        _ => false,
+    }
+    ShaderCacheStats {
+        archive_path,
+        archive_loaded,
+        archive_saved,
+        pso_hits: hits,
+        pso_misses: misses,
+        total_psos: hits + misses,
+    }
+}
+
+/// Zero-copy wraps a 16 KiB page-aligned `PROT_READ` `mmap` region (`deallocator: nil`).
+pub fn map_nocopy_chunk(ctx: MetalContext, base_ptr: u64, byte_len: u64) -> ObjcHandle
+    needs { std.Unsafe, MetalSys }
+    fails { MetalError }
+{
+    if base_ptr == 0u64 || byte_len == 0u64 {
+        fail MetalError.NoCopyMapFailed { base_ptr, byte_len, detail: "base_ptr and byte_len must be non-zero" }
+    }
+    if base_ptr % VM_PAGE_SIZE != 0u64 {
+        fail MetalError.NoCopyMapFailed { base_ptr, byte_len, detail: "base_ptr is not 16 KiB page-aligned" }
+    }
+    if byte_len % VM_PAGE_SIZE != 0u64 {
+        fail MetalError.NoCopyMapFailed { base_ptr, byte_len, detail: "byte_len is not a multiple of 16 KiB page size" }
+    }
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+    let .Some(buf) = MetalSys.new_buffer_nocopy(
+        ctx.device, std.ffi.Ptr.from_raw<u8>(base_ptr), byte_len, STORAGE_SHARED, .None,
+    ) else {
+        fail MetalError.NoCopyMapFailed {
+            base_ptr, byte_len, detail: "newBufferWithBytesNoCopy:length:options:deallocator: returned nil",
+        }
+    }
+    buf
+}
+
+pub fn MetalContext.map_nocopy_chunk(ctx: MetalContext, base_ptr: u64, byte_len: u64) -> ObjcHandle needs { std.Unsafe, MetalSys } fails { MetalError } { map_nocopy_chunk(ctx, base_ptr, byte_len)? }
+
+/// Zero-copy wraps a page-aligned `[u8]` slice (e.g. `std.ReadMap.view_of(rm)`).
+pub fn map_nocopy_slice(ctx: MetalContext, bytes: [u8]) -> ObjcHandle needs { MetalSys } fails { MetalError } {
+    let n = bytes.len()
+    if n == 0u64 || n % VM_PAGE_SIZE != 0u64 {
+        fail MetalError.NoCopyMapFailed { base_ptr: 0u64, byte_len: n, detail: "slice length must be a non-zero multiple of 16 KiB page size" }
+    }
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+    let .Some(buf) = MetalSys.new_buffer_nocopy_slice(ctx.device, bytes, n, STORAGE_SHARED, .None) else {
+        fail MetalError.NoCopyMapFailed { base_ptr: 0u64, byte_len: n, detail: "newBufferWithBytesNoCopy slice returned nil (check 16 KiB page alignment)" }
+    }
+    buf
+}
+
+pub fn MetalContext.register_weight_chunk(mut ctx: MetalContext, base_ptr: u64, byte_len: u64) -> u64
+    needs { std.Unsafe, MetalSys }
+    fails { MetalError }
+{
+    let handle = map_nocopy_chunk(ctx, base_ptr, byte_len)?
+    let idx = ctx.weight_chunks.len()
+    ctx.weight_chunks.push(handle)
+    idx
+}
+
+/// Allocates a unified-memory (`STORAGE_SHARED`) `GpuBuffer`.
+pub fn alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } {
+    if bytes == 0u64 { fail MetalError.BufferAllocFailed { bytes: 0u64 } }
+    let pool = MetalSys.pool_push()
+    defer MetalSys.pool_pop(pool)
+    let .Some(handle) = MetalSys.new_buffer(ctx.device, bytes, STORAGE_SHARED) else {
+        fail MetalError.BufferAllocFailed { bytes }
+    }
+    let .Some(ptr) = MetalSys.buffer_contents(handle) else {
+        MetalSys.release(handle)
+        fail MetalError.BufferAllocFailed { bytes }
+    }
+    GpuBuffer { handle, ptr, len: bytes }
+}
+
+pub fn MetalContext.alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } { alloc_shared(ctx, bytes)? }
+pub fn free_buffer(move buf: GpuBuffer) needs { MetalSys } { release_nonnull(buf.handle) }
+pub fn GpuBuffer.free(move buf: GpuBuffer) needs { MetalSys } { release_nonnull(buf.handle) }
+
+priv fn check_typed_range(cap: u64, byte_offset: u64, count: u64, elem_size: u64) fails { MetalError } {
+    if elem_size > 1u64 && count > std.u64.MAX / elem_size {
+        fail MetalError.OutOfBounds { offset: byte_offset, len: std.u64.MAX, capacity: cap }
+    }
+    let byte_len = count * elem_size
+    if byte_offset > cap || byte_len > cap - byte_offset {
+        fail MetalError.OutOfBounds { offset: byte_offset, len: byte_len, capacity: cap }
+    }
+}
+
+@overflow(wrap)
+priv fn write_aligned_typed<T: std.Copy>(base_addr: u64, src: [T]) needs { std.Unsafe } {
+    let n = src.len()
+    let dst = std.ffi.MutPtr.from_raw<T>(base_addr)
+    let i: u64 = 0u64
+    while n - i >= 4u64 {
+        dst.write_at(i, src[i].clone())
+        dst.write_at(i + 1u64, src[i + 1u64].clone())
+        dst.write_at(i + 2u64, src[i + 2u64].clone())
+        dst.write_at(i + 3u64, src[i + 3u64].clone())
+        i += 4u64
+    }
+    while i < n { dst.write_at(i, src[i].clone()); i += 1u64 }
+}
+
+@overflow(wrap)
+priv fn read_aligned_typed<T: std.Copy>(base_addr: u64, mut dst: [T]) needs { std.Unsafe } {
+    let n = dst.len()
+    let src = std.ffi.MutPtr.from_raw<T>(base_addr)
+    let i: u64 = 0u64
+    while n - i >= 4u64 {
+        dst[i] = src.read_at(i)
+        dst[i + 1u64] = src.read_at(i + 1u64)
+        dst[i + 2u64] = src.read_at(i + 2u64)
+        dst[i + 3u64] = src.read_at(i + 3u64)
+        i += 4u64
+    }
+    while i < n { dst[i] = src.read_at(i); i += 1u64 }
+}
+
+@overflow(wrap)
+priv fn write_u32_le_at(dst: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    dst.write_at(off, (v & 0xFFu32).to_u8())
+    dst.write_at(off + 1u64, ((v >> 8u32) & 0xFFu32).to_u8())
+    dst.write_at(off + 2u64, ((v >> 16u32) & 0xFFu32).to_u8())
+    dst.write_at(off + 3u64, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn read_u32_le_at(src: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    src.read_at(off).to_u32()
+        | (src.read_at(off + 1u64).to_u32() << 8u32)
+        | (src.read_at(off + 2u64).to_u32() << 16u32)
+        | (src.read_at(off + 3u64).to_u32() << 24u32)
+}
+
+@overflow(wrap)
+pub fn write_u8_slice(buf: GpuBuffer, byte_offset: u64, src: [u8]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, src.len(), 1u64)?
+    write_aligned_typed<u8>(buf.ptr.raw() + byte_offset, src)
+}
+
+@overflow(wrap)
+pub fn read_u8_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [u8]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, dst.len(), 1u64)?
+    read_aligned_typed<u8>(buf.ptr.raw() + byte_offset, mut dst)
+}
+
+@overflow(wrap)
+pub fn write_u16_slice(buf: GpuBuffer, byte_offset: u64, src: [u16]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, src.len(), 2u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 2u64 == 0u64 {
+        write_aligned_typed<u16>(base, src)
+    } else {
+        let dst = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..src.len() {
+            let v = src[i]
+            dst.write_at(i * 2u64, (v & 0xFFu16).to_u8())
+            dst.write_at(i * 2u64 + 1u64, ((v >> 8u16) & 0xFFu16).to_u8())
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn read_u16_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [u16]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, dst.len(), 2u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 2u64 == 0u64 {
+        read_aligned_typed<u16>(base, mut dst)
+    } else {
+        let src = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..dst.len() {
+            dst[i] = src.read_at(i * 2u64).to_u16() | (src.read_at(i * 2u64 + 1u64).to_u16() << 8u16)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn write_i32_slice(buf: GpuBuffer, byte_offset: u64, src: [i32]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, src.len(), 4u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 4u64 == 0u64 {
+        write_aligned_typed<i32>(base, src)
+    } else {
+        let dst = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..src.len() { write_u32_le_at(dst, i * 4u64, src[i].to_u32()) }
+    }
+}
+
+@overflow(wrap)
+pub fn read_i32_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [i32]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, dst.len(), 4u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 4u64 == 0u64 {
+        read_aligned_typed<i32>(base, mut dst)
+    } else {
+        let src = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..dst.len() { dst[i] = read_u32_le_at(src, i * 4u64).to_i32() }
+    }
+}
+
+@overflow(wrap)
+pub fn write_f32_slice(buf: GpuBuffer, byte_offset: u64, src: [f32]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, src.len(), 4u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 4u64 == 0u64 {
+        write_aligned_typed<f32>(base, src)
+    } else {
+        let dst = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..src.len() { write_u32_le_at(dst, i * 4u64, std.f32.to_bits(src[i])) }
+    }
+}
+
+@overflow(wrap)
+pub fn read_f32_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [f32]) needs { std.Unsafe } fails { MetalError } {
+    check_typed_range(buf.len, byte_offset, dst.len(), 4u64)?
+    let base = buf.ptr.raw() + byte_offset
+    if base % 4u64 == 0u64 {
+        read_aligned_typed<f32>(base, mut dst)
+    } else {
+        let src = buf.ptr.byte_add(byte_offset)
+        for i in 0u64..dst.len() { dst[i] = std.f32.from_bits(read_u32_le_at(src, i * 4u64)) }
+    }
+}
+
+/// Zeroes the entire `GpuBuffer` from the CPU side.
+@overflow(wrap)
+pub fn zero_cpu(buf: GpuBuffer) needs { std.Unsafe } {
+    let base = buf.ptr.raw()
+    let n = buf.len
+    if base % 8u64 == 0u64 {
+        let words = n / 8u64
+        let wptr = std.ffi.MutPtr.from_raw<u64>(base)
+        let i: u64 = 0u64
+        while words - i >= 4u64 {
+            wptr.write_at(i, 0u64); wptr.write_at(i + 1u64, 0u64)
+            wptr.write_at(i + 2u64, 0u64); wptr.write_at(i + 3u64, 0u64)
+            i += 4u64
+        }
+        while i < words { wptr.write_at(i, 0u64); i += 1u64 }
+        for j in (words * 8u64)..n { buf.ptr.write_at(j, 0u8) }
+    } else {
+        for i in 0u64..n { buf.ptr.write_at(i, 0u8) }
+    }
+}
+
+pub fn GpuBuffer.write_u8_slice(buf: GpuBuffer, byte_offset: u64, src: [u8]) needs { std.Unsafe } fails { MetalError } { write_u8_slice(buf, byte_offset, src)? }
+pub fn GpuBuffer.read_u8_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [u8]) needs { std.Unsafe } fails { MetalError } { read_u8_slice(buf, byte_offset, mut dst)? }
+pub fn GpuBuffer.write_u16_slice(buf: GpuBuffer, byte_offset: u64, src: [u16]) needs { std.Unsafe } fails { MetalError } { write_u16_slice(buf, byte_offset, src)? }
+pub fn GpuBuffer.read_u16_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [u16]) needs { std.Unsafe } fails { MetalError } { read_u16_slice(buf, byte_offset, mut dst)? }
+pub fn GpuBuffer.write_i32_slice(buf: GpuBuffer, byte_offset: u64, src: [i32]) needs { std.Unsafe } fails { MetalError } { write_i32_slice(buf, byte_offset, src)? }
+pub fn GpuBuffer.read_i32_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [i32]) needs { std.Unsafe } fails { MetalError } { read_i32_slice(buf, byte_offset, mut dst)? }
+pub fn GpuBuffer.write_f32_slice(buf: GpuBuffer, byte_offset: u64, src: [f32]) needs { std.Unsafe } fails { MetalError } { write_f32_slice(buf, byte_offset, src)? }
+pub fn GpuBuffer.read_f32_slice(buf: GpuBuffer, byte_offset: u64, mut dst: [f32]) needs { std.Unsafe } fails { MetalError } { read_f32_slice(buf, byte_offset, mut dst)? }
+pub fn GpuBuffer.zero_cpu(buf: GpuBuffer) needs { std.Unsafe } { zero_cpu(buf) }
+
+/// Allocates a single unified-memory `ScratchArena` of `capacity_bytes`.
+pub fn ScratchArena.new(ctx: MetalContext, capacity_bytes: u64) -> ScratchArena needs { MetalSys } fails { MetalError } {
+    ScratchArena { buf: alloc_shared(ctx, capacity_bytes)?, offset: 0u64, peak_offset: 0u64 }
+}
+
+/// Deterministic aligned bump allocation (`align == 0` defaults to `DEFAULT_SCRATCH_ALIGN = 256`).
+pub fn alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } {
+    let eff = if align == 0u64 { DEFAULT_SCRATCH_ALIGN } else { align }
+    let rem = arena.offset % eff
+    let pad = if rem == 0u64 { 0u64 } else { eff - rem }
+    if pad > arena.buf.len - arena.offset {
+        fail MetalError.ScratchOverflow { requested: bytes, remaining: arena.buf.len - arena.offset }
+    }
+    let aligned = arena.offset + pad
+    if bytes > arena.buf.len - aligned {
+        fail MetalError.ScratchOverflow { requested: bytes, remaining: arena.buf.len - aligned }
+    }
+    arena.offset = aligned + bytes
+    if arena.offset > arena.peak_offset { arena.peak_offset = arena.offset }
+    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes }
+}
+
+pub fn ScratchArena.alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } { alloc_aligned(mut arena, bytes, align)? }
+pub fn ScratchArena.alloc(mut arena: ScratchArena, bytes: u64) -> BufferRef fails { MetalError } { alloc_aligned(mut arena, bytes, DEFAULT_SCRATCH_ALIGN)? }
+pub fn reset(mut arena: ScratchArena) { arena.offset = 0u64 }
+pub fn ScratchArena.reset(mut arena: ScratchArena) { arena.offset = 0u64 }
+pub fn ScratchArena.remaining(arena: ScratchArena) -> u64 { arena.buf.len - arena.offset }
+pub fn ScratchArena.free(move arena: ScratchArena) needs { MetalSys } { free_buffer(move arena.buf) }

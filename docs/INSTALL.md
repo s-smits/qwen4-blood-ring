@@ -20,19 +20,19 @@ Enable Remote Login (`System Settings -> General -> Sharing -> Remote Login`) on
 
 ```sshconfig
 Host node0
-  HostName 192.168.1.10
+  HostName 198.51.100.10
   User youruser
 
 Host node1
-  HostName 192.168.1.11
+  HostName 198.51.100.11
   User youruser
 
 Host node2
-  HostName 192.168.1.12
+  HostName 198.51.100.12
   User youruser
 
 Host node3
-  HostName 192.168.1.13
+  HostName 198.51.100.13
   User youruser
 ```
 

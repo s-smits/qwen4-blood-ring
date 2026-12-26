@@ -1,0 +1,837 @@
+namespace qwen4_server
+
+// Comprehensive unit + live loopback HTTP/SSE tests for `openai_types.blood` and `sse_hub.blood`.
+// Covers JSON codecs, multimodal messages, zero-alloc `std.json.Writer` formatters,
+// `FlightRegistry`, Cancel-Preserve (`on_close` flipping `Atomic<bool>`), live `Outcome.Pull`
+// streaming with `ServerHandle.wake()`, non-streaming `/v1/chat/completions`, `/bench`,
+// `/health`, `/config`, and `/tap`.
+
+priv fn test_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn recv_all_tcp(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < max_bytes {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut out, max_bytes - out.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+priv fn recv_until_contains(fd: std.os.Fd, needle: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    loop {
+        let cur: str = std.bytes.to_str(out.view_of())?
+        if std.text.contains(cur, needle) {
+            return cur
+        }
+        if std.sys.Clock.now() >= deadline {
+            return cur
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut out, 4096u64)?)
+        } catch {
+            io => if io.kind is .WouldBlock { .None } else { fail io },
+        }
+        match got {
+            .Some(0u64) => return std.bytes.to_str(out.view_of())?,
+            .Some(_) => (),
+            .None => test_sleep_ms(2u64),
+        }
+    }
+}
+
+priv fn http_post_raw(path: str, json_body: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nConnection: close\r\n\r\n$json_body"
+}
+
+priv fn http_get_raw(path: str) -> str {
+    "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+}
+
+priv fn wait_server_ready(h: http.ServerHandle, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    while !h.is_ready() && std.sys.Clock.now() < dl {
+        test_sleep_ms(1u64)
+    }
+    h.is_ready()
+}
+
+priv fn run_server_ok(move bound: http.BoundServer, b: ServerBackend) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        run_http_server(move bound, b)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+    }
+}
+
+// ── 1. Request Parsing Tests ────────────────────────────────────────────────────────────────
+
+test "parse_chat_completion_request handles string + multimodal messages and all OpenAI/Qwen4 params" {
+    let body: str = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"system\",\"content\":\"Be concise.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Line one\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"ignored\"}},{\"type\":\"input_text\",\"text\":\"Line two\"},\"Line three\"]},{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"hmm\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"ok\"}],\"max_tokens\":512,\"max_completion_tokens\":256,\"temperature\":0.6,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"repetition_penalty\":1.05,\"presence_penalty\":0.2,\"frequency_penalty\":0.1,\"dry_multiplier\":0.8,\"dry_base\":1.75,\"dry_allowed_length\":3,\"dry_penalty_last_n\":2048,\"loop_breaker\":false,\"stream\":true,\"stream_options\":{\"include_usage\":false},\"stop\":[\"<|im_end|>\",\"STOP\"],\"seed\":42,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ls\"}}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"thinking_budget\":1024,\"draft_k\":3,\"wire_int8\":true,\"prefill_chunk\":256,\"fast_verify\":false,\"extra_ignored_key\":{\"nested\":[1,2,3]}}"
+    let raw = std.bytes.of_str(body)
+    let req: ChatCompletionRequest = parse_chat_completion_request(raw.view_of())?
+
+    assert req.model == "qwen4-35b-a3b"
+    assert req.messages.len() == 4u64
+    assert req.messages[0u64].role == "system"
+    assert req.messages[0u64].content == "Be concise."
+    assert req.messages[1u64].role == "user"
+    assert req.messages[1u64].content == "Line one\nLine two\nLine three"
+    assert req.messages[2u64].role == "assistant"
+    assert req.messages[2u64].content == ""
+    assert req.messages[2u64].reasoning_content == .Some("hmm")
+    assert req.messages[2u64].tool_calls_json is .Some(_)
+    assert req.messages[3u64].role == "tool"
+    assert req.messages[3u64].tool_call_id == .Some("call_1")
+
+    assert req.max_tokens == .Some(512u32)
+    assert req.max_completion_tokens == .Some(256u32)
+    assert req.effective_max_tokens(8192u32) == 256u32
+    assert req.temperature is .Some(_)
+    assert req.top_p is .Some(_)
+    assert req.top_k == .Some(40i32)
+    assert req.min_p is .Some(_)
+    assert req.repetition_penalty is .Some(_)
+    assert req.presence_penalty is .Some(_)
+    assert req.frequency_penalty is .Some(_)
+    assert req.dry_multiplier is .Some(_)
+    assert req.dry_base is .Some(_)
+    assert req.dry_allowed_length == .Some(3i32)
+    assert req.dry_penalty_last_n == .Some(2048i32)
+    assert req.loop_breaker == .Some(false)
+    assert req.stream
+    assert !req.stream_include_usage
+    assert req.stop.len() == 2u64
+    assert req.stop[0u64] == "<|im_end|>"
+    assert req.stop[1u64] == "STOP"
+    assert req.seed == .Some(42u64)
+    assert req.tools_json is .Some(_)
+    assert req.enable_thinking == .Some(false)
+    assert req.thinking_budget == .Some(1024u32)
+    assert req.draft_k == .Some(3u32)
+    assert req.wire_int8 == .Some(true)
+    assert req.prefill_chunk == .Some(256u32)
+    assert req.fast_verify == .Some(false)
+}
+
+test "parse_chat_completion_request supports single string stop, defaults, and rejects malformed requests" {
+    let single_stop = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":\"END\",\"reasoning_effort\":\"none\"}")
+    let r1 = parse_chat_completion_request(single_stop.view_of())?
+    assert r1.model == DEFAULT_MODEL_NAME
+    assert !r1.stream
+    assert r1.stream_include_usage
+    assert r1.stop.len() == 1u64
+    assert r1.stop[0u64] == "END"
+    assert r1.reasoning_effort == .Some("off")
+    assert r1.effective_max_tokens(4096u32) == 4096u32
+
+    // Missing messages rejected.
+    let no_msgs = std.bytes.of_str("{\"model\":\"qwen4-35b-a3b\"}")
+    assert (try parse_chat_completion_request(no_msgs.view_of())) is .Err(.MissingField { .. })
+
+    // Empty messages array rejected.
+    let empty_msgs = std.bytes.of_str("{\"messages\":[]}")
+    assert (try parse_chat_completion_request(empty_msgs.view_of())) is .Err(.InvalidField { .. })
+
+    // Trailing garbage rejected.
+    let trailing = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} junk")
+    assert (try parse_chat_completion_request(trailing.view_of())) is .Err(.InvalidJson { .. })
+}
+
+test "parse_bench_request and parse_config_patch validate and clamp values" {
+    let bench_raw = std.bytes.of_str("{\"prompt\":\"hello\",\"max_tokens\":128,\"temperature\":0.2,\"draft_k\":2,\"use_chat_template\":false,\"collect_logprobs\":true,\"force_tokens\":[10,20,30]}")
+    let breq = parse_bench_request(bench_raw.view_of())?
+    assert breq.prompt == "hello"
+    assert breq.max_tokens == 128u32
+    assert !breq.use_chat_template
+    assert breq.collect_logprobs
+    assert breq.draft_k == .Some(2u32)
+    assert breq.force_tokens.len() == 3u64
+    assert breq.force_tokens[2u64] == 30i32
+
+    // Config patch toggles draft_k, wire_mode, adaptive_k0_at, fast_verify, ane_decode (bool & str).
+    let cfg = RuntimeConfig.default()
+    let p1_raw = std.bytes.of_str("{\"draft_k\":99,\"wire_mode\":\"RAW\",\"adaptive_k0_at\":8,\"fast_verify\":false,\"ane_decode\":false}")
+    let p1 = parse_config_patch(p1_raw.view_of())?
+    cfg.apply_patch(p1)
+    assert cfg.draft_k == 6u32
+    assert cfg.wire_mode == "raw"
+    assert cfg.adaptive_k0_at == 8u32
+    assert !cfg.fast_verify
+    assert cfg.ane_decode == "off"
+
+    let p2_raw = std.bytes.of_str("{\"wire_mode\":\"wht668\",\"ane_decode\":\"auto\"}")
+    let p2 = parse_config_patch(p2_raw.view_of())?
+    cfg.apply_patch(p2)
+    assert cfg.wire_mode == "wht668"
+    assert cfg.ane_decode == "auto"
+
+    // Invalid wire_mode rejected.
+    let bad_wm = std.bytes.of_str("{\"wire_mode\":\"invalid_mode\"}")
+    assert (try parse_config_patch(bad_wm.view_of())) is .Err(.InvalidField { .. })
+}
+
+// ── 2. Zero-Alloc `std.json.Writer` Formatter Tests ─────────────────────────────────────────
+
+test "std.json.Writer formatters emit valid OpenAI chunk, completion, health, config, and tap JSON" {
+    // 1. Streaming chat.completion.chunk with reusable Writer.clear().
+    let w = std.json.Writer.with_capacity(512u64)
+    let tc = ToolCallOut { index: 0u64, id: "call_abc", name: "get_weather", arguments_json: "{\"city\":\"AMS\"}" }
+    let chunk = ChatCompletionChunk {
+        id: "chatcmpl-1",
+        created: 1735000000i64,
+        model: "qwen4-35b-a3b",
+        delta: ChatChunkDelta {
+            reasoning_content: .Some("step 1"),
+            content: .Some("Hi"),
+            tool_calls: [tc.clone()],
+        },
+        finish_reason: .Some("stop"),
+        usage: .Some(TokenUsage { prompt_tokens: 100u64, completion_tokens: 25u64, cached_tokens: 80u64 }),
+        metrics: .Some(InferenceMetrics { tok_per_sec: 42.5f64, mtp_accept_rate: 0.72f64 }),
+    }
+    write_chat_chunk_json(mut w, chunk)
+    let chunk_bytes = std.bytes.of_str(std.bytes.to_str(w.view_of())?)
+    let cc = std.json.Cursor.new(chunk_bytes.view_of())
+    assert cc.str_or("object", "")? == "chat.completion.chunk"
+    assert cc.str_or("id", "")? == "chatcmpl-1"
+    let usage_c = cc.field("usage")?
+    assert usage_c.u64_or("total_tokens", 0u64)? == 125u64
+    assert usage_c.field("prompt_tokens_details")?.u64_or("cached_tokens", 0u64)? == 80u64
+
+    // Reuse same Writer with clear() for non-streaming chat.completion.
+    w.clear()
+    write_chat_completion_json(
+        mut w,
+        ChatCompletionResponse {
+            id: "chatcmpl-2",
+            created: 1735000001i64,
+            model: "qwen4-35b-a3b",
+            content: "Answer",
+            reasoning_content: .Some("Thought"),
+            tool_calls: [move tc],
+            finish_reason: "tool_calls",
+            usage: TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, cached_tokens: 4u64 },
+        },
+    )
+    let resp_str = w.finish()
+    let resp_bytes = std.bytes.of_str(resp_str)
+    let rc = std.json.Cursor.new(resp_bytes.view_of())
+    assert rc.str_or("object", "")? == "chat.completion"
+    assert std.text.contains(resp_str, "\"reasoning_content\":\"Thought\"")
+    assert std.text.contains(resp_str, "\"finish_reason\":\"tool_calls\"")
+
+    // 2. GET /health JSON.
+    let hjson = format_health_json(HealthSnapshot {
+        rank: 0u32,
+        world_size: 4u32,
+        topology: "F",
+        active_requests: 2u64,
+        queued_requests: 1u64,
+        kv_tokens: 16384u64,
+        swap_mb: 12.5f64,
+        thermal: "nominal",
+        uptime_s: 3600.25f64,
+        ring_ping_ms: [1.1f64, 1.2f64],
+    })
+    let hbytes = std.bytes.of_str(hjson)
+    let hc = std.json.Cursor.new(hbytes.view_of())
+    assert hc.str_or("engine", "")? == "qwen4-blood"
+    assert hc.u64_or("rank", 99u64)? == 0u64
+    assert hc.str_or("topology", "")? == "F"
+    assert hc.u64_or("active_requests", 0u64)? == 2u64
+    assert hc.u64_or("queued_requests", 0u64)? == 1u64
+    assert hc.u64_or("kv_tokens", 0u64)? == 16384u64
+    assert hc.str_or("thermal", "")? == "nominal"
+
+    // 3. GET /tap event JSON.
+    let t_conn = format_tap_event_json(TapEvent.Connected)
+    assert std.text.contains(t_conn, "\"type\":\"connected\"")
+    assert std.text.contains(t_conn, "\"engine\":\"qwen4-blood\"")
+    let t_pfx = format_tap_event_json(TapEvent.PrefixHit { req_id: 7u64, tier: "ram", cached_tokens: 4096u64, new_tokens: 64u64 })
+    assert std.text.contains(t_pfx, "\"type\":\"prefix_hit\"")
+    assert std.text.contains(t_pfx, "\"cached_tokens\":4096")
+    let t_can = format_tap_event_json(TapEvent.Cancelled { req_id: 7u64, generated_tokens: 12u64, prefix_preserved: true })
+    assert std.text.contains(t_can, "\"prefix_preserved\":true")
+}
+
+// ── 3. FlightRegistry & Cancel-Preserve Unit Tests ──────────────────────────────────────────
+
+test "FlightRegistry streams SSE chunks, preserves clean close, and flips Atomic cancel on PeerClosed/IoError/Overflow" {
+    let reg = FlightRegistry.new()
+    defer reg.release()
+
+    // 1. Clean completion: on_close(Closed) does NOT flip cancel flag.
+    let (sink1, cancel1) = reg.register_inference(101u64, .ChatStream, "chatcmpl-101", 1000i64, "qwen4-35b-a3b", true)
+    defer sink1.release()
+    defer cancel1.release()
+    assert reg.active_inference_count() == 1u64
+    assert !cancel1.is_cancelled()
+
+    let out = std.bytes.Bytes.new()
+    let s0 = reg.pull(101u64, mut out)
+    assert s0 == http.PullStep.Wait
+    let first_chunk = std.bytes.to_str(out.view_of())?
+    assert std.text.contains(first_chunk, "data: {")
+    assert std.text.contains(first_chunk, "\"role\":\"assistant\"")
+
+    assert sink1.try_send(TokenDelta.Reasoning { text: "plan" }) is .Ok(())
+    assert sink1.try_send(TokenDelta.Content { text: "hello" }) is .Ok(())
+    assert sink1.try_send(TokenDelta.Done {
+        finish_reason: "stop",
+        usage: TokenUsage { prompt_tokens: 12u64, completion_tokens: 2u64, cached_tokens: 0u64 },
+        metrics: .None,
+    }) is .Ok(())
+
+    out.clear()
+    let s1 = reg.pull(101u64, mut out)
+    assert s1 == http.PullStep.Done
+    let tail = std.bytes.to_str(out.view_of())?
+    assert std.text.contains(tail, "\"reasoning_content\":\"plan\"")
+    assert std.text.contains(tail, "\"content\":\"hello\"")
+    assert std.text.contains(tail, "\"finish_reason\":\"stop\"")
+    assert std.text.contains(tail, "data: [DONE]\n\n")
+
+    let cancelled_clean = reg.on_close(101u64, .Closed)
+    assert !cancelled_clean
+    assert !cancel1.is_cancelled()
+    assert reg.active_inference_count() == 0u64
+
+    // 2. Cancel-Preserve on PeerClosed, IoError, and Overflow.
+    let (sink_p, cancel_p) = reg.register_inference(201u64, .ChatStream, "chatcmpl-201", 1000i64, "qwen4-35b-a3b", true)
+    defer sink_p.release()
+    defer cancel_p.release()
+    let (sink_i, cancel_i) = reg.register_inference(202u64, .ChatJson, "chatcmpl-202", 1000i64, "qwen4-35b-a3b", true)
+    defer sink_i.release()
+    defer cancel_i.release()
+    let (sink_o, cancel_o) = reg.register_inference(203u64, .BenchJson, "bench-203", 1000i64, "qwen4-35b-a3b", true)
+    defer sink_o.release()
+    defer cancel_o.release()
+    assert reg.active_inference_count() == 3u64
+
+    assert reg.on_close(201u64, .PeerClosed)
+    assert cancel_p.is_cancelled()
+    assert reg.on_close(202u64, .IoError)
+    assert cancel_i.is_cancelled()
+    assert reg.on_close(203u64, .Overflow)
+    assert cancel_o.is_cancelled()
+    assert reg.active_inference_count() == 0u64
+    assert reg.flight_count() == 0u64
+}
+
+// ── 4. In-Memory `http.TestServer` Tests for Control Routes & 32 MiB Limit ──────────────────
+
+test "Qwen4Exchange serves /health, GET/POST /config, /v1/models, and error responses via TestServer" {
+    provide { std.sys.Clock.Live } {
+        let profile = qwen4_config.default_wifi_profile()
+        let backend = ServerBackend.from_profile(profile, 0u32, std.sys.Clock.now())
+        defer backend.release()
+
+        let cfg_ch: std.sync.Channel<RuntimeConfig> = std.sync.Channel.new<RuntimeConfig>(8u64)
+        defer cfg_ch.release()
+        backend.attach_config_sink(cfg_ch.sink())
+        backend.set_kv_tokens(24576u64, 3u64)
+        backend.set_system_telemetry(45.5f64, "fair")
+        backend.set_ring_ping_ms([2.1f64, 2.3f64])
+
+        assert default_http_config().max_body == 33_554_432u64
+
+        provide { Qwen4Exchange(backend) } {
+            let srv = http.TestServer.new(default_http_config())?
+
+            // GET /health
+            let r_health = srv.get("/health")
+            assert r_health.status == 200u16
+            let htext = r_health.body_text()?
+            assert std.text.contains(htext, "\"engine\":\"qwen4-blood\"")
+            assert std.text.contains(htext, "\"topology\":\"F\"")
+            assert std.text.contains(htext, "\"kv_tokens\":24576")
+            assert std.text.contains(htext, "\"thermal\":\"fair\"")
+            assert std.text.contains(htext, "\"wire_mode\":\"wht665\"")
+
+            // GET /config
+            let r_cfg0 = srv.get("/config")
+            assert r_cfg0.status == 200u16
+            let c0 = r_cfg0.body_text()?
+            assert std.text.contains(c0, "\"draft_k\":4")
+            assert std.text.contains(c0, "\"ane_decode\":\"auto\"")
+
+            // POST /config updates config and pushes notification to config_sink.
+            let patch_body = "{\"draft_k\":2,\"wire_mode\":\"raw\",\"adaptive_k0_at\":3,\"fast_verify\":false,\"ane_decode\":\"off\"}"
+            let r_cfg1 = srv.call(http.TestReq.post("/config").body_text(patch_body))
+            assert r_cfg1.status == 200u16
+            let c1 = r_cfg1.body_text()?
+            assert std.text.contains(c1, "\"draft_k\":2")
+            assert std.text.contains(c1, "\"wire_mode\":\"raw\"")
+            assert std.text.contains(c1, "\"adaptive_k0_at\":3")
+            assert std.text.contains(c1, "\"fast_verify\":false")
+            assert std.text.contains(c1, "\"ane_decode\":\"off\"")
+            assert backend.config_generation() == 1u64
+            let pushed = cfg_ch.try_recv()
+            assert pushed is .Ok(_)
+
+            // POST /config with invalid wire_mode returns 400.
+            let r_bad_cfg = srv.call(http.TestReq.post("/config").body_text("{\"wire_mode\":\"nope\"}"))
+            assert r_bad_cfg.status == 400u16
+            assert std.text.contains(r_bad_cfg.body_text()?, "invalid_request_error")
+
+            // GET /v1/models
+            let r_models = srv.get("/v1/models")
+            assert r_models.status == 200u16
+            assert std.text.contains(r_models.body_text()?, "qwen4-35b-a3b")
+
+            // POST /v1/chat/completions with bad JSON returns 400.
+            let r_bad_chat = srv.call(http.TestReq.post("/v1/chat/completions").body_text("{not json"))
+            assert r_bad_chat.status == 400u16
+
+            // POST /v1/chat/completions with no backend job_sink attached returns 503 cleanly.
+            let ok_chat = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            let r_unavail = srv.call(http.TestReq.post("/v1/chat/completions").body_text(ok_chat))
+            assert r_unavail.status == 503u16
+            assert std.text.contains(r_unavail.body_text()?, "backend_unavailable")
+            assert backend.active_inference_count() == 0u64
+        }
+    }
+}
+
+// ── 5. Live Loopback Streaming `Outcome.Pull` + `ServerHandle.wake()` Test ──────────────────
+
+test "live loopback POST /v1/chat/completions stream=true suspends on PullStep.Wait and resumes via ServerHandle.wake()" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let backend = ServerBackend.from_profile(qwen4_config.default_ethernet_profile(), 0u32, std.sys.Clock.now())
+        defer backend.release()
+
+        let job_ch: std.sync.Channel<InferenceJob> = std.sync.Channel.new<InferenceJob>(16u64)
+        defer job_ch.close_drain(|move j: InferenceJob| { j.release() })
+
+        let (bound, handle): (http.BoundServer, http.ServerHandle) = start_http_server(
+            "127.0.0.1",
+            0u16,
+            job_ch.sink(),
+            backend,
+        )?
+        defer handle.release()
+        let port: u16 = bound.port()
+        assert port > 0u16
+
+        let b_srv = backend.share()
+        defer b_srv.release()
+        let b_wrk = backend.share()
+        defer b_wrk.release()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let (srv_ok, wrk_ok, reply): (bool, bool, str) = scope {
+            // Mock coordinator task: receives job, waits so PullStep.Wait suspends the HTTP stream,
+            // then pushes reasoning + content + tool_call + Done and wakes the reactor.
+            let t_worker = fork {
+                let got = job_ch.recv_timeout(5_000_000_000u64)
+                match move got {
+                    .Ok(job) => {
+                        b_wrk.note_job_dequeued()
+                        test_sleep_ms(20u64)
+                        let ok1 = job.emit(TokenDelta.Reasoning { text: "thinking..." })
+                        test_sleep_ms(15u64)
+                        let ok2 = job.emit(TokenDelta.Content { text: "Hello " })
+                        test_sleep_ms(15u64)
+                        let ok3 = job.emit(TokenDelta.Content { text: "Blood!" })
+                        let ok4 = job.emit(TokenDelta.ToolCall {
+                            tool_call: ToolCallOut { index: 0u64, id: "call_7", name: "ping", arguments_json: "{}" },
+                        })
+                        let ok5 = job.emit(TokenDelta.Done {
+                            finish_reason: "stop",
+                            usage: TokenUsage { prompt_tokens: 16u64, completion_tokens: 4u64, cached_tokens: 8u64 },
+                            metrics: .Some(InferenceMetrics { tok_per_sec: 55.0f64 }),
+                        })
+                        let not_cancelled = !job.is_cancelled()
+                        job.finish()
+                        ok1 && ok2 && ok3 && ok4 && ok5 && not_cancelled
+                    },
+                    .Err(_) => false,
+                }
+            }
+
+            // Live loopback TCP client task.
+            let t_client = fork {
+                let res: str = try {
+                    if !wait_server_ready(h_cli, 3_000u64) {
+                        "not-ready"
+                    } else {
+                        let c: std.os.Fd = std.sys.Net.connect(
+                            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+                            .None,
+                        )?
+                        defer std.sys.Net.close_quiet(move c)
+                        let body = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"stream\":true}"
+                        std.sys.Net.send(c, http_post_raw("/v1/chat/completions", body))?
+                        recv_all_tcp(c, 65_536u64)?
+                    }
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                    std.Malformed { .. } => "utf8-err",
+                }
+                h_cli.shutdown()
+                res
+            }
+
+            let s_ok: bool = run_server_ok(move bound, b_srv)
+            let w_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_worker) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            let c_txt: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_client) {
+                .Ok(v) => v,
+                .Err { .. } => "task-err",
+            }
+            (s_ok, w_ok, c_txt)
+        }
+
+        assert srv_ok
+        assert wrk_ok
+        assert std.text.contains(reply, "HTTP/1.1 200 OK")
+        assert std.text.contains(reply, "Content-Type: text/event-stream; charset=utf-8")
+        assert std.text.contains(reply, "X-Accel-Buffering: no")
+        assert std.text.contains(reply, "\"role\":\"assistant\"")
+        assert std.text.contains(reply, "\"reasoning_content\":\"thinking...\"")
+        assert std.text.contains(reply, "\"content\":\"Hello \"")
+        assert std.text.contains(reply, "\"content\":\"Blood!\"")
+        assert std.text.contains(reply, "\"name\":\"ping\"")
+        assert std.text.contains(reply, "\"finish_reason\":\"stop\"")
+        assert std.text.contains(reply, "\"cached_tokens\":8")
+        assert std.text.contains(reply, "data: [DONE]\n\n")
+        assert backend.active_inference_count() == 0u64
+    }
+}
+
+// ── 6. Live Loopback Non-Streaming `/v1/chat/completions` + `/bench` + `/tap` Test ──────────
+
+test "live loopback non-streaming /v1/chat/completions, /bench, and /tap SSE telemetry work end-to-end" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let backend = ServerBackend.from_profile(qwen4_config.default_wifi_profile(), 0u32, std.sys.Clock.now())
+        defer backend.release()
+
+        let job_ch: std.sync.Channel<InferenceJob> = std.sync.Channel.new<InferenceJob>(16u64)
+        defer job_ch.close_drain(|move j: InferenceJob| { j.release() })
+
+        let (bound, handle): (http.BoundServer, http.ServerHandle) = start_http_server(
+            "127.0.0.1",
+            0u16,
+            job_ch.sink(),
+            backend,
+        )?
+        defer handle.release()
+        let port: u16 = bound.port()
+
+        let b_srv = backend.share()
+        defer b_srv.release()
+        let b_wrk = backend.share()
+        defer b_wrk.release()
+        let b_tap = backend.share()
+        defer b_tap.release()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let (srv_ok, wrk_ok, chat_res, bench_res, tap_res): (bool, bool, str, str, str) = scope {
+            // Worker handles 2 jobs: first non-streaming chat, second bench.
+            let t_worker = fork {
+                let handled: u64 = 0u64
+                for _i in 0u64..2u64 {
+                    let got = job_ch.recv_timeout(5_000_000_000u64)
+                    match move got {
+                        .Ok(job) => {
+                            b_wrk.note_job_dequeued()
+                            let is_bench: bool = job.kind is JobKind.Bench(_)
+                            test_sleep_ms(10u64)
+                            if is_bench {
+                                let _ = job.emit(TokenDelta.Content { text: "def quicksort(xs): pass" })
+                            } else {
+                                let _ = job.emit(TokenDelta.Reasoning { text: "check math" })
+                                let _ = job.emit(TokenDelta.Content { text: "42" })
+                            }
+                            let _ = job.emit(TokenDelta.Done {
+                                finish_reason: "stop",
+                                usage: TokenUsage { prompt_tokens: 20u64, completion_tokens: 6u64, cached_tokens: 10u64 },
+                                metrics: .Some(InferenceMetrics { prefill_ms: 12.0f64, decode_ms: 80.0f64, tok_per_sec: 75.0f64 }),
+                            })
+                            job.finish()
+                            handled += 1u64
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                handled == 2u64
+            }
+
+            let t_client = fork {
+                let r_chat: str = "init"
+                let r_bench: str = "init"
+                let r_tap: str = "init"
+                let _ok: bool = try {
+                    if wait_server_ready(h_cli, 3_000u64) {
+                        // 1. Non-streaming POST /v1/chat/completions.
+                        let c1: std.os.Fd = std.sys.Net.connect(
+                            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+                            .None,
+                        )?
+                        defer std.sys.Net.close_quiet(move c1)
+                        let chat_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"6*7?\"}],\"stream\":false}"
+                        std.sys.Net.send(c1, http_post_raw("/v1/chat/completions", chat_body))?
+                        r_chat = recv_all_tcp(c1, 65_536u64)?
+
+                        // 2. POST /bench.
+                        let c2: std.os.Fd = std.sys.Net.connect(
+                            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+                            .None,
+                        )?
+                        defer std.sys.Net.close_quiet(move c2)
+                        std.sys.Net.send(c2, http_post_raw("/bench", "{\"max_tokens\":32,\"temperature\":0.0}"))?
+                        r_bench = recv_all_tcp(c2, 65_536u64)?
+
+                        // 3. GET /tap SSE telemetry stream.
+                        let c3: std.os.Fd = std.sys.Net.connect(
+                            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+                            .None,
+                        )?
+                        defer std.sys.Net.close_quiet(move c3)
+                        std.sys.Net.send(c3, http_get_raw("/tap"))?
+                        let connected_part = recv_until_contains(c3, "\"type\":\"connected\"", 2_000u64)?
+                        let _ = b_tap.emit_tap(TapEvent.Start { req_id: 99u64, prompt_tokens: 512u64, max_tokens: 64u32 })
+                        let _ = b_tap.emit_tap(TapEvent.PrefixHit { req_id: 99u64, tier: "disk", cached_tokens: 480u64, new_tokens: 32u64 })
+                        let tail_part = recv_until_contains(c3, "\"type\":\"prefix_hit\"", 2_000u64)?
+                        r_tap = "${connected_part}${tail_part}"
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => { r_chat = "io-err"; false },
+                    std.Malformed { .. } => { r_chat = "utf8-err"; false },
+                }
+                h_cli.shutdown()
+                (r_chat, r_bench, r_tap)
+            }
+
+            let s_ok: bool = run_server_ok(move bound, b_srv)
+            let w_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_worker) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            let (rc, rb, rt): (str, str, str) = match std.tasks.Task.join<(str, str, str), std.tasks.NoError>(move t_client) {
+                .Ok(v) => v,
+                .Err { .. } => ("err", "err", "err"),
+            }
+            (s_ok, w_ok, rc, rb, rt)
+        }
+
+        assert srv_ok
+        assert wrk_ok
+        assert std.text.contains(chat_res, "\"object\":\"chat.completion\"")
+        assert std.text.contains(chat_res, "\"content\":\"42\"")
+        assert std.text.contains(chat_res, "\"reasoning_content\":\"check math\"")
+        assert std.text.contains(bench_res, "def quicksort(xs): pass")
+        assert std.text.contains(bench_res, "\"generated_tokens\":6")
+        assert std.text.contains(tap_res, "\"type\":\"connected\"")
+        assert std.text.contains(tap_res, "\"type\":\"start\"")
+        assert std.text.contains(tap_res, "\"type\":\"prefix_hit\"")
+        assert std.text.contains(tap_res, "\"cached_tokens\":480")
+    }
+}
+
+// ── 7. Live Loopback Cancel-Preserve Test (Peer Disconnect Flips Atomic Flag!) ──────────────
+
+test "live loopback peer disconnect triggers Exchange.on_close and immediately flips Atomic cancel flag" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let backend = ServerBackend.from_profile(qwen4_config.default_wifi_profile(), 0u32, std.sys.Clock.now())
+        defer backend.release()
+
+        let job_ch: std.sync.Channel<InferenceJob> = std.sync.Channel.new<InferenceJob>(8u64)
+        defer job_ch.close_drain(|move j: InferenceJob| { j.release() })
+
+        let (bound, handle): (http.BoundServer, http.ServerHandle) = start_http_server(
+            "127.0.0.1",
+            0u16,
+            job_ch.sink(),
+            backend,
+        )?
+        defer handle.release()
+        let port: u16 = bound.port()
+
+        let b_srv = backend.share()
+        defer b_srv.release()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let h_wrk = handle.share()
+        defer h_wrk.release()
+
+        let (srv_ok, saw_cancel): (bool, bool) = scope {
+            // Worker emits 1 token, then spins polling job.is_cancelled() while pushing periodic
+            // heartbeat tokens so the reactor notices peer EOF immediately.
+            let t_worker = fork {
+                let got = job_ch.recv_timeout(5_000_000_000u64)
+                match move got {
+                    .Ok(job) => {
+                        let _ = job.emit(TokenDelta.Content { text: "tok0" })
+                        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 3_000u64)
+                        let cancelled: bool = false
+                        while std.sys.Clock.now() < dl {
+                            if job.is_cancelled() {
+                                cancelled = true
+                                break
+                            }
+                            let _ = job.emit(TokenDelta.Content { text: "." })
+                            test_sleep_ms(10u64)
+                        }
+                        job.finish()
+                        h_wrk.shutdown()
+                        cancelled
+                    },
+                    .Err(_) => {
+                        h_wrk.shutdown()
+                        false
+                    },
+                }
+            }
+
+            // Client reads the first SSE token, then immediately disconnects mid-stream!
+            let t_client = fork {
+                try {
+                    if wait_server_ready(h_cli, 3_000u64) {
+                        let c: std.os.Fd = std.sys.Net.connect(
+                            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+                            .None,
+                        )?
+                        defer std.sys.Net.close_quiet(move c)
+                        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"stream forever\"}],\"stream\":true}"
+                        std.sys.Net.send(c, http_post_raw("/v1/chat/completions", body))?
+                        let _ = recv_until_contains(c, "tok0", 2_000u64)?
+                        // Exiting block triggers defer close_quiet(move c) -> PeerClosed -> Cancel-Preserve!
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+
+            let s_ok: bool = run_server_ok(move bound, b_srv)
+            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_client)
+            let w_cancelled: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_worker) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (s_ok, w_cancelled)
+        }
+
+        assert srv_ok
+        assert saw_cancel
+        assert backend.active_inference_count() == 0u64
+    }
+}
+
+// ── 8. 32 MiB Body Limit (>1 MiB Long-Context Prompt) & Queue-Full 503 Backpressure ─────────
+
+test "Qwen4Exchange accepts >1 MiB long-context prompt under 32 MiB max_body and returns 503 when job queue is full" {
+    provide { std.sys.Clock.Live } {
+        let backend = ServerBackend.from_profile(qwen4_config.default_wifi_profile(), 0u32, std.sys.Clock.now())
+        defer backend.release()
+
+        // Bounded queue of capacity 1 to exercise backpressure.
+        let job_ch: std.sync.Channel<InferenceJob> = std.sync.Channel.new<InferenceJob>(1u64)
+        defer job_ch.close_drain(|move j: InferenceJob| { j.release() })
+        backend.attach_job_sink(job_ch.sink())
+
+        // Build a ~1.2 MiB request body (strictly above pkg/http's default 1 MiB max_body = 1_048_576).
+        let big = std.bytes.Bytes.with_capacity(1_260_000u64)
+        big.push_str("{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"")
+        for _i in 0u64..125_000u64 {
+            big.push_str("0123456789")
+        }
+        big.push_str("\"}],\"stream\":false}")
+        assert big.len() > 1_200_000u64
+        let big_str = big.into_str_lossy()
+
+        provide { Qwen4Exchange(backend) } {
+            let srv = http.TestServer.new(default_http_config())?
+
+            // 0. /config route enforces its tighter 64 KiB cap (413 on 1.25 MiB body).
+            let r_cfg_big = srv.call(http.TestReq.post("/config").body_text(big_str))
+            assert r_cfg_big.status == 413u16
+            assert job_ch.len() == 0u64
+
+            // 1. /v1/chat/completions accepts the >1.25 MiB prompt under 32 MiB max_body
+            //    and enqueues it into job_ch (NOT 413!). (In single-shot TestServer,
+            //    Outcome.Pull suspends on PullStep.Wait and closes without chunk terminator.)
+            let r_big = srv.call(http.TestReq.post("/v1/chat/completions").body_text(big_str))
+            assert r_big.status != 413u16
+            assert job_ch.len() == 1u64
+
+            // 2. Second request while queue (cap=1) is full returns 503 server_overloaded and leaks 0 flights.
+            let r_full = srv.call(http.TestReq.post("/v1/chat/completions").body_text("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"))
+            assert r_full.status == 503u16
+            assert std.text.contains(r_full.body_text()?, "server_overloaded")
+            assert backend.active_inference_count() == 0u64
+
+            // Drain and inspect the queued 1.25M-char prompt job.
+            let got = job_ch.try_recv()
+            let got_len: u64 = match move got {
+                .Ok(job) => {
+                    let n: u64 = match job.kind {
+                        .Chat(creq) => creq.messages[0u64].content.len(),
+                        .Bench(_) => 0u64,
+                    }
+                    job.release()
+                    n
+                },
+                .Err(_) => 0u64,
+            }
+            assert got_len == 1_250_000u64
+        }
+    }
+}
+
+// ── 9. `lib.blood` 1-Call Facade (`open_http_server` + `sync_sys_snapshot`) ─────────────────
+
+test "open_http_server facade binds ephemeral port, wires backend + jobs, and syncs SysSnapshot" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let cfg = qwen4_config.default_ethernet_profile()
+        let bundle: ServerBundle = open_http_server("127.0.0.1", 0u16, cfg, 0u32)?
+        let ServerBundle { server, handle, backend, jobs } = move bundle
+        defer jobs.close_drain(|move j: InferenceJob| { j.release() })
+        defer backend.release()
+        defer handle.release()
+
+        assert server.port() > 0u16
+        assert handle.port() == server.port()
+        assert DEFAULT_HTTP_PORT == 8126u16
+        assert SERVER_NAME == "qwen4-blood"
+
+        backend.sync_sys_snapshot(qwen4_runtime.SysSnapshot {
+            swap: qwen4_runtime.SwapUsage { total_mb: 1024.0f64, used_mb: 33.5f64, avail_mb: 990.5f64, valid: true },
+            rss_mb: 512.0f64,
+            peak_rss_mb: 600.0f64,
+            hw_memsize_mb: 16384u64,
+            wired_limit_mb: .Some(12288u64),
+            memory_pressure: 0i32,
+            thermal_level: 1i32,
+        })
+        let hsnap = backend.health_snapshot(std.sys.Clock.now())
+        assert hsnap.engine == "qwen4-blood"
+        assert hsnap.swap_mb == 33.5f64
+        assert hsnap.thermal == "moderate"
+        assert hsnap.wire_mode == "raw"
+
+        backend.detach_server_handles()
+        server.close()
+        assert handle.is_done()
+    }
+}
+

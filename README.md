@@ -6,6 +6,32 @@ Serves an OpenAI-compatible `/v1/chat/completions` API with streaming `<think>` 
 
 ![Throughput progression and network ceiling](assets/01_throughput_and_network_ceiling.png)
 
+## Pure Blood (`v0.0.23`) + Direct Metal 3.1 + Direct ANE Runtime (`crates/`, `shaders/`)
+
+This repository now includes the complete **Pure-Blood + Direct Metal + Direct ANE** rewrite (`13` crates in `workspace.blood`, `7` `.metal` shader libraries / `84` kernels in `shaders/`, zero Python/MLX/C/Objective-C at runtime), proven live across **3 Apple M1 MacBook Airs** (one 16 GB Rank 0 + two 8 GB Rank 2/3 nodes running `28/40` live layers in `configs/three_air_live.json` while Rank 1 is offline, and ready for 4-Air 2.5 GbE + 2×2 40 Gb/s USB4 Pairing 1 in `configs/ethernet.json`).
+
+### Verified Live M1 MacBook Air Receipts (Pure-Blood `bin/qwen4-blood`)
+
+- **Workspace Gate:** `blood check --all-errors` clean; **`170/170`** `--release` tests passing (including live Metal GPU parity and reverse-dial ring tests); native `BLOOD_CPU=apple-m1 --opt 3 --lto thin` binary (`~4.1 MB`).
+- **Numerical Parity vs Stock MLX (Real `rank0_weights.safetensors` on 16 GB M1 Air):**
+  - All 13 CPU checks (`tokenizer`, `wht6`/`wht5`/`int8` serial+parallel wire codecs, 12/12 `sample_logits_bf16`, 7/7 `detect_thinking_loop`, 6/6 `prompt_lookup_draft`, `ple` Q4→BF16 dequant+LRU) and `gpu.r0_embed_tokens`: **0-ULP bit-exact (`cos = 1.000000`, `max_abs = 0.0`)**.
+  - Single-layer GPU: `L30 GDN cold` `cos = 0.999969` (`max_abs = 0.01563`), `L30 GDN prefill64` `cos = 0.999533`, `L30 GDN warm` `cos = 0.999929` (`1.45 ms`), `L31 QSA cold` `cos = 0.999996` (`max_abs = 0.01563`, 1 BF16 ULP), `coda B=1 L=2 verify` `cos = 0.996830` (exact `pos0=59176`, `pos1=220`, exact MTP `4960` at `cos = 0.989942`).
+  - Real-prompt 10-layer R0 check (`embed_tokens` → `L30..L39` → `lm_head`): `L=1` **exact top-1 (`5205`)** with `logits_cos = 0.991730`; `P64` `logits_cos = 0.871070` vs stock MLX (tighter than stock MLX vs itself under `1e-3` perturbation, `0.695433`, due to 256-expert MoE top-8 boundary ties).
+- **Per-Rank `bench-stage` (Real Weights, `10/12/9/9` Split, `+0.0 MiB` Swap Delta on All 3 Airs):**
+
+| Rank / Node | Cold Load | Peak RSS | `B=1 L=1` GPU (`ctx=256`) | `B=4 L=2` GPU (`ctx=4096`) | `Prefill L=512` | `MTP B=1/B=4` GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **R0 (16 GB Air, 10L+Head+MTP, Q8)** | `11.39 s` | `1.89 GiB` | `20.40 ms` (`45.6 tok/s/rank`) | `64.03 ms` (`112.2 tok/s/rank`) | `612.2 tok/s/rank` | `8.44 ms` / `14.30 ms` |
+| **R2 (8 GB Air, 9L, Q4 KV)** | `5.10 s` | `0.18 GiB` | `12.21 ms` (`76.7 tok/s/rank`) | `42.93 ms` (`179.2 tok/s/rank`) | `618.7 tok/s/rank` | — |
+| **R3 (8 GB Air, 9L, K8/V4 KV)** | `4.94 s` | `0.19 GiB` | `12.24 ms` (`76.6 tok/s/rank`) | `43.23 ms` (`177.9 tok/s/rank`) | `620.2 tok/s/rank` | — |
+
+- **Live 3-Air Ring (`R0 → R2 → R3 → R0`, Wi-Fi `wht665`, `--tcp-conns 1 --tcp-qos vo`, `max_tokens=64`, zero `awdl-killer`):**
+  - **`15/15` concurrent streaming requests passed** (`conc=1`: `9.8 tok/s`, `conc=2`: `22.6 tok/s`, `conc=4`: `29.1 tok/s`, `conc=8`: `34.6 tok/s` with `gpu = 20.4–22.4 ms` and `net = 58.7–71.4 ms` single-socket Wi-Fi overhead), `+0.0 MiB` swap delta.
+  - **Live Cancel-Preserve mid-stream abort:** aborted mid-stream at `2.0 s`, `/health` immediately returned `active_requests=0, kv_tokens=0, swap_mb` unchanged, and follow-up streaming request completed cleanly.
+  - Note: register `bin/qwen4-blood` in macOS Application Firewall (`socketfilterfw --add` / `--unblockapp`) if the firewall is enabled on your Macs.
+
+See [docs/BLOOD_ARCHITECTURE.md](docs/BLOOD_ARCHITECTURE.md) and [docs/backlog/blood-decode-optimization.md](docs/backlog/blood-decode-optimization.md) for the full 13-crate architecture, build commands, and post-gate decode optimization roadmap.
+
 ## Headline Measured Results (4 M1 MacBook Airs, 2.4 GHz `20 MHz` Wi-Fi)
 
 | Benchmark (`concurrency=8`) | True Common-Window | Whole-Request Wall | Quality / Telemetry vs `K=0 bf16 B=1` Baseline (`PPL = 1.11655`) |
