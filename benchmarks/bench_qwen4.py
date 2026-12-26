@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import statistics
 import sys
+import threading
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List
 
 DEFAULT_PROMPTS = [
@@ -122,6 +125,57 @@ def cmd_conc(url: str, n: int = 3, max_tokens: int = 96) -> int:
             f"prefill={r['prefill_ms']:.0f}ms",
             flush=True,
         )
+    return 0
+
+
+def cmd_eight(url: str, max_tokens: int = 64) -> int:
+    """Time five distinct waves and their reverse, including prefill and drain."""
+    prompts = Path(__file__).with_name("eight_prompts.txt").read_text(encoding="utf-8").splitlines()
+    if len(prompts) != 40 or len(set(prompts)) != 40 or not all(p.strip() for p in prompts):
+        raise ValueError("expected 40 distinct, non-empty prompts")
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+
+    def complete(prompt: str) -> int:
+        body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": prompt}],
+                "stream": True, "temperature": 0.0, "max_tokens": max_tokens,
+                "dry_multiplier": 0.0, "stream_options": {"include_usage": True}}
+        req = urllib.request.Request(f"{url.rstrip('/')}/v1/chat/completions",
+                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        count = None
+        barrier.wait(timeout=10)
+        with urllib.request.urlopen(req, timeout=60) as response:
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == b"[DONE]":
+                    if type(count) is int and 0 < count <= max_tokens:
+                        return count
+                    raise ValueError(f"invalid or missing completion_tokens: {count!r}")
+                packet = json.loads(payload)
+                if "error" in packet:
+                    raise RuntimeError(packet["error"])
+                if packet.get("usage"):
+                    count = packet["usage"].get("completion_tokens")
+        raise RuntimeError("stream ended without [DONE]")
+
+    total = 0
+    elapsed = 0.0
+    rates = []
+    for group in [0, 1, 2, 3, 4, 4, 3, 2, 1, 0]:
+        barrier = threading.Barrier(8)
+        wave = prompts[group * 8:(group + 1) * 8]
+        start = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as clients:
+            tokens = sum(clients.map(complete, wave))
+        wall = time.perf_counter() - start
+        total += tokens
+        elapsed += wall
+        rates.append(tokens / wall)
+        print(f"group={group + 1} tokens={tokens} wall={wall:.4f}s tok/s={rates[-1]:.3f}", flush=True)
+    print(f"requests=80 tokens={total} wall={elapsed:.4f}s median={statistics.median(rates):.3f} "
+          f"pooled={total / elapsed:.3f} tok/s")
     return 0
 
 
@@ -262,7 +316,7 @@ def cmd_features(url: str) -> int:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--url", default="http://127.0.0.1:8127")
-    p.add_argument("cmd", choices=["health", "parity", "conc", "features", "all"])
+    p.add_argument("cmd", choices=["health", "parity", "conc", "eight", "features", "all"])
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("-n", "--concurrency", type=int, default=3)
     args = p.parse_args()
@@ -274,6 +328,8 @@ def main() -> None:
         sys.exit(cmd_parity(args.url, args.max_tokens))
     if args.cmd == "conc":
         sys.exit(cmd_conc(args.url, args.concurrency, max(args.max_tokens, 96)))
+    if args.cmd == "eight":
+        sys.exit(cmd_eight(args.url, args.max_tokens))
     if args.cmd == "features":
         sys.exit(cmd_features(args.url))
     if args.cmd == "all":

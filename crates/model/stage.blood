@@ -84,6 +84,7 @@ pub linear struct StageModel {
     pub weights_dir: str,
     pub is_8gb_host: bool,
     pub scratch_bytes: u64,
+    pub head_msb: Option<qwen4_metal.GpuBuffer> = .None,
 }
 
 /// True when ANE prefill overlap is active for `(batch, seq_len)` (`B == 1, L >= 256, L % 8 == 0`).
@@ -875,8 +876,10 @@ pub fn StageModel.load(
     let ple_store = stage_init_ple(weights, weights_dir, rank)
     let ane = stage_init_ane(weights, weights_dir, rank, ane_mode, is_8gb_host)
     let topology: str = weights.manifest.topology.clone()
+    let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host { stage_head_msb(ctx, weights.lm_head) } else { .None }
 
     StageModel {
+        head_msb: move head_msb,
         ctx: move ctx,
         weights: move weights,
         scratch: move scratch,
@@ -942,7 +945,10 @@ pub fn StageModel.close(move m: StageModel)
         weights_dir: _,
         is_8gb_host: _,
         scratch_bytes: _,
+        head_msb,
     } = move m
+
+    if head_msb is .Some(b) { b.free() }
 
     stage_close_opt_ane(move ane)
     stage_close_opt_ple(move ple_store)
@@ -2021,6 +2027,7 @@ pub fn StageModel.forward_coda_sampled(
 
     let (logits_out, tokens, tail_ms) = stage_head(
         move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, head_in, logits_rows, greedy, !greedy,
+        match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None },
     )?
     stage_publish_gdn(mut caches, coda_start, coda_end, seq_len, is_verify)
     let raw_hidden_out: Vec<u16> = Vec.filled<u16>(h_elems, 0u16)
@@ -2040,6 +2047,24 @@ pub fn StageModel.forward_coda_sampled(
     }
 }
 
+/// Keep a compact scan copy only when the optional allocation and pack succeed.
+priv fn stage_head_msb(ctx: qwen4_metal.MetalContext, w: Option<QLinearWeights>) -> Option<qwen4_metal.GpuBuffer>
+    needs { qwen4_metal.MetalSys }
+{
+    let .Some(head) = w else { return .None }
+    if head.bits != 6u32 || head.gs != 64u32 || head.k != 2048u32 || head.n != 248320u32 { return .None }
+    let .Ok(buf) = try ctx.alloc_shared(248320u64 * 1152u64) else { return .None }
+    let .Ok(cmd) = try ctx.begin_batch() else { buf.free(); return .None }
+    let status = try {
+        cmd.set_pso(ctx, "qwen4_head_pack")?
+        cmd.set_bufs(0u64, [head.w, buf.as_ref()])?
+        cmd.dispatch_tg(124160u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    }
+    if status.is_err() { cmd.discard(); buf.free(); return .None }
+    if (try cmd.commit_and_wait()).is_err() { buf.free(); return .None }
+    .Some(move buf)
+}
+
 /// One command buffer owns projection and optional argmax. Keep the overflow
 /// buffer alive through GPU completion even on an unretained queue.
 priv fn stage_head(
@@ -2053,6 +2078,7 @@ priv fn stage_head(
     rows: u32,
     argmax: bool,
     read_logits: bool,
+    msb: Option<qwen4_metal.BufferRef> = .None,
 ) -> (Vec<u16>, Vec<i32>, f64)
     needs { std.Unsafe, qwen4_metal.MetalSys }
     fails { ModelError }
@@ -2082,7 +2108,7 @@ priv fn stage_head(
         let ids = if argmax {
             let buf = scratch.alloc(n * 4u64)?
             encode_greedy_head(mut cmd, ctx, mut scratch, logits, buf, .None, rows, head.n,
-                if fused { .Some(head) } else { .None })?
+                if fused { .Some(head) } else { .None }, msb)?
             buf
         } else { logits }
         (logits, ids)

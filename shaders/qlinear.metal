@@ -1346,3 +1346,158 @@ kernel void qwen4_se_gu_swiglu_qmm_q8_g128(
 
     ql_se_swiglu_store_rows(stage_g, stage_u, y, p.M, p.N, y_row, y_col, acc_flag, 32u, tid);
 }
+
+// Optional accelerator for the 248320 x 2048 Q6 head. Each block of 16
+// codes retains 5,5,4,4 bits per quartet. The low 16 bits of each packed
+// quartet occupy a ushort. Its two high bits go into a separate byte plane.
+// The original weights remain available for scoring candidates and logits.
+constant constexpr uint QL_HEAD_BLOCKS = 248320u * 128u;
+
+kernel void qwen4_head_pack(const device uint* w [[buffer(0)]], device uint2* packed [[buffer(1)]],
+                            uint id [[thread_position_in_grid]]) {
+    const uint a = w[3 * id], b = w[3 * id + 1], c = w[3 * id + 2];
+    const uint4 v = uint4(a, (a >> 24) | (b << 8), (b >> 16) | (c << 16), c >> 8);
+    const uint4 q = ((v >> 1) & 31) | ((v >> 2) & 992) | ((v >> 4) & 15360) | ((v >> 6) & 245760);
+    packed[id] = as_type<uint2>(ushort4(q));
+    reinterpret_cast<device uchar*>(packed + QL_HEAD_BLOCKS)[id] =
+        uchar((q.x >> 16) | ((q.y >> 16) << 2) | ((q.z >> 16) << 4) | ((q.w >> 16) << 6));
+}
+
+// Match ql_greedy<1>, including the BF16 conversion before comparison.
+static inline float qwen4_head_value(const device bfloat* x, const device uint* w, const device bfloat* s,
+                                     const device bfloat* b, uint row, uint lane) {
+    float a = 0;
+    for (uint k = lane * 16; k < 2048; k += 512) {
+        half4 q0, q1, q2, q3;
+        ql_unpack16_q6_h4(w + row * 384 + (k >> 4) * 3, q0, q1, q2, q3);
+        const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + k);
+        float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+        float4 xs = (x0 + x1) + (x2 + x3);
+        float sx = (xs.x + xs.y) + (xs.z + xs.w);
+        float d = dot(x0, float4(q0)) + dot(x1, float4(q1)) + dot(x2, float4(q2)) + dot(x3, float4(q3));
+        uint g = row * 32 + (k >> 6);
+        a = fma(float(s[g]), d, fma(float(b[g]), sx, a));
+    }
+    return float(bfloat(simd_sum(a)));
+}
+
+// For code q, the centre is 2*(q>>1)+0.5 or 4*(q>>2)+1.5.
+// Bound the residual by sum |x|*|scale| times 0.5 or 1.5 per code.
+// The extra 0.025 on scale and 0.0004 on bias cover FP32 rounding:
+// two 2048-term sums at unit roundoff 2^-24, with codes at most 63.
+// The absolute floors guard tiny inputs flushed during lane prescaling.
+// Keep extreme and non-finite bounds for the original Q6 evaluation.
+kernel void qwen4_head_coarse(const device bfloat* x [[buffer(0)]], const device uint2* w [[buffer(1)]],
+                              const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
+                              device float* ub [[buffer(4)]], device uint* ids [[buffer(5)]],
+                              device float* threshold [[buffer(6)]], device atomic_uint* count [[buffer(7)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint i = group * 4 + sg;
+    if (i == 0 && lane == 0) {
+        threshold[0] = -INFINITY;
+        atomic_store_explicit(count, 0u, memory_order_relaxed);
+    }
+    float best = -INFINITY;
+    uint bestID = 0;
+    for (uint row = i * 4; row < 248320; row += 4096) {
+        float a[4] = {}, e[4] = {};
+        for (uint k = lane * 16; k < 2048; k += 512) {
+            const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + k);
+            float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sx = (xs.x + xs.y) + (xs.z + xs.w);
+            float4 av = abs(x0) + abs(x1) + abs(x2) + abs(x3);
+            float ax = dot(av, float4(1.0f));
+            float eb = dot(av, float4(0.525f, 0.525f, 1.525f, 1.525f)) + 1e-27f;
+            float bias_guard = ax * 0.0004f + 1e-27f;
+            // Q6 computes the dot before applying its scale. A tiny scale
+            // cannot recover a dot that already overflowed in FP32.
+            float guard = as_type<uint>(ax) >= as_type<uint>(1e34f) ? INFINITY : ax * 1e-28f;
+            float extra_bias = xs.z + xs.w;
+            const float4 m = float4(1.0f, 0.03125f, 0.001953125f, 0.0001220703125f);
+            float4 u[4] = {x0 * m, x1 * m, x2 * m, x3 * m};
+            #pragma unroll
+            for (uint t = 0; t < 4; t++) {
+                const ushort4 codes = as_type<ushort4>(w[(row + t) * 128 + (k >> 4)]);
+                const uint extra =
+                    reinterpret_cast<const device uchar*>(w + QL_HEAD_BLOCKS)[(row + t) * 128 + (k >> 4)];
+                float d = 0;
+                #pragma unroll
+                for (uint j = 0; j < 4; j++) {
+                    const uint v = uint(codes[j]) | (((extra >> (2 * j)) & 3u) << 16);
+                    d += dot(u[j], float4(v & 31u, v & 992u, v & 15360u, v & 245760u));
+                }
+                const uint g = (row + t) * 32 + (k >> 6);
+                float sc = float(s[g]), bi = float(b[g]);
+                a[t] = fma(2.f * sc, d, fma(sc, extra_bias, fma(fma(0.5f, sc, bi), sx, a[t])));
+                e[t] += eb * abs(sc) + bias_guard * abs(bi) + guard;
+            }
+        }
+        #pragma unroll
+        for (uint t = 0; t < 4; t++) {
+            float v = simd_sum(a[t]), err = simd_sum(e[t]);
+            if (lane == 0) {
+                ub[row + t] =
+                    as_type<uint>(err) >= as_type<uint>(1e28f) ? INFINITY : float(bfloat(v + err + 0.0002f));
+                if (v > best) {
+                    best = v;
+                    bestID = row + t;
+                }
+            }
+        }
+    }
+    if (lane == 0) ids[i] = bestID;
+}
+
+// Score one estimate per SIMD group in the original Q6 format. Positive
+// floats sort by their signed bits. If none qualify, retain every row.
+kernel void qwen4_head_seed(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
+                            const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
+                            const device uint* ids [[buffer(4)]], device atomic_int* threshold [[buffer(5)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    float v = qwen4_head_value(x, w, s, b, ids[group * 4 + sg], lane);
+    if (lane == 0 && as_type<int>(v) > 0 && as_type<int>(v) <= 0x7f800000)
+        atomic_fetch_max_explicit(threshold, as_type<int>(v), memory_order_relaxed);
+}
+
+// Reuse the seed buffer. It has space for every row, including tied scores.
+kernel void qwen4_head_filter(const device float* ub [[buffer(0)]],
+                              const device float* threshold [[buffer(1)]], device uint* ids [[buffer(2)]],
+                              device atomic_uint* count [[buffer(3)]], uint idx [[thread_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint keep = ub[idx] >= threshold[0] || (as_type<uint>(ub[idx]) & 0x7fffffffu) >= 0x7f800000u;
+    uint n = simd_sum(keep), off = simd_prefix_exclusive_sum(keep), p = 0;
+    if (lane == 0 && n) p = atomic_fetch_add_explicit(count, n, memory_order_relaxed);
+    p = simd_broadcast_first(p);
+    if (keep) ids[p + off] = idx;
+}
+
+// Atomic compaction is unordered. Break ties by the original token ID.
+kernel void qwen4_head_refine(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
+                              const device bfloat* s [[buffer(2)]], const device bfloat* b [[buffer(3)]],
+                              const device uint* ids [[buffer(4)]], const device uint* count [[buffer(5)]],
+                              device float* values [[buffer(6)]], device int* out_ids [[buffer(7)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint g = group * 4 + sg;
+    float best = -INFINITY;
+    int bestID = -1;
+    for (uint p = g; p < count[0]; p += 1024) {
+        int row = ids[p];
+        float v = qwen4_head_value(x, w, s, b, row, lane);
+        if ((as_type<uint>(v) & 0x7fffffffu) <= 0x7f800000u &&
+            (bestID < 0 || v > best || (v == best && row < bestID))) {
+            best = v;
+            bestID = row;
+        }
+    }
+    if (lane == 0) {
+        values[g] = best;
+        out_ids[g] = bestID;
+    }
+}

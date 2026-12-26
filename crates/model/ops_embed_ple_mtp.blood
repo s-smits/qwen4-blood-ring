@@ -606,6 +606,7 @@ priv fn encode_greedy_head(
     batch: u32,
     vocab_size: u32,
     projection: Option<QLinearWeights>,
+    msb: Option<qwen4_metal.BufferRef> = .None,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if batch == 0u32 || vocab_size == 0u32 {
         return
@@ -625,14 +626,36 @@ priv fn encode_greedy_head(
         return
     }
 
-    let num_blocks: u32 = if projection.is_some() { (vocab_size + 7u32) / 8u32 } else { 128u32 }
+    // Only the canonical Q6 head has a packed scan copy. Reserve space for
+    // all candidates so even a complete tie never overflows the arena.
+    let prune = batch == 1u32 && vocab_size == 248320u32 && scratch.remaining() >= 2_100_000u64
+        && projection.is_some() && match msb { .Some(b) => b.len >= 248320u64 * 1152u64, .None => false }
+    let num_blocks: u32 = if prune { 1024u32 }
+        else if projection.is_some() { (vocab_size + 7u32) / 8u32 } else { 128u32 }
     let saved_off: u64 = scratch.offset
     let partial_count: u64 = batch.to_u64() * num_blocks.to_u64()
     let partial_vals = scratch.alloc(partial_count * 4u64)?
     let partial_idxs = scratch.alloc(partial_count * 4u64)?
     let params = pack_epm_argmax_params(batch, vocab_size, num_blocks, write_vals)
 
-    if projection is .Some(w) {
+    if prune && projection is .Some(w) && msb is .Some(high) {
+        let ub = scratch.alloc(248320u64 * 4u64)?
+        let ids = scratch.alloc(248320u64 * 4u64)?
+        let lb = scratch.alloc(4u64)?
+        let count = scratch.alloc(4u64)?
+        cmd.set_pso(ctx, "qwen4_head_coarse")?
+        cmd.set_bufs(0u64, [logits_buf, high, w.s, w.b, ub, ids, lb, count])?
+        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.set_pso(ctx, "qwen4_head_seed")?
+        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, lb])?
+        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.set_pso(ctx, "qwen4_head_filter")?
+        cmd.set_bufs(0u64, [ub, lb, ids, count])?
+        cmd.dispatch_tg(1940u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        cmd.set_pso(ctx, "qwen4_head_refine")?
+        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs])?
+        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    } else if projection is .Some(w) {
         let q = pack_qlinear_params(batch, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
         cmd.set_pso(ctx, if batch == 2u32 { "qwen4_q6_greedy_pair" } else { "qwen4_q6_greedy" })?
         cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, partial_vals, partial_idxs])?
