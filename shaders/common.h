@@ -47,7 +47,7 @@ constant constexpr uint Q4_MOE_SHARED_INTER = 512u;
 constant constexpr float Q4_RMS_EPS         = 1e-6f;
 constant constexpr float Q4_LOG2E           = 1.4426950408889634f;
 
-// KV cache quantization modes (matching Architecture Spec)
+// KV cache quantization modes
 constant constexpr uint Q4_KV_MODE_BF16     = 0u;
 constant constexpr uint Q4_KV_MODE_Q4       = 4u;
 constant constexpr uint Q4_KV_MODE_Q8       = 8u;
@@ -60,25 +60,55 @@ constant constexpr uint Q4_FMT_Q8_G64       = 2u;
 constant constexpr uint Q4_FMT_Q8_G128      = 3u;
 
 // ============================================================================
-// 2. BF16 Conversion, Fast Math, Activations & Simdgroup Reductions
+// 2. BF16 Load/Store/Rounding & Activations
 // ============================================================================
+
+static inline float q4_bf16_to_f32(ushort h) {
+    return as_type<float>(uint(h) << 16u);
+}
+
+static inline float4 q4_u16x4_to_f4(ushort4 h) {
+    return as_type<float4>(uint4(h) << 16u);
+}
 
 // Fast 64-bit coalesced load of 4 BF16 values into float4 (caller guarantees 8B alignment).
 static inline float4 q4_ld_bf16x4(const device bfloat* p) {
-    const ushort4 h = *reinterpret_cast<const device ushort4*>(p);
-    return float4(
-        as_type<float>(uint(h.x) << 16u),
-        as_type<float>(uint(h.y) << 16u),
-        as_type<float>(uint(h.z) << 16u),
-        as_type<float>(uint(h.w) << 16u)
-    );
+    return q4_u16x4_to_f4(*reinterpret_cast<const device ushort4*>(p));
 }
 
 // Fast 64-bit coalesced store of float4 into 4 BF16 values (caller guarantees 8B alignment).
 static inline void q4_st_bf16x4(device bfloat* p, float4 v) {
-    *reinterpret_cast<device vec<bfloat, 4>*>(p) = vec<bfloat, 4>(
-        bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w)
-    );
+    *reinterpret_cast<device bfloat4*>(p) = bfloat4(v);
+}
+
+static inline void q4_uint4_to_f32x2(uint4 raw, thread float4& lo, thread float4& hi) {
+    lo = q4_u16x4_to_f4(as_type<ushort4>(raw.xy));
+    hi = q4_u16x4_to_f4(as_type<ushort4>(raw.zw));
+}
+
+static inline void q4_ld_bf16x8(const device bfloat* p, thread float4& lo, thread float4& hi) {
+    q4_uint4_to_f32x2(*reinterpret_cast<const device uint4*>(p), lo, hi);
+}
+
+static inline uint4 q4_pack_bf16x8(float4 lo, float4 hi) {
+    return uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
+}
+
+static inline void q4_st_bf16x8(device bfloat* p, float4 lo, float4 hi) {
+    *reinterpret_cast<device uint4*>(p) = q4_pack_bf16x8(lo, hi);
+}
+
+// Force exact IEEE-754 RNE BF16 round-trip without fast-math fpext(fptrunc(x)) elision.
+static inline float q4_round_bf16(float x) {
+    return q4_bf16_to_f32(as_type<ushort>(bfloat(x)));
+}
+
+static inline float4 q4_round_bf16x4(float4 v) {
+    return q4_u16x4_to_f4(as_type<ushort4>(bfloat4(v)));
+}
+
+static inline half4 q4_clamp_h4(float4 v) {
+    return half4(clamp(v, -65504.0f, 65504.0f));
 }
 
 // MLX evaluates each arithmetic step of sigmoid in the input dtype.
@@ -103,12 +133,21 @@ static inline float q4_sigmoid_fast(float x) {
 // 3. Exact MLX Little-Endian Affine Dequantization & Dot Helpers
 // ============================================================================
 
+// Exact 0-ULP half2 SWAR unpack of 4 unsigned Q8 bytes into half4 / float4 (zero SFU I2F stalls).
+static inline half4 q4_q8_unpack4_h4(uint word) {
+    const half2 lo = as_type<half2>((word & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
+    const half2 hi = as_type<half2>(((word >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
+    return half4(lo.x, hi.x, lo.y, hi.y);
+}
+
+static inline float4 q4_q8_unpack_swar(uint word) {
+    return float4(q4_q8_unpack4_h4(word));
+}
+
 // Fast 4-element Q8 dequant helper (used by Zinc shared-expert router gate).
 static inline float4 q4_dequant_q8_x4(uint32_t w, float sc, float bi) {
     return fma(float4(as_type<uchar4>(w)), sc, bi);
 }
-
-// ---- 3e. Fast 16-element affine dot-product helpers (Zinc / M1 QMV) ----
 
 // Pre-scale 16 BF16 activations by exact powers of two (1, 1/16, 1/256, 1/4096) for
 // shift-free Q4 nibble masking; returns sum(x[0..15]) for the affine bias term.
@@ -157,114 +196,48 @@ struct Q4Affine {
 // Plain 16-element BF16 -> float4 load + sum for zero-I2F half2 SWAR Q4 dot products.
 static inline float q4_q4_load16_swar(const device bfloat* x, thread float4* xv) {
     #pragma clang fp reassociate(off)
-    const float4 v0 = q4_ld_bf16x4(x +  0u);
-    const float4 v1 = q4_ld_bf16x4(x +  4u);
-    const float4 v2 = q4_ld_bf16x4(x +  8u);
-    const float4 v3 = q4_ld_bf16x4(x + 12u);
-    xv[0] = v0; xv[1] = v1; xv[2] = v2; xv[3] = v3;
-    float s = (v0.x + v0.y) + (v0.z + v0.w);
-    s += (v1.x + v1.y) + (v1.z + v1.w);
-    s += (v2.x + v2.y) + (v2.z + v2.w);
-    s += (v3.x + v3.y) + (v3.z + v3.w);
+    float s = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 v = q4_ld_bf16x4(x + 4u * i);
+        xv[i] = v;
+        s += (v.x + v.y) + (v.z + v.w);
+    }
     return s;
 }
 
-static inline void q4_q4_unpack16_swar(uint2 p, thread half4& q0, thread half4& q1, thread half4& q2, thread half4& q3) {
-    const uint w0 = p.x, w1 = p.y;
-    const half2 p04 = as_type<half2>((w0 & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p15 = as_type<half2>(((w0 >>  4u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p26 = as_type<half2>(((w0 >>  8u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p37 = as_type<half2>(((w0 >> 12u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+static inline void q4_q4_unpack8_swar(uint w, thread half4& q0, thread half4& q1) {
+    const half2 p04 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const half2 p15 = as_type<half2>(((w >>  4u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const half2 p26 = as_type<half2>(((w >>  8u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const half2 p37 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
     q0 = half4(p04.x, p15.x, p26.x, p37.x);
     q1 = half4(p04.y, p15.y, p26.y, p37.y);
-    const half2 r04 = as_type<half2>((w1 & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 r15 = as_type<half2>(((w1 >>  4u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 r26 = as_type<half2>(((w1 >>  8u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 r37 = as_type<half2>(((w1 >> 12u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    q2 = half4(r04.x, r15.x, r26.x, r37.x);
-    q3 = half4(r04.y, r15.y, r26.y, r37.y);
+}
+
+static inline void q4_q4_unpack16_swar(uint2 p, thread half4& q0, thread half4& q1, thread half4& q2, thread half4& q3) {
+    q4_q4_unpack8_swar(p.x, q0, q1);
+    q4_q4_unpack8_swar(p.y, q2, q3);
 }
 
 // Single-token zero-I2F half2 SWAR Q4 dot16: sc * dot(q, x) + bi * sx.
-// Preserves exact sequential 0..15 FMA order of q4_q4_dot16 for 0-ULP MLX parity.
+// Preserves exact sequential 0..15 FMA order for 0-ULP MLX parity.
 static inline float q4_q4_dot16_swar(uint2 p, const thread float4* xv, float2 sb, float sx) {
-    half4 q0, q1, q2, q3;
-    q4_q4_unpack16_swar(p, q0, q1, q2, q3);
+    half4 q[4];
+    q4_q4_unpack16_swar(p, q[0], q[1], q[2], q[3]);
     float acc = 0.0f;
-    acc = fma(float(q0.x), xv[0].x, acc);
-    acc = fma(float(q0.y), xv[0].y, acc);
-    acc = fma(float(q0.z), xv[0].z, acc);
-    acc = fma(float(q0.w), xv[0].w, acc);
-    acc = fma(float(q1.x), xv[1].x, acc);
-    acc = fma(float(q1.y), xv[1].y, acc);
-    acc = fma(float(q1.z), xv[1].z, acc);
-    acc = fma(float(q1.w), xv[1].w, acc);
-    acc = fma(float(q2.x), xv[2].x, acc);
-    acc = fma(float(q2.y), xv[2].y, acc);
-    acc = fma(float(q2.z), xv[2].z, acc);
-    acc = fma(float(q2.w), xv[2].w, acc);
-    acc = fma(float(q3.x), xv[3].x, acc);
-    acc = fma(float(q3.y), xv[3].y, acc);
-    acc = fma(float(q3.z), xv[3].z, acc);
-    acc = fma(float(q3.w), xv[3].w, acc);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        acc = fma(float(q[i].x), xv[i].x, acc);
+        acc = fma(float(q[i].y), xv[i].y, acc);
+        acc = fma(float(q[i].z), xv[i].z, acc);
+        acc = fma(float(q[i].w), xv[i].w, acc);
+    }
     return fma(sb.x, acc, sb.y * sx);
 }
 
-// 4-way interleaved zero-I2F SWAR Q4 dot16 for 4 independent rows sharing one xv[4]/sx:
-// preserves exact sequential 0..15 FMA order per output (0-ULP exact) while hiding 4-cycle Apple7 FMA latency.
-static inline void q4_q4_dot16_4way_swar(
-    uint2 p0, uint2 p1, uint2 p2, uint2 p3,
-    const thread float4* xv,
-    float2 sb0, float2 sb1, float2 sb2, float2 sb3,
-    float sx,
-    thread float& o0, thread float& o1, thread float& o2, thread float& o3
-) {
-    half4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
-    q4_q4_unpack16_swar(p0, a0, a1, a2, a3);
-    q4_q4_unpack16_swar(p1, b0, b1, b2, b3);
-    q4_q4_unpack16_swar(p2, c0, c1, c2, c3);
-    q4_q4_unpack16_swar(p3, d0, d1, d2, d3);
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    float x = xv[0].x;
-    s0 = fma(float(a0.x), x, s0); s1 = fma(float(b0.x), x, s1); s2 = fma(float(c0.x), x, s2); s3 = fma(float(d0.x), x, s3);
-    x = xv[0].y;
-    s0 = fma(float(a0.y), x, s0); s1 = fma(float(b0.y), x, s1); s2 = fma(float(c0.y), x, s2); s3 = fma(float(d0.y), x, s3);
-    x = xv[0].z;
-    s0 = fma(float(a0.z), x, s0); s1 = fma(float(b0.z), x, s1); s2 = fma(float(c0.z), x, s2); s3 = fma(float(d0.z), x, s3);
-    x = xv[0].w;
-    s0 = fma(float(a0.w), x, s0); s1 = fma(float(b0.w), x, s1); s2 = fma(float(c0.w), x, s2); s3 = fma(float(d0.w), x, s3);
-    x = xv[1].x;
-    s0 = fma(float(a1.x), x, s0); s1 = fma(float(b1.x), x, s1); s2 = fma(float(c1.x), x, s2); s3 = fma(float(d1.x), x, s3);
-    x = xv[1].y;
-    s0 = fma(float(a1.y), x, s0); s1 = fma(float(b1.y), x, s1); s2 = fma(float(c1.y), x, s2); s3 = fma(float(d1.y), x, s3);
-    x = xv[1].z;
-    s0 = fma(float(a1.z), x, s0); s1 = fma(float(b1.z), x, s1); s2 = fma(float(c1.z), x, s2); s3 = fma(float(d1.z), x, s3);
-    x = xv[1].w;
-    s0 = fma(float(a1.w), x, s0); s1 = fma(float(b1.w), x, s1); s2 = fma(float(c1.w), x, s2); s3 = fma(float(d1.w), x, s3);
-    x = xv[2].x;
-    s0 = fma(float(a2.x), x, s0); s1 = fma(float(b2.x), x, s1); s2 = fma(float(c2.x), x, s2); s3 = fma(float(d2.x), x, s3);
-    x = xv[2].y;
-    s0 = fma(float(a2.y), x, s0); s1 = fma(float(b2.y), x, s1); s2 = fma(float(c2.y), x, s2); s3 = fma(float(d2.y), x, s3);
-    x = xv[2].z;
-    s0 = fma(float(a2.z), x, s0); s1 = fma(float(b2.z), x, s1); s2 = fma(float(c2.z), x, s2); s3 = fma(float(d2.z), x, s3);
-    x = xv[2].w;
-    s0 = fma(float(a2.w), x, s0); s1 = fma(float(b2.w), x, s1); s2 = fma(float(c2.w), x, s2); s3 = fma(float(d2.w), x, s3);
-    x = xv[3].x;
-    s0 = fma(float(a3.x), x, s0); s1 = fma(float(b3.x), x, s1); s2 = fma(float(c3.x), x, s2); s3 = fma(float(d3.x), x, s3);
-    x = xv[3].y;
-    s0 = fma(float(a3.y), x, s0); s1 = fma(float(b3.y), x, s1); s2 = fma(float(c3.y), x, s2); s3 = fma(float(d3.y), x, s3);
-    x = xv[3].z;
-    s0 = fma(float(a3.z), x, s0); s1 = fma(float(b3.z), x, s1); s2 = fma(float(c3.z), x, s2); s3 = fma(float(d3.z), x, s3);
-    x = xv[3].w;
-    s0 = fma(float(a3.w), x, s0); s1 = fma(float(b3.w), x, s1); s2 = fma(float(c3.w), x, s2); s3 = fma(float(d3.w), x, s3);
-    o0 += fma(sb0.x, s0, sb0.y * sx);
-    o1 += fma(sb1.x, s1, sb1.y * sx);
-    o2 += fma(sb2.x, s2, sb2.y * sx);
-    o3 += fma(sb3.x, s3, sb3.y * sx);
-}
-
 // Paired-token zero-I2F half2 SWAR Q4 dot16 (1 weight load + 1 SWAR unpack amortized across 2 tokens).
-// Preserves exact sequential 0..15 FMA order of q4_q4_dot16_x2 for 0-ULP MLX parity.
+// Preserves exact sequential 0..15 FMA order for 0-ULP MLX parity.
 static inline void q4_q4_dot16_x2_swar(
     uint2 p,
     const thread float4* xv0, float s0,
@@ -272,171 +245,77 @@ static inline void q4_q4_dot16_x2_swar(
     float2 sb,
     thread float& o0, thread float& o1
 ) {
-    half4 q0, q1, q2, q3;
-    q4_q4_unpack16_swar(p, q0, q1, q2, q3);
-    const float4 f0 = float4(q0), f1 = float4(q1), f2 = float4(q2), f3 = float4(q3);
+    half4 q[4];
+    q4_q4_unpack16_swar(p, q[0], q[1], q[2], q[3]);
     float a0 = 0.0f, a1 = 0.0f;
-    a0 = fma(f0.x, xv0[0].x, a0); a1 = fma(f0.x, xv1[0].x, a1);
-    a0 = fma(f0.y, xv0[0].y, a0); a1 = fma(f0.y, xv1[0].y, a1);
-    a0 = fma(f0.z, xv0[0].z, a0); a1 = fma(f0.z, xv1[0].z, a1);
-    a0 = fma(f0.w, xv0[0].w, a0); a1 = fma(f0.w, xv1[0].w, a1);
-    a0 = fma(f1.x, xv0[1].x, a0); a1 = fma(f1.x, xv1[1].x, a1);
-    a0 = fma(f1.y, xv0[1].y, a0); a1 = fma(f1.y, xv1[1].y, a1);
-    a0 = fma(f1.z, xv0[1].z, a0); a1 = fma(f1.z, xv1[1].z, a1);
-    a0 = fma(f1.w, xv0[1].w, a0); a1 = fma(f1.w, xv1[1].w, a1);
-    a0 = fma(f2.x, xv0[2].x, a0); a1 = fma(f2.x, xv1[2].x, a1);
-    a0 = fma(f2.y, xv0[2].y, a0); a1 = fma(f2.y, xv1[2].y, a1);
-    a0 = fma(f2.z, xv0[2].z, a0); a1 = fma(f2.z, xv1[2].z, a1);
-    a0 = fma(f2.w, xv0[2].w, a0); a1 = fma(f2.w, xv1[2].w, a1);
-    a0 = fma(f3.x, xv0[3].x, a0); a1 = fma(f3.x, xv1[3].x, a1);
-    a0 = fma(f3.y, xv0[3].y, a0); a1 = fma(f3.y, xv1[3].y, a1);
-    a0 = fma(f3.z, xv0[3].z, a0); a1 = fma(f3.z, xv1[3].z, a1);
-    a0 = fma(f3.w, xv0[3].w, a0); a1 = fma(f3.w, xv1[3].w, a1);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 f = float4(q[i]);
+        a0 = fma(f.x, xv0[i].x, a0);
+        a1 = fma(f.x, xv1[i].x, a1);
+        a0 = fma(f.y, xv0[i].y, a0);
+        a1 = fma(f.y, xv1[i].y, a1);
+        a0 = fma(f.z, xv0[i].z, a0);
+        a1 = fma(f.z, xv1[i].z, a1);
+        a0 = fma(f.w, xv0[i].w, a0);
+        a1 = fma(f.w, xv1[i].w, a1);
+    }
     o0 += fma(sb.x, a0, sb.y * s0);
     o1 += fma(sb.x, a1, sb.y * s1);
 }
 
 // ============================================================================
 // 4. 16-Byte-Aligned @repr(C) Kernel Parameter Structs
-//    Every struct uses strictly 4-byte scalar fields (uint32_t / float) padded
-//    to a 16-byte multiple so Blood `@repr(C)` structs match 1:1 with zero
-//    implicit padding or alignment divergence.
 // ============================================================================
 
-// Quantized / BF16 linear projection: Y[M, N] = X[M, K] @ W[N, K]^T
-// Exact size: 32 bytes (align 16)
 struct alignas(16) QLinearParams {
-    uint32_t M;           // [0]  Batch * seq rows
-    uint32_t N;           // [4]  Output features (rows of W)
-    uint32_t K;           // [8]  Input features (unpacked cols of W)
-    uint32_t bits;        // [12] 4, 6, 8 (affine quantized) or 16 (dense BF16)
-    uint32_t group_size;  // [16] 64 or 128 (0 for dense BF16)
-    uint32_t w_stride;    // [20] u32 words per row of W: (K * bits) / 32 (or K for BF16)
-    uint32_t g_stride;    // [24] Scale/bias entries per row: K / group_size
-    uint32_t flags;       // [28] bit0: accumulate into Y, bit1: SiLU epilogue
+    uint32_t M, N, K, bits, group_size, w_stride, g_stride, flags;
 };
 static_assert(sizeof(QLinearParams) == 32u, "QLinearParams must be 32 bytes");
 
-// Fused up-to-4-way quantized projection sharing 1 pass over X[M, K]
-// (GDN QKVZBA: 8192/4096/32/32; QSA QKVI: 8192/512/512/640; Shared GU: 512/512/0/0)
-// Exact size: 48 bytes (align 16)
 struct alignas(16) QLinearFused4Params {
-    uint32_t M;           // [0]  Batch * seq rows
-    uint32_t K;           // [4]  Input features
-    uint32_t N0;          // [8]  Output rows of projection 0
-    uint32_t N1;          // [12] Output rows of projection 1
-    uint32_t N2;          // [16] Output rows of projection 2 (0 if unused)
-    uint32_t N3;          // [20] Output rows of projection 3 (0 if unused)
-    uint32_t bits;        // [24] 4, 6, or 8
-    uint32_t group_size;  // [28] 64 or 128
-    uint32_t w_stride;    // [32] u32 words per row of W: (K * bits) / 32
-    uint32_t g_stride;    // [36] Scale/bias entries per row: K / group_size
-    uint32_t n_total;     // [40] Total output rows: N0 + N1 + N2 + N3
-    uint32_t flags;       // [44] bit0: split outputs vs packed, bit1: SwiGLU(0, 1)
+    uint32_t M, K, N0, N1, N2, N3, bits, group_size, w_stride, g_stride, n_total, flags;
 };
 static_assert(sizeof(QLinearFused4Params) == 48u, "QLinearFused4Params must be 48 bytes");
 
-// Zinc v3_pairs pure-Q4 fused MoE (router, topk_pairs, gu_pairs, down_pairs)
-// Exact size: 32 bytes (align 16)
 struct alignas(16) ZincParams {
-    uint32_t num_tokens;  // [0]  T (active rows)
-    uint32_t hidden_size; // [4]  2048
-    uint32_t inter_size;  // [8]  512 (moe_intermediate_size)
-    uint32_t num_experts; // [12] 256
-    uint32_t top_k;       // [16] 8
-    uint32_t group_size;  // [20] 64 (switch_mlp Q4 group size)
-    uint32_t num_pairs;   // [24] (num_tokens + 1) / 2
-    uint32_t flags;       // [28] bits 0..4: routing/shared options, bits 5..7: packed gate/up/down
+    uint32_t num_tokens, hidden_size, inter_size, num_experts, top_k, group_size, num_pairs, flags;
 };
 static_assert(sizeof(ZincParams) == 32u, "ZincParams must be 32 bytes");
 
-// Multi-row Hyper-Connections (stream norm, down/inject, up/mix, residual write)
-// Exact size: 48 bytes (align 16)
 struct alignas(16) HcParams {
-    uint32_t rows;        // [0]  Batch * seq rows T
-    uint32_t hidden_size; // [4]  H = 2048
-    uint32_t hc_count;    // [8]  HC = 4 (stream width K = HC * H = 8192)
-    uint32_t hc_lowrank;  // [12] R = 256
-    uint32_t bits_down;   // [16] Bit-width of down_proj / inject_proj (8, 6, or 4)
-    uint32_t gs_down;     // [20] Group size of down_proj / inject_proj (64 or 128)
-    uint32_t bits_up;     // [24] Bit-width of up_proj (8, 6, or 4)
-    uint32_t gs_up;       // [28] Group size of up_proj (64 or 128)
-    float    eps;         // [32] RMSNorm epsilon (1e-6f)
-    uint32_t has_inject;  // [36] 1 for decoder layer HC, 0 for final mixer
-    uint32_t has_write;   // [40] 1 if fusing pending (branch, gate) residual write
-    uint32_t flags;       // [44] bit0: zero-centered norm weights (1 = 1+w)
+    uint32_t rows, hidden_size, hc_count, hc_lowrank, bits_down, gs_down, bits_up, gs_up;
+    float    eps;
+    uint32_t has_inject, has_write, flags;
 };
 static_assert(sizeof(HcParams) == 48u, "HcParams must be 48 bytes");
 
-// Gated Delta Net decode (S=1), speculative verify (S=2..16), batched verify, & prefill prework/norm-gate
-// Exact size: 48 bytes (align 16)
 struct alignas(16) GdnVerifyParams {
-    uint32_t batch;       // [0]  Batch size B (>= 1)
-    uint32_t steps;       // [4]  Sequence steps S (1=decode, 2..16=verify, L=prefill prework)
-    uint32_t hk;          // [8]  Key heads (16)
-    uint32_t hv;          // [12] Value heads (32)
-    uint32_t dk;          // [16] Key head dim (128)
-    uint32_t dv;          // [20] Value head dim (128)
-    uint32_t conv_dim;    // [24] Conv channels C = 2*HK*DK + HV*DV (8192)
-    uint32_t proj_stride; // [28] Stride per token in fused proj buffer (12352)
-    float    q_scale;     // [32] Query scale = 1 / sqrt(dk) (0.0883883476f)
-    float    norm_eps;    // [36] Gated RMSNorm epsilon (1e-6f)
-    float    l2_eps;      // [40] Q/K L2 normalization epsilon (1e-6f)
-    uint32_t flags;       // [44] bit0: write conv window, bit1: write step states, bit2: SiLU gate (0=sigmoid)
+    uint32_t batch, steps, hk, hv, dk, dv, conv_dim, proj_stride;
+    float    q_scale, norm_eps, l2_eps;
+    uint32_t flags;
 };
 static_assert(sizeof(GdnVerifyParams) == 48u, "GdnVerifyParams must be 48 bytes");
 
-// OXIL WY Block-16 GDN Prefill (solve16 & scan16 with simdgroup_float8x8)
-// Exact size: 32 bytes (align 16)
 struct alignas(16) GdnWyParams {
-    uint32_t batch;       // [0]  Batch size B
-    uint32_t seq_len;     // [4]  Prefill length L
-    uint32_t hk;          // [8]  Key heads (16)
-    uint32_t hv;          // [12] Value heads (32)
-    uint32_t head_dim;    // [16] Head dim D = DK = DV (128)
-    uint32_t num_blocks;  // [20] (seq_len + 15) / 16
-    uint32_t sol_stride;  // [24] Floats per block solution (544 = Q4_GDN_SOL_FLOATS)
-    uint32_t flags;       // [28] bit0: has_init_state (1 = load state_in, 0 = zero init)
+    uint32_t batch, seq_len, hk, hv, head_dim, num_blocks, sol_stride, flags;
 };
 static_assert(sizeof(GdnWyParams) == 32u, "GdnWyParams must be 32 bytes");
 
-// Qwen Sparse Attention (prep_qk + MRoPE + KV quantize + indexer score/radix + Split-K SDPA + gate)
-// Exact size: 80 bytes (align 16)
 struct alignas(16) QsaParams {
-    uint32_t seq_len;        // [0]  Query rows L
-    uint32_t past_len;       // [4]  Cached KV token count prior to this step
-    uint32_t hq;             // [8]  Query heads (16)
-    uint32_t hkv;            // [12] KV heads (2; GQA = hq / hkv = 8)
-    uint32_t head_dim;       // [16] Attention head dim (256)
-    uint32_t rot_dim;        // [20] Partial RoPE rotary dim (64)
-    uint32_t idx_hq;         // [24] Indexer query heads (4)
-    uint32_t idx_head_dim;   // [28] Indexer head dim (128)
-    uint32_t compress_ratio; // [32] Indexer block compression ratio (4)
-    uint32_t block_topk;     // [36] Selected complete blocks (512 = 2048 / 4)
-    uint32_t max_blocks;     // [40] Pooled indexer blocks stride (need_blocks)
-    uint32_t max_sel;        // [44] Selected token stride (block_topk * ratio + ratio - 1 = 2051)
-    uint32_t kv_capacity;    // [48] Physical KV cache sequence stride (tokens per KV head)
-    uint32_t n_splits;       // [52] Split-K partition count (1, 2, 8, or 16)
-    uint32_t kv_mode;        // [56] 0=BF16, 4=Q4g64, 8=Q8g64, 84=K8/V4g64
-    uint32_t flags;          // [60] bit0: sparse, bit1: causal, bit2: 3D mRoPE
-    float    attn_scale;     // [64] 1 / sqrt(head_dim) = 0.0625f
-    float    idx_divisor;    // [68] sqrt(idx_head_dim) = 11.3137085f
-    float    rms_eps;        // [72] Q/K RMSNorm epsilon (1e-6f)
-    float    rope_theta;     // [76] RoPE base frequency (1e7f)
+    uint32_t seq_len, past_len, hq, hkv, head_dim, rot_dim, idx_hq, idx_head_dim;
+    uint32_t compress_ratio, block_topk, max_blocks, max_sel, kv_capacity, n_splits, kv_mode, flags;
+    float    attn_scale, idx_divisor, rms_eps, rope_theta;
 };
 static_assert(sizeof(QsaParams) == 80u, "QsaParams must be 80 bytes");
 
-// Exact 0-ULP half2 SWAR unpack of 4 unsigned Q8 bytes into float4 (zero uint->float SFU stalls).
-static inline float4 q4_q8_unpack_swar(uint word) {
-    const half2 lo = as_type<half2>((word & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
-    const half2 hi = as_type<half2>(((word >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1024.0h;
-    return float4(lo.x, hi.x, lo.y, hi.y);
-}
+// ============================================================================
+// 5. Shared Q8 Multi-Row Decode Primitives (QLinear + Zinc Shared Expert)
+// ============================================================================
 
-// Q8 decode reuses the weights across requests without changing the
-// eight-value lane traversal or FP32 sum order of an isolated request.
-// Keeps BF16 activations packed in ushort4 (-24 regs vs float4) and interleaves
-// the ROWS independent token FMA chains across elements 0..7 to hide Apple7 latency.
+// Q8 decode reuses weights across requests without changing the eight-value lane
+// traversal or FP32 sum order of an isolated request. Keeps BF16 activations packed
+// in ushort4 (-24 regs vs float4) and interleaves ROWS independent FMA chains.
 template<uint GS_SH, uint ROWS>
 static inline void q4_q8_rows4(
     const device bfloat* x, const device uint* w,
@@ -454,8 +333,7 @@ static inline void q4_q8_rows4(
             const ushort4 h0 = xt[0], h1 = xt[1];
             h0_r[t] = h0;
             h1_r[t] = h1;
-            const float4 v0 = as_type<float4>(uint4(h0) << 16u);
-            const float4 v1 = as_type<float4>(uint4(h1) << 16u);
+            const float4 v0 = q4_u16x4_to_f4(h0), v1 = q4_u16x4_to_f4(h1);
             float s = 0.0f;
             s += v0.x; s += v0.y; s += v0.z; s += v0.w;
             s += v1.x; s += v1.y; s += v1.z; s += v1.w;
@@ -468,12 +346,11 @@ static inline void q4_q8_rows4(
             const uint2 c = *reinterpret_cast<const device uint2*>(w + row * Kw + (k >> 2u));
             const float4 flo = q4_q8_unpack_swar(c.x);
             const float4 fhi = q4_q8_unpack_swar(c.y);
-            const float sc = float(scales[off]);
-            const float bi = float(biases[off]);
+            const float sc = float(scales[off]), bi = float(biases[off]);
             float dq[ROWS] = {};
             #pragma unroll
             for (uint t = 0u; t < ROWS; ++t) {
-                const float4 v0 = as_type<float4>(uint4(h0_r[t]) << 16u);
+                const float4 v0 = q4_u16x4_to_f4(h0_r[t]);
                 dq[t] = fma(v0.x, flo.x, dq[t]);
                 dq[t] = fma(v0.y, flo.y, dq[t]);
                 dq[t] = fma(v0.z, flo.z, dq[t]);
@@ -481,7 +358,7 @@ static inline void q4_q8_rows4(
             }
             #pragma unroll
             for (uint t = 0u; t < ROWS; ++t) {
-                const float4 v1 = as_type<float4>(uint4(h1_r[t]) << 16u);
+                const float4 v1 = q4_u16x4_to_f4(h1_r[t]);
                 dq[t] = fma(v1.x, fhi.x, dq[t]);
                 dq[t] = fma(v1.y, fhi.y, dq[t]);
                 dq[t] = fma(v1.z, fhi.z, dq[t]);
@@ -512,8 +389,8 @@ static inline void q4_q8_decode4(
     else q4_q8_rows4<GS_SH, 4u>(x, w, scales, biases, K, Kw, Kg, row, lane, out);
 }
 
-// Gate/up use two weight banks. Down uses two adjacent rows of one bank.
-// In both cases each lane reuses its eight input values for both dot products.
+// Gate/up use two weight banks; down uses two adjacent rows of one bank.
+// Each lane reuses its eight input values for both dot products.
 template<uint ROWS, bool GU>
 static inline void q4_shared_dual(
     const device bfloat* x,
@@ -528,25 +405,31 @@ static inline void q4_shared_dual(
         const uint i = k >> 2u, j = k >> 7u;
         const uint2 pa = *reinterpret_cast<const device uint2*>(wa + i);
         const uint2 pb = *reinterpret_cast<const device uint2*>(wb + i);
-        const float4 qa0 = q4_q8_unpack_swar(pa.x), qa1 = q4_q8_unpack_swar(pa.y);
-        const float4 qb0 = q4_q8_unpack_swar(pb.x), qb1 = q4_q8_unpack_swar(pb.y);
+        const float4 qa[2] = { q4_q8_unpack_swar(pa.x), q4_q8_unpack_swar(pa.y) };
+        const float4 qb[2] = { q4_q8_unpack_swar(pb.x), q4_q8_unpack_swar(pb.y) };
         const float saj = float(sa[j]), baj = float(ba[j]);
         const float sbj = float(sb[j]), bbj = float(bb[j]);
         #pragma unroll
         for (uint t = 0u; t < ROWS; ++t) {
             if (t >= rows) continue;
             const device bfloat* xt = x + ulong(t) * K + k;
-            const float4 x0 = q4_ld_bf16x4(xt);
-            const float4 x1 = q4_ld_bf16x4(xt + 4u);
             float sx = 0.0f, da = 0.0f, db = 0.0f;
-            sx += x0.x; da = fma(x0.x, qa0.x, da); db = fma(x0.x, qb0.x, db);
-            sx += x0.y; da = fma(x0.y, qa0.y, da); db = fma(x0.y, qb0.y, db);
-            sx += x0.z; da = fma(x0.z, qa0.z, da); db = fma(x0.z, qb0.z, db);
-            sx += x0.w; da = fma(x0.w, qa0.w, da); db = fma(x0.w, qb0.w, db);
-            sx += x1.x; da = fma(x1.x, qa1.x, da); db = fma(x1.x, qb1.x, db);
-            sx += x1.y; da = fma(x1.y, qa1.y, da); db = fma(x1.y, qb1.y, db);
-            sx += x1.z; da = fma(x1.z, qa1.z, da); db = fma(x1.z, qb1.z, db);
-            sx += x1.w; da = fma(x1.w, qa1.w, da); db = fma(x1.w, qb1.w, db);
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                const float4 xv = q4_ld_bf16x4(xt + h * 4u);
+                sx += xv.x;
+                da = fma(xv.x, qa[h].x, da);
+                db = fma(xv.x, qb[h].x, db);
+                sx += xv.y;
+                da = fma(xv.y, qa[h].y, da);
+                db = fma(xv.y, qb[h].y, db);
+                sx += xv.z;
+                da = fma(xv.z, qa[h].z, da);
+                db = fma(xv.z, qb[h].z, db);
+                sx += xv.w;
+                da = fma(xv.w, qa[h].w, da);
+                db = fma(xv.w, qb[h].w, db);
+            }
             a[t] += fma(saj, da, sx * baj);
             b[t] += fma(sbj, db, sx * bbj);
         }
