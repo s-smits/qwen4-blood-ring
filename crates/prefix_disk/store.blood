@@ -170,6 +170,7 @@ pub struct DiskPrefixStore {
     priv budget: WriteBudgetGuard
     priv encoder: PrefixEncoder
     priv entries: Vec<DiskEntry>
+    priv entry_idx: Map<u64, u64>
     priv access_seq: u64
     priv total_bytes: u64
     priv spills: u64
@@ -198,6 +199,7 @@ pub fn DiskPrefixStore.open(cfg: DiskPrefixConfig) -> DiskPrefixStore needs { st
         budget: WriteBudgetGuard.with_window(cfg.max_write_bytes_per_hour, cfg.window_ns),
         encoder: PrefixEncoder.new(),
         entries: [],
+        entry_idx: Map.new(),
         access_seq: 0u64,
         total_bytes: 0u64,
         spills: 0u64,
@@ -223,7 +225,7 @@ pub fn DiskPrefixStore.path_for(s: DiskPrefixStore, rid: u64) -> str {
 
 /// Returns `true` if `rid` is currently tracked in this store's index.
 pub fn DiskPrefixStore.contains(s: DiskPrefixStore, rid: u64) -> bool {
-    find_entry_index(s.entries.view_of(), rid) is .Some(_)
+    s.entry_idx.get_cloned(rid).is_some()
 }
 
 /// Number of cached `.q4pfx` entries tracked by this store.
@@ -311,13 +313,10 @@ pub fn DiskPrefixStore.load(
 
 /// Removes `rid` from both the in-memory index and local disk (ignores missing files).
 pub fn DiskPrefixStore.evict(mut s: DiskPrefixStore, rid: u64) needs { std.sys.Fs } {
-    match find_entry_index(s.entries.view_of(), rid) {
-        .Some(idx) => {
-            let sz = s.entries[idx].disk_bytes
-            if s.total_bytes >= sz { s.total_bytes -= sz } else { s.total_bytes = 0u64 }
-            remove_entry_at(mut s.entries, idx)
-        }
-        .None => {}
+    if s.entry_idx.get_cloned(rid) is .Some(idx) && idx < s.entries.len() {
+        let sz = s.entries[idx].disk_bytes
+        if s.total_bytes >= sz { s.total_bytes -= sz } else { s.total_bytes = 0u64 }
+        remove_entry_at(mut s.entries, mut s.entry_idx, idx)
     }
     remove_file_quiet(s.path_for(rid))
 }
@@ -325,6 +324,7 @@ pub fn DiskPrefixStore.evict(mut s: DiskPrefixStore, rid: u64) needs { std.sys.F
 /// Removes all `r<rank>_*.q4pfx` (and leftover `.tmp`) files for this rank from `cache_dir`.
 pub fn DiskPrefixStore.clear(mut s: DiskPrefixStore) needs { std.sys.Fs } {
     s.entries = []
+    s.entry_idx = Map.new()
     s.total_bytes = 0u64
     let prefix = "r${s.rank}_"
     let listing = match (try std.sys.Fs.list(s.cache_dir)) {
@@ -353,7 +353,7 @@ pub fn DiskPrefixStore.enforce_quota(mut s: DiskPrefixStore) needs { std.sys.Fs 
         let old_sz = s.entries[oldest_idx].disk_bytes
         let old_path = s.entries[oldest_idx].path.clone()
         if s.total_bytes >= old_sz { s.total_bytes -= old_sz } else { s.total_bytes = 0u64 }
-        remove_entry_at(mut s.entries, oldest_idx)
+        remove_entry_at(mut s.entries, mut s.entry_idx, oldest_idx)
         remove_file_quiet(old_path)
     }
 }
@@ -843,15 +843,6 @@ priv fn read_file_bytes(path: str, rid: u64) -> Vec<u8> needs { std.sys.Fs } fai
     }
 }
 
-priv fn find_entry_index(entries: [DiskEntry], rid: u64) -> Option<u64> {
-    for i in 0u64..entries.len() {
-        if entries[i].rid == rid {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
     match (try std.sys.Fs.remove(path)) {
         .Ok(_) => {}
@@ -859,34 +850,32 @@ priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn remove_entry_at(mut entries: Vec<DiskEntry>, idx: u64) {
+priv fn remove_entry_at(mut entries: Vec<DiskEntry>, mut entry_idx: Map<u64, u64>, idx: u64) {
     let n = entries.len()
     if idx >= n { return }
+    let removed_rid = entries[idx].rid
+    let _ = entry_idx.remove(removed_rid)
     let last_idx = n - 1u64
-    match (try entries.pop()) {
-        .Ok(last_entry) => {
-            if idx < last_idx {
-                let _ = std.mem.replace(mut entries[idx], move last_entry)
-            }
-        }
-        .Err(_) => {}
+    if (try entries.pop()).ok() is .Some(last_entry) && idx < last_idx {
+        let moved_rid = last_entry.rid
+        let _ = std.mem.replace(mut entries[idx], move last_entry)
+        entry_idx.insert(moved_rid, idx)
     }
 }
 
 priv fn upsert_entry(mut s: DiskPrefixStore, rid: u64, move path: str, disk_bytes: u64) {
     s.access_seq += 1u64
     let seq = s.access_seq
-    match find_entry_index(s.entries.view_of(), rid) {
-        .Some(idx) => {
-            let old_sz = s.entries[idx].disk_bytes
-            if s.total_bytes >= old_sz { s.total_bytes -= old_sz } else { s.total_bytes = 0u64 }
-            s.total_bytes += disk_bytes
-            let _ = std.mem.replace(mut s.entries[idx], DiskEntry { rid, path: move path, disk_bytes, last_used_seq: seq })
-        }
-        .None => {
-            s.total_bytes += disk_bytes
-            s.entries.push(DiskEntry { rid, path: move path, disk_bytes, last_used_seq: seq })
-        }
+    if s.entry_idx.get_cloned(rid) is .Some(idx) && idx < s.entries.len() {
+        let old_sz = s.entries[idx].disk_bytes
+        if s.total_bytes >= old_sz { s.total_bytes -= old_sz } else { s.total_bytes = 0u64 }
+        s.total_bytes += disk_bytes
+        let _ = std.mem.replace(mut s.entries[idx], DiskEntry { rid, path: move path, disk_bytes, last_used_seq: seq })
+    } else {
+        let idx = s.entries.len()
+        s.total_bytes += disk_bytes
+        s.entries.push(DiskEntry { rid, path: move path, disk_bytes, last_used_seq: seq })
+        s.entry_idx.insert(rid, idx)
     }
 }
 
@@ -957,6 +946,8 @@ priv fn scan_existing_entries(mut s: DiskPrefixStore) needs { std.sys.Fs } {
     for item in move found {
         s.access_seq += 1u64
         s.total_bytes += item.disk_bytes
+        let idx = s.entries.len()
+        s.entry_idx.insert(item.rid, idx)
         s.entries.push(DiskEntry {
             rid: item.rid,
             path: item.path,
