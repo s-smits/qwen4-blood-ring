@@ -25,7 +25,7 @@ static inline float hc_inv_rms(float tot, constant HcParams& params) {
     const float denom = tot / float(HC_H) + params.eps;
     if (params.flags & HC_FLAG_PRECISE_RSQRT) return precise::rsqrt(denom);
     if (params.rows == 1u || (params.flags & Q4_INDEPENDENT_ROWS)) return 1.0f / precise::sqrt(denom);
-    return metal::rsqrt(denom);
+    return precise::rsqrt(denom);
 }
 
 static inline float hc_load_vector_tg_q8(const threadgroup bfloat* x, thread float* xt) {
