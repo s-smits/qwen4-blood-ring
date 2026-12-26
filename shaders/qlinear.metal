@@ -274,32 +274,18 @@ static inline void ql_store_vec4(device bfloat* dst, float4 v, uint flags, bool 
 // =============================================================================
 // SECTION 1: Decode / Verify Multi-Row QMV (Apple7 M1 d2 — 0 B SRAM, ~46 regs)
 // =============================================================================
-// A SIMD group handles two output columns at a time. Unroll four
-// rows of decode without changing the order of
-// the four dot products, affine correction or final SIMD reduction.
+// Load each activation once for two output columns. Zero strides repeat
+// the first column for an odd tail or a single scan candidate.
 template <uint BITS, uint GS, uint ROWS>
-static inline void ql_qmv_d2_pair(
-    const device bfloat* x,
-    const device uint32_t* w0_base,
-    const device bfloat* s0_base,
-    const device bfloat* b0_base,
-    device bfloat* y_base,
-    uint M_rem,
-    uint K,
-    ulong Kw_c,
-    ulong Kg_c,
-    uint out_stride,
-    uint out_col_off,
-    uint out_row,
-    bool has_c,
-    uint epilogue_flags,
-    uint simd_lid
+static inline void ql_accum_pair(
+    const device bfloat* x, const device uint* w0_base,
+    const device bfloat* s0_base, const device bfloat* b0_base,
+    uint M_rem, uint K, ulong Kw_c, ulong Kg_c,
+    uint simd_lid, thread float* a, thread float* c
 ) {
     constexpr uint WORDS = ql_words_per_16<BITS>();
     constexpr uint GS_SH = ql_gs_shift<GS>();
     const uint lk = simd_lid << 4;
-
-    float a[ROWS] = {}, c[ROWS] = {};
 
     for (uint k = 0u; k < K; k += 512u) {
         if (k + lk >= K) break;
@@ -327,7 +313,18 @@ static inline void ql_qmv_d2_pair(
             c[r] = fma(sc, dc, fma(bc, sx, c[r]));
         }
     }
+}
 
+template <uint BITS, uint GS, uint ROWS>
+static inline void ql_qmv_d2_pair(
+    const device bfloat* x, const device uint* w0_base,
+    const device bfloat* s0_base, const device bfloat* b0_base,
+    device bfloat* y_base, uint M_rem, uint K, ulong Kw_c, ulong Kg_c,
+    uint out_stride, uint out_col_off, uint out_row, bool has_c,
+    uint epilogue_flags, uint simd_lid
+) {
+    float a[ROWS] = {}, c[ROWS] = {};
+    ql_accum_pair<BITS, GS, ROWS>(x, w0_base, s0_base, b0_base, M_rem, K, Kw_c, Kg_c, simd_lid, a, c);
     #pragma unroll
     for (uint r = 0u; r < ROWS; ++r) {
         if (r && r >= M_rem) continue;
@@ -468,28 +465,23 @@ kernel void ql_greedy(
     #pragma unroll
     for (uint r = 0u; r < M; ++r) { best[r] = -INFINITY; id[r] = -1; }
     const uint first = group.x * 8u + sg * 4u;
-    for (uint row = first; row < min(first + 4u, p.N); ++row) {
-        float acc[M] = {};
-        for (uint k = lane * 16u; k < p.K; k += 512u) {
-            half4 a, b, c, d;
-            ql_unpack16_q6_h4(w + size_t(row) * p.w_stride + (k >> 4u) * 3u, a, b, c, d);
-            const size_t g = size_t(row) * p.g_stride + (k >> 6u);
-            #pragma unroll
-            for (uint r = 0u; r < M; ++r) {
-                const device bfloat4* xv = reinterpret_cast<const device bfloat4*>(x + r * p.K + k);
-                const float4 x0 = float4(xv[0]), x1 = float4(xv[1]), x2 = float4(xv[2]), x3 = float4(xv[3]);
-                const float4 xs = (x0 + x1) + (x2 + x3);
-                const float sx = (xs.x + xs.y) + (xs.z + xs.w);
-                const float dotw = dot(x0, float4(a)) + dot(x1, float4(b)) + dot(x2, float4(c)) + dot(x3, float4(d));
-                acc[r] = fma(float(scales[g]), dotw, fma(float(biases[g]), sx, acc[r]));
-            }
-        }
+    for (uint row = first; row < min(first + 4u, p.N); row += 2u) {
+        float a[M] = {}, c[M] = {};
+        const bool pair = row + 1u < p.N;
+        const ulong g = ulong(row) * p.g_stride;
+        ql_accum_pair<6u, 64u, M>(
+            x, w + ulong(row) * p.w_stride + lane * 3u, scales + g, biases + g,
+            M, p.K, pair ? p.w_stride : 0u, pair ? p.g_stride : 0u, lane, a, c);
         #pragma unroll
         for (uint r = 0u; r < M; ++r) {
-            const float v = float(bfloat(simd_sum(acc[r])));
-            if ((as_type<uint>(v) & 0x7fffffffu) <= 0x7f800000u && (id[r] < 0 || v > best[r])) {
-                best[r] = v;
+            const float av = float(bfloat(simd_sum(a[r]))), cv = float(bfloat(simd_sum(c[r])));
+            if ((as_type<uint>(av) & 0x7fffffffu) <= 0x7f800000u && (id[r] < 0 || av > best[r])) {
+                best[r] = av;
                 id[r] = int(row);
+            }
+            if (pair && (as_type<uint>(cv) & 0x7fffffffu) <= 0x7f800000u && (id[r] < 0 || cv > best[r])) {
+                best[r] = cv;
+                id[r] = int(row + 1u);
             }
         }
     }
@@ -1376,19 +1368,10 @@ kernel void qwen4_head_pack(const device uint* w [[buffer(0)]], device uint2* pa
 // Match ql_greedy<1>, including the BF16 conversion before comparison.
 static inline float qwen4_head_value(const device bfloat* x, const device uint* w, const device bfloat* s,
                                      const device bfloat* b, uint row, uint lane) {
-    float a = 0;
-    for (uint k = lane * 16; k < 2048; k += 512) {
-        half4 q0, q1, q2, q3;
-        ql_unpack16_q6_h4(w + row * 384 + (k >> 4) * 3, q0, q1, q2, q3);
-        const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + k);
-        float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float sx = (xs.x + xs.y) + (xs.z + xs.w);
-        float d = dot(x0, float4(q0)) + dot(x1, float4(q1)) + dot(x2, float4(q2)) + dot(x3, float4(q3));
-        uint g = row * 32 + (k >> 6);
-        a = fma(float(s[g]), d, fma(float(b[g]), sx, a));
-    }
-    return float(bfloat(simd_sum(a)));
+    float a[1] = {}, c[1] = {};
+    ql_accum_pair<6u, 64u, 1u>(x, w + row * 384u + lane * 3u, s + row * 32u, b + row * 32u,
+                              1u, 2048u, 0ul, 0ul, lane, a, c);
+    return float(bfloat(simd_sum(a[0])));
 }
 
 // For code q, the centre is 2*(q>>1)+0.5 or 4*(q>>2)+1.5.
