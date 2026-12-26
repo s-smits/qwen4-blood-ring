@@ -484,13 +484,19 @@ test "live ANE dlopen, AneLinear(64, 64, 32), AneSharedExpert, AneVocabLut4, poo
         assert pt_ids.len() == 2u64 && pt_ids[0u64] == 35i32 && pt_ids[1u64] == 39i32
         AneVocabLut4.close(ctx, move pt_vocab)
 
-        // 4) Verify staging directory /tmp/qwen4_blood_ane has no leftover temp dirs
+        // 4) Live AneSharedExpertLut4(2048, 512, 32): SRAM size, cosine accuracy, T=4/8/16 latency
+        run_live_se_lut4_check(ctx)?
+
+        // 5) Live AneVocabLut4 multi-draft S=32 full batch coverage (B=1,4,8,16,32)
+        run_live_vocab_s32_check(ctx)?
+
+        // 6) Verify staging directory /tmp/qwen4_blood_ane has no leftover temp dirs
         let leftover = try std.sys.Fs.list("/tmp/qwen4_blood_ane")
         if leftover is .Ok(entries) {
             assert entries.is_empty()
         }
 
-        std.sys.Stdio.eprintln("[ane-live] PASS: real Apple Neural Engine verified AneLinear(64,64,32) [packed+async+pool refcount], AneSharedExpert(64,32,32) [packed+async], and AneVocabLut4(64,128) [tier=${vocab_tier} ${vocab_mode}, B=8/2/5 zero-copy worker-scanned argmax, shared io_in, isolated surfaces]!")
+        std.sys.Stdio.eprintln("[ane-live] PASS: real Apple Neural Engine verified AneLinear(64,64,32) [packed+async+pool refcount], AneSharedExpert(64,32,32) [packed+async], AneSharedExpertLut4(2048,512,32) [SRAM LUT4 decode], and AneVocabLut4 [tier=${vocab_tier} ${vocab_mode}, B=1..32 zero-copy worker-scanned argmax]!")
     }
 }
 
@@ -502,4 +508,187 @@ test "factor_argmax_hw covers Qwen4 chunk sizes and small prime fallbacks" {
     assert factor_argmax_hw(128u64) == .Some((2u64, 64u64))
     assert factor_argmax_hw(17u64) == .Some((1u64, 17u64))
     assert factor_argmax_hw(0u64) == .None
+}
+
+@overflow(wrap)
+priv fn splitmix64(x_in: u64) -> u64 {
+    let z = x_in + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn pseudo_gauss(seed: u64) -> f32 {
+    let h1 = splitmix64(seed)
+    let h2 = splitmix64(h1)
+    let u0 = ((h1 & 0xFFFFu64).to_f32() / 65535.0f32) - 0.5f32
+    let u1 = (((h1 >> 16u64) & 0xFFFFu64).to_f32() / 65535.0f32) - 0.5f32
+    let u2 = ((h2 & 0xFFFFu64).to_f32() / 65535.0f32) - 0.5f32
+    let u3 = (((h2 >> 16u64) & 0xFFFFu64).to_f32() / 65535.0f32) - 0.5f32
+    (u0 + u1 + u2 + u3) * 0.045f32
+}
+
+priv fn cosine_sim_bf16_vs_f32(got_bf16: [u16], ref_f32: [f32]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0u64..ref_f32.len() {
+        let a = bf16_to_f32(got_bf16[i]).to_f64()
+        let b = ref_f32[i].to_f64()
+        dot += a * b
+        na += a * a
+        nb += b * b
+    }
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
+}
+
+priv fn run_live_se_lut4_check(ctx: AneContext) needs { AneSys, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { AneError } {
+    let cin = 2048u64
+    let ch = 512u64
+    let seq = ANE_DECODE_SEQ
+    // Smooth structured low-rank + residual FFN weights (realistic transformer SharedExpert)
+    let wg = Vec.with_capacity<u16>(ch * cin)
+    let wu = Vec.with_capacity<u16>(ch * cin)
+    let wd = Vec.with_capacity<u16>(cin * ch)
+    let ws = Vec.with_capacity<u16>(cin)
+    for h in 0u64..ch {
+        let bh = ((h % 16u64).to_f32() - 7.5f32) * 0.008f32
+        for c in 0u64..cin {
+            let idx = h * cin + c
+            let bc = ((c % 16u64).to_f32() - 7.5f32) * 0.008f32
+            wg.push(f32_to_f16_bits(bh + bc + pseudo_gauss(idx * 3u64 + 1u64) * 0.15f32))
+            wu.push(f32_to_f16_bits(bh - bc + pseudo_gauss(idx * 3u64 + 2u64) * 0.15f32))
+        }
+    }
+    for o in 0u64..cin {
+        let bo = ((o % 16u64).to_f32() - 7.5f32) * 0.008f32
+        for h in 0u64..ch {
+            let idx = o * ch + h
+            let bh = ((h % 16u64).to_f32() - 7.5f32) * 0.008f32
+            wd.push(f32_to_f16_bits(bo + bh + pseudo_gauss(idx * 3u64 + 3u64) * 0.15f32))
+        }
+    }
+    for i in 0u64..cin {
+        ws.push(f32_to_f16_bits(pseudo_gauss(i * 7u64 + 11u64)))
+    }
+
+    let t_build0 = std.perf.now_ns()
+    let se = AneSharedExpertLut4.build_from_f16(ctx, cin, ch, seq, wg, wu, wd, ws)?
+    let build_ms = (std.perf.now_ns() - t_build0).to_f64() / 1e6
+    defer AneSharedExpertLut4.close(ctx, move se)
+
+    // SRAM-resident footprint (< 1.65 MiB/layer)
+    assert se.blob_bytes < 1_650_000u64
+
+    let x_surf = make_iosurface(seq * cin * 2u64)?
+    let y_surf = make_iosurface(seq * cin * 2u64)?
+    defer release_iosurface(x_surf)
+    defer release_iosurface(y_surf)
+    let _ = AneSys.iosurface_lock(x_surf, IOSURFACE_LOCK_RW, .None)
+    let _ = AneSys.iosurface_lock(y_surf, IOSURFACE_LOCK_RW, .None)
+    defer {
+        let _ = AneSys.iosurface_unlock(y_surf, IOSURFACE_LOCK_RW, .None)
+        let _ = AneSys.iosurface_unlock(x_surf, IOSURFACE_LOCK_RW, .None)
+    }
+    let x_raw = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(x_surf).raw())
+    let y_raw = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(y_surf).raw())
+    for t in 0u64..seq {
+        for c in 0u64..cin {
+            let v = pseudo_gauss((t * cin + c) * 13u64 + 97u64) * 20.0f32
+            x_raw.write_at(t * cin + c, f32_to_bf16_rne(v))
+        }
+    }
+
+    // Exact FP32 CPU reference for T=4 tokens
+    let t_ref = 4u64
+    let ref_y = Vec.filled<f32>(t_ref * cin, 0.0f32)
+    for t in 0u64..t_ref {
+        let mid = Vec.filled<f32>(ch, 0.0f32)
+        for h in 0u64..ch {
+            let dg: f32 = 0.0f32
+            let du: f32 = 0.0f32
+            let row = h * cin
+            for c in 0u64..cin {
+                let xv = bf16_to_f32(x_raw.read_at(t * cin + c))
+                dg += f16_bits_to_f32(wg[row + c]) * xv
+                du += f16_bits_to_f32(wu[row + c]) * xv
+            }
+            mid[h] = cpu_silu(dg) * du
+        }
+        let s_dot: f32 = 0.0f32
+        for c in 0u64..cin { s_dot += f16_bits_to_f32(ws[c]) * bf16_to_f32(x_raw.read_at(t * cin + c)) }
+        let sc = cpu_sigmoid(s_dot)
+        for o in 0u64..cin {
+            let dd: f32 = 0.0f32
+            let row = o * ch
+            for h in 0u64..ch { dd += f16_bits_to_f32(wd[row + h]) * mid[h] }
+            ref_y[t * cin + o] = dd * sc
+        }
+    }
+
+    let _ = AneSharedExpertLut4.eval_bf16(ctx, se, std.ffi.Ptr.as_const(x_raw), y_raw, t_ref)?
+    let got_bf16 = Vec.with_capacity<u16>(t_ref * cin)
+    for i in 0u64..(t_ref * cin) { got_bf16.push(y_raw.read_at(i)) }
+    let cos = cosine_sim_bf16_vs_f32(got_bf16, ref_y)
+    assert cos >= 0.995
+
+    let bench_ts: [u64; 3] = [4u64, 8u64, 16u64]
+    let wall_us: [f64; 3] = [0.0; 3]
+    let ane_us: [f64; 3] = [0.0; 3]
+    for bi in 0u64..3u64 {
+        let tt = bench_ts[bi]
+        for _ in 0u64..3u64 {
+            let _ = AneSharedExpertLut4.eval_bf16(ctx, se, std.ffi.Ptr.as_const(x_raw), y_raw, tt)?
+        }
+        let w0 = std.perf.now_ns()
+        let acc_ane: u64 = 0u64
+        for _ in 0u64..20u64 {
+            acc_ane += AneSharedExpertLut4.eval_bf16(ctx, se, std.ffi.Ptr.as_const(x_raw), y_raw, tt)?
+        }
+        wall_us[bi] = (std.perf.now_ns() - w0).to_f64() / 20000.0
+        ane_us[bi] = acc_ane.to_f64() / 20000.0
+    }
+
+    let _ = AneSharedExpertLut4.eval_bf16(ctx, se, std.ffi.Ptr.as_const(x_raw), y_raw, 32u64)?
+    let dh = AneSharedExpertLut4.eval_direct_async(ctx, se)?
+    assert AneEvalWaitHandle.wait(move dh)? > 0u64
+
+    std.sys.Stdio.eprintln(
+        "[ane-se-lut4] PASS: 2048x512 S=32 blob=${se.blob_bytes / 1024u64} KiB build=${build_ms} ms cos=${cos} | T=4: ane=${ane_us[0u64]} us wall=${wall_us[0u64]} us | T=8: ane=${ane_us[1u64]} us wall=${wall_us[1u64]} us | T=16: ane=${ane_us[2u64]} us wall=${wall_us[2u64]} us"
+    )
+}
+
+priv fn run_live_vocab_s32_check(ctx: AneContext) needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
+    let v_cin = 64u64
+    let v_rows = 128u64
+    let v_w = Vec.filled<u16>(v_rows * v_cin, f32_to_f16_bits(-0.125f32))
+    for b in 0u64..32u64 {
+        let target_row = b * 3u64 + 2u64
+        let c0 = (b & 15u64) * 4u64
+        let sign = if b < 16u64 { 2.0f32 } else { -2.0f32 }
+        for dc in 0u64..4u64 { v_w[target_row * v_cin + c0 + dc] = f32_to_f16_bits(sign) }
+    }
+    let lut_v = build_lut4_vocab_from_f16(v_w, v_rows, v_cin)?
+    let vocab = AneVocabLut4.build(ctx, v_cin, v_rows, lut_v.idx_packed, lut_v.lut16_f16, lut_v.sc_f16)?
+    defer AneVocabLut4.close(ctx, move vocab)
+
+    let vx_surf = make_iosurface(32u64 * v_cin * 2u64)?
+    defer release_iosurface(vx_surf)
+    let _ = AneSys.iosurface_lock(vx_surf, IOSURFACE_LOCK_RW, .None)
+    defer { let _ = AneSys.iosurface_unlock(vx_surf, IOSURFACE_LOCK_RW, .None) }
+    let vx = std.ffi.MutPtr.from_raw<u16>(AneSys.iosurface_get_base_address(vx_surf).raw())
+    for i in 0u64..(32u64 * v_cin) { vx.write_at(i, 0u16) }
+    for b in 0u64..32u64 {
+        let c0 = (b & 15u64) * 4u64
+        let val = f32_to_bf16_rne(if b < 16u64 { 1.0f32 } else { -1.0f32 })
+        for dc in 0u64..4u64 { vx.write_at(b * v_cin + c0 + dc, val) }
+    }
+    let batches: [u64; 5] = [32u64, 16u64, 8u64, 4u64, 1u64]
+    for bn in batches {
+        let h = AneVocabLut4.argmax_ptr_async(ctx, vocab, std.ffi.Ptr.as_const(vx), bn)?
+        let ids = AneVocabWaitHandle.wait(move h)?
+        assert ids.len() == bn
+        for b in 0u64..bn { assert ids[b] == (b * 3u64 + 2u64).to_i32() }
+    }
 }
