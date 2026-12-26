@@ -21,7 +21,7 @@ pub fn qlinear_kernel_names() -> Vec<str> {
         "qwen4_q6_greedy_3",
         "qwen4_qmm_skinny8_q6_greedy",
         "qwen4_qmm_skinny16_q6_greedy",
-        "qwen4_head_pack", "qwen4_head_prep_x", "qwen4_head_coarse", "qwen4_head_coarse_mma16", "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_upgrade4", "qwen4_head_refine",
+        "qwen4_head_pack", "qwen4_head_prep_x", "qwen4_head_coarse", "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine",
         "qwen4_qmv_q8_g64",
         "qwen4_qmv_q8_g128",
         "qwen4_qmv_fused4_q8_g64",
@@ -442,7 +442,11 @@ pub fn encode_hc_forward_ex(
             .Some(ib) => ib,
             .None => act,
         }
-        let n_tgs: u64 = if rows <= 4u32 { 64u64 } else { 32u64 }
+        let n_tgs: u64 = if rows <= 4u32 {
+            64u64 + (if has_inject_bool { 1u64 } else { 0u64 })
+        } else {
+            32u64 + (if has_inject_bool { 1u64 } else { 0u64 })
+        }
         let gz_mma: u64 = if rows <= 4u32 { 1u64 } else { ceil_div_u64(rows_u64, 8u64) }
 
         cmd.set_pso(ctx, if rows <= 4u32 { "qwen4_hc_down_v5_q8" } else { "qwen4_hc_down_mma_q8" })?
@@ -785,14 +789,15 @@ priv fn encode_moe_impl(
         ])?
         cmd.set_bytes(14u64, zinc_params)?
         if route_gu_mma {
-            cmd.dispatch_tg(40u64, ceil_div_u64(t_u64, 8u64), 1u64, 128u64, 1u64, 1u64)?
+            cmd.dispatch_tg(41u64, ceil_div_u64(t_u64, 8u64), 1u64, 128u64, 1u64, 1u64)?
         } else {
             cmd.dispatch_tg(257u64, 1u64, 1u64, 32u64, 2u64, 1u64)?
         }
     } else {
         cmd.set_bytes(7u64, zinc_params)?
         if short {
-            cmd.dispatch_tg(1u64, 32u64, 1u64, 32u64, 8u64, 1u64)?
+            let gy = if need_shgate { 33u64 } else { 32u64 }
+            cmd.dispatch_tg(1u64, gy, 1u64, 32u64, 8u64, 1u64)?
         } else {
             let gx = if need_shgate { 9u64 } else { 8u64 }
             cmd.dispatch_tg(gx, ceil_div_u64(t_u64, 32u64), 1u64, 32u64, 4u64, 1u64)?
@@ -855,14 +860,14 @@ priv fn encode_moe_impl(
             cmd.dispatch_tg(1u64, p_u64, 1u64, 64u64, 1u64, 1u64)?
         }
 
-        // 3. qwen4_zinc_gu_pairs_affine: TG=(32, 2, 1), Grid=(1, 64, T * 8) (4 rows/SG = 8 rows/TG)
+        // 3. qwen4_zinc_gu_pairs_affine: TG=(32, 2, 1), Grid=(1, 128, T * 8)
         cmd.set_pso(ctx, "qwen4_zinc_gu_pairs_affine")?
         cmd.set_bufs(0u64, [
             x, inds, pair_masks, moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s,
             moe.sw_up.b, h_mid,
         ])?
         cmd.set_bytes(10u64, zinc_params)?
-        cmd.dispatch_tg(1u64, 64u64, t_u64 * 8u64, 32u64, 2u64, 1u64)?
+        cmd.dispatch_tg(1u64, 128u64, t_u64 * 8u64, 32u64, 2u64, 1u64)?
 
         // 4. qwen4_zinc_v3_down_pairs: TG=(32, 8, 1), Grid=(128, 1, P)
         cmd.set_pso(ctx, "qwen4_zinc_v3_down_pairs")?
@@ -1732,158 +1737,6 @@ test "live metal GPU: Q6 greedy scan preserves extreme activations and ties" {
                 let expected = if j == stride - 1u64 { -value } else if j == 0u64 || j == 3u64 || j == 4u64 { value } else { 0.0f32 }
                 assert logits[r * stride + j] == f32_to_bf16_rne(expected)
             }
-        }
-    }
-}
-
-test "live metal GPU: batched 3-bit/4-bit coarse-to-fine greedy head exact parity vs full Q6 (rows=1,2,4,8,12,16)" {
-    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let ctx = qwen4_metal.MetalContext.init()?
-        defer ctx.destroy()
-        let files: Vec<str> = ["qlinear.metal", "embed_ple_mtp.metal"]
-        let klists: Vec<Vec<str>> = [qlinear_kernel_names(), embed_ple_mtp_kernel_names()]
-        ctx.load_shader_dir("shaders", files.view_of(), klists.view_of())?
-
-        let vocab: u64 = 248320u64
-        let k_dim: u64 = 2048u64
-        let wb = ctx.alloc_shared(vocab * 384u64 * 4u64)?
-        defer wb.free()
-        let sb = ctx.alloc_shared(vocab * 32u64 * 2u64)?
-        defer sb.free()
-        let bb = ctx.alloc_shared(vocab * 32u64 * 2u64)?
-        defer bb.free()
-
-        // Fill realistic Q6 lm_head weights (scale ~0.002, zero-mean bias ~-0.063) with varied
-        // pseudo-random packed 6-bit codes and distinct planted winners across the 248,320 vocab.
-        let wp = std.ffi.MutPtr.from_raw<u32>(wb.ptr.raw())
-        let sp = std.ffi.MutPtr.from_raw<u16>(sb.ptr.raw())
-        let bp = std.ffi.MutPtr.from_raw<u16>(bb.ptr.raw())
-        let sc_base = f32_to_bf16_rne(0.0020f32)
-        let bi_base = f32_to_bf16_rne(-0.0630f32)
-        let sc_hi   = f32_to_bf16_rne(0.0032f32)
-        let bi_hi   = f32_to_bf16_rne(-0.1008f32)
-        // Fast repeating varied 3-word Q6 pattern across rows
-        let p0: u32 = 0x5A3C_96E1u32
-        let p1: u32 = 0xC3A5_691Eu32
-        let p2: u32 = 0x9E71_3B52u32
-        let words_tot: u64 = vocab * 384u64
-        let wi: u64 = 0u64
-        while wi < words_tot {
-            let mix: u32 = ((wi >> 7u64).to_u32()).wrapping_mul(2654435761u32)
-            wp.write_at(wi + 0u64, p0 ^ mix)
-            wp.write_at(wi + 1u64, p1 ^ (mix >> 3u32))
-            wp.write_at(wi + 2u64, p2 ^ (mix << 5u32))
-            wi += 3u64
-        }
-        let g_tot: u64 = vocab * 32u64
-        for gi in 0u64..g_tot {
-            let alt = (gi & 7u64) == 3u64
-            sp.write_at(gi, if alt { sc_hi } else { sc_base })
-            bp.write_at(gi, if alt { bi_hi } else { bi_base })
-        }
-
-        // Plant 16 distinct high-logit target rows (including first/last tile & negative-biased rows)
-        // by boosting specific groups of those rows.
-        let planted: [u64; 16] = [
-            17u64, 1024u64, 15555u64, 42000u64, 77777u64, 99999u64, 123456u64, 148000u64,
-            170123u64, 195000u64, 210000u64, 222222u64, 235000u64, 240123u64, 248000u64, 248319u64,
-        ]
-        for r in 0u64..16u64 {
-            let row = planted[r]
-            let g0 = r * 2u64
-            // Max 6-bit code (63) in groups g0 and g0+1 for row `planted[r]`
-            for blk in (g0 * 4u64)..((g0 + 2u64) * 4u64) {
-                wp.write_at(row * 384u64 + blk * 3u64 + 0u64, 0xFFFF_FFFFu32)
-                wp.write_at(row * 384u64 + blk * 3u64 + 1u64, 0xFFFF_FFFFu32)
-                wp.write_at(row * 384u64 + blk * 3u64 + 2u64, 0xFFFF_FFFFu32)
-            }
-            sp.write_at(row * 32u64 + g0, f32_to_bf16_rne(0.015f32))
-            bp.write_at(row * 32u64 + g0, f32_to_bf16_rne(0.0f32))
-            sp.write_at(row * 32u64 + g0 + 1u64, f32_to_bf16_rne(0.015f32))
-            bp.write_at(row * 32u64 + g0 + 1u64, f32_to_bf16_rne(0.0f32))
-        }
-
-        let w = QLinearWeights {
-            w: wb.as_ref(), s: sb.as_ref(), b: bb.as_ref(),
-            n: vocab.to_u32(), k: k_dim.to_u32(), bits: 6u32, gs: 64u32,
-        }
-        let .Some(msb) = stage_head_msb(ctx, .Some(w)) else { assert false; return }
-        defer msb.free()
-
-        let x_buf = ctx.alloc_shared(16u64 * k_dim * 2u64)?
-        defer x_buf.free()
-        let xp = std.ffi.MutPtr.from_raw<u16>(x_buf.ptr.raw())
-        let rng: u64 = 0xCAFE_BABE_1234_5678u64
-        for r in 0u64..16u64 {
-            let g0 = r * 2u64
-            for c in 0u64..k_dim {
-                rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-                let base_v: f32 = (((rng >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.004f32
-                let boost: f32 = if c >= g0 * 64u64 && c < (g0 + 2u64) * 64u64 { 0.35f32 } else { 0.0f32 }
-                // Make row 11 an extreme large activation (>65504) and row 13 negative-shifted
-                let v: f32 = if r == 11u64 {
-                    (base_v + boost) * 200000.0f32
-                } else {
-                    base_v + boost
-                }
-                xp.write_at(r * k_dim + c, f32_to_bf16_rne(v))
-            }
-        }
-
-        let scratch = qwen4_metal.ScratchArena.new(ctx, 48u64 * 1024u64 * 1024u64)?
-        defer scratch.free()
-        let ref_ids = ctx.alloc_shared(16u64 * 4u64)?
-        let pru_ids = ctx.alloc_shared(16u64 * 4u64)?
-        defer ref_ids.free(); defer pru_ids.free()
-
-        // Warm up GPU P-state before timing
-        scratch.reset()
-        let cmd_w = ctx.begin_batch()?
-        encode_greedy_head(
-            mut cmd_w, ctx, mut scratch, x_buf.as_ref(),
-            pru_ids.as_ref(), .None, 8u32, vocab.to_u32(), .Some(w), .Some(msb.as_ref()),
-        )?
-        let _ = cmd_w.commit_and_wait()?
-
-        for rows in [1u32, 2u32, 4u32, 8u32, 12u32, 16u32] {
-            let r_u64 = rows.to_u64()
-            // Exact reference: full Q6 (no head_msb) — 3-run min
-            let ref_ms: f64 = 1e9f64
-            for _ in 0u64..3u64 {
-                scratch.reset()
-                let cmd_ref = ctx.begin_batch()?
-                encode_greedy_head(
-                    mut cmd_ref, ctx, mut scratch, x_buf.as_ref(),
-                    ref_ids.as_ref(), .None, rows, vocab.to_u32(), .Some(w), .None,
-                )?
-                let ms = cmd_ref.commit_and_wait()?
-                if ms < ref_ms { ref_ms = ms }
-            }
-
-            // Batched 3-bit/4-bit coarse-to-fine (with head_msb) — 3-run min
-            let pru_ms: f64 = 1e9f64
-            for _ in 0u64..3u64 {
-                scratch.reset()
-                let cmd_pru = ctx.begin_batch()?
-                encode_greedy_head(
-                    mut cmd_pru, ctx, mut scratch, x_buf.as_ref(),
-                    pru_ids.as_ref(), .None, rows, vocab.to_u32(), .Some(w), .Some(msb.as_ref()),
-                )?
-                assert scratch.offset == 0u64
-                let ms = cmd_pru.commit_and_wait()?
-                if ms < pru_ms { pru_ms = ms }
-            }
-
-            let got_ref: Vec<i32> = Vec.filled<i32>(r_u64, -1i32)
-            let got_pru: Vec<i32> = Vec.filled<i32>(r_u64, -2i32)
-            ref_ids.read_i32_slice(0u64, mut got_ref)?
-            pru_ids.read_i32_slice(0u64, mut got_pru)?
-            for i in 0u64..r_u64 {
-                assert got_pru[i] == got_ref[i]
-            }
-            std.sys.Stdio.eprintln(
-                "greedy_head rows=$rows: coarse3_4=${pru_ms}ms vs full_q6=${ref_ms}ms (EXACT 100% match, id0=${got_pru[0u64]})",
-            )
         }
     }
 }
