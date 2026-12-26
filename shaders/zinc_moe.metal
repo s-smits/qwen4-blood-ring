@@ -482,9 +482,8 @@ static inline float zn_prefill_dot16(uint2 p, const thread float* xt, float2 sb,
 // PART 1: Zinc v3_pairs Decode / Verify Kernels (T <= 16, verbatim port)
 // ============================================================================
 
-// 1. Multi-token BF16 Router [256, 2048] + shared_expert_gate [2048]
-// Dispatch: threadgroups = (1, 33, 1), threadsPerThreadgroup = (32, 8, 1)
-//           (or threadgroups = (1, 32, 1) when ZN_FLAG_SKIP_SHGATE is set)
+// 1. Multi-token BF16 Router [256, 2048] + folded shared_expert_gate [2048]
+// Dispatch: threadgroups = (1, 32, 1), threadsPerThreadgroup = (32, 8, 1) (1 exact wave on 8-core M1!)
 #pragma clang fp contract(fast)
 kernel void qwen4_zinc_v3_rtr_multi(
     const device bfloat*   X          [[buffer(0)]],
@@ -501,33 +500,11 @@ kernel void qwen4_zinc_v3_rtr_multi(
 ) {
     const uint T = params.num_tokens;
     const uint gy = tgpig.y;
-    if (T == 0u || gy > 32u) {
+    if (T == 0u || gy >= 32u) {
         return;
     }
 
     const device ushort4* X4 = reinterpret_cast<const device ushort4*>(X);
-
-    if (gy == 32u) {
-        if (sg != 0u || ((params.flags & ZN_FLAG_SKIP_SHGATE) != 0u)) {
-            return;
-        }
-        const bool is_q8 = (params.flags & ZN_FLAG_SHGATE_Q8) != 0u;
-        if (T == 1u) {
-            zn_rtr_shgate_block<1u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, 1u, is_q8);
-        } else if (T <= 4u) {
-            zn_rtr_shgate_block<4u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
-        } else if (T <= 8u) {
-            zn_rtr_shgate_block<8u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
-        } else if (T <= 16u) {
-            zn_rtr_shgate_block<16u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
-        } else {
-            for (uint tb = 0u; tb < T; tb += 16u) {
-                zn_rtr_shgate_block<16u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, tb, min(16u, T - tb), is_q8);
-            }
-        }
-        return;
-    }
-
     const uint expert = gy * 8u + sg;
     const device ushort4* Wr4 = reinterpret_cast<const device ushort4*>(W_router) + ulong(expert) * 512ul;
     if (T == 1u) {
@@ -541,6 +518,23 @@ kernel void qwen4_zinc_v3_rtr_multi(
     } else {
         for (uint tb = 0u; tb < T; tb += 16u) {
             zn_rtr_expert_block<16u>(X4, Wr4, logits, expert, lane, tb, min(16u, T - tb));
+        }
+    }
+
+    if (gy == 0u && sg == 0u && ((params.flags & ZN_FLAG_SKIP_SHGATE) == 0u)) {
+        const bool is_q8 = (params.flags & ZN_FLAG_SHGATE_Q8) != 0u;
+        if (T == 1u) {
+            zn_rtr_shgate_block<1u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, 1u, is_q8);
+        } else if (T <= 4u) {
+            zn_rtr_shgate_block<4u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
+        } else if (T <= 8u) {
+            zn_rtr_shgate_block<8u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
+        } else if (T <= 16u) {
+            zn_rtr_shgate_block<16u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, 0u, T, is_q8);
+        } else {
+            for (uint tb = 0u; tb < T; tb += 16u) {
+                zn_rtr_shgate_block<16u>(X4, W_shgate, W_shgate_s, W_shgate_b, out_shgate, lane, tb, min(16u, T - tb), is_q8);
+            }
         }
     }
 }
@@ -700,9 +694,9 @@ kernel void qwen4_zinc_route_gu(
 // Native Apple7 simdgroup_half8x8 fused router + shared expert gate/up/SwiGLU for T = 5..16:
 //   - group.x in 0..7  : router logits [T_tile, 256] (8 TGs x BN=32, BM=8, BK=64)
 //   - group.x in 8..39 : shared gate+up+SwiGLU [T_tile, 512] (32 TGs x BN=16, BM=8, BK=64, 1 acc/SG)
-//   - group.x == 40    : shared_expert_gate [T_tile] (1 TG, Q8 g64)
+//   - group.x == 8     : also computes single-row shared_expert_gate [T_tile] (Q8 g64, sg 0) after epilogue
 //   - group.y          : row tile of 8 tokens (gy = ceil(T / 8): 1 for T<=8, 2 for T=9..16)
-// 5,760 B TG SRAM (5 TGs/core = 100% Apple7 occupancy), 41*gy TGs total, 0 extra scratch.
+// 5,760 B TG SRAM (5 TGs/core x 8 cores = 40 concurrent TGs), 40*gy TGs = 1 exact wave on M1!
 kernel void qwen4_zinc_route_gu_mma(
     const device bfloat* x [[buffer(0)]],
     const device ushort4* router [[buffer(1)]],
@@ -724,15 +718,8 @@ kernel void qwen4_zinc_route_gu_mma(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint t_base = group.y * 8u;
-    if (t_base >= params.num_tokens) return;
+    if (t_base >= params.num_tokens || group.x >= 40u) return;
     const uint n = min(8u, params.num_tokens - t_base);
-
-    if (group.x == 40u) {
-        if (sg == 0u) {
-            zn_rtr_shgate_block<8u>(reinterpret_cast<const device ushort4*>(x), w0, s0, b0, shgate, lane, t_base, n, true);
-        }
-        return;
-    }
 
     const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
     device bfloat* logits_tile  = logits + ulong(t_base) * Q4_MOE_EXPERTS;
@@ -851,6 +838,9 @@ kernel void qwen4_zinc_route_gu_mma(
         h_tile[ulong(r) * Q4_MOE_INTER + col0 + c] =
             bfloat(float(q4_silu_bf16(bfloat(stage_g[off]))) * float(bfloat(stage_u[off])));
     }
+    if (group.x == 8u && sg == 0u) {
+        zn_rtr_shgate_block<8u>(reinterpret_cast<const device ushort4*>(x), w0, s0, b0, shgate, lane, t_base, n, true);
+    }
 }
 
 // One group per pair selects experts. Each remaining group writes eight
@@ -898,8 +888,8 @@ kernel void qwen4_zinc_topk_down(
     }
 }
 
-// 3. Zero-SRAM Paired Q4 g64 Gate + Up + SwiGLU
-// Dispatch: threadgroups = (1, 128, T * 8), threadsPerThreadgroup = (32, 2, 1)
+// 3. Zero-SRAM Paired Q4 g64 Gate + Up + SwiGLU (4 rows/SG, 8 rows/TG, 4-way SWAR + coalesced bf16x4 stores)
+// Dispatch: threadgroups = (1, 64, T * 8), threadsPerThreadgroup = (32, 2, 1)
 kernel void qwen4_zinc_gu_pairs_affine(
     const device bfloat*   X          [[buffer(0)]],
     const device uint32_t* inds       [[buffer(1)]],
@@ -922,7 +912,7 @@ kernel void qwen4_zinc_gu_pairs_affine(
     constexpr uint M = Q4_MOE_INTER;
     constexpr uint GROUPS = 32u;
 
-    const uint row0 = tgpig.y * 4u + sg * 2u;
+    const uint row0 = tgpig.y * 8u + sg * 4u;
     const uint ts = tgpig.z;
     const uint tok = ts >> 3u;
     if (tok >= params.num_tokens || row0 >= M) {
@@ -940,11 +930,9 @@ kernel void qwen4_zinc_gu_pairs_affine(
     const device uint2* Wg2 = reinterpret_cast<const device uint2*>(Wg);
     const device uint2* Wu2 = reinterpret_cast<const device uint2*>(Wu);
     const ulong base_r0 = ulong(exp_id) * M + row0;
-    const ulong base_r1 = base_r0 + 1ul;
 
     if (paired) {
-        float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
-        float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
+        float g0[4] = {}, u0[4] = {}, g1[4] = {}, u1[4] = {};
         const device bfloat* x0p = X + ulong(tok) * K + lane * 16u;
         const device bfloat* x1p = X + ulong(tok + 1u) * K + lane * 16u;
         #pragma unroll
@@ -954,28 +942,33 @@ kernel void qwen4_zinc_gu_pairs_affine(
             const float s1 = q4_q4_load16_swar(x1p + kb * 512u, xt1);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
-            const ulong wo0 = base_r0 * 128ul + w_off;
-            const ulong so0 = base_r0 * GROUPS + s_off;
-            const ulong wo1 = base_r1 * 128ul + w_off;
-            const ulong so1 = base_r1 * GROUPS + s_off;
-            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
-            q4_q4_dot16_x2_swar(wg0, xt0, s0, xt1, s1, gate_meta.load(so0), g0_0, g0_1);
-            q4_q4_dot16_x2_swar(wu0, xt0, s0, xt1, s1, up_meta.load(so0),   u0_0, u0_1);
-            q4_q4_dot16_x2_swar(wg1, xt0, s0, xt1, s1, gate_meta.load(so1), g1_0, g1_1);
-            q4_q4_dot16_x2_swar(wu1, xt0, s0, xt1, s1, up_meta.load(so1),   u1_0, u1_1);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const ulong br = base_r0 + ulong(r);
+                const ulong wo = br * 128ul + w_off;
+                const ulong so = br * GROUPS + s_off;
+                q4_q4_dot16_x2_swar(Wg2[wo], xt0, s0, xt1, s1, gate_meta.load(so), g0[r], g1[r]);
+                q4_q4_dot16_x2_swar(Wu2[wo], xt0, s0, xt1, s1, up_meta.load(so),   u0[r], u1[r]);
+            }
         }
-        g0_0 = simd_sum(g0_0); u0_0 = simd_sum(u0_0); g1_0 = simd_sum(g1_0); u1_0 = simd_sum(u1_0);
-        g0_1 = simd_sum(g0_1); u0_1 = simd_sum(u0_1); g1_1 = simd_sum(g1_1); u1_1 = simd_sum(u1_1);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            g0[r] = simd_sum(g0[r]); u0[r] = simd_sum(u0[r]);
+            g1[r] = simd_sum(g1[r]); u1[r] = simd_sum(u1[r]);
+        }
         if (lane == 0u) {
             const ulong ob0 = ulong(ts) * M + row0;
             const ulong ob1 = ulong(ts + 8u) * M + row0;
-            H[ob0]      = zn_bf16_swiglu(g0_0, u0_0);
-            H[ob0 + 1u] = zn_bf16_swiglu(g1_0, u1_0);
-            H[ob1]      = zn_bf16_swiglu(g0_1, u0_1);
-            H[ob1 + 1u] = zn_bf16_swiglu(g1_1, u1_1);
+            *reinterpret_cast<device vec<bfloat, 4>*>(H + ob0) = vec<bfloat, 4>(
+                zn_bf16_swiglu(g0[0], u0[0]), zn_bf16_swiglu(g0[1], u0[1]),
+                zn_bf16_swiglu(g0[2], u0[2]), zn_bf16_swiglu(g0[3], u0[3]));
+            *reinterpret_cast<device vec<bfloat, 4>*>(H + ob1) = vec<bfloat, 4>(
+                zn_bf16_swiglu(g1[0], u1[0]), zn_bf16_swiglu(g1[1], u1[1]),
+                zn_bf16_swiglu(g1[2], u1[2]), zn_bf16_swiglu(g1[3], u1[3]));
         }
     } else {
-        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
         const device bfloat* xp = X + ulong(tok) * K + lane * 16u;
         #pragma unroll
         for (uint kb = 0u; kb < 4u; ++kb) {
@@ -983,21 +976,25 @@ kernel void qwen4_zinc_gu_pairs_affine(
             const float sx = q4_q4_load16_swar(xp + kb * 512u, xt);
             const uint w_off = kb * 32u + lane;
             const uint s_off = kb * 8u + (lane >> 2u);
-            const ulong wo0 = base_r0 * 128ul + w_off;
-            const ulong so0 = base_r0 * GROUPS + s_off;
-            const ulong wo1 = base_r1 * 128ul + w_off;
-            const ulong so1 = base_r1 * GROUPS + s_off;
-            const uint2 wg0 = Wg2[wo0], wu0 = Wu2[wo0], wg1 = Wg2[wo1], wu1 = Wu2[wo1];
-            g0 += q4_q4_dot16_swar(wg0, xt, gate_meta.load(so0), sx);
-            u0 += q4_q4_dot16_swar(wu0, xt, up_meta.load(so0),   sx);
-            g1 += q4_q4_dot16_swar(wg1, xt, gate_meta.load(so1), sx);
-            u1 += q4_q4_dot16_swar(wu1, xt, up_meta.load(so1),   sx);
+            const ulong wo0 = (base_r0 + 0ul) * 128ul + w_off, so0 = (base_r0 + 0ul) * GROUPS + s_off;
+            const ulong wo1 = (base_r0 + 1ul) * 128ul + w_off, so1 = (base_r0 + 1ul) * GROUPS + s_off;
+            const ulong wo2 = (base_r0 + 2ul) * 128ul + w_off, so2 = (base_r0 + 2ul) * GROUPS + s_off;
+            const ulong wo3 = (base_r0 + 3ul) * 128ul + w_off, so3 = (base_r0 + 3ul) * GROUPS + s_off;
+            q4_q4_dot16_4way_swar(
+                Wg2[wo0], Wg2[wo1], Wg2[wo2], Wg2[wo3], xt,
+                gate_meta.load(so0), gate_meta.load(so1), gate_meta.load(so2), gate_meta.load(so3),
+                sx, g0, g1, g2, g3);
+            q4_q4_dot16_4way_swar(
+                Wu2[wo0], Wu2[wo1], Wu2[wo2], Wu2[wo3], xt,
+                up_meta.load(so0), up_meta.load(so1), up_meta.load(so2), up_meta.load(so3),
+                sx, u0, u1, u2, u3);
         }
-        g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
+        g0 = simd_sum(g0); g1 = simd_sum(g1); g2 = simd_sum(g2); g3 = simd_sum(g3);
+        u0 = simd_sum(u0); u1 = simd_sum(u1); u2 = simd_sum(u2); u3 = simd_sum(u3);
         if (lane == 0u) {
-            const ulong ob = ulong(ts) * M + row0;
-            H[ob]      = zn_bf16_swiglu(g0, u0);
-            H[ob + 1u] = zn_bf16_swiglu(g1, u1);
+            *reinterpret_cast<device vec<bfloat, 4>*>(H + ulong(ts) * M + row0) = vec<bfloat, 4>(
+                zn_bf16_swiglu(g0, u0), zn_bf16_swiglu(g1, u1),
+                zn_bf16_swiglu(g2, u2), zn_bf16_swiglu(g3, u3));
         }
     }
 }
@@ -1048,14 +1045,15 @@ kernel void qwen4_zinc_v3_down_pairs(
     if (!has_pair) {
         const ulong base0 = ulong(e0) * N + row0;
         for (uint r = 0u; r < RPS; r += 4u) {
-            const uint2 w0 = Wd2[(base0 + r + 0u) * 32ul + lane];
-            const uint2 w1 = Wd2[(base0 + r + 1u) * 32ul + lane];
-            const uint2 w2 = Wd2[(base0 + r + 2u) * 32ul + lane];
-            const uint2 w3 = Wd2[(base0 + r + 3u) * 32ul + lane];
-            const float d0 = simd_sum(q4_q4_dot16_swar(w0, xt0, down_meta.load((base0 + r + 0u) * GROUPS + g), sx0));
-            const float d1 = simd_sum(q4_q4_dot16_swar(w1, xt0, down_meta.load((base0 + r + 1u) * GROUPS + g), sx0));
-            const float d2 = simd_sum(q4_q4_dot16_swar(w2, xt0, down_meta.load((base0 + r + 2u) * GROUPS + g), sx0));
-            const float d3 = simd_sum(q4_q4_dot16_swar(w3, xt0, down_meta.load((base0 + r + 3u) * GROUPS + g), sx0));
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            q4_q4_dot16_4way_swar(
+                Wd2[(base0 + r + 0u) * 32ul + lane], Wd2[(base0 + r + 1u) * 32ul + lane],
+                Wd2[(base0 + r + 2u) * 32ul + lane], Wd2[(base0 + r + 3u) * 32ul + lane],
+                xt0,
+                down_meta.load((base0 + r + 0u) * GROUPS + g), down_meta.load((base0 + r + 1u) * GROUPS + g),
+                down_meta.load((base0 + r + 2u) * GROUPS + g), down_meta.load((base0 + r + 3u) * GROUPS + g),
+                sx0, d0, d1, d2, d3);
+            d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
             if (lane == 0u) {
                 part[0][slot][r + 0u] = float(bfloat(d0)) * sc0;
                 part[0][slot][r + 1u] = float(bfloat(d1)) * sc0;
@@ -1093,20 +1091,30 @@ kernel void qwen4_zinc_v3_down_pairs(
             }
         } else {
             const ulong base1 = ulong(e1) * N + row0;
-            for (uint r = 0u; r < RPS; r += 2u) {
-                const uint2 w00 = Wd2[(base0 + r + 0u) * 32ul + lane];
-                const uint2 w01 = Wd2[(base0 + r + 1u) * 32ul + lane];
-                const uint2 w10 = Wd2[(base1 + r + 0u) * 32ul + lane];
-                const uint2 w11 = Wd2[(base1 + r + 1u) * 32ul + lane];
-                const float d00 = simd_sum(q4_q4_dot16_swar(w00, xt0, down_meta.load((base0 + r + 0u) * GROUPS + g), sx0));
-                const float d01 = simd_sum(q4_q4_dot16_swar(w01, xt0, down_meta.load((base0 + r + 1u) * GROUPS + g), sx0));
-                const float d10 = simd_sum(q4_q4_dot16_swar(w10, xt1, down_meta.load((base1 + r + 0u) * GROUPS + g), sx1));
-                const float d11 = simd_sum(q4_q4_dot16_swar(w11, xt1, down_meta.load((base1 + r + 1u) * GROUPS + g), sx1));
+            for (uint r = 0u; r < RPS; r += 4u) {
+                float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+                float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+                q4_q4_dot16_4way_swar(
+                    Wd2[(base0 + r + 0u) * 32ul + lane], Wd2[(base0 + r + 1u) * 32ul + lane],
+                    Wd2[(base0 + r + 2u) * 32ul + lane], Wd2[(base0 + r + 3u) * 32ul + lane],
+                    xt0,
+                    down_meta.load((base0 + r + 0u) * GROUPS + g), down_meta.load((base0 + r + 1u) * GROUPS + g),
+                    down_meta.load((base0 + r + 2u) * GROUPS + g), down_meta.load((base0 + r + 3u) * GROUPS + g),
+                    sx0, d00, d01, d02, d03);
+                q4_q4_dot16_4way_swar(
+                    Wd2[(base1 + r + 0u) * 32ul + lane], Wd2[(base1 + r + 1u) * 32ul + lane],
+                    Wd2[(base1 + r + 2u) * 32ul + lane], Wd2[(base1 + r + 3u) * 32ul + lane],
+                    xt1,
+                    down_meta.load((base1 + r + 0u) * GROUPS + g), down_meta.load((base1 + r + 1u) * GROUPS + g),
+                    down_meta.load((base1 + r + 2u) * GROUPS + g), down_meta.load((base1 + r + 3u) * GROUPS + g),
+                    sx1, d10, d11, d12, d13);
+                d00 = simd_sum(d00); d01 = simd_sum(d01); d02 = simd_sum(d02); d03 = simd_sum(d03);
+                d10 = simd_sum(d10); d11 = simd_sum(d11); d12 = simd_sum(d12); d13 = simd_sum(d13);
                 if (lane == 0u) {
-                    part[0][slot][r + 0u] = float(bfloat(d00)) * sc0;
-                    part[0][slot][r + 1u] = float(bfloat(d01)) * sc0;
-                    part[1][dst][r + 0u] = float(bfloat(d10)) * sc1;
-                    part[1][dst][r + 1u] = float(bfloat(d11)) * sc1;
+                    part[0][slot][r + 0u] = float(bfloat(d00)) * sc0; part[1][dst][r + 0u] = float(bfloat(d10)) * sc1;
+                    part[0][slot][r + 1u] = float(bfloat(d01)) * sc0; part[1][dst][r + 1u] = float(bfloat(d11)) * sc1;
+                    part[0][slot][r + 2u] = float(bfloat(d02)) * sc0; part[1][dst][r + 2u] = float(bfloat(d12)) * sc1;
+                    part[0][slot][r + 3u] = float(bfloat(d03)) * sc0; part[1][dst][r + 3u] = float(bfloat(d13)) * sc1;
                 }
             }
         }
