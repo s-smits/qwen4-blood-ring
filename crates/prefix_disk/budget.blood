@@ -1,14 +1,10 @@
 namespace qwen4_prefix_disk
 
-/// Default rolling SSD wear-cap: 4 GiB per hour (`4 * 1024^3`).
 pub const DEFAULT_MAX_WRITE_BYTES_PER_HOUR: u64 = 4_294_967_296u64
-
-/// Default rolling wear-cap window: 3,600 seconds in nanoseconds.
 pub const DEFAULT_WINDOW_NS: u64 = 3_600_000_000_000u64
 
 priv const INITIAL_RING_CAP: u64 = 64u64
 
-/// One timestamped disk write event inside the rolling budget window.
 @derive(Copy, Eq, Show)
 pub struct WriteEvent {
     pub id: u64
@@ -16,7 +12,6 @@ pub struct WriteEvent {
     pub bytes: u64
 }
 
-/// Snapshot of `WriteBudgetGuard` telemetry at a point in time.
 @derive(Copy, Eq, Show)
 pub struct BudgetStats {
     pub window_bytes: u64
@@ -27,10 +22,7 @@ pub struct BudgetStats {
     pub total_writes: u64
 }
 
-/// Rolling time-window SSD write-budget guard (protects consumer NVMe endurance).
-///
-/// Tracks `(ts_ns, bytes)` events in an O(1) power-of-two ring buffer over a rolling
-/// `window_ns` (default 3,600 s) window.
+/// Rolling time-window SSD write-budget guard backed by a power-of-two ring buffer.
 pub struct WriteBudgetGuard {
     priv events: Vec<WriteEvent>
     priv head: u64
@@ -44,114 +36,92 @@ pub struct WriteBudgetGuard {
     priv total_writes: u64
 }
 
-/// Creates a `WriteBudgetGuard` with a 3,600-second rolling window and `max_bytes_per_hour` cap.
 pub fn WriteBudgetGuard.new(max_bytes_per_hour: u64 = DEFAULT_MAX_WRITE_BYTES_PER_HOUR) -> WriteBudgetGuard {
     WriteBudgetGuard.with_window(max_bytes_per_hour, DEFAULT_WINDOW_NS)
 }
 
-/// Creates a `WriteBudgetGuard` with explicit `max_bytes_per_hour` and `window_ns` (clamped >= 1 ns).
 pub fn WriteBudgetGuard.with_window(max_bytes_per_hour: u64, window_ns: u64) -> WriteBudgetGuard {
-    let eff_win = if window_ns == 0u64 { 1u64 } else { window_ns }
-    let ring = alloc_ring(INITIAL_RING_CAP)
     WriteBudgetGuard {
-        events: move ring,
+        events: Vec.filled(INITIAL_RING_CAP, WriteEvent { id: 0u64, ts_ns: 0u64, bytes: 0u64 }),
         head: 0u64,
         len: 0u64,
         cap: INITIAL_RING_CAP,
         window_bytes: 0u64,
         max_bytes_per_hour,
-        window_ns: eff_win,
+        window_ns: if window_ns == 0u64 { 1u64 } else { window_ns },
         next_id: 1u64,
         skips: 0u64,
         total_writes: 0u64,
     }
 }
 
-/// Configured byte cap per rolling window.
-pub fn WriteBudgetGuard.max_bytes_per_hour(g: WriteBudgetGuard) -> u64 {
-    g.max_bytes_per_hour
-}
+pub fn WriteBudgetGuard.max_bytes_per_hour(g: WriteBudgetGuard) -> u64 { g.max_bytes_per_hour }
+pub fn WriteBudgetGuard.window_ns(g: WriteBudgetGuard) -> u64 { g.window_ns }
+pub fn WriteBudgetGuard.record_skip(mut g: WriteBudgetGuard) { g.skips += 1u64 }
 
-/// Configured rolling window duration in nanoseconds.
-pub fn WriteBudgetGuard.window_ns(g: WriteBudgetGuard) -> u64 {
-    g.window_ns
-}
-
-/// Prunes expired events at `now_ns` and returns `true` iff writing `bytes` stays within the cap.
 pub fn WriteBudgetGuard.allow_write(mut g: WriteBudgetGuard, bytes: u64, now_ns: u64) -> bool {
     prune_expired(mut g, now_ns)
-    if g.max_bytes_per_hour == 0u64 {
-        return false
-    }
-    bytes <= g.max_bytes_per_hour && g.window_bytes <= g.max_bytes_per_hour - bytes
+    g.max_bytes_per_hour != 0u64 && bytes <= g.max_bytes_per_hour && g.window_bytes <= g.max_bytes_per_hour - bytes
 }
 
-/// Prunes expired events at `now_ns` and records a completed write of `bytes`.
-pub fn WriteBudgetGuard.record_write(mut g: WriteBudgetGuard, bytes: u64, now_ns: u64) {
-    prune_expired(mut g, now_ns)
+priv fn push_recorded_write(mut g: WriteBudgetGuard, bytes: u64, now_ns: u64) -> u64 {
     let id = g.next_id
     g.next_id = g.next_id.wrapping_add(1u64)
-    push_ring_event(mut g, WriteEvent { id, ts_ns: now_ns, bytes })
-    g.window_bytes = saturating_add_u64(g.window_bytes, bytes)
+    if g.len == g.cap {
+        let new_cap = g.cap * 2u64
+        let next = Vec.filled(new_cap, WriteEvent { id: 0u64, ts_ns: 0u64, bytes: 0u64 })
+        let old_mask = g.cap - 1u64
+        for i in 0u64..g.len {
+            next.items.set(i, g.events[(g.head + i) & old_mask])
+        }
+        g.events = move next
+        g.head = 0u64
+        g.cap = new_cap
+    }
+    g.events.items.set((g.head + g.len) & (g.cap - 1u64), WriteEvent { id, ts_ns: now_ns, bytes })
+    g.len += 1u64
+    g.window_bytes = sat_add(g.window_bytes, bytes)
     g.total_writes += 1u64
+    id
 }
 
-/// Atomically checks budget and reserves `est_bytes`, returning `.Some(event_id)` or `.None` (incrementing `skips`).
+pub fn WriteBudgetGuard.record_write(mut g: WriteBudgetGuard, bytes: u64, now_ns: u64) {
+    prune_expired(mut g, now_ns)
+    let _ = push_recorded_write(mut g, bytes, now_ns)
+}
+
 pub fn WriteBudgetGuard.try_reserve(mut g: WriteBudgetGuard, est_bytes: u64, now_ns: u64) -> Option<u64> {
     if !g.allow_write(est_bytes, now_ns) {
         g.skips += 1u64
         return .None
     }
-    let id = g.next_id
-    g.next_id = g.next_id.wrapping_add(1u64)
-    push_ring_event(mut g, WriteEvent { id, ts_ns: now_ns, bytes: est_bytes })
-    g.window_bytes = saturating_add_u64(g.window_bytes, est_bytes)
-    g.total_writes += 1u64
-    .Some(id)
+    .Some(push_recorded_write(mut g, est_bytes, now_ns))
 }
 
-/// Reconciles a prior `try_reserve` event with actual compressed bytes written (or `0` on abort).
 pub fn WriteBudgetGuard.reconcile(mut g: WriteBudgetGuard, event_id: u64, actual_bytes: u64, now_ns: u64) {
     prune_expired(mut g, now_ns)
     let mask = g.cap - 1u64
-    loop (rev: u64 = 0u64) {
-        if rev >= g.len { break }
-        let offset = g.len - 1u64 - rev
-        let idx = (g.head + offset) & mask
+    for rev in 0u64..g.len {
+        let idx = (g.head + (g.len - 1u64 - rev)) & mask
         let ev = g.events[idx]
         if ev.id == event_id {
-            let old_bytes = ev.bytes
-            let base = if g.window_bytes >= old_bytes { g.window_bytes - old_bytes } else { 0u64 }
-            g.window_bytes = saturating_add_u64(base, actual_bytes)
+            g.window_bytes = sat_add(sat_sub(g.window_bytes, ev.bytes), actual_bytes)
             g.events.items.set(idx, WriteEvent { id: ev.id, ts_ns: ev.ts_ns, bytes: actual_bytes })
             break
         }
-        continue(rev + 1u64)
     }
 }
 
-/// Increments the budget-skip counter when a write is declined.
-pub fn WriteBudgetGuard.record_skip(mut g: WriteBudgetGuard) {
-    g.skips += 1u64
-}
-
-/// Prunes expired events at `now_ns` and returns total bytes written within the rolling window.
 pub fn WriteBudgetGuard.bytes_written_last_hour(mut g: WriteBudgetGuard, now_ns: u64) -> u64 {
     prune_expired(mut g, now_ns)
     g.window_bytes
 }
 
-/// Prunes expired events at `now_ns` and returns remaining write headroom in bytes.
 pub fn WriteBudgetGuard.remaining_budget(mut g: WriteBudgetGuard, now_ns: u64) -> u64 {
     prune_expired(mut g, now_ns)
-    if g.window_bytes >= g.max_bytes_per_hour {
-        0u64
-    } else {
-        g.max_bytes_per_hour - g.window_bytes
-    }
+    sat_sub(g.max_bytes_per_hour, g.window_bytes)
 }
 
-/// Returns rolling-window budget telemetry after pruning at `now_ns`.
 pub fn WriteBudgetGuard.stats(mut g: WriteBudgetGuard, now_ns: u64) -> BudgetStats {
     prune_expired(mut g, now_ns)
     BudgetStats {
@@ -164,18 +134,8 @@ pub fn WriteBudgetGuard.stats(mut g: WriteBudgetGuard, now_ns: u64) -> BudgetSta
     }
 }
 
-priv fn alloc_ring(cap: u64) -> Vec<WriteEvent> {
-    let v: Vec<WriteEvent> = Vec.with_capacity(cap)
-    let empty = WriteEvent { id: 0u64, ts_ns: 0u64, bytes: 0u64 }
-    for _ in 0u64..cap {
-        v.push(empty)
-    }
-    v
-}
-
-priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
-    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
-}
+priv fn sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+priv fn sat_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
 
 priv fn prune_expired(mut g: WriteBudgetGuard, now_ns: u64) {
     let mask = g.cap - 1u64
@@ -184,31 +144,9 @@ priv fn prune_expired(mut g: WriteBudgetGuard, now_ns: u64) {
         if now_ns >= front.ts_ns && (now_ns - front.ts_ns) >= g.window_ns {
             g.head = (g.head + 1u64) & mask
             g.len -= 1u64
-            if g.window_bytes >= front.bytes {
-                g.window_bytes -= front.bytes
-            } else {
-                g.window_bytes = 0u64
-            }
+            g.window_bytes = sat_sub(g.window_bytes, front.bytes)
         } else {
             break
         }
     }
-}
-
-priv fn push_ring_event(mut g: WriteBudgetGuard, ev: WriteEvent) {
-    if g.len == g.cap {
-        let new_cap = g.cap * 2u64
-        let next = alloc_ring(new_cap)
-        let old_mask = g.cap - 1u64
-        for i in 0u64..g.len {
-            let old_idx = (g.head + i) & old_mask
-            next.items.set(i, g.events[old_idx])
-        }
-        g.events = move next
-        g.head = 0u64
-        g.cap = new_cap
-    }
-    let tail_idx = (g.head + g.len) & (g.cap - 1u64)
-    g.events.items.set(tail_idx, ev)
-    g.len += 1u64
 }
