@@ -154,35 +154,6 @@ struct Q4Affine {
     }
 };
 
-// Single-token shift-free Q4 dot16: sc * dot(q, x) + bi * sx.
-static inline float q4_q4_dot16(
-    uint2 p,
-    const thread float* xt,
-    float2 sb,
-    float sx
-) {
-    const float sc = sb.x, bi = sb.y;
-    const ushort4 w = as_type<ushort4>(p);
-    float acc = 0.0f;
-    acc = fma(float(w.x & 0x000Fu), xt[0],  acc);
-    acc = fma(float(w.x & 0x00F0u), xt[1],  acc);
-    acc = fma(float(w.x & 0x0F00u), xt[2],  acc);
-    acc = fma(float(w.x & 0xF000u), xt[3],  acc);
-    acc = fma(float(w.y & 0x000Fu), xt[4],  acc);
-    acc = fma(float(w.y & 0x00F0u), xt[5],  acc);
-    acc = fma(float(w.y & 0x0F00u), xt[6],  acc);
-    acc = fma(float(w.y & 0xF000u), xt[7],  acc);
-    acc = fma(float(w.z & 0x000Fu), xt[8],  acc);
-    acc = fma(float(w.z & 0x00F0u), xt[9],  acc);
-    acc = fma(float(w.z & 0x0F00u), xt[10], acc);
-    acc = fma(float(w.z & 0xF000u), xt[11], acc);
-    acc = fma(float(w.w & 0x000Fu), xt[12], acc);
-    acc = fma(float(w.w & 0x00F0u), xt[13], acc);
-    acc = fma(float(w.w & 0x0F00u), xt[14], acc);
-    acc = fma(float(w.w & 0xF000u), xt[15], acc);
-    return fma(sc, acc, bi * sx);
-}
-
 // Plain 16-element BF16 -> float4 load + sum for zero-I2F half2 SWAR Q4 dot products.
 static inline float q4_q4_load16_swar(const device bfloat* x, thread float4* xv) {
     #pragma clang fp reassociate(off)
@@ -239,6 +210,59 @@ static inline float q4_q4_dot16_swar(uint2 p, const thread float4* xv, float2 sb
     return fma(sb.x, acc, sb.y * sx);
 }
 
+// 4-way interleaved zero-I2F SWAR Q4 dot16 for 4 independent rows sharing one xv[4]/sx:
+// preserves exact sequential 0..15 FMA order per output (0-ULP exact) while hiding 4-cycle Apple7 FMA latency.
+static inline void q4_q4_dot16_4way_swar(
+    uint2 p0, uint2 p1, uint2 p2, uint2 p3,
+    const thread float4* xv,
+    float2 sb0, float2 sb1, float2 sb2, float2 sb3,
+    float sx,
+    thread float& o0, thread float& o1, thread float& o2, thread float& o3
+) {
+    half4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+    q4_q4_unpack16_swar(p0, a0, a1, a2, a3);
+    q4_q4_unpack16_swar(p1, b0, b1, b2, b3);
+    q4_q4_unpack16_swar(p2, c0, c1, c2, c3);
+    q4_q4_unpack16_swar(p3, d0, d1, d2, d3);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float x = xv[0].x;
+    s0 = fma(float(a0.x), x, s0); s1 = fma(float(b0.x), x, s1); s2 = fma(float(c0.x), x, s2); s3 = fma(float(d0.x), x, s3);
+    x = xv[0].y;
+    s0 = fma(float(a0.y), x, s0); s1 = fma(float(b0.y), x, s1); s2 = fma(float(c0.y), x, s2); s3 = fma(float(d0.y), x, s3);
+    x = xv[0].z;
+    s0 = fma(float(a0.z), x, s0); s1 = fma(float(b0.z), x, s1); s2 = fma(float(c0.z), x, s2); s3 = fma(float(d0.z), x, s3);
+    x = xv[0].w;
+    s0 = fma(float(a0.w), x, s0); s1 = fma(float(b0.w), x, s1); s2 = fma(float(c0.w), x, s2); s3 = fma(float(d0.w), x, s3);
+    x = xv[1].x;
+    s0 = fma(float(a1.x), x, s0); s1 = fma(float(b1.x), x, s1); s2 = fma(float(c1.x), x, s2); s3 = fma(float(d1.x), x, s3);
+    x = xv[1].y;
+    s0 = fma(float(a1.y), x, s0); s1 = fma(float(b1.y), x, s1); s2 = fma(float(c1.y), x, s2); s3 = fma(float(d1.y), x, s3);
+    x = xv[1].z;
+    s0 = fma(float(a1.z), x, s0); s1 = fma(float(b1.z), x, s1); s2 = fma(float(c1.z), x, s2); s3 = fma(float(d1.z), x, s3);
+    x = xv[1].w;
+    s0 = fma(float(a1.w), x, s0); s1 = fma(float(b1.w), x, s1); s2 = fma(float(c1.w), x, s2); s3 = fma(float(d1.w), x, s3);
+    x = xv[2].x;
+    s0 = fma(float(a2.x), x, s0); s1 = fma(float(b2.x), x, s1); s2 = fma(float(c2.x), x, s2); s3 = fma(float(d2.x), x, s3);
+    x = xv[2].y;
+    s0 = fma(float(a2.y), x, s0); s1 = fma(float(b2.y), x, s1); s2 = fma(float(c2.y), x, s2); s3 = fma(float(d2.y), x, s3);
+    x = xv[2].z;
+    s0 = fma(float(a2.z), x, s0); s1 = fma(float(b2.z), x, s1); s2 = fma(float(c2.z), x, s2); s3 = fma(float(d2.z), x, s3);
+    x = xv[2].w;
+    s0 = fma(float(a2.w), x, s0); s1 = fma(float(b2.w), x, s1); s2 = fma(float(c2.w), x, s2); s3 = fma(float(d2.w), x, s3);
+    x = xv[3].x;
+    s0 = fma(float(a3.x), x, s0); s1 = fma(float(b3.x), x, s1); s2 = fma(float(c3.x), x, s2); s3 = fma(float(d3.x), x, s3);
+    x = xv[3].y;
+    s0 = fma(float(a3.y), x, s0); s1 = fma(float(b3.y), x, s1); s2 = fma(float(c3.y), x, s2); s3 = fma(float(d3.y), x, s3);
+    x = xv[3].z;
+    s0 = fma(float(a3.z), x, s0); s1 = fma(float(b3.z), x, s1); s2 = fma(float(c3.z), x, s2); s3 = fma(float(d3.z), x, s3);
+    x = xv[3].w;
+    s0 = fma(float(a3.w), x, s0); s1 = fma(float(b3.w), x, s1); s2 = fma(float(c3.w), x, s2); s3 = fma(float(d3.w), x, s3);
+    o0 += fma(sb0.x, s0, sb0.y * sx);
+    o1 += fma(sb1.x, s1, sb1.y * sx);
+    o2 += fma(sb2.x, s2, sb2.y * sx);
+    o3 += fma(sb3.x, s3, sb3.y * sx);
+}
+
 // Paired-token zero-I2F half2 SWAR Q4 dot16 (1 weight load + 1 SWAR unpack amortized across 2 tokens).
 // Preserves exact sequential 0..15 FMA order of q4_q4_dot16_x2 for 0-ULP MLX parity.
 static inline void q4_q4_dot16_x2_swar(
@@ -270,60 +294,6 @@ static inline void q4_q4_dot16_x2_swar(
     a0 = fma(f3.w, xv0[3].w, a0); a1 = fma(f3.w, xv1[3].w, a1);
     o0 += fma(sb.x, a0, sb.y * s0);
     o1 += fma(sb.x, a1, sb.y * s1);
-}
-
-// Paired-token shift-free Q4 dot16 (1 weight load amortized across 2 tokens).
-static inline void q4_q4_dot16_x2(
-    uint2 p,
-    const thread float* xt0, float s0,
-    const thread float* xt1, float s1,
-    float2 sb,
-    thread float& o0, thread float& o1
-) {
-    const float sc = sb.x, bi = sb.y;
-    const ushort4 w = as_type<ushort4>(p);
-    const float w00 = float(w.x & 0x000Fu), w01 = float(w.x & 0x00F0u),
-                w02 = float(w.x & 0x0F00u), w03 = float(w.x & 0xF000u);
-    const float w10 = float(w.y & 0x000Fu), w11 = float(w.y & 0x00F0u),
-                w12 = float(w.y & 0x0F00u), w13 = float(w.y & 0xF000u);
-    const float w20 = float(w.z & 0x000Fu), w21 = float(w.z & 0x00F0u),
-                w22 = float(w.z & 0x0F00u), w23 = float(w.z & 0xF000u);
-    const float w30 = float(w.w & 0x000Fu), w31 = float(w.w & 0x00F0u),
-                w32 = float(w.w & 0x0F00u), w33 = float(w.w & 0xF000u);
-    float a0 = 0.0f, a1 = 0.0f;
-    a0 = fma(w00, xt0[0],  a0); a1 = fma(w00, xt1[0],  a1);
-    a0 = fma(w01, xt0[1],  a0); a1 = fma(w01, xt1[1],  a1);
-    a0 = fma(w02, xt0[2],  a0); a1 = fma(w02, xt1[2],  a1);
-    a0 = fma(w03, xt0[3],  a0); a1 = fma(w03, xt1[3],  a1);
-    a0 = fma(w10, xt0[4],  a0); a1 = fma(w10, xt1[4],  a1);
-    a0 = fma(w11, xt0[5],  a0); a1 = fma(w11, xt1[5],  a1);
-    a0 = fma(w12, xt0[6],  a0); a1 = fma(w12, xt1[6],  a1);
-    a0 = fma(w13, xt0[7],  a0); a1 = fma(w13, xt1[7],  a1);
-    a0 = fma(w20, xt0[8],  a0); a1 = fma(w20, xt1[8],  a1);
-    a0 = fma(w21, xt0[9],  a0); a1 = fma(w21, xt1[9],  a1);
-    a0 = fma(w22, xt0[10], a0); a1 = fma(w22, xt1[10], a1);
-    a0 = fma(w23, xt0[11], a0); a1 = fma(w23, xt1[11], a1);
-    a0 = fma(w30, xt0[12], a0); a1 = fma(w30, xt1[12], a1);
-    a0 = fma(w31, xt0[13], a0); a1 = fma(w31, xt1[13], a1);
-    a0 = fma(w32, xt0[14], a0); a1 = fma(w32, xt1[14], a1);
-    a0 = fma(w33, xt0[15], a0); a1 = fma(w33, xt1[15], a1);
-    o0 += fma(sc, a0, bi * s0);
-    o1 += fma(sc, a1, bi * s1);
-}
-
-// Generic affine dot16 from pre-unpacked half4[4] tile (matches m1_verify_qmv.py).
-static inline float q4_dot16_half4(
-    const thread half4*  wf,
-    const thread float4* xv,
-    float sc,
-    float bi,
-    float xsum
-) {
-    float acc = dot(xv[0], float4(wf[0]));
-    acc += dot(xv[1], float4(wf[1]));
-    acc += dot(xv[2], float4(wf[2]));
-    acc += dot(xv[3], float4(wf[3]));
-    return fma(sc, acc, bi * xsum);
 }
 
 // ============================================================================

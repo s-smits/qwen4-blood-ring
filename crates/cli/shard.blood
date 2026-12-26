@@ -1,0 +1,543 @@
+namespace qwen4_cli
+
+// Pure-Blood Qwen4-35B-A3B checkpoint sharder (`qwen4-blood shard --src <dir> --out <dir>`).
+// Replaces `src/shard_qwen4.py` with zero Python/NumPy deps: streams Safetensors tensors
+// directly from zero-copy mmap into atomic per-rank shards, detects checkpoint-wide RMSNorm
+// centering across all 40 layers, drops `vision_tower.*`, and writes `stage_manifest.json`.
+
+priv const SHARD_NUM_LAYERS: u32 = 40u32
+
+@derive(Eq, Show)
+pub struct ShardOpts {
+    pub src: str = "",
+    pub out: str = "",
+    pub profile: str = "",
+    pub config_path: str = "",
+    pub topology: str = "",
+    pub custom_split: str = "",
+    pub ranks: str = "0,1,2,3",
+    pub skip_ple: bool = false,
+}
+
+priv struct StageSpec {
+    topology: str,
+    prelude: Vec<u32>,
+    coda: Vec<u32>,
+    layers: Vec<u32>,
+    has_embed: bool,
+    has_head: bool,
+    has_mtp: bool,
+    has_ple: bool,
+}
+
+priv struct ShardEntry {
+    key: str,
+    src_file: str,
+    data_offset: u64,
+    byte_len: u64,
+    dtype: qwen4_safetensors.DType,
+    ndim: u8,
+    shape: [u64; 4],
+}
+
+priv fn sh_range(start: u32, count: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+    for i in 0u32..count {
+        out.push(start + i)
+    }
+    move out
+}
+
+priv fn sh_contains_u32(xs: [u32], val: u32) -> bool {
+    for x in xs {
+        if x == val { return true }
+    }
+    false
+}
+
+priv fn sh_build_stage_specs(topology: str, custom_split: str) -> Vec<StageSpec> fails { CliError } {
+    let topo: str = if topology == "a" || topology == "A" { "A" }
+        else if topology == "f" || topology == "F" || topology.is_empty() { "F" }
+        else { fail CliError.InvalidValue { flag: "--topology", detail: "expected A or F, got '$topology'" } }
+
+    if topo == "A" {
+        let counts: Vec<u32> = if custom_split.is_empty() {
+            [3u32, 8u32, 8u32, 8u32, 13u32]
+        } else {
+            parse_u32_csv("--custom-split", custom_split)?
+        }
+        if counts.len() != 5u64 || counts[0u64] + counts[1u64] + counts[2u64] + counts[3u64] + counts[4u64] != SHARD_NUM_LAYERS {
+            fail CliError.InvalidValue { flag: "--custom-split", detail: "Topology A expects 5 counts summing to 40" }
+        }
+        let c0: u32 = 0u32
+        let pre = sh_range(c0, counts[0u64]); c0 += counts[0u64]
+        let r1 = sh_range(c0, counts[1u64]); c0 += counts[1u64]
+        let r2 = sh_range(c0, counts[2u64]); c0 += counts[2u64]
+        let r3 = sh_range(c0, counts[3u64]); c0 += counts[3u64]
+        let coda = sh_range(c0, counts[4u64])
+        return [
+            StageSpec { topology: "A", prelude: move pre, coda: move coda, layers: [], has_embed: true, has_head: true, has_mtp: true, has_ple: true },
+            StageSpec { topology: "A", prelude: [], coda: [], layers: move r1, has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+            StageSpec { topology: "A", prelude: [], coda: [], layers: move r2, has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+            StageSpec { topology: "A", prelude: [], coda: [], layers: move r3, has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+        ]
+    }
+
+    let counts: Vec<u32> = if custom_split.is_empty() {
+        [10u32, 14u32, 8u32, 8u32]
+    } else {
+        parse_u32_csv("--custom-split", custom_split)?
+    }
+    if counts.len() != 4u64 || counts[0u64] + counts[1u64] + counts[2u64] + counts[3u64] != SHARD_NUM_LAYERS {
+        fail CliError.InvalidValue { flag: "--custom-split", detail: "Topology F expects 4 counts (r0_coda,r1,r2,r3) summing to 40" }
+    }
+    let c0: u32 = 0u32
+    let r1 = sh_range(c0, counts[1u64]); c0 += counts[1u64]
+    let r2 = sh_range(c0, counts[2u64]); c0 += counts[2u64]
+    let r3 = sh_range(c0, counts[3u64]); c0 += counts[3u64]
+    let coda = sh_range(c0, counts[0u64])
+    [
+        StageSpec { topology: "F", prelude: [], coda: move coda, layers: [], has_embed: true, has_head: true, has_mtp: true, has_ple: false },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: move r1, has_embed: true, has_head: false, has_mtp: false, has_ple: true },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: move r2, has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: move r3, has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+    ]
+}
+
+priv fn sh_extract_layer_idx(key: str) -> Option<u32> {
+    let needle: str = ".layers."
+    let idx: u64 = try { key.find(needle)? } catch { NotFound => return .None }
+    let start: u64 = idx + needle.len()
+    let bs: [u8] = std.bytes.of_str(key)
+    let pos: u64 = start
+    while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 {
+        pos += 1u64
+    }
+    if pos == start { return .None }
+    let num_s: str = slice_owned_str(key, start, pos)
+    let v: u64 = try_parse_u64_opt(num_s) ?? return .None
+    .Some(v.to_u32())
+}
+
+/// Returns bucket indices: `0..=3` for `rank0..rank3`, `4` for `ple`.
+priv fn sh_classify_tensor(key: str, specs: [StageSpec]) -> Vec<u64> fails { CliError } {
+    if key.starts_with("vision_tower.") {
+        return []
+    }
+    let has_ngram: bool = (try key.find(".ngram_embedding.")).is_ok()
+    if has_ngram {
+        return [4u64]
+    }
+    if key.starts_with("mtp.") {
+        return [0u64]
+    }
+    if sh_extract_layer_idx(key) is .Some(li) {
+        if sh_contains_u32(specs[0u64].prelude.view_of(), li) || sh_contains_u32(specs[0u64].coda.view_of(), li) {
+            return [0u64]
+        }
+        for r in 1u64..4u64 {
+            if sh_contains_u32(specs[r].layers.view_of(), li) {
+                return [r]
+            }
+        }
+        fail CliError.InvalidValue { flag: "src", detail: "unassigned layer $li for $key" }
+    }
+    if key.starts_with("language_model.model.embed_tokens.") {
+        let out: Vec<u64> = [0u64]
+        if specs[1u64].has_embed {
+            out.push(1u64)
+        }
+        return move out
+    }
+    if key.starts_with("language_model.") {
+        return [0u64]
+    }
+    []
+}
+
+priv fn sh_bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+priv fn sh_f16_to_f32(bits: u16) -> f32 {
+    let sign: u32 = ((bits >> 15u16) & 1u16).to_u32() << 31u32
+    let exp: u32 = ((bits >> 10u16) & 0x1Fu16).to_u32()
+    let mant: u32 = (bits & 0x03FFu16).to_u32()
+    if exp == 0u32 {
+        if mant == 0u32 { return std.f32.from_bits(sign) }
+        let m: f32 = mant.to_f32() / 1024.0f32
+        let v: f32 = m * 0.00006103515625f32
+        return if sign != 0u32 { -v } else { v }
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | 0x7F80_0000u32 | (mant << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+priv fn sh_write_safetensors_stream(
+    out_path: str,
+    entries: [ShardEntry],
+    src_dir: str,
+) -> u64
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys }
+    fails { CliError }
+{
+    let hdr_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entries.len() * 96u64 + 128u64)
+    hdr_bytes.push_byte('{')
+    let cursor: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if i > 0u64 { hdr_bytes.push_byte(',') }
+        let e = entries[i]
+        pa_json_escape(mut hdr_bytes, e.key)
+        hdr_bytes.push_str(":{\"dtype\":")
+        pa_json_escape(mut hdr_bytes, pa_dtype_str(e.dtype))
+        hdr_bytes.push_str(",\"shape\":[")
+        for d in 0u64..e.ndim.to_u64() {
+            if d > 0u64 { hdr_bytes.push_byte(',') }
+            hdr_bytes.push_u64(e.shape[d])
+        }
+        hdr_bytes.push_str("],\"data_offsets\":[")
+        hdr_bytes.push_u64(cursor)
+        hdr_bytes.push_byte(',')
+        hdr_bytes.push_u64(cursor + e.byte_len)
+        hdr_bytes.push_str("]}")
+        cursor += e.byte_len
+    }
+    hdr_bytes.push_byte('}')
+    while (hdr_bytes.len() & 7u64) != 0u64 {
+        hdr_bytes.push_byte(' ')
+    }
+
+    let parent: str = pa_parent_dir(out_path)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: move parent, detail: kind.message() },
+    }
+    let af = try {
+        std.sys.AtomicFile.create(out_path, 420u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: out_path.clone(), detail: kind.message() },
+    }
+
+    let copy_buf: Vec<u8> = Vec.filled<u8>(4_194_304u64, 0u8)
+    let write_res = try {
+        let len_buf: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut len_buf, 0u64, hdr_bytes.len())
+        af.write_all(len_buf) catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: out_path.clone(), detail: kind.message() } }
+        af.write_all(hdr_bytes.view_of()) catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: out_path.clone(), detail: kind.message() } }
+
+        // Group consecutive entries by source file to minimize open/close churn.
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let fn_cur: str = entries[i].src_file.clone()
+            let src_path: str = std.path.join(src_dir, fn_cur)
+            let sf = try {
+                qwen4_safetensors.open_safetensors(src_path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES)?
+            } catch {
+                se => fail CliError.IoFailed { path: src_path.clone(), detail: "open_safetensors: ${std.text.show(se)}" },
+            }
+            let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
+            while i < entries.len() && entries[i].src_file == fn_cur {
+                let rem: u64 = entries[i].byte_len
+                let done: u64 = 0u64
+                while done < rem {
+                    let chunk: u64 = if rem - done > copy_buf.len() { copy_buf.len() } else { rem - done }
+                    let src_off: u64 = entries[i].data_offset + done
+                    for k in 0u64..chunk {
+                        copy_buf[k] = base_ptr.read_at(src_off + k)
+                    }
+                    af.write_all(copy_buf.view_of()[0u64..chunk]) catch {
+                        std.sys.IoError { kind, .. } => {
+                            qwen4_safetensors.close_safetensors(sf)
+                            fail CliError.IoFailed { path: out_path.clone(), detail: kind.message() }
+                        }
+                    }
+                    done += chunk
+                }
+                i += 1u64
+            }
+            qwen4_safetensors.close_safetensors(sf)
+        }
+    }
+    match write_res {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail e
+        }
+        .Ok(_) => {
+            try {
+                std.sys.AtomicFile.commit(move af)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: out_path.clone(), detail: kind.message() },
+            }
+        }
+    }
+    8u64 + hdr_bytes.len() + cursor
+}
+
+priv fn sh_push_u32_array_json(mut b: std.bytes.Bytes, xs: [u32]) {
+    b.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_u64(xs[i].to_u64())
+    }
+    b.push_byte(']')
+}
+
+priv fn sh_format_manifest_json(rank: u64, spec: StageSpec, ones_centered: bool, hc_med: f64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\n  \"rank\": ")
+    b.push_u64(rank)
+    b.push_str(",\n  \"rmsnorm_ones_centered\": ")
+    b.push_str(if ones_centered { "true" } else { "false" })
+    b.push_str(",\n  \"hc_norm_median\": ")
+    b.push_str(fmt_f64(hc_med, 4u32))
+    b.push_str(",\n  \"topology\": ")
+    pa_json_escape(mut b, spec.topology)
+    if rank == 0u64 {
+        b.push_str(",\n  \"prelude\": ")
+        sh_push_u32_array_json(mut b, spec.prelude.view_of())
+        b.push_str(",\n  \"coda\": ")
+        sh_push_u32_array_json(mut b, spec.coda.view_of())
+        b.push_str(",\n  \"has_head\": ")
+        b.push_str(if spec.has_head { "true" } else { "false" })
+        b.push_str(",\n  \"has_mtp\": ")
+        b.push_str(if spec.has_mtp { "true" } else { "false" })
+    } else {
+        b.push_str(",\n  \"layers\": ")
+        sh_push_u32_array_json(mut b, spec.layers.view_of())
+    }
+    b.push_str(",\n  \"has_embed\": ")
+    b.push_str(if spec.has_embed { "true" } else { "false" })
+    b.push_str(",\n  \"has_ple\": ")
+    b.push_str(if spec.has_ple { "true" } else { "false" })
+    b.push_str("\n}\n")
+    b.into_str_lossy()
+}
+
+pub fn parse_shard_args(args: [str]) -> ShardOpts fails { CliError } {
+    let opts = ShardOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let fl: str = args[i]
+        if fl == "-h" || fl == "--help" {
+            fail CliError.HelpRequested { topic: "shard" }
+        } else if fl == "--src" {
+            opts.src = next_arg(args, mut i, fl)?
+        } else if fl == "--out" {
+            opts.out = next_arg(args, mut i, fl)?
+        } else if fl == "--profile" {
+            opts.profile = normalize_profile_name(next_arg(args, mut i, fl)?)
+        } else if fl == "--config" {
+            opts.config_path = next_arg(args, mut i, fl)?
+        } else if fl == "--topology" {
+            opts.topology = next_arg(args, mut i, fl)?
+        } else if fl == "--custom-split" {
+            opts.custom_split = next_arg(args, mut i, fl)?
+        } else if fl == "--ranks" {
+            opts.ranks = next_arg(args, mut i, fl)?
+        } else if fl == "--skip-ple" {
+            opts.skip_ple = true
+        } else {
+            fail CliError.UnknownFlag { flag: fl.clone() }
+        }
+        i += 1u64
+    }
+    if opts.src.is_empty() || opts.out.is_empty() {
+        fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood shard --src <hf-dir> --out <shards-dir>" }
+    }
+    move opts
+}
+
+pub fn run_shard_cmd(opts: ShardOpts) -> u8
+    needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env, qwen4_safetensors.SafetensorsSys }
+    fails { CliError }
+{
+    let topo: str = opts.topology.clone()
+    let split: str = opts.custom_split.clone()
+    if !opts.profile.is_empty() || !opts.config_path.is_empty() {
+        let common = CommonOpts { profile: if opts.profile.is_empty() { "wifi" } else { opts.profile.clone() }, config_path: opts.config_path.clone() }
+        let cfg = resolve_profile(common)?
+        if topo.is_empty() { topo = cfg.topology.clone() }
+        if split.is_empty() { split = cfg.sharding.custom_split.clone() }
+        out_line("Loaded profile '${cfg.profile}': topology=$topo split=$split")
+    }
+    let specs: Vec<StageSpec> = sh_build_stage_specs(topo, split)?
+
+    let idx_path: str = std.path.join(opts.src, "model.safetensors.index.json")
+    let idx_txt: str = try {
+        std.sys.Fs.read_text(idx_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: idx_path.clone(), detail: kind.message() },
+        std.Malformed { .. } => fail CliError.IoFailed { path: idx_path.clone(), detail: "invalid UTF-8" },
+    }
+    let file_set: Set<str> = Set.new<str>()
+    let src_files: Vec<str> = []
+    let _parsed: bool = try {
+        let root = std.json.Cursor.new(idx_txt)
+        let wm = root.field("weight_map")?
+        while wm.next_field()? is .Some(fld) {
+            let fn_s: str = fld.value.as_str()?.clone()
+            if !file_set.contains(fn_s) {
+                let _ = file_set.insert(fn_s.clone())
+                src_files.push(move fn_s)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => fail CliError.IoFailed { path: idx_path.clone(), detail: "failed to parse weight_map JSON" },
+    }
+
+    // Open each source safetensors header once to collect metadata and compute RMSNorm centering.
+    let buckets: Vec<Vec<ShardEntry>> = [[], [], [], [], []]
+    let hc_means: Vec<f64> = []
+    let skipped_vision: u64 = 0u64
+
+    src_files.sort_by { a, b => a.cmp(b) }
+    for fn_cur in src_files {
+        let sf_path: str = std.path.join(opts.src, fn_cur)
+        let sf = try {
+            qwen4_safetensors.open_safetensors(sf_path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES)?
+        } catch {
+            se => fail CliError.IoFailed { path: sf_path.clone(), detail: "open_safetensors: ${std.text.show(se)}" },
+        }
+        for key in sf.tensors.keys_view() {
+            let .Some(ti) = sf.tensors.get_view(key) else { continue }
+            if key.ends_with(".attn_hyper_connection.hc_norm.weight") {
+                let n_elems: u64 = match ti.dtype {
+                    .BF16 | .F16 => ti.byte_len / 2u64,
+                    .F32 => ti.byte_len / 4u64,
+                    _ => 0u64,
+                }
+                if n_elems > 0u64 {
+                    let sum: f64 = 0.0
+                    if ti.dtype is .BF16 {
+                        let p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + ti.data_offset)
+                        for k in 0u64..n_elems { sum += sh_bf16_to_f32(p.read_at(k)).to_f64() }
+                    } else if ti.dtype is .F16 {
+                        let p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + ti.data_offset)
+                        for k in 0u64..n_elems { sum += sh_f16_to_f32(p.read_at(k)).to_f64() }
+                    } else {
+                        let p = std.ffi.Ptr.from_raw<f32>(sf.mmap_ptr + ti.data_offset)
+                        for k in 0u64..n_elems { sum += p.read_at(k).to_f64() }
+                    }
+                    hc_means.push(sum / n_elems.to_f64())
+                }
+            }
+            let targets = sh_classify_tensor(key, specs.view_of())?
+            if targets.is_empty() {
+                skipped_vision += 1u64
+                continue
+            }
+            for b in targets {
+                buckets[b].push(ShardEntry {
+                    key: key.clone(),
+                    src_file: fn_cur.clone(),
+                    data_offset: ti.data_offset,
+                    byte_len: ti.byte_len,
+                    dtype: ti.dtype,
+                    ndim: ti.ndim,
+                    shape: ti.shape,
+                })
+            }
+        }
+        qwen4_safetensors.close_safetensors(sf)
+    }
+
+    let ones_centered: bool = false
+    let hc_med: f64 = 0.0
+    if hc_means.len() >= 8u64 {
+        hc_means.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        hc_med = hc_means[hc_means.len() / 2u64]
+        let gt_half: u64 = 0u64
+        for m in hc_means { if m > 0.5 { gt_half += 1u64 } }
+        let vote: f64 = gt_half.to_f64() / hc_means.len().to_f64()
+        ones_centered = vote >= 0.9 && hc_med >= 0.75 && hc_med <= 1.5
+    }
+    out_line("RMSNorm centering check (${hc_means.len()} layers): ones_centered=$ones_centered (median=${fmt_f64(hc_med, 4u32)})")
+    out_line("Dropped $skipped_vision vision tensors.")
+
+    let ple_rank: u64 = if specs[0u64].has_ple { 0u64 } else { 1u64 }
+    let meta_all: [str; 4] = [
+        "config.json", "generation_config.json", "tokenizer_config.json", "tiktoken.model",
+    ]
+    let target_ranks: Vec<u32> = parse_u32_csv("--ranks", opts.ranks)?
+    for r_u32 in target_ranks {
+        let rank: u64 = r_u32.to_u64()
+        if rank >= 4u64 {
+            fail CliError.InvalidValue { flag: "--ranks", detail: "rank must be in 0..=3" }
+        }
+        let sdir: str = if rank == ple_rank {
+            std.path.join(opts.out, "weights")
+        } else {
+            std.path.join(opts.out, "stage-$rank")
+        }
+        try { std.sys.Fs.make_dir_all(sdir)? } catch {
+            std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: sdir.clone(), detail: kind.message() },
+        }
+        let n_meta: u64 = if rank == 0u64 { 4u64 } else { 1u64 }
+        for mi in 0u64..n_meta {
+            let msrc: str = std.path.join(opts.src, meta_all[mi])
+            if path_exists(msrc) {
+                let raw: Vec<u8> = try { std.sys.Fs.read(msrc)? } catch {
+                    std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: msrc.clone(), detail: kind.message() },
+                }
+                let mdst: str = std.path.join(sdir, meta_all[mi])
+                try { std.sys.Fs.write_atomic(mdst, raw.view_of())? } catch {
+                    std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: mdst.clone(), detail: kind.message() },
+                }
+            }
+        }
+        let out_w: str = std.path.join(sdir, "rank${rank}_weights.safetensors")
+        out_line("Writing Rank $rank weights -> $out_w (${buckets[rank].len()} tensors) ...")
+        let sz = sh_write_safetensors_stream(out_w, buckets[rank].view_of(), opts.src)?
+        out_line("  wrote ${fmt_f64(sz.to_f64() / 1_073_741_824.0, 3u32)} GiB")
+
+        if rank == ple_rank && !opts.skip_ple && !buckets[4u64].is_empty() {
+            let out_ple: str = std.path.join(sdir, "ple_ngram.safetensors")
+            out_line("Writing PLE table on Rank $rank -> $out_ple (${buckets[4u64].len()} tensors) ...")
+            let sz_ple = sh_write_safetensors_stream(out_ple, buckets[4u64].view_of(), opts.src)?
+            out_line("  wrote ${fmt_f64(sz_ple.to_f64() / 1_073_741_824.0, 3u32)} GiB")
+            let idx_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buckets[4u64].len() * 80u64 + 64u64)
+            idx_b.push_str("{\"metadata\":{\"total_size\":")
+            idx_b.push_u64(sz_ple)
+            idx_b.push_str("},\"weight_map\":{")
+            for pi in 0u64..buckets[4u64].len() {
+                if pi > 0u64 { idx_b.push_byte(',') }
+                pa_json_escape(mut idx_b, buckets[4u64][pi].key)
+                idx_b.push_str(":\"ple_ngram.safetensors\"")
+            }
+            idx_b.push_str("}}\n")
+            let ple_idx_path: str = std.path.join(sdir, "model.safetensors.index.json")
+            try { std.sys.Fs.write_atomic(ple_idx_path, idx_b.view_of())? } catch {
+                std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: ple_idx_path.clone(), detail: kind.message() },
+            }
+        }
+        let man_json: str = sh_format_manifest_json(rank, specs[rank], ones_centered, hc_med)
+        let man_path: str = std.path.join(sdir, "stage_manifest.json")
+        try { std.sys.Fs.write_atomic(man_path, std.bytes.of_str(man_json))? } catch {
+            std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: man_path.clone(), detail: kind.message() },
+        }
+    }
+    0u8
+}
+
+test "shard topology F and A layer splits and tensor classification match contract" {
+    let specs_f = sh_build_stage_specs("F", "10,12,9,9")?
+    assert specs_f[1u64].layers.len() == 12u64 && specs_f[1u64].layers[0u64] == 0u32
+    assert specs_f[2u64].layers.len() == 9u64 && specs_f[2u64].layers[0u64] == 12u32
+    assert specs_f[3u64].layers.len() == 9u64 && specs_f[3u64].layers[0u64] == 21u32
+    assert specs_f[0u64].coda.len() == 10u64 && specs_f[0u64].coda[0u64] == 30u32
+
+    assert sh_classify_tensor("vision_tower.patch.weight", specs_f.view_of())?.is_empty()
+    assert sh_classify_tensor("language_model.model.layers.3.ngram_embedding.weight", specs_f.view_of())? == [4u64]
+    assert sh_classify_tensor("mtp.layers.0.weight", specs_f.view_of())? == [0u64]
+    assert sh_classify_tensor("language_model.model.embed_tokens.weight", specs_f.view_of())? == [0u64, 1u64]
+    assert sh_classify_tensor("language_model.model.layers.21.self_attn.q_proj.weight", specs_f.view_of())? == [3u64]
+    assert sh_classify_tensor("language_model.model.layers.30.mlp.router.weight", specs_f.view_of())? == [0u64]
+
+    let specs_a = sh_build_stage_specs("A", "3,8,8,8,13")?
+    assert specs_a[0u64].prelude.len() == 3u64 && specs_a[0u64].coda.len() == 13u64
+    assert sh_classify_tensor("language_model.model.embed_tokens.weight", specs_a.view_of())? == [0u64]
+    assert sh_classify_tensor("language_model.model.layers.2.mlp.router.weight", specs_a.view_of())? == [0u64]
+}

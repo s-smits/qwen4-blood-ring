@@ -2,7 +2,24 @@
 
 All measurements below were collected on four fanless M1 MacBook Airs (two 16 GB, two 8 GB, `~50 W` total wall power) over 2.4 GHz Wi-Fi (802.11ax, `20 MHz` channel 1, `~30 Mbps` / `3.7 MB/s` real TCP, AWDL disabled via passive preferences) running `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (4-bit MoE, 8-bit attention/GDN, 6-bit `lm_head`, 40 layers = 30 GDN + 10 sparse QSA).
 
-## 1. Strict 4-Metric Quality & Perplexity Gate (`1,024` Teacher-Forced Tokens)
+## 0. Pure-Blood + Metal 3.1 Apple7 Decode Benchmarks (Current Runtime)
+
+All measurements below ran on an idle 16 GB M1 MacBook Air (`R0`, layers 30–39 + `lm_head` + MTP, real `Qwen4-35B-A3B-oQ4e-mtp` weights, `ctx=256`, ANE off unless noted, `+0.0 MiB` swap).
+
+| Shape (`R0`, M1 Air) | Prior Pure-Blood (`0c15cc7`) | Current Pure-Blood | Delta | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `B=4, L=1` (`K=0`) | `33.96 ms` wall (`33.16 ms` GPU) | **`33.59 ms`** (`32.87 ms` GPU) | `-1.1%` | `119.1 tok/s/rank` |
+| `B=4, L=2` (`K=1`) | `51.41 ms` wall (`50.73 ms` GPU) | **`43.57 ms`** (`42.75 ms` GPU) | **`-7.85 ms` (`+18.0%` tok/s)** | `183.6 tok/s/rank`; Apple7 `half8x8` QLinear (`BK=128`) + HC + Zinc router/SE + 4-row OXIL |
+| `B=4, L=3` (`K=2`) | `70.18 ms` wall | **`63.41 ms`** (`62.51 ms` GPU) | **`-6.77 ms` (`+10.7%` tok/s)** | `189.2 tok/s/rank`; `half8x8` `zinc_route_gu_mma` (`3.1×` faster: `4.46 -> 1.45 ms`) + `rows<=16` HC + `skinny16` |
+| `R0 B=4, L=4` (`K=3`) | `79.89 ms` wall | **`73.32 ms`** (`72.33 ms` GPU) | **`-6.57 ms` (`+9.0%` tok/s)** | `218.2 tok/s/rank` |
+| `R3 B=4, L=1` (8 GB, `affine24`) | `21.35 ms` wall | **`21.05 ms`** (`20.47 ms` GPU) | `-1.4%` | `190.0 tok/s/rank`, `4.12 GiB` Metal, `+0.0 MiB` swap |
+| `R3 B=4, L=2` (8 GB, `affine24`) | `35.02 ms` wall | **`30.23 ms`** (`29.63 ms` GPU) | **`-4.80 ms` (`+15.9%` tok/s)** | `264.7 tok/s/rank`, `4.12 GiB` Metal, `+0.0 MiB` swap |
+| `R3 B=4, L=3` (8 GB, `affine24`) | — | **`43.68 ms`** (`42.89 ms` GPU) | — | `274.7 tok/s/rank`, `4.12 GiB` Metal, `+0.0 MiB` swap |
+| `R3 B=4, L=4` (8 GB, `affine24`) | — | **`51.99 ms`** (`51.29 ms` GPU) | — | `307.7 tok/s/rank`, `4.12 GiB` Metal, `+0.0 MiB` swap |
+
+Parity gate on real M1 weights: **39/39** `verify-golden` checks pass (`0/16,384` verify mismatches, `r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`) plus **177/177** uncached `blood test --release` tests on both M1 and M3 Pro.
+
+## 1. Strict 4-Metric Quality & Perplexity Gate (`1,024` Teacher-Forced Tokens, Historical 4-Air MLX Baseline)
 
 Every wire compression and KV quantization setting is evaluated against a frozen uncompressed **`K=0`, `bf16` wire, `bf16` KV, `B=1`** baseline (`benchmarks/refs/qwen4_1024_k0_bf16_ref.json`, `PPL = 1.11655`, `n = 1,024`).
 
@@ -127,32 +144,28 @@ Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB
 | Prefill `ANE(full GDN qkvzba 48 MiB)` & `S=512` 1-shot & `ANE(out/o_proj)` | `qkvzba 512`: `+9.7` to `+105.8 ms` vs `V1`; `out_proj`: `+18` to `+144 ms` | `48 MiB` overflows M1's `32 MiB` ANE SRAM and leaves GPU idle; `S=256` SRAM-resident splits (`32 MiB` `qkv` / `q_proj` + `6 MiB` `SE`) win `30/30` |
 | Prefill `ANE` at `L=128` on Rank 0 & Rank 1 | `+21.8` to `+24.3 ms` slower than GPU (`-4.9%` to `-5.9%`) | Moved `L=128` back to Metal GPU (`min_tokens=256` uniformly across all 4 ranks) |
 
-## 6. Reproducing the Benchmarks
+## 6. Reproducing the Pure-Blood Benchmarks & Gates
 
-Run on Rank 0 (with the cluster running via `./scripts/cluster_ctl.sh start`):
+Build `bin/qwen4-blood` (`./scripts/cluster_ctl.sh build-all`) and run directly with the native binary:
 
 ```bash
-# 1. Strict 4-metric 1,024-token logprob/PPL gate + live K=1 parity + sustained conc=8 throughput
-./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
-  --mode eval --tokens 1024 --concs 8 --draft-k 1 --wire-int8 --verify-k1 --min-tps 50.0
+# 1. Uncached Pure-Blood unit + shader test suite
+BLOOD_NO_VERDICT_CACHE=1 blood test --release
 
-# 2. Concurrency scaling sweep (conc = 1, 2, 4, 8)
-./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
-  --mode eval --tokens 256 --concs 1,2,4,8 --draft-k 1 --wire-int8 --skip-logprob
+# 2. Real-weight R0 golden parity gate (39/39)
+bin/qwen4-blood verify-golden --stage-dir weights --shaders-dir shaders --golden-dir golden_refs --kv-bits 8
 
-# 3. Real 8 x 64k gate (~75-85 min prefill + 1,024 decode)
-./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
-  --mode eval --prompt-tokens 60000 --tokens 1024 --concs 8 --draft-k 1 --wire-int8 --skip-logprob
+# 3. Single-stage M1 decode & prefill micro-benchmarks (R0 / R2 / R3)
+bin/qwen4-blood bench-stage --rank 0 --stage-dir weights --shaders-dir shaders --kv-bits 8 --single --ane off --batch 4 --seq-len 2 --profile-ops
 
-# 4. Feature, soak, and 64-token parity suites
-./.venv/bin/python benchmarks/bench_qwen4.py features
-./.venv/bin/python benchmarks/bench_track7_soak.py
-./.venv/bin/python benchmarks/check_parity_64.py
+# 4. Live ring throughput suite (with cluster running via ./scripts/cluster_ctl.sh start)
+bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --eight --ignore-eos --min-tps 60
+bin/qwen4-blood bench-ring --url http://127.0.0.1:18080 --eight --min-tps 60 --standard-prompts
 
 # 5. Standalone 8 GB survival soak (run on Rank 2 or Rank 3 with cluster stopped)
-./.venv/bin/python benchmarks/bench_8gb_soak.py \
-  --rank 2 --kv-bits 4 --gathered-qkv --linear-growth --skip-climb --clone-conc \
-  --conc 8 --conc-n 65536 --max-peak-gib 6.2 --max-swap-delta-mb 100
+bin/qwen4-blood soak-8gb --3air --rank 2 --stage-dir compact --shaders-dir shaders --ane off --preset 4x128k --prefill-chunk 256 --decode-steps 16
+bin/qwen4-blood soak-8gb --3air --rank 3 --stage-dir compact --shaders-dir shaders --ane off --preset 8x64k --prefill-chunk 256 --decode-steps 16
+
 # 6. Reusable VRAM & wired-cap calculator for any split / RAM / KV config
-python3 scripts/vram_calc.py --preset live-10-14-8-8 --conc 4 --prompt 130044 --gen 1028 --solve-max
+bin/qwen4-blood vram-calc --preset live-10-14-8-8 --conc 4 --prompt 130044 --gen 1028 --solve-max
 ```

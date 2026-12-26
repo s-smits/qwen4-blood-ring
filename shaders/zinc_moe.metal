@@ -256,12 +256,12 @@ static inline void zn_rtr_shgate_block(
 
 // Unpack 16 packed Q4 weights (uint2) via zero-I2F packed half2 magic-exponent trick
 // (as_type<half2>(nib | 0x64006400) - 1024.0h == exact q in 0..15), then exact FP32
-// affine fma(q, sc, bi) -> BF16 into TG memory.
-static inline void zn_dequant_q4_x16_to_tg_bf16x4(
+// affine fma(q, sc, bi) -> FP16 into TG memory for native Apple7 simdgroup_half8x8 MMA.
+static inline void zn_dequant_q4_x16_to_tg_half4(
     uint2 p,
     float sc,
     float bi,
-    threadgroup bfloat4* dst
+    threadgroup half4* dst
 ) {
     const uint w0 = p.x;
     const uint w1 = p.y;
@@ -269,22 +269,22 @@ static inline void zn_dequant_q4_x16_to_tg_bf16x4(
     const half2 a15 = as_type<half2>(((w0 >>  4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
     const half2 a26 = as_type<half2>(((w0 >>  8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
     const half2 a37 = as_type<half2>(((w0 >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    dst[0] = bfloat4(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi));
-    dst[1] = bfloat4(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi));
+    dst[0] = half4(clamp(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi), -65504.0f, 65504.0f));
+    dst[1] = half4(clamp(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi), -65504.0f, 65504.0f));
 
     const half2 b04 = as_type<half2>((w1 & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
     const half2 b15 = as_type<half2>(((w1 >>  4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
     const half2 b26 = as_type<half2>(((w1 >>  8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
     const half2 b37 = as_type<half2>(((w1 >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-    dst[2] = bfloat4(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi));
-    dst[3] = bfloat4(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi));
+    dst[2] = half4(clamp(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi), -65504.0f, 65504.0f));
+    dst[3] = half4(clamp(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi), -65504.0f, 65504.0f));
 }
 
 // Shared 12.5 KiB TG memory layout for hot expert-grouped Q4 MMA kernels (2 TGs/core on Apple7 & Apple9!).
 union ZnGroupedSmem {
     struct {
-        bfloat Xs[32][40];      // 32 * 40 * 2 =  2,560 B (16B aligned, bank-conflict free)
-        bfloat Ws[128][40];     // 128 * 40 * 2 = 10,240 B -> 12,800 B total (12.5 KiB)
+        half Xs[32][40];      // 32 * 40 * 2 =  2,560 B (16B aligned, bank-conflict free)
+        half Ws[128][40];     // 128 * 40 * 2 = 10,240 B -> 12,800 B total (12.5 KiB)
     } hot;
     float stage[16][132];     // 16 * 132 * 4 =  8,448 B <= 12,800 B (16B aligned, zero 8-way conflict)
 };
@@ -351,12 +351,12 @@ static inline void zn_grouped_mma_tile(
 
     for (uint k_step = 0u; k_step < K_STEPS; ++k_step) {
         if (x_row < M_LIM) {
-            *reinterpret_cast<threadgroup bfloat4*>(&smem.hot.Xs[x_row][x_col]) =
-                (x_row < cnt_tile) ? as_type<bfloat4>(x_cur) : bfloat4(float4(0.0f));
+            *reinterpret_cast<threadgroup half4*>(&smem.hot.Xs[x_row][x_col]) =
+                (x_row < cnt_tile) ? half4(clamp(zn_u16x4_to_f4(x_cur), -65504.0f, 65504.0f)) : half4(0.0h);
         }
-        zn_dequant_q4_x16_to_tg_bf16x4(
+        zn_dequant_q4_x16_to_tg_half4(
             w_cur, sb.x, sb.y,
-            reinterpret_cast<threadgroup bfloat4*>(&smem.hot.Ws[wr][w_half << 4u])
+            reinterpret_cast<threadgroup half4*>(&smem.hot.Ws[wr][w_half << 4u])
         );
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -374,14 +374,14 @@ static inline void zn_grouped_mma_tile(
 
         #pragma unroll
         for (uint kk = 0u; kk < BK; kk += 8u) {
-            simdgroup_matrix<bfloat, 8, 8> A[TM];
+            simdgroup_half8x8 A[TM];
             #pragma unroll
             for (uint tm = 0u; tm < TM; ++tm) {
                 simdgroup_load(A[tm], &smem.hot.Xs[m0_sg + tm * 8u][kk], BK_PAD, ulong2(0ul, 0ul), false);
             }
             #pragma unroll
             for (uint tn = 0u; tn < TN; ++tn) {
-                simdgroup_matrix<bfloat, 8, 8> B;
+                simdgroup_half8x8 B;
                 simdgroup_load(B, &smem.hot.Ws[w_sg_row + tn * 8u][kk], BK_PAD, ulong2(0ul, 0ul), true);
                 #pragma unroll
                 for (uint tm = 0u; tm < TM; ++tm) {
@@ -667,9 +667,17 @@ kernel void qwen4_zinc_route_gu(
     const uint n = params.num_tokens;
     const device ushort4* x4 = reinterpret_cast<const device ushort4*>(x);
     if (id < 256u) {
-        zn_rtr_expert_block<4u>(x4, router + id * 512u, logits, id, lane, 0u, n);
+        if (n <= 4u) {
+            zn_rtr_expert_block<4u>(x4, router + id * 512u, logits, id, lane, 0u, n);
+        } else {
+            zn_rtr_expert_block<8u>(x4, router + id * 512u, logits, id, lane, 0u, n);
+        }
     } else if (id == 512u) {
-        zn_rtr_shgate_block<4u>(x4, w0, s0, b0, shgate, lane, 0u, n, true);
+        if (n <= 4u) {
+            zn_rtr_shgate_block<4u>(x4, w0, s0, b0, shgate, lane, 0u, n, true);
+        } else {
+            zn_rtr_shgate_block<8u>(x4, w0, s0, b0, shgate, lane, 0u, n, true);
+        }
     } else if (id < 512u) {
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
@@ -678,11 +686,170 @@ kernel void qwen4_zinc_route_gu(
             if (n == 1u) {
                 q4_shared_dual<1u, true>(x, wg + w, gs + g, gb + g, wu + w, us + g, ub + g,
                                          h + row, 1u, 2048u, 512u, lane, false);
-            } else {
+            } else if (n <= 4u) {
                 q4_shared_dual<4u, true>(x, wg + w, gs + g, gb + g, wu + w, us + g, ub + g,
+                                         h + row, n, 2048u, 512u, lane, false);
+            } else {
+                q4_shared_dual<8u, true>(x, wg + w, gs + g, gb + g, wu + w, us + g, ub + g,
                                          h + row, n, 2048u, 512u, lane, false);
             }
         }
+    }
+}
+
+// Native Apple7 simdgroup_half8x8 fused router + shared expert gate/up/SwiGLU for T = 5..16:
+//   - group.x in 0..7  : router logits [T_tile, 256] (8 TGs x BN=32, BM=8, BK=64)
+//   - group.x in 8..39 : shared gate+up+SwiGLU [T_tile, 512] (32 TGs x BN=16, BM=8, BK=64, 1 acc/SG)
+//   - group.x == 40    : shared_expert_gate [T_tile] (1 TG, Q8 g64)
+//   - group.y          : row tile of 8 tokens (gy = ceil(T / 8): 1 for T<=8, 2 for T=9..16)
+// 5,760 B TG SRAM (5 TGs/core = 100% Apple7 occupancy), 41*gy TGs total, 0 extra scratch.
+kernel void qwen4_zinc_route_gu_mma(
+    const device bfloat* x [[buffer(0)]],
+    const device ushort4* router [[buffer(1)]],
+    const device uint* w0 [[buffer(2)]],
+    const device bfloat* s0 [[buffer(3)]],
+    const device bfloat* b0 [[buffer(4)]],
+    device bfloat* logits [[buffer(5)]],
+    device float* shgate [[buffer(6)]],
+    const device uint* wg [[buffer(7)]],
+    const device bfloat* gs [[buffer(8)]],
+    const device bfloat* gb [[buffer(9)]],
+    const device uint* wu [[buffer(10)]],
+    const device bfloat* us [[buffer(11)]],
+    const device bfloat* ub [[buffer(12)]],
+    device bfloat* h [[buffer(13)]],
+    constant ZincParams& params [[buffer(14)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint t_base = group.y * 8u;
+    if (t_base >= params.num_tokens) return;
+    const uint n = min(8u, params.num_tokens - t_base);
+
+    if (group.x == 40u) {
+        if (sg == 0u) {
+            zn_rtr_shgate_block<8u>(reinterpret_cast<const device ushort4*>(x), w0, s0, b0, shgate, lane, t_base, n, true);
+        }
+        return;
+    }
+
+    const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
+    device bfloat* logits_tile  = logits + ulong(t_base) * Q4_MOE_EXPERTS;
+    device bfloat* h_tile       = h + ulong(t_base) * Q4_MOE_INTER;
+
+    constexpr uint BK = 64u;
+    constexpr uint BK_PAD = 72u;
+    const uint tid = sg * 32u + lane;
+    threadgroup half smem_h[40u * BK_PAD]; // 5,760 B (5.625 KiB -> 5 TGs/core)
+    threadgroup half* Xs = smem_h;
+
+    const uint xr = tid >> 4u;            // 0..7
+    const uint xc = (tid & 15u) << 2u;    // 0, 4, .., 60
+
+    if (group.x < 8u) {
+        const uint col0 = group.x * 32u;
+        threadgroup half* Ws = smem_h + 8u * BK_PAD; // [32][72]
+        const uint wr = tid >> 2u;            // 0..31
+        const uint wc = (tid & 3u) << 4u;     // 0, 16, 32, 48
+        const device ushort4* wr_row = router + ulong(col0 + wr) * 512ul;
+
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
+            *reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc) =
+                (xr < n) ? half4(clamp(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc), -65504.0f, 65504.0f))
+                         : half4(0.0h);
+            const device ushort4* wsrc = wr_row + ((k + wc) >> 2u);
+            threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                wdst[j] = half4(clamp(zn_u16x4_to_f4(wsrc[j]), -65504.0f, 65504.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_half8x8 a, b;
+                simdgroup_load(a, Xs + kk, BK_PAD, ulong2(0, 0), false);
+                simdgroup_load(b, Ws + (sg * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, a, b, acc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* stage = reinterpret_cast<threadgroup float*>(smem_h);
+        simdgroup_store(acc, stage + sg * 8u, 32u, ulong2(0, 0), false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint idx = tid + p * 128u;
+            const uint r = idx >> 5u;
+            const uint c = idx & 31u;
+            if (r < n) {
+                logits_tile[ulong(r) * Q4_MOE_EXPERTS + col0 + c] = bfloat(stage[r * 32u + c]);
+            }
+        }
+        return;
+    }
+
+    if (group.x >= 40u) return;
+
+    // group.x in 8..39: shared expert gate + up + SwiGLU (BN = 16, 4 SGs = 2 gate + 2 up)
+    const uint col0 = (group.x - 8u) * 16u;
+    threadgroup half* Wgs = smem_h + 8u * BK_PAD;  // [16][72]
+    threadgroup half* Wus = Wgs + 16u * BK_PAD;    // [16][72]
+
+    const bool is_up = (tid >= 64u);
+    const uint lt = tid & 63u;
+    const uint wr = lt >> 2u;             // 0..15
+    const uint wc = (lt & 3u) << 4u;      // 0, 16, 32, 48
+    const uint gn = col0 + wr;
+    const device uint* w_src = (is_up ? wu : wg) + ulong(gn) * 512ul;
+    const device bfloat* s_src = (is_up ? us : gs) + ulong(gn) * 16ul;
+    const device bfloat* b_src = (is_up ? ub : gb) + ulong(gn) * 16ul;
+    threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>((is_up ? Wus : Wgs) + wr * BK_PAD + wc);
+
+    threadgroup half* my_W = (sg < 2u) ? Wgs : Wus;
+    const uint sg_col = (sg & 1u) * 8u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
+        *reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc) =
+            (xr < n) ? half4(clamp(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc), -65504.0f, 65504.0f))
+                     : half4(0.0h);
+        const uint g_idx = k >> 7u;
+        const float sc = float(s_src[g_idx]);
+        const float bi = float(b_src[g_idx]);
+        const device uint* wp = w_src + ((k + wc) >> 2u);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            wdst[j] = half4(clamp(float4(bfloat4(fma(q4_q8_unpack_swar(wp[j]), sc, bi))), -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_half8x8 a, b;
+            simdgroup_load(a, Xs + kk, BK_PAD, ulong2(0, 0), false);
+            simdgroup_load(b, my_W + sg_col * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* stage_g = reinterpret_cast<threadgroup float*>(smem_h);
+    threadgroup float* stage_u = stage_g + 128u;
+    threadgroup float* my_stage = (sg < 2u) ? stage_g : stage_u;
+    simdgroup_store(acc, my_stage + sg_col, 16u, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r = tid >> 4u;
+    const uint c = tid & 15u;
+    if (r < n) {
+        const uint off = r * 16u + c;
+        h_tile[ulong(r) * Q4_MOE_INTER + col0 + c] =
+            bfloat(float(q4_silu_bf16(bfloat(stage_g[off]))) * float(bfloat(stage_u[off])));
     }
 }
 
@@ -1011,11 +1178,12 @@ kernel void qwen4_moe_prefill_router_bf16(
         return;
     }
 
-    // Column blocks 0..7 compute 32x32 tiles of logits[t_base..+32, n_base..+32] via simdgroup_float8x8.
+    // Column blocks 0..7 compute 32x32 tiles of logits[t_base..+32, n_base..+32] via native Apple7 simdgroup_half8x8.
     constexpr uint BM = 32u;
     constexpr uint BN = 32u;
     constexpr uint BK = 32u;
-    constexpr uint STRIDE = 36u; // 32 + 4 floats padding (16B aligned, bank-conflict free)
+    constexpr uint H_STRIDE = 40u; // 32 + 8 halfs padding (16B aligned, bank-conflict free)
+    constexpr uint F_STRIDE = 36u; // 32 + 4 floats padding for FP32 output staging
 
     const uint n_base = tgpig.x * BN;
     const uint tid = sg * 32u + lane;
@@ -1023,8 +1191,10 @@ kernel void qwen4_moe_prefill_router_bf16(
     const uint sg_n = sg & 1u;  // 0 or 1 (owns 16 cols)
     const device ushort4* Wr4 = reinterpret_cast<const device ushort4*>(W_router);
 
-    threadgroup float As[BM][STRIDE];
-    threadgroup float Bs[BN][STRIDE];
+    // 5,120 B TG SRAM (vs 9,216 B float -> 6 TGs/core + 2x Apple7 MMA rate; >= 4,608 B float stage).
+    threadgroup half smem_h[2u * BM * H_STRIDE];
+    threadgroup half* As = smem_h;
+    threadgroup half* Bs = smem_h + BM * H_STRIDE;
 
     // Match the M1 split-K reduction without storing partial tiles in device memory.
     // Rounding a single 2048-wide dot can change an expert's softmax weight.
@@ -1049,25 +1219,25 @@ kernel void qwen4_moe_prefill_router_bf16(
             const uint col4 = idx & 7u;     // 0..7
             const uint col = col4 << 2u;    // 0, 4, ..., 28
 
-            float4 xv = float4(0.0f);
+            half4 xv = half4(0.0h);
             if (t_base + row < T) {
-                xv = zn_u16x4_to_f4(X4[ulong(t_base + row) * 512ul + k4_base + col4]);
+                xv = half4(clamp(zn_u16x4_to_f4(X4[ulong(t_base + row) * 512ul + k4_base + col4]), -65504.0f, 65504.0f));
             }
-            *reinterpret_cast<threadgroup float4*>(&As[row][col]) = xv;
+            *reinterpret_cast<threadgroup half4*>(As + row * H_STRIDE + col) = xv;
 
-            const float4 wv = zn_u16x4_to_f4(Wr4[ulong(n_base + row) * 512ul + k4_base + col4]);
-            *reinterpret_cast<threadgroup float4*>(&Bs[row][col]) = wv;
+            const half4 wv = half4(clamp(zn_u16x4_to_f4(Wr4[ulong(n_base + row) * 512ul + k4_base + col4]), -65504.0f, 65504.0f));
+            *reinterpret_cast<threadgroup half4*>(Bs + row * H_STRIDE + col) = wv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < BK; kk += 8u) {
-            simdgroup_float8x8 A0, A1, B0, B1;
-            simdgroup_load(A0, &As[sg_m * 16u + 0u][kk], STRIDE, ulong2(0ul, 0ul), false);
-            simdgroup_load(A1, &As[sg_m * 16u + 8u][kk], STRIDE, ulong2(0ul, 0ul), false);
+            simdgroup_half8x8 A0, A1, B0, B1;
+            simdgroup_load(A0, As + (sg_m * 16u + 0u) * H_STRIDE + kk, H_STRIDE, ulong2(0ul, 0ul), false);
+            simdgroup_load(A1, As + (sg_m * 16u + 8u) * H_STRIDE + kk, H_STRIDE, ulong2(0ul, 0ul), false);
             // Bs stores W_router[n, k]; transpose=true loads W_router^T[k, n].
-            simdgroup_load(B0, &Bs[sg_n * 16u + 0u][kk], STRIDE, ulong2(0ul, 0ul), true);
-            simdgroup_load(B1, &Bs[sg_n * 16u + 8u][kk], STRIDE, ulong2(0ul, 0ul), true);
+            simdgroup_load(B0, Bs + (sg_n * 16u + 0u) * H_STRIDE + kk, H_STRIDE, ulong2(0ul, 0ul), true);
+            simdgroup_load(B1, Bs + (sg_n * 16u + 8u) * H_STRIDE + kk, H_STRIDE, ulong2(0ul, 0ul), true);
 
             simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
             simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
@@ -1087,12 +1257,13 @@ kernel void qwen4_moe_prefill_router_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Reuse As as a 32x32 FP32 output staging tile for bounds-checked BF16 writes (any T).
+    // Reuse smem_h (5,120 B) as a 32x36 FP32 output staging tile (4,608 B) for bounds-checked BF16 writes.
+    threadgroup float* stage = reinterpret_cast<threadgroup float*>(smem_h);
     #pragma unroll
     for (uint mi = 0u; mi < 2u; ++mi) {
         #pragma unroll
         for (uint ni = 0u; ni < 2u; ++ni) {
-            simdgroup_store(total[mi][ni], &As[sg_m * 16u + mi * 8u][sg_n * 16u + ni * 8u], STRIDE);
+            simdgroup_store(total[mi][ni], stage + (sg_m * 16u + mi * 8u) * F_STRIDE + sg_n * 16u + ni * 8u, F_STRIDE);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1104,7 +1275,7 @@ kernel void qwen4_moe_prefill_router_bf16(
         const uint row = idx >> 3u;
         const uint col = (idx & 7u) << 2u;
         if (t_base + row < T) {
-            const float4 ov = *reinterpret_cast<const threadgroup float4*>(&As[row][col]);
+            const float4 ov = *reinterpret_cast<const threadgroup float4*>(stage + row * F_STRIDE + col);
             q4_st_bf16x4(logits + ulong(t_base + row) * Q4_MOE_EXPERTS + n_base + col, ov);
         }
     }

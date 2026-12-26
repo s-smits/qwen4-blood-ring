@@ -1,0 +1,122 @@
+namespace qwen4_cli
+
+// Pure-Blood live cluster watcher (`qwen4-blood watch --url http://<host>:<port>`).
+// Replaces `src/watch_cluster.py` with zero Python deps: connects to `/health` and
+// `/tap` SSE on the coordinator and renders a live ANSI status & stream view.
+
+@derive(Eq, Show)
+pub struct WatchOpts {
+    pub url: str = "http://127.0.0.1:8126",
+    pub once: bool = false,
+}
+
+pub fn parse_watch_args(args: [str]) -> WatchOpts fails { CliError } {
+    let opts = WatchOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let fl: str = args[i]
+        if fl == "-h" || fl == "--help" {
+            fail CliError.HelpRequested { topic: "watch" }
+        } else if fl == "--url" {
+            opts.url = next_arg(args, mut i, fl)?
+        } else if fl == "--once" {
+            opts.once = true
+        } else if fl == "--inline" {
+            // Pure-Blood watch is always inline (no tmux wrapper needed).
+        } else {
+            fail CliError.UnknownFlag { flag: fl.clone() }
+        }
+        i += 1u64
+    }
+    move opts
+}
+
+priv fn watch_format_health_bar(body: str) -> str {
+    let profile: str = try { std.json.Cursor.new(body).field("profile")?.as_str()?.clone() } catch { std.json.Bad { .. } => "?" }
+    let split: str = try { std.json.Cursor.new(body).field("layer_split")?.as_str()?.clone() } catch { std.json.Bad { .. } => "?" }
+    let wire: str = try { std.json.Cursor.new(body).field("wire_mode")?.as_str()?.clone() } catch { std.json.Bad { .. } => "?" }
+    let active: u64 = try { std.json.Cursor.new(body).field("active_requests")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let queued: u64 = try { std.json.Cursor.new(body).field("queued_requests")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let kv: u64 = try { std.json.Cursor.new(body).field("kv_tokens")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let pfx: u64 = try { std.json.Cursor.new(body).field("cached_prefixes")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let swap: f64 = try { std.json.Cursor.new(body).field("swap_mb")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+    let thermal: str = try { std.json.Cursor.new(body).field("thermal")?.as_str()?.clone() } catch { std.json.Bad { .. } => "?" }
+    "Qwen4 Ring [LIVE] | $profile $split | $wire | active=$active queued=$queued | kv=$kv pfx=$pfx | swap=${fmt_f64(swap, 1u32)}MiB | thermal=$thermal"
+}
+
+pub fn run_watch_cmd(opts: WatchOpts) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, qwen4_wire.WireSys }
+    fails { CliError }
+{
+    let (host, port, base_path) = parse_http_url(opts.url)?
+    let (status, h_body) = http_get_body(host, port, "$base_path/health")?
+    if status != 200u16 {
+        fail CliError.RuntimeFailed { detail: "GET /health returned $status" }
+    }
+    out_line(watch_format_health_bar(h_body))
+    if opts.once {
+        return 0u8
+    }
+
+    // Stream live SSE events from /tap with automatic reconnect.
+    let running: bool = true
+    while running {
+        let fd_res = try qwen4_wire.connect_tcp(host, port, 128u32, "be", 5_000u64)
+        match move fd_res {
+            .Err(_) => {
+                out_line("Qwen4 Ring [OFFLINE] — waiting for http://$host:$port$base_path/tap ...")
+                std.sys.Clock.sleep(std.time.millis(1500i64))
+            }
+            .Ok(fd) => {
+                let req: str = "GET $base_path/tap HTTP/1.1\r\nHost: $host:$port\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+                let wr = try std.os.write_all(fd, req)
+                if wr.is_ok() {
+                    let rfd: i32 = fd.borrow().raw_fd()
+                    let chunk: [u8; 4096] = [0u8; 4096]
+                    let line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+                    let headers_done: bool = false
+                    loop {
+                        let n: i64 = recv_some_fd(rfd, mut chunk)
+                        if n <= 0i64 { break }
+                        for bi in 0u64..n.to_u64() {
+                            let byte: u8 = chunk[bi]
+                            if byte == 10u8 {
+                                let raw_line: str = line_buf.into_str_lossy()
+                                line_buf = std.bytes.Bytes.with_capacity(256u64)
+                                let line: str = raw_line.trim()
+                                if !headers_done {
+                                    if line.is_empty() { headers_done = true }
+                                } else if line.starts_with("data:") {
+                                    let payload: str = slice_owned_str(line, 5u64, line.len()).trim()
+                                    if !payload.is_empty() {
+                                        let ev_t: str = try { std.json.Cursor.new(payload).field("type")?.as_str()?.clone() } catch { std.json.Bad { .. } => "" }
+                                        if ev_t == "start" || ev_t == "done" || ev_t == "prefix_hit" {
+                                            out_line("[tap] $payload")
+                                        }
+                                    }
+                                }
+                            } else if byte != 13u8 {
+                                line_buf.push_byte(byte)
+                            }
+                        }
+                    }
+                }
+                let _ = try std.os.close(move fd)
+                if (try http_get_body(host, port, "$base_path/health")) is .Ok((200u16, hb)) {
+                    out_line(watch_format_health_bar(hb))
+                }
+                std.sys.Clock.sleep(std.time.millis(1000i64))
+            }
+        }
+    }
+    0u8
+}
+
+test "watch parses flags and formats health bar" {
+    let opts = parse_watch_args(["--url", "http://127.0.0.1:8127", "--once", "--inline"])?
+    assert opts.url == "http://127.0.0.1:8127" && opts.once
+    let bar = watch_format_health_bar("{\"profile\":\"three_air_live\",\"layer_split\":\"10/12/9/9\",\"wire_mode\":\"wht644\",\"active_requests\":8,\"queued_requests\":0,\"kv_tokens\":1024,\"cached_prefixes\":48,\"swap_mb\":0.0,\"thermal\":\"nominal\"}")
+    assert (try bar.find("three_air_live 10/12/9/9")).is_ok()
+    assert (try bar.find("active=8")).is_ok()
+    assert (try bar.find("pfx=48")).is_ok()
+}

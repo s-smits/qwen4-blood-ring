@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Distribute sharded stage weights from the sharding host (Rank 1) to Ranks 0, 2, and 3.
-# Run this on Rank 1 after running `src/shard_qwen4.py --src ./hf-raw --out ./shards --ple-interleaved`.
+# Run this on Rank 1 after running `qwen4-blood shard --src ./hf-raw --out ./shards --profile wifi`.
 # Rank 1 keeps `./shards/weights` locally (avoiding transferring the 11.9 GiB PLE table over Wi-Fi).
 set -euo pipefail
 
@@ -37,7 +37,7 @@ send_stage() {
 }
 
 send_stage "$SHARD_BASE/stage-0" "$R0_SSH" "Rank 0 (10L coda + lm_head + MTP)"
-send_stage "$SHARD_BASE/stage-2" "$R2_SSH" "Rank 2 (8L / 2 QSA)"
-send_stage "$SHARD_BASE/stage-3" "$R3_SSH" "Rank 3 (8L / 2 QSA)"
+send_stage "$SHARD_BASE/stage-2" "$R2_SSH" "Rank 2 (9L)"
+send_stage "$SHARD_BASE/stage-3" "$R3_SSH" "Rank 3 (9L)"
 
 echo "All 4 stage weight directories distributed."

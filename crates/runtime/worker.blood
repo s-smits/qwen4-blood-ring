@@ -248,7 +248,7 @@ pub struct WorkerStats {
 /// Prevents a late in-flight `MSG_STEP` / `MSG_STEP_BATCH` arriving on another
 /// striped Wi-Fi socket from resurrecting a zombie `SequenceCache` after
 /// `MSG_RESET(req_id)` has already freed it. Zero heap allocations.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct EvictedTombstoneRing {
     priv ring: [u32; 256],
     priv valid: [bool; 256],
@@ -2538,6 +2538,58 @@ priv fn wk_commit_prev_spec(
     }
 }
 
+priv fn wk_empty_cache() -> qwen4_model.SequenceCache {
+    qwen4_model.SequenceCache {
+        gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
+        ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
+    }
+}
+
+/// Applies lazy speculative commit/abort across a batch of worker caches in ONE Metal CB,
+/// aborting any stale `spec_tx` when `prev_verify_len == 0` so no lane can leak un-rolled state.
+priv fn wk_commit_prev_spec_batch(
+    mut model: qwen4_model.StageModel,
+    mut caches: [qwen4_model.SequenceCache],
+    items: [qwen4_wire.BatchItem],
+    is_tomb: [bool],
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let commit_indices: Vec<u64> = []
+    let commit_c: Vec<qwen4_model.SequenceCache> = []
+    let commit_k: Vec<u32> = []
+    let commit_v: Vec<u32> = []
+    for i in 0u64..caches.len() {
+        if i < is_tomb.len() && is_tomb[i] { continue }
+        if caches[i].spec_tx.is_none() { continue }
+        let (vlen, klen) = qwen4_wire.decode_commit_aux(items[i].aux)
+        if vlen > 0u32 {
+            commit_indices.push(i)
+            commit_c.push(std.mem.replace(mut caches[i], wk_empty_cache()))
+            commit_k.push(klen)
+            commit_v.push(vlen)
+        } else {
+            try {
+                caches[i].abort_spec_tx()?
+            } catch {
+                ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } },
+            }
+        }
+    }
+    if commit_c.is_empty() { return }
+    let cres = try model.commit_speculative_batch(
+        mut commit_c.view_of_mut(), commit_k.view_of(), commit_v.view_of(),
+    )
+    let ci_pos: u64 = 0u64
+    for cc_back in move commit_c {
+        let target_idx = commit_indices[ci_pos]
+        let dummy_old = std.mem.replace(mut caches[target_idx], move cc_back)
+        dummy_old.free_all()
+        ci_pos += 1u64
+    }
+    if cres is .Err(err) {
+        fail RuntimeError.Model { err }
+    }
+}
+
 /// Appends rank GPU timing, queue wait, RSS/swap/thermal, and PLE hit-rate telemetry.
 priv fn wk_attach_step_telemetry(
     mut w: PipelineWorker,
@@ -2948,6 +3000,7 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         let cache = match (try wk_take_or_create_cache(mut w, req_id)) {
             .Ok(c) => c,
             .Err(err) => {
+                if has_raw_h { wk_return_rx_buf(w.rx_pool, move raw_payload) }
                 w.stats.errors += 1u64
                 std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Cache init failed (req=$req_id): ${err.message()}")
                 wk_evict_req(mut w, req_id)
@@ -2958,6 +3011,7 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         match (try wk_commit_prev_spec(mut w.model, mut cache, aux)) {
             .Ok(_) => {},
             .Err(err) => {
+                if has_raw_h { wk_return_rx_buf(w.rx_pool, move raw_payload) }
                 cache.free_all()
                 w.stats.errors += 1u64
                 std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Speculative commit failed (req=$req_id): ${err.message()}")
@@ -2969,7 +3023,9 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         let is_verify: bool = ((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
         let batch_caches: Vec<qwen4_model.SequenceCache> = [move cache]
         let codec = resolve_outgoing_codec_for_hop(flags, is_tail)
-        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, raw_h_len) } else { .None }
+        let stream_w_u64: u64 = w.model.weights.config.hc_count.to_u64() * w.model.weights.config.hidden_size.to_u64()
+        let out_bytes: u64 = seq_len.to_u64() * stream_w_u64 * 2u64
+        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, out_bytes) } else { .None }
         let t_g0: u64 = std.perf.now_ns()
         let fwd_res = try wk_run_stage_forward(
             mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot,
@@ -2985,6 +3041,17 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
         match move fwd_res {
             .Ok(out) => {
+                // Enqueue outgoing activation TX BEFORE capturing prefix snapshot so the
+                // 14.3 MiB GDN/KV CPU copy overlaps 100% with Wi-Fi TX + next-rank GPU.
+                let meta: Vec<qwen4_wire.WireMeta> = item_meta
+                let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
+                wk_attach_step_telemetry(mut w, mut meta, rep_gpu_ms, q_wait_ms, step_id, seq_len, false)
+
+                let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
+                let out_shape: [u32; 3] = [1u32, seq_len, stream_w]
+                wk_enqueue_activation_tx(mut w, hdr, [], move out.hidden_bf16, out_shape, codec, move meta, slot)
+                w.stats.steps_single += 1u64
+
                 if (flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 {
                     match (try batch_caches[0u64].snapshot_prefix()) {
                         .Ok(snap) => {
@@ -2999,15 +3066,6 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
                 for done_c in move batch_caches {
                     wk_put_cache(mut w, req_id, move done_c)
                 }
-
-                let meta: Vec<qwen4_wire.WireMeta> = item_meta
-                let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
-                wk_attach_step_telemetry(mut w, mut meta, rep_gpu_ms, q_wait_ms, step_id, seq_len, false)
-
-                let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
-                let out_shape: [u32; 3] = [1u32, seq_len, stream_w]
-                wk_enqueue_activation_tx(mut w, hdr, [], move out.hidden_bf16, out_shape, codec, move meta, slot)
-                w.stats.steps_single += 1u64
             },
             .Err(me) => {
                 for bad_c in move batch_caches {
@@ -3105,65 +3163,16 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
         // Batch ALL pending speculative verify commits across the micro-batch into ONE Metal CB!
         if gather_ok {
-            let need_spec: bool = false
-            let spec_keeps: Vec<u32> = Vec.with_capacity<u32>(batch_caches.len())
-            let spec_vlens: Vec<u32> = Vec.with_capacity<u32>(batch_caches.len())
-            for bi_idx in 0u64..batch_caches.len() {
-                if !is_tomb[bi_idx] {
-                    let (vlen, klen) = qwen4_wire.decode_commit_aux(batch_items[bi_idx].aux)
-                    if vlen > 0u32 && batch_caches[bi_idx].spec_tx.is_some() {
-                        need_spec = true
-                        spec_keeps.push(klen)
-                        spec_vlens.push(vlen)
-                    } else {
-                        spec_keeps.push(0u32)
-                        spec_vlens.push(0u32)
-                    }
-                } else {
-                    spec_keeps.push(0u32)
-                    spec_vlens.push(0u32)
-                }
-            }
-            if need_spec {
-                let commit_indices: Vec<u64> = []
-                let commit_c: Vec<qwen4_model.SequenceCache> = []
-                let commit_k: Vec<u32> = []
-                let commit_v: Vec<u32> = []
-                let empty_sc_template = qwen4_model.SequenceCache {
-                    gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
-                    ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
-                }
-                for bi_idx in 0u64..batch_caches.len() {
-                    if spec_vlens[bi_idx] > 0u32 {
-                        let placeholder = qwen4_model.SequenceCache {
-                            gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
-                            ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
-                        }
-                        commit_indices.push(bi_idx)
-                        commit_c.push(std.mem.replace(mut batch_caches[bi_idx], move placeholder))
-                        commit_k.push(spec_keeps[bi_idx])
-                        commit_v.push(spec_vlens[bi_idx])
-                    }
-                }
-                let _ = empty_sc_template
-                let cres = try w.model.commit_speculative_batch(
-                    mut commit_c.view_of_mut(), commit_k.view_of(), commit_v.view_of(),
-                )
-                let ci_pos: u64 = 0u64
-                for cc_back in move commit_c {
-                    let target_idx = commit_indices[ci_pos]
-                    let dummy_old = std.mem.replace(mut batch_caches[target_idx], move cc_back)
-                    dummy_old.free_all()
-                    ci_pos += 1u64
-                }
-                if cres is .Err(err) {
-                    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Batched spec commit failed: ${std.text.show(err)}")
-                    gather_ok = false
-                }
+            if (try wk_commit_prev_spec_batch(
+                mut w.model, mut batch_caches.view_of_mut(), batch_items.view_of(), is_tomb.view_of(),
+            )) is .Err(err) {
+                std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Batched spec commit failed: ${err.message()}")
+                gather_ok = false
             }
         }
 
         if !gather_ok {
+            if has_raw_h { wk_return_rx_buf(w.rx_pool, move raw_payload) }
             for bad_c in move batch_caches {
                 bad_c.free_all()
             }
@@ -3176,7 +3185,9 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
         let is_verify: bool = ((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
         let codec = resolve_outgoing_codec_for_hop(flags, is_tail)
-        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, raw_h_len) } else { .None }
+        let stream_w_u64: u64 = w.model.weights.config.hc_count.to_u64() * w.model.weights.config.hidden_size.to_u64()
+        let out_bytes: u64 = b_cnt * seq_len.to_u64() * stream_w_u64 * 2u64
+        let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, out_bytes) } else { .None }
         let t_g0: u64 = std.perf.now_ns()
         let fwd_res = try wk_run_stage_forward(
             mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot,
@@ -3192,6 +3203,17 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
         match move fwd_res {
             .Ok(out) => {
+                let meta: Vec<qwen4_wire.WireMeta> = item_meta
+                let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
+                wk_attach_step_telemetry(mut w, mut meta, rep_gpu_ms, q_wait_ms, step_id, seq_len, true)
+
+                let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
+                let out_shape: [u32; 3] = [b_cnt.to_u32(), seq_len, stream_w]
+                wk_enqueue_activation_tx(
+                    mut w, hdr, move batch_items, move out.hidden_bf16, out_shape, codec, move meta, slot,
+                )
+                w.stats.steps_batch += 1u64
+
                 let idx_r: u64 = 0u64
                 for done_c in move batch_caches {
                     if is_tomb[idx_r] {
@@ -3203,17 +3225,6 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
                     }
                     idx_r += 1u64
                 }
-
-                let meta: Vec<qwen4_wire.WireMeta> = item_meta
-                let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
-                wk_attach_step_telemetry(mut w, mut meta, rep_gpu_ms, q_wait_ms, step_id, seq_len, true)
-
-                let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
-                let out_shape: [u32; 3] = [b_cnt.to_u32(), seq_len, stream_w]
-                wk_enqueue_activation_tx(
-                    mut w, hdr, move batch_items, move out.hidden_bf16, out_shape, codec, move meta, slot,
-                )
-                w.stats.steps_batch += 1u64
             },
             .Err(me) => {
                 for bad_c in move batch_caches {
@@ -3232,7 +3243,204 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Ignoring unknown wire msg_type=$mtype req=$req_id")
 }
 
+/// Returns `true` if `item` is an L=1 non-verify decode `MSG_STEP_BATCH` eligible for
+/// zero-wait cross-batch joining (`B1 + B2 <= 4`, disjoint `req_id`s, Wi-Fi OR Ethernet/USB4 raw).
+priv fn wk_item_join_candidate(w: PipelineWorker, item: WorkItem) -> bool {
+    let has_raw: bool = item.raw_h_len > 0u64
+    let has_bf16: bool = item.h_in.is_some()
+    if item.decode_error.is_some()
+        || item.header.msg_type != qwen4_wire.MSG_STEP_BATCH
+        || item.seq_len != 1u32
+        || item.batch == 0u32
+        || item.batch >= 4u32
+        || (item.header.flags & qwen4_wire.FLAG_VERIFY) != 0u8
+        || item.tokens.is_some()
+        || item.pre_ple.is_some()
+        || (!has_bf16 && !has_raw)
+        || item.batch_items.len() != item.batch.to_u64()
+    {
+        return false
+    }
+    let sw: u64 = w.model.weights.config.hc_count.to_u64() * w.model.weights.config.hidden_size.to_u64()
+    let exp_elems: u64 = item.batch.to_u64() * sw
+    if has_raw {
+        if item.raw_h_len != exp_elems * 2u64 || item.raw_h_off + item.raw_h_len > item.raw_payload.len() {
+            return false
+        }
+    } else if item.h_in is .Some(h) {
+        if h.len() != exp_elems { return false }
+    } else {
+        return false
+    }
+    for i in 0u64..item.batch_items.len() {
+        let bi = item.batch_items[i]
+        if w.evicted_tombstones.contains(bi.req_id) {
+            return false
+        }
+        for j in 0u64..i {
+            if item.batch_items[j].req_id == bi.req_id {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if two already-queued `L=1` decode batches can share ONE GPU forward pass
+/// (`B1 + B2 <= 4`, identical flags, disjoint `req_id`s, zero wait, 100% 0-ULP bit-exact).
+priv fn wk_can_join_decode_batches(w: PipelineWorker, a: WorkItem, b: WorkItem) -> bool {
+    if !wk_item_join_candidate(w, b) {
+        return false
+    }
+    if a.batch + b.batch > 4u32 || a.header.flags != b.header.flags {
+        return false
+    }
+    for ia in a.batch_items {
+        for ib in b.batch_items {
+            if ia.req_id == ib.req_id {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn wk_copy_item_h_into(item: WorkItem, mut dst: [u16]) {
+    if item.raw_h_len > 0u64 {
+        let raw = item.raw_payload.view_of()
+        let base: u64 = item.raw_h_off
+        let n: u64 = dst.len()
+        for i in 0u64..n {
+            dst[i] = std.bytes.load_u16_le(raw, base + i * 2u64)
+        }
+    } else if item.h_in is .Some(h) {
+        let _ = std.slice.copy_from(mut dst, h.view_of())
+    }
+}
+
+/// Runs TWO compatible already-queued `L=1` decode `MSG_STEP_BATCH` items (`B1 + B2 <= 4`)
+/// through ONE single Metal `forward_worker` pass (sharing 1 weight read across both batches!)
+/// and emits BOTH original outgoing TX frames with their exact original headers and metadata.
+priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkItem, move b: WorkItem)
+    needs {
+        std.Unsafe,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+        SysmonSys,
+        qwen4_metal.MetalSys,
+        qwen4_ane.AneSys,
+    }
+{
+    let now_ns: u64 = std.perf.now_ns()
+    let q_wait_a: f64 = (now_ns - a.recv_ns).to_f64() / 1_000_000.0f64
+    let q_wait_b: f64 = (now_ns - b.recv_ns).to_f64() / 1_000_000.0f64
+    let b1: u64 = a.batch_items.len()
+    let b2: u64 = b.batch_items.len()
+    let b_tot: u64 = b1 + b2
+    let is_tail: bool = w.cfg.effective_is_tail_rank()
+    let stream_w: u32 = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
+    let sw: u64 = stream_w.to_u64()
+
+    let batch_caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(b_tot)
+    let batch_rids: Vec<u32> = Vec.with_capacity<u32>(b_tot)
+    let all_items: Vec<qwen4_wire.BatchItem> = Vec.with_capacity<qwen4_wire.BatchItem>(b_tot)
+    for bi in a.batch_items { all_items.push(bi) }
+    for bi in b.batch_items { all_items.push(bi) }
+
+    let gather_ok: bool = true
+    for bi in all_items {
+        match (try wk_take_or_create_cache(mut w, bi.req_id)) {
+            .Ok(cc) => {
+                batch_rids.push(bi.req_id)
+                batch_caches.push(move cc)
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Joined batch cache init failed (req=${bi.req_id}): ${err.message()}")
+                gather_ok = false
+                break
+            },
+        }
+    }
+
+    if gather_ok {
+        if (try wk_commit_prev_spec_batch(
+            mut w.model, mut batch_caches.view_of_mut(), all_items.view_of(), [],
+        )) is .Err(err) {
+            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Joined spec commit failed: ${err.message()}")
+            gather_ok = false
+        }
+    }
+
+    let a_has_raw: bool = a.raw_h_len > 0u64
+    let b_has_raw: bool = b.raw_h_len > 0u64
+    if !gather_ok {
+        if a_has_raw { wk_return_rx_buf(w.rx_pool, move a.raw_payload) }
+        if b_has_raw { wk_return_rx_buf(w.rx_pool, move b.raw_payload) }
+        for bad_c in move batch_caches { bad_c.free_all() }
+        for bi in all_items { wk_evict_req(mut w, bi.req_id) }
+        w.stats.errors += 1u64
+        return
+    }
+
+    let h_joined: Vec<u16> = Vec.filled<u16>(b_tot * sw, 0u16)
+    wk_copy_item_h_into(a, mut h_joined[0u64..(b1 * sw)])
+    wk_copy_item_h_into(b, mut h_joined[(b1 * sw)..(b_tot * sw)])
+    if a_has_raw {
+        wk_return_rx_buf(w.rx_pool, move a.raw_payload)
+        w.stats.raw_fast_rx_hits += 1u64
+    }
+    if b_has_raw {
+        wk_return_rx_buf(w.rx_pool, move b.raw_payload)
+        w.stats.raw_fast_rx_hits += 1u64
+    }
+
+    let codec = resolve_outgoing_codec_for_hop(a.header.flags, is_tail)
+    let t_g0: u64 = std.perf.now_ns()
+    let fwd_res = try wk_run_stage_forward(
+        mut w.model, mut batch_caches.view_of_mut(), w.io_ring, .None, b"",
+        .None, .Some(move h_joined), .None, b_tot.to_u32(), 1u32, false,
+    )
+    let wall_gpu_ms: f64 = (std.perf.now_ns() - t_g0).to_f64() / 1_000_000.0f64
+
+    match move fwd_res {
+        .Ok(out) => {
+            let rep_gpu_ms: f64 = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
+            let h_out_a: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[0u64..(b1 * sw)])
+            let h_out_b: Vec<u16> = std.slice.to_vec(out.hidden_bf16.view_of()[(b1 * sw)..(b_tot * sw)])
+
+            let meta_a: Vec<qwen4_wire.WireMeta> = a.meta
+            wk_attach_step_telemetry(mut w, mut meta_a, rep_gpu_ms, q_wait_a, a.header.step_id, 1u32, true)
+            wk_enqueue_activation_tx(
+                mut w, a.header, move a.batch_items, move h_out_a, [b1.to_u32(), 1u32, stream_w], codec, move meta_a, .None,
+            )
+
+            let meta_b: Vec<qwen4_wire.WireMeta> = b.meta
+            wk_attach_step_telemetry(mut w, mut meta_b, rep_gpu_ms, q_wait_b, b.header.step_id, 1u32, true)
+            wk_enqueue_activation_tx(
+                mut w, b.header, move b.batch_items, move h_out_b, [b2.to_u32(), 1u32, stream_w], codec, move meta_b, .None,
+            )
+
+            w.stats.steps_batch += 2u64
+            let idx_r: u64 = 0u64
+            for done_c in move batch_caches {
+                wk_put_cache(mut w, batch_rids[idx_r], move done_c)
+                idx_r += 1u64
+            }
+        },
+        .Err(me) => {
+            for bad_c in move batch_caches { bad_c.free_all() }
+            for bi in all_items { wk_evict_req(mut w, bi.req_id) }
+            w.stats.errors += 1u64
+            std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Forward error (joined MSG_STEP_BATCH B=$b_tot): ${std.text.show(me)}")
+        },
+    }
+}
+
 /// Runs the dedicated single GPU dispatch loop until `stop` becomes `true` or RX closes.
+/// Opportunistically joins two already-queued compatible `L=1` decode `MSG_STEP_BATCH`
+/// items (`B1 + B2 <= 4`) with zero wait to share one weight read across both micro-batches.
 pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
     needs {
         std.Unsafe,
@@ -3245,20 +3453,35 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
         qwen4_ane.AneSys,
     }
 {
+    let pending: Option<WorkItem> = .None
     loop {
-        let recv_res = w.work_rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS)
-        if recv_res is .Err(.Timeout) {
-            if wk_stop_requested(w.stop) {
-                break
+        let item_opt: Option<WorkItem> = match std.mem.replace(mut pending, .None) {
+            .Some(p) => .Some(move p),
+            .None => {
+                let recv_res = w.work_rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS)
+                if recv_res is .Err(.Timeout) {
+                    if wk_stop_requested(w.stop) {
+                        break
+                    }
+                    continue
+                }
+                if recv_res is .Err(.Closed) {
+                    break
+                }
+                std.Result.ok(move recv_res)
+            },
+        }
+        let .Some(item) = move item_opt else { continue }
+        if wk_item_join_candidate(w, item) {
+            if w.work_rx.try_recv() is .Ok(next_item) {
+                if wk_can_join_decode_batches(w, item, next_item) {
+                    w.dispatch_joined_pair(move item, move next_item)
+                    continue
+                }
+                pending = .Some(move next_item)
             }
-            continue
         }
-        if recv_res is .Err(.Closed) {
-            break
-        }
-        if std.Result.ok(move recv_res) is .Some(item) {
-            w.dispatch_one(move item)
-        }
+        w.dispatch_one(move item)
     }
 }
 

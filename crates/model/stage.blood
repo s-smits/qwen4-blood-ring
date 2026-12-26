@@ -1748,11 +1748,12 @@ pub fn StageModel.forward_worker(
     let stream_w: u64 = m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64()
     let h_elems: u64 = rows_u64 * stream_w
 
-    if !raw.is_empty() && (raw.len() != h_elems * 2u64 || tokens_opt.is_some() || h_in_opt.is_some()) {
+    let h_bytes: u64 = h_elems * 2u64
+    if !raw.is_empty() && (raw.len() != h_bytes || tokens_opt.is_some() || h_in_opt.is_some()) {
         fail ModelError.InvalidInput { msg: "invalid raw activation length or conflicting inputs" }
     }
     if slot is .Some(buf) {
-        if raw.is_empty() || buf.len < raw.len() {
+        if buf.len < h_bytes {
             fail ModelError.InvalidInput { msg: "invalid shared activation slot" }
         }
     }
@@ -1764,8 +1765,8 @@ pub fn StageModel.forward_worker(
     stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify)?
     m.scratch.reset()
     let h_buf = match slot {
-        .Some(buf) => buf.slice(0u64, raw.len()),
-        .None => stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?,
+        .Some(buf) => buf.slice(0u64, h_bytes),
+        .None => stage_alloc_scratch(mut m.scratch, h_bytes)?,
     }
     let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, false)?
     let ple_buf_opt = stage_prepare_ple_embeddings(
@@ -1812,7 +1813,10 @@ pub fn StageModel.forward_worker(
                 }
             }
             try {
-                qwen4_metal.write_u16_slice(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])?
+                match slot {
+                    .Some(buf) => qwen4_metal.write_u16_slice(buf, 0u64, h_in[0u64..h_elems])?,
+                    .None => qwen4_metal.write_u16_slice(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])?,
+                }
             } catch {
                 me => {
                     cmd.discard()
@@ -2104,7 +2108,7 @@ priv fn stage_head(
 {
     let n: u64 = rows.to_u64()
     let count: u64 = n * head.n.to_u64()
-    let fused = rows >= 1u32 && rows <= 4u32 && argmax && !read_logits && head.bits == 6u32 && head.gs == 64u32
+    let fused = rows >= 1u32 && rows <= 16u32 && argmax && !read_logits && head.bits == 6u32 && head.gs == 64u32
         && head.n == 248320u32 && head.k == 2048u32 && scratch.remaining() >= count + 1024u64
     let reserve: u64 = if argmax { n * 1028u64 + 1024u64 } else { 256u64 }
     let external: Option<qwen4_metal.GpuBuffer> = if !fused && scratch.remaining() < count * 2u64 + reserve {
@@ -2551,6 +2555,8 @@ pub fn StageModel.launch_mtp(
 /// Ragged batched Rank-0 Lightning MTP (`seq_lens[b] >= 1`, `last_only = true`):
 /// folds differing accepted token counts across a verify micro-batch (e.g. `[2, 1, 2, 1]`)
 /// into ONE Metal command buffer + ONE async ANE LUT4 `argmax_ptr_async` (or Metal Q6 greedy head).
+/// When `skip_head_all` is true, primes MTP QSA cache for all lanes and skips MLP/MoE/head.
+/// When `head_lanes > 0` (`< B`), primes QSA for all B lanes and runs MLP/MoE/head ONLY on `0..head_lanes`.
 pub fn StageModel.launch_mtp_ragged(
     mut m: StageModel,
     mut caches: [SequenceCache],
@@ -2560,6 +2566,9 @@ pub fn StageModel.launch_mtp_ragged(
     seq_lens: [u32],
     use_ane_vocab: bool,
     mut job: Option<qwen4_ane.AneVocabWaitHandle>,
+    head_lanes: u32 = 0u32,
+    skip_head_all: bool = false,
+    return_hidden: bool = false,
 ) -> MtpOutput
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { ModelError }
@@ -2595,7 +2604,14 @@ pub fn StageModel.launch_mtp_ragged(
         let end_b: u64 = row_offs[b].to_u64() + sl.to_u64()
         if end_b > m_tot_u64 { m_tot_u64 = end_b }
     }
-    if all_ones {
+    let emit_b_u64: u64 = if skip_head_all {
+        0u64
+    } else if head_lanes > 0u32 && head_lanes.to_u64() < b_u64 {
+        head_lanes.to_u64()
+    } else {
+        b_u64
+    }
+    if all_ones && !skip_head_all && emit_b_u64 == b_u64 {
         return m.launch_mtp(
             mut caches, next_tokens, raw_hidden, b_u64.to_u32(), 1u32, true, use_ane_vocab, false, mut job, false,
         )?
@@ -2612,7 +2628,7 @@ pub fn StageModel.launch_mtp_ragged(
     }
 
     let total_rows: u32 = m_tot_u64.to_u32()
-    let batch: u32 = b_u64.to_u32()
+    let emit_batch: u32 = emit_b_u64.to_u32()
     let h_dim: u64 = m.weights.config.hidden_size.to_u64()
     let hc_cnt: u64 = m.weights.config.hc_count.to_u64()
     let stream_w: u64 = hc_cnt * h_dim
@@ -2633,8 +2649,8 @@ pub fn StageModel.launch_mtp_ragged(
 
     prepare_mtp_qsa_seqs_ragged(m.ctx, mut caches, seq_lens)?
 
-    let can_ane_vocab: bool = use_ane_vocab && job.is_none()
-        && b_u64 <= qwen4_ane.ANE_VOCAB_SEQ
+    let can_ane_vocab: bool = !skip_head_all && emit_b_u64 > 0u64 && use_ane_vocab && job.is_none()
+        && emit_b_u64 <= qwen4_ane.ANE_VOCAB_SEQ
         && match m.ane {
             .Some(a) => a.vocab_lut4.is_some(),
             .None => false,
@@ -2693,22 +2709,37 @@ pub fn StageModel.launch_mtp_ragged(
         fail e
     }
 
-    // Gather ONLY the B last rows (`row_offs[b] + seq_lens[b] - 1`) of `h_mtp` & `inj_a`.
+    // Prime-only fast exit (e.g. 100% CPU prompt-lookup hit batch: skip MLP/MoE/LM-head!).
+    if emit_b_u64 == 0u64 {
+        let gpu_ms: f64 = stage_commit_wait(move cmd)?
+        return MtpOutput {
+            logits_bf16: [],
+            draft_tokens: [],
+            mtp_hidden_bf16: [],
+            batch: b_u64.to_u32(),
+            seq_len: max_sl,
+            out_rows: 0u32,
+            used_ane_vocab: false,
+            gpu_ms,
+        }
+    }
+
+    // Gather ONLY the `emit_b_u64` last rows (`row_offs[b] + seq_lens[b] - 1`) of `h_mtp` & `inj_a`.
     let h_row_bytes: u64 = stream_w * 2u64
     let inj_row_bytes: u64 = hc_cnt * 2u64
-    let h_active = match (try stage_alloc_scratch(mut m.scratch, b_u64 * h_row_bytes)) {
+    let h_active = match (try stage_alloc_scratch(mut m.scratch, emit_b_u64 * h_row_bytes)) {
         .Ok(r) => r,
         .Err(e) => { cmd.discard(); fail e },
     }
     let inj_a_active: Option<qwen4_metal.BufferRef> = match inj_a {
-        .Some(_) => match (try stage_alloc_scratch(mut m.scratch, b_u64 * inj_row_bytes)) {
+        .Some(_) => match (try stage_alloc_scratch(mut m.scratch, emit_b_u64 * inj_row_bytes)) {
             .Ok(r) => .Some(r),
             .Err(e) => { cmd.discard(); fail e },
         },
         .None => .None,
     }
     let cp_res = try {
-        for b in 0u64..b_u64 {
+        for b in 0u64..emit_b_u64 {
             let src_row: u64 = row_offs[b].to_u64() + seq_lens[b].to_u64() - 1u64
             cmd.blit_copy(
                 h_mtp.slice(src_row * h_row_bytes, h_row_bytes),
@@ -2731,16 +2762,17 @@ pub fn StageModel.launch_mtp_ragged(
         fail ModelError.Metal { err: me }
     }
 
+    let branch_a_emit = branch_a.slice(0u64, emit_b_u64 * h_dim * 2u64)
     let tail_res = try {
         let (mixed_m, inj_m) = encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, mtp_w.mlp_hc, h_active,
-            .Some(branch_a), inj_a_active, batch, ones_centered,
+            .Some(branch_a_emit), inj_a_active, emit_batch, ones_centered,
         )?
-        let branch_m = m.scratch.alloc(b_u64 * h_dim * 2u64)?
-        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, batch, .None)?
+        let branch_m = m.scratch.alloc(emit_b_u64 * h_dim * 2u64)?
+        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, emit_batch, .None)?
         let (mtp_out, _) = encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, mtp_w.final_mixer, h_active,
-            .Some(branch_m), inj_m, batch, ones_centered,
+            .Some(branch_m), inj_m, emit_batch, ones_centered,
         )?
         mtp_out
     }
@@ -2751,35 +2783,47 @@ pub fn StageModel.launch_mtp_ragged(
 
     if can_ane_vocab {
         let gpu_ms: f64 = stage_commit_wait(move cmd)?
+        let mtp_hidden_out: Vec<u16> = if return_hidden {
+            let h_out = Vec.filled<u16>(emit_b_u64 * stream_w, 0u16)
+            try { qwen4_metal.read_u16_slice(m.scratch.buf, h_active.offset, mut h_out)? }
+            catch { me => fail ModelError.Metal { err: me } }
+            move h_out
+        } else { [] }
         let x_ptr = std.ffi.Ptr.from_raw<u16>(m.scratch.buf.ptr.raw() + mtp_out.offset)
         let prev = std.mem.replace(mut job, .None)
         if move prev is .Some(old) { let _ = try old.wait() }
-        let next = stage_launch_vocab(mut m.ane, x_ptr, b_u64)?
+        let next = stage_launch_vocab(mut m.ane, x_ptr, emit_b_u64)?
         let prev2 = std.mem.replace(mut job, .Some(move next))
         if move prev2 is .Some(old2) { let _ = try old2.wait() }
         return MtpOutput {
             logits_bf16: [],
             draft_tokens: [],
-            mtp_hidden_bf16: [],
-            batch,
+            mtp_hidden_bf16: move mtp_hidden_out,
+            batch: emit_batch,
             seq_len: max_sl,
-            out_rows: batch,
+            out_rows: emit_batch,
             used_ane_vocab: true,
             gpu_ms,
         }
     }
 
     let (logits_out, draft_toks, gpu_ms) = stage_head(
-        move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, mtp_out, batch, true, false,
+        move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, mtp_out, emit_batch, true, false,
         match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None },
     )?
+    let mtp_hidden_out: Vec<u16> = if return_hidden {
+        let h_out = Vec.filled<u16>(emit_b_u64 * stream_w, 0u16)
+        try { qwen4_metal.read_u16_slice(m.scratch.buf, h_active.offset, mut h_out)? }
+        catch { me => fail ModelError.Metal { err: me } }
+        move h_out
+    } else { [] }
     MtpOutput {
         logits_bf16: move logits_out,
         draft_tokens: move draft_toks,
-        mtp_hidden_bf16: [],
-        batch,
+        mtp_hidden_bf16: move mtp_hidden_out,
+        batch: emit_batch,
         seq_len: max_sl,
-        out_rows: batch,
+        out_rows: emit_batch,
         used_ane_vocab: false,
         gpu_ms,
     }
