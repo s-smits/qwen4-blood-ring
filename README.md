@@ -14,7 +14,18 @@ The Blood v0.0.23 runtime in [crates/](crates/) uses Metal 3.1 and the ANE direc
 
 The target is **60 aggregate tokens/s across eight simultaneous requests**. The HTTP client starts one thread per request and times the entire wave, including prefill and the last stream to finish. A fixed-length wave requires eight explicit usage counts of 64 tokens, 512 in total, within 8.533 seconds.
 
-With natural stopping on `4db55ec`, the [40 varied prompts](benchmarks/eight_prompts.txt) averaged **62.47 tok/s** across 30 waves of eight in two sessions. The standard prompts averaged **58.07 tok/s** across 20 waves. At a fixed length of 64 tokens per request, both sets cleared the target on average.
+We tested `4db55ec` with natural stopping and a 64-token cap. One external HTTP client sent both prompt sets through the same SSH tunnel to R0. R0 used one outgoing TCP connection and each worker used two. Session 1 ran the standard prompts first. After restarting the ring, we ran the [40 varied prompts](benchmarks/eight_prompts.txt) first. Each session timed ten waves per set.
+
+| Prompts | Session 1 tok/s | Session 2 tok/s | Waves ≥60 | Tokens | Wall seconds | Pooled tok/s | Identical repeats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard | 61.08 | 60.88 | 17/20 | 9,120 | 149.5650 | **60.98** | 144/144 |
+| Varied | 65.65 | 64.15 | 16/20 | 9,944 | 153.2454 | **64.89** | 80/80 |
+
+Pooled throughput divides total generated tokens by total wall time. Each repeat is compared with the first answer to that prompt within its session. These checks measure repeatability on the 28-layer ring.
+
+#### One connection per hop
+
+With natural stopping, the varied prompts averaged **62.47 tok/s** across 30 waves of eight in two sessions. The standard prompts averaged **58.07 tok/s** across 20 waves. At a fixed length of 64 tokens per request, both sets cleared the target on average.
 
 For one decode token per request, the Metal kernels keep the same sum order as requests enter or leave a batch. All 40 varied replies matched on the return pass with greedy decoding and natural stopping. The previous build repeated 12 of 40 replies.
 
@@ -40,9 +51,22 @@ After a restart, ten varied waves generated 4,972 tokens in 80.6677 seconds (61.
 
 To check which replies changed, we replayed the 40 varied prompts and eight standard prompts one at a time on `eff5281` in a fresh session. We compared completion counts and 64-bit prefixes of SHA-256 hashes of the concatenated streamed text against the revised eight-request runs. All 80 varied responses across the two passes and all eight standard responses matched their solo references, including the two shorter standard replies. The same 88 comparisons passed after the restart. These comparisons cover the three-rank ring with greedy sampling.
 
-Separate ten-wave trials with natural stopping measured 55.35 tok/s with one connection per hop and 57.96 with two on the last two hops. Allowing an unpaired request to wait up to 45 ms for another pair measured 56.85 tok/s with one connection per hop. The token counts varied across these trials. We kept the original scheduler and one connection per hop.
+#### Worker connections
 
-The standard benchmark repeats eight numbered prompts. Each run used five pipeline slots, greedy decoding and no drafting. Each session began with a warm-up, an interrupted request and a recovery check. On the revised build, six streams returned 64 tokens and two stopped at 25 and 47. On `eff5281`, seven streams returned 64 tokens and one returned 57. Pooled throughput divides total generated tokens by total wall time.
+We also varied the outgoing connections on both workers with the same build. Each row represents a fresh Wi-Fi session with natural stopping, ten waves per prompt set. The first hop kept one connection for the embedding cache. In each session, 80 varied responses and a separate wave of eight standard responses matched their solo references.
+
+| TCP connections per hop, starting at R0 | Standard tok/s | Waves ≥60 | Varied tok/s | Waves ≥60 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 / 1 / 1 (restart above) | 58.52 | 3/10 | 61.64 | 7/10 |
+| 1 / 2 / 2 | 59.21 | 4/10 | 63.57 | 8/10 |
+| 1 / 4 / 4 | 57.56 | 0/10 | 63.41 | 7/10 |
+
+The standard prompts generated 4,560 tokens and the varied prompts generated 4,972 at each setting. A single session per setting cannot separate the effect of connection count from Wi-Fi variability.
+
+The standard benchmark repeats eight numbered prompts. Each run used five pipeline slots, greedy decoding and no drafting. Each session began with a warm-up, an interrupted request and a recovery check. On the revised build, six streams returned 64 tokens and two stopped at 25 and 47. On `eff5281`, seven streams returned 64 tokens and one returned 57.
+
+<details>
+<summary>Earlier scheduler, network and kernel trials</summary>
 
 | Build and setting | Waves | Tokens per wave | Median tok/s | Pooled tok/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -82,14 +106,21 @@ The fused build at `311ab3e` generated 4,682 tokens in 77.9542 seconds, with fiv
 
 The published client repeated the test in a fresh session after warm-up and a cancellation check. Six of ten groups reached 60 tok/s, with a median of 60.63 and 4,599 tokens in 75.3551 seconds. The client records completion counts and elapsed time. Across both sessions the 160 varied requests averaged **59.66 tok/s**.
 
-To repeat the varied test, use the [40 prompts](benchmarks/eight_prompts.txt) with the external HTTP client below. Set the coordinator to greedy decoding with no drafting first. Each command runs five groups of eight in both directions. The client checks every usage count and final `[DONE]` event.
+</details>
+
+#### Repeating the eight-request test
+
+To run both prompt sets from the same HTTP client, set the coordinator to greedy decoding with no drafting. Each command times ten waves of eight and checks every usage count and final `[DONE]` event.
 
 ```sh
 python3 benchmarks/bench_qwen4.py --url http://127.0.0.1:18080 eight --ignore-eos --min-tps 60
 python3 benchmarks/bench_qwen4.py --url http://127.0.0.1:18080 eight --min-tps 60
+python3 benchmarks/bench_qwen4.py --url http://127.0.0.1:18080 eight --min-tps 60 --standard-prompts
 ```
 
-The first command requires 64 tokens per stream, or 5,120 tokens in at most 85.333 seconds across ten waves. The second allows natural stopping. Both report how many waves reached the target and exit with an error if pooled throughput falls below 60 tok/s. The `identical_replies` count compares the token count and the two streamed text channels for each prompt across passes. Event boundaries can differ. Empty replies do not count as matches.
+The first command requires 64 tokens per stream, or 5,120 tokens in at most 85.333 seconds. The other two allow natural stopping. The default uses [40 varied prompts](benchmarks/eight_prompts.txt) in five groups, then repeats the groups in reverse order. `--standard-prompts` repeats the eight numbered prompts from `bench-ring` ten times.
+
+The client reports how many waves reached the target and exits with an error if pooled throughput falls below 60 tok/s. `identical_replies` compares every repeat with the first answer to that prompt, including the completion count and both streamed text channels. There are 40 comparisons for varied prompts and 72 for standard prompts. Event boundaries can differ. Empty replies do not count as matches.
 
 Separate sweeps used natural stopping and one wave at each concurrency. These waves are excluded from the ten-wave results above.
 
@@ -112,7 +143,7 @@ The last sweep also tested 20 requests. They generated 1,135 tokens in 16.726 se
 
 The historical 34.6 tok/s at eight requests had AWDL enabled. An earlier 62.5 tok/s result came from 16 requests. The `97bf182` build independently measured 62.50 tok/s across ten waves of eight. Changes in scheduling, sampling, network settings and active layers prevent a direct comparison with full-model MLX.
 
-Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-conns 1 --tcp-qos vo` on all ranks and suppress AWDL during the run. R0 used `--ane auto --ane-decode on --cache-embed --compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
+Use [the three-node profile](configs/three_air_live.json) with current workers on both hops. Set `--wire-mode wht665 --tcp-qos vo` on all ranks and suppress AWDL during the run. Use `--tcp-conns 1` on R0 and `--tcp-conns 2` on R2 and R3 for the comparison with one external client. For the one-connection baseline, set `--tcp-conns 1` on both workers as well. R0 used `--ane auto --ane-decode on --cache-embed --compact-embed --pipeline-slots 5 --micro-batch-max 4 --max-concurrency 20 --max-ring-inflight 20 --default-draft-k 0 --batch-draft-k 0`. R2 restores the four identical embedding streams after WHT6 decoding. This saves 75% of the first hop's activation bytes. Older workers require the standard payload.
 
 With `--cache-embed`, R0 and R2 track the last 512 newly sent rows by connection-local ID. This requires a single socket and a matching R2. R2 holds up to 2 MiB of decoded BF16 rows. A two-token frame with both rows present takes 119 bytes instead of 3,295. Session resets and reconnects clear the table. The `/health` fields `embed_hits` and `embed_misses` count rows on the current connection.
 
@@ -335,6 +366,7 @@ Zinc and OXIL now share router bindings, scratch allocation and flags. The two k
 
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_pack_affine24.py'
+python3 -B -m unittest discover -s benchmarks -p 'test_bench_qwen4.py'
 ```
 
 The MoE test now compares the fused Q8 path with the separate BF16 router path for one through four rows. Another test switches a buffer slot to inline bytes and back, dispatches a second kernel and checks all 1,024 results. On an M3 Pro, seven intermediate buffers matched `97bf182` in 3,072 synthetic decode cases. The grouped down projection matched all 373,555,200 BF16 results for 33–127 tokens with three different distributions of tokens across experts.

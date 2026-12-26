@@ -129,17 +129,25 @@ def cmd_conc(url: str, n: int = 3, max_tokens: int = 96) -> int:
     return 0
 
 
-def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_tps: float = 0.0) -> int:
-    """Time five distinct waves and their reverse, including prefill and drain."""
-    prompts = Path(__file__).with_name("eight_prompts.txt").read_text(encoding="utf-8").splitlines()
-    if len(prompts) != 40 or len(set(prompts)) != 40 or not all(p.strip() for p in prompts):
-        raise ValueError("expected 40 distinct, non-empty prompts")
+def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False,
+              min_tps: float = 0.0, standard_prompts: bool = False) -> int:
+    """Time ten waves of eight, including prefill and drain."""
+    if standard_prompts:
+        prompts = [f"Request #{i}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon."
+                   for i in range(8)]
+        groups = [0] * 10
+    else:
+        prompts = Path(__file__).with_name("eight_prompts.txt").read_text(encoding="utf-8").splitlines()
+        if len(prompts) != 40 or len(set(prompts)) != 40 or not all(p.strip() for p in prompts):
+            raise ValueError("expected 40 distinct, non-empty prompts")
+        groups = [0, 1, 2, 3, 4, 4, 3, 2, 1, 0]
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
 
     if not math.isfinite(min_tps) or min_tps < 0:
         raise ValueError("min_tps must be finite and non-negative")
-    print(f"concurrency=8 max_tokens={max_tokens} ignore_eos={ignore_eos}", flush=True)
+    print(f"concurrency=8 max_tokens={max_tokens} ignore_eos={ignore_eos} "
+          f"prompts={'standard' if standard_prompts else 'varied'}", flush=True)
 
     def complete(prompt: str) -> tuple[int, str, str]:
         body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": prompt}],
@@ -175,9 +183,9 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
     total = 0
     elapsed = 0.0
     rates = []
-    previous = {}
+    first = {}
     matches = 0
-    for group in [0, 1, 2, 3, 4, 4, 3, 2, 1, 0]:
+    for group in groups:
         barrier = threading.Barrier(8)
         wave = prompts[group * 8:(group + 1) * 8]
         start = time.perf_counter()
@@ -188,9 +196,10 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
         # Compare by prompt, independent of event boundaries or arrival order.
         # An empty stream cannot demonstrate repeatability.
         for prompt, reply in zip(wave, replies):
-            if previous.get(prompt) == reply and any(reply[1:]):
+            if prompt not in first:
+                first[prompt] = reply
+            elif first[prompt] == reply and any(reply[1:]):
                 matches += 1
-            previous[prompt] = reply
         total += tokens
         elapsed += wall
         rates.append(tokens / wall)
@@ -198,7 +207,7 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
     pooled = total / elapsed
     print(f"requests=80 tokens={total} wall={elapsed:.4f}s median={statistics.median(rates):.3f} "
           f"pooled={pooled:.3f} tok/s")
-    print(f"identical_replies={matches}/{len(prompts)}")
+    print(f"identical_replies={matches}/{8 * len(groups) - len(first)}")
     if min_tps:
         hits = sum(rate >= min_tps for rate in rates)
         print(f"target={min_tps:g} tok/s waves={hits}/{len(rates)} pooled_pass={pooled >= min_tps}")
@@ -346,10 +355,11 @@ def main() -> None:
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("-n", "--concurrency", type=int, default=3)
     p.add_argument("--ignore-eos", action="store_true", help="eight only, require max_tokens from every stream")
+    p.add_argument("--standard-prompts", action="store_true", help="eight only, repeat the eight bench-ring prompts")
     p.add_argument("--min-tps", type=float, default=0.0, help="eight only, fail below this pooled token rate")
     args = p.parse_args()
-    if args.cmd != "eight" and (args.ignore_eos or args.min_tps):
-        p.error("--ignore-eos and --min-tps require the eight command")
+    if args.cmd != "eight" and (args.ignore_eos or args.min_tps or args.standard_prompts):
+        p.error("--ignore-eos, --min-tps and --standard-prompts require the eight command")
 
     if args.cmd == "health":
         print(json.dumps(get_json(args.url, "/health?ping=true"), indent=2))
@@ -359,7 +369,8 @@ def main() -> None:
     if args.cmd == "conc":
         sys.exit(cmd_conc(args.url, args.concurrency, max(args.max_tokens, 96)))
     if args.cmd == "eight":
-        sys.exit(cmd_eight(args.url, args.max_tokens, ignore_eos=args.ignore_eos, min_tps=args.min_tps))
+        sys.exit(cmd_eight(args.url, args.max_tokens, ignore_eos=args.ignore_eos,
+                           min_tps=args.min_tps, standard_prompts=args.standard_prompts))
     if args.cmd == "features":
         sys.exit(cmd_features(args.url))
     if args.cmd == "all":
