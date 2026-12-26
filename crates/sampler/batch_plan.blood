@@ -1,23 +1,15 @@
 namespace qwen4_sampler
 
-/// Maximum active speculative lanes supported per ragged micro-batch (`B in 1..=32`).
 pub const BATCH_SPEC_MAX_LANES: u32 = 32u32
-/// Hard packed verify token ceiling (`sum(L_b) <= 32`) matching OXIL's 1-TG MoE pack invariant.
 pub const BATCH_SPEC_MAX_ROWS: u32 = 32u32
-/// Maximum verify width per lane (`L_b in 1..=4`, i.e. 1 anchor + up to 3 MTP draft tokens).
 pub const BATCH_SPEC_MAX_VERIFY_WIDTH: u32 = 4u32
-/// Default verify token budget for 4-node B=2 pipeline micro-batches (`2 * 4 = 8`).
 pub const BATCH_SPEC_DEFAULT_M_TOT_B2: u32 = 8u32
-/// Default verify token budget for 4-node B=4 pipeline micro-batches (`4 * 4 = 16`).
 pub const BATCH_SPEC_DEFAULT_M_TOT_B4: u32 = 16u32
-/// Exponential moving average smoothing factor for per-lane accepted-tokens-per-step (`alpha = 0.25`).
 pub const BATCH_SPEC_EMA_ALPHA: f64 = 0.25f64
-/// Initial per-lane accepted-tokens-per-step EMA (`1.75` = 1 base + 0.75 expected drafts).
 pub const BATCH_SPEC_INIT_ACCEPT_EMA: f64 = 1.75f64
-/// Minimum per-lane `accept_ema` required to stay speculative (`L_b > 1`); below drops to `L_b = 1`.
 pub const BATCH_SPEC_MIN_ACCEPT_EMA: f64 = 1.25f64
 
-/// Per-request speculative lane state for ragged batched verification (ported from OXIL `batch_spec.rs`).
+/// Per-request speculative lane state for ragged batched verification.
 @derive(Copy, Show)
 pub struct LaneSpecState {
     pub req_id: u32,
@@ -28,384 +20,151 @@ pub struct LaneSpecState {
     pub exclude_eos_next: bool,
 }
 
-/// Initialize a new speculative lane with `accept_ema = 1.75` and unconstrained defaults.
 pub fn LaneSpecState.new(req_id: u32, remaining_tokens: u32) -> LaneSpecState {
     LaneSpecState {
-        req_id: req_id,
-        accept_ema: BATCH_SPEC_INIT_ACCEPT_EMA,
-        rounds: 0u64,
-        remaining_tokens: remaining_tokens,
-        in_grammar_or_constrained: false,
-        exclude_eos_next: false,
+        req_id, accept_ema: BATCH_SPEC_INIT_ACCEPT_EMA, rounds: 0u64, remaining_tokens,
+        in_grammar_or_constrained: false, exclude_eos_next: false,
     }
 }
 
-/// Returns `true` iff this lane is eligible for speculative verification (`L_b > 1`).
-/// Lanes in grammar/constrained mode, single-step EOS exclusion, `remaining_tokens <= 1`,
-/// or `accept_ema < 1.25` (including NaN) drop to `L_b = 1` independently of sibling lanes.
 @inline
 pub fn LaneSpecState.is_eligible(s: LaneSpecState) -> bool {
-    !s.in_grammar_or_constrained
-        && !s.exclude_eos_next
-        && s.remaining_tokens > 1u32
-        && s.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
+    !s.in_grammar_or_constrained && !s.exclude_eos_next && s.remaining_tokens > 1u32 && s.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
 }
 
-/// Update per-lane accepted-tokens-per-step EMA (`alpha = 0.25`) after a verify step.
-/// When `proposed > 0`, observes `min(accepted, proposed) + 1` emitted tokens per step
-/// (matching OXIL `update_accept_ema(accepted_drafts + 1)`). When `proposed == 0` (`L_b == 1`),
-/// increments `rounds` without decaying `accept_ema`.
 @overflow(wrap)
 pub fn LaneSpecState.update_accept_ema(mut s: LaneSpecState, accepted: u32, proposed: u32) {
     s.rounds += 1u64
     if proposed > 0u32 {
         let acc: u32 = if accepted > proposed { proposed } else { accepted }
-        let obs: f64 = acc.to_f64() + 1.0f64
-        s.accept_ema = (1.0f64 - BATCH_SPEC_EMA_ALPHA) * s.accept_ema + BATCH_SPEC_EMA_ALPHA * obs
+        s.accept_ema = (1.0f64 - BATCH_SPEC_EMA_ALPHA) * s.accept_ema + BATCH_SPEC_EMA_ALPHA * (acc.to_f64() + 1.0f64)
     }
 }
 
-/// Saturating decrement of `remaining_tokens` after emitting `emitted` tokens for this lane.
 @inline
 pub fn LaneSpecState.consume_tokens(mut s: LaneSpecState, emitted: u32) {
-    if emitted >= s.remaining_tokens {
-        s.remaining_tokens = 0u32
-    } else {
-        s.remaining_tokens -= emitted
-    }
+    s.remaining_tokens = if emitted >= s.remaining_tokens { 0u32 } else { s.remaining_tokens - emitted }
 }
 
 /// Zero-allocation stack-resident ragged per-lane verification plan for `B in 1..=32` lanes.
-/// Stores per-lane verify width `widths[b] = L_b in 1..=4` and packed prefix-sum offsets `row_offsets[b]`.
 @derive(Eq, Show)
 pub struct RaggedBatchPlan {
-    pub lane_count: u32,
-    pub total_tokens: u32,
-    pub max_lane_width: u32,
-    pub spec_lane_count: u32,
-    pub widths: [u32; 32],
-    pub row_offsets: [u32; 32],
+    pub lane_count: u32, pub total_tokens: u32, pub max_lane_width: u32, pub spec_lane_count: u32,
+    pub widths: [u32; 32], pub row_offsets: [u32; 32],
 }
 
-/// Empty ragged batch plan (`0` active lanes, `0` verify tokens).
 pub fn RaggedBatchPlan.empty() -> RaggedBatchPlan {
-    RaggedBatchPlan {
-        lane_count: 0u32,
-        total_tokens: 0u32,
-        max_lane_width: 0u32,
-        spec_lane_count: 0u32,
-        widths: [0u32; 32],
-        row_offsets: [0u32; 32],
-    }
+    RaggedBatchPlan { lane_count: 0u32, total_tokens: 0u32, max_lane_width: 0u32, spec_lane_count: 0u32, widths: [0u32; 32], row_offsets: [0u32; 32] }
 }
 
-/// Convert max per-lane draft count `max_k_single` (`K in 0..=3`) into verify width `L_max in 1..=4`.
-@inline
-priv fn max_verify_width_from_k(max_k_single: u32) -> u32 {
-    if max_k_single == 0u32 {
-        1u32
-    } else if max_k_single >= 3u32 {
-        BATCH_SPEC_MAX_VERIFY_WIDTH
-    } else {
-        max_k_single + 1u32
-    }
-}
+@inline priv fn max_verify_width_from_k(k: u32) -> u32 { if k >= 3u32 { BATCH_SPEC_MAX_VERIFY_WIDTH } else { k + 1u32 } }
+@inline priv fn clamp_budget(m: u32) -> u32 { if m > BATCH_SPEC_MAX_ROWS { BATCH_SPEC_MAX_ROWS } else { m } }
 
-/// Clamp total verify budget `m_tot_max` against the hard 32-token OXIL 1-TG pack ceiling.
-@inline
-priv fn clamp_budget(m_tot_max: u32) -> u32 {
-    if m_tot_max > BATCH_SPEC_MAX_ROWS {
-        BATCH_SPEC_MAX_ROWS
-    } else {
-        m_tot_max
-    }
-}
-
-/// Total ordering for overflow trimming: lowest `accept_ema` first (NaN lowest),
-/// breaking exact ties by higher lane index first so earlier lanes keep priority.
 @inline
 priv fn trim_before(a_ema: f64, a_idx: u64, b_ema: f64, b_idx: u64) -> bool {
-    let a_nan: bool = a_ema.is_nan()
-    let b_nan: bool = b_ema.is_nan()
-    if a_nan != b_nan {
-        return a_nan
-    }
-    if a_nan && b_nan {
-        return a_idx > b_idx
-    }
-    if a_ema < b_ema {
-        true
-    } else if a_ema > b_ema {
-        false
-    } else {
-        a_idx > b_idx
-    }
+    let a_nan: bool = a_ema.is_nan(); let b_nan: bool = b_ema.is_nan()
+    if a_nan != b_nan { return a_nan }
+    if a_nan || a_ema == b_ema { a_idx > b_idx } else { a_ema < b_ema }
+}
+
+priv fn uniform_one_plan(n: u64) -> RaggedBatchPlan {
+    let widths: [u32; 32] = [0u32; 32]; let row_offsets: [u32; 32] = [0u32; 32]
+    for i in 0u64..n { widths[i] = 1u32; row_offsets[i] = i.to_u32() }
+    let n32: u32 = n.to_u32()
+    RaggedBatchPlan { lane_count: n32, total_tokens: n32, max_lane_width: 1u32, spec_lane_count: 0u32, widths, row_offsets }
 }
 
 /// Plan per-lane verify widths `L_b in 1..=4` inside a single ragged micro-batch with zero heap allocations.
-/// - Ineligible lanes (`accept_ema < 1.25`, `remaining_tokens <= 1`, `in_grammar_or_constrained`,
-///   or `exclude_eos_next`) drop to `L_b = 1` without throttling high-acceptance sibling lanes.
-/// - Eligible lanes request `min(max_l_single, remaining_tokens)` where `max_l_single = min(max_k_single, 3) + 1`.
-/// - When `sum(L_b) > min(m_tot_max, 32)`, trims lowest-`accept_ema` lanes first (down to floor `1`)
-///   until `sum(L_b) <= min(m_tot_max, 32)` (or all lanes reach `1` when `m_tot_max < B`).
 @overflow(wrap)
-pub fn RaggedBatchPlan.plan(
-    lanes: [LaneSpecState],
-    m_tot_max: u32,
-    max_k_single: u32,
-) -> RaggedBatchPlan {
+pub fn RaggedBatchPlan.plan(lanes: [LaneSpecState], m_tot_max: u32, max_k_single: u32) -> RaggedBatchPlan {
     let raw_b: u64 = lanes.len()
-    if raw_b == 0u64 {
-        return RaggedBatchPlan.empty()
-    }
-
-    let widths: [u32; 32] = [0u32; 32]
-    let row_offsets: [u32; 32] = [0u32; 32]
-
-    // Beyond the 32-lane hard pack cap, fall back cleanly to L_b = 1 across the packed 32 slots.
-    if raw_b > 32u64 {
-        for i in 0u64..32u64 {
-            widths[i] = 1u32
-            row_offsets[i] = i.to_u32()
-        }
-        return RaggedBatchPlan {
-            lane_count: 32u32,
-            total_tokens: 32u32,
-            max_lane_width: 1u32,
-            spec_lane_count: 0u32,
-            widths: widths,
-            row_offsets: row_offsets,
-        }
-    }
-
-    let n: u64 = raw_b
-    let n_u32: u32 = n.to_u32()
+    if raw_b == 0u64 { return RaggedBatchPlan.empty() }
+    if raw_b > 32u64 { return uniform_one_plan(32u64) }
+    let n: u64 = raw_b; let n_u32: u32 = n.to_u32()
     let max_l: u32 = max_verify_width_from_k(max_k_single)
     let budget: u32 = clamp_budget(m_tot_max)
+    if max_l <= 1u32 || budget <= n_u32 { return uniform_one_plan(n) }
 
-    // Fast path when speculation is disabled or budget cannot spare any extra draft token.
-    if max_l <= 1u32 || budget <= n_u32 {
-        for i in 0u64..n {
-            widths[i] = 1u32
-            row_offsets[i] = i.to_u32()
-        }
-        return RaggedBatchPlan {
-            lane_count: n_u32,
-            total_tokens: n_u32,
-            max_lane_width: 1u32,
-            spec_lane_count: 0u32,
-            widths: widths,
-            row_offsets: row_offsets,
-        }
-    }
-
-    // Step 1: assign per-lane desired width L_b in 1..=max_l independently per lane.
+    let widths: [u32; 32] = [0u32; 32]; let row_offsets: [u32; 32] = [0u32; 32]
     let total: u32 = 0u32
     for i in 0u64..n {
         let ln: LaneSpecState = lanes[i]
-        let w: u32 = if ln.is_eligible() {
-            if ln.remaining_tokens < max_l { ln.remaining_tokens } else { max_l }
-        } else {
-            1u32
-        }
-        widths[i] = w
-        total += w
+        let w: u32 = if ln.is_eligible() { if ln.remaining_tokens < max_l { ln.remaining_tokens } else { max_l } } else { 1u32 }
+        widths[i] = w; total += w
     }
 
-    // Step 2: on budget overflow, trim lowest-accept_ema lanes first until sum(L_b) <= budget.
     if total > budget {
         let order: [u32; 32] = [0u32; 32]
-        for i in 0u64..n {
-            order[i] = i.to_u32()
-        }
-        // Stack-only insertion sort of at most 32 lane indices (zero heap allocations).
-        let i: u64 = 1u64
-        while i < n {
-            let key: u32 = order[i]
-            let key_idx: u64 = key.to_u64()
-            let key_ema: f64 = lanes[key_idx].accept_ema
+        for i in 0u64..n { order[i] = i.to_u32() }
+        for i in 1u64..n {
+            let key: u32 = order[i]; let key_idx: u64 = key.to_u64(); let key_ema: f64 = lanes[key_idx].accept_ema
             let j: u64 = i
             while j > 0u64 {
-                let prev: u32 = order[j - 1u64]
-                let prev_idx: u64 = prev.to_u64()
-                if trim_before(key_ema, key_idx, lanes[prev_idx].accept_ema, prev_idx) {
-                    order[j] = prev
-                    j -= 1u64
-                } else {
-                    break
-                }
+                let prev: u32 = order[j - 1u64]; let prev_idx: u64 = prev.to_u64()
+                if trim_before(key_ema, key_idx, lanes[prev_idx].accept_ema, prev_idx) { order[j] = prev; j -= 1u64 } else { break }
             }
             order[j] = key
-            i += 1u64
         }
-
         for k in 0u64..n {
-            if total <= budget {
-                break
-            }
-            let idx: u64 = order[k].to_u64()
-            let cur: u32 = widths[idx]
+            if total <= budget { break }
+            let idx: u64 = order[k].to_u64(); let cur: u32 = widths[idx]
             if cur > 1u32 {
-                let excess: u32 = total - budget
-                let reducible: u32 = cur - 1u32
-                let cut: u32 = if reducible < excess { reducible } else { excess }
-                widths[idx] = cur - cut
-                total -= cut
+                let cut: u32 = if cur - 1u32 < total - budget { cur - 1u32 } else { total - budget }
+                widths[idx] = cur - cut; total -= cut
             }
         }
     }
 
-    // Step 3: build packed row offsets and summary counts.
-    let offset: u32 = 0u32
-    let max_w: u32 = 0u32
-    let spec_cnt: u32 = 0u32
+    let offset: u32 = 0u32; let max_w: u32 = 0u32; let spec_cnt: u32 = 0u32
     for i in 0u64..n {
         let w: u32 = widths[i]
-        row_offsets[i] = offset
-        offset += w
-        if w > max_w {
-            max_w = w
-        }
-        if w > 1u32 {
-            spec_cnt += 1u32
-        }
+        row_offsets[i] = offset; offset += w
+        if w > max_w { max_w = w }
+        if w > 1u32 { spec_cnt += 1u32 }
     }
-
-    RaggedBatchPlan {
-        lane_count: n_u32,
-        total_tokens: offset,
-        max_lane_width: max_w,
-        spec_lane_count: spec_cnt,
-        widths: widths,
-        row_offsets: row_offsets,
-    }
+    RaggedBatchPlan { lane_count: n_u32, total_tokens: offset, max_lane_width: max_w, spec_lane_count: spec_cnt, widths, row_offsets }
 }
 
-/// Return planned verify width `L_b` (`0` if `lane_idx >= lane_count`).
-@inline
-pub fn RaggedBatchPlan.width(p: RaggedBatchPlan, lane_idx: u64) -> u32 {
-    if lane_idx >= p.lane_count.to_u64() {
-        0u32
-    } else {
-        p.widths[lane_idx]
-    }
-}
+@inline pub fn RaggedBatchPlan.width(p: RaggedBatchPlan, lane_idx: u64) -> u32 { if lane_idx >= p.lane_count.to_u64() { 0u32 } else { p.widths[lane_idx] } }
+@inline pub fn RaggedBatchPlan.draft_k(p: RaggedBatchPlan, lane_idx: u64) -> u32 { let w: u32 = p.width(lane_idx); if w > 1u32 { w - 1u32 } else { 0u32 } }
+@inline pub fn RaggedBatchPlan.row_offset(p: RaggedBatchPlan, lane_idx: u64) -> u32 { if lane_idx >= p.lane_count.to_u64() { p.total_tokens } else { p.row_offsets[lane_idx] } }
+@inline pub fn RaggedBatchPlan.has_speculation(p: RaggedBatchPlan) -> bool { p.spec_lane_count > 0u32 }
 
-/// Return planned draft token count `K_b = L_b - 1` (`0` if `lane_idx >= lane_count` or `L_b <= 1`).
-@inline
-pub fn RaggedBatchPlan.draft_k(p: RaggedBatchPlan, lane_idx: u64) -> u32 {
-    let w: u32 = p.width(lane_idx)
-    if w > 1u32 { w - 1u32 } else { 0u32 }
-}
-
-/// Return packed row start offset for `lane_idx` inside the ragged micro-batch (`total_tokens` if OOB).
-@inline
-pub fn RaggedBatchPlan.row_offset(p: RaggedBatchPlan, lane_idx: u64) -> u32 {
-    if lane_idx >= p.lane_count.to_u64() {
-        p.total_tokens
-    } else {
-        p.row_offsets[lane_idx]
-    }
-}
-
-/// Returns `true` iff at least one lane in this plan will verify `L_b > 1` tokens.
-@inline
-pub fn RaggedBatchPlan.has_speculation(p: RaggedBatchPlan) -> bool {
-    p.spec_lane_count > 0u32
-}
-
-/// Materialize planned widths `[L_0, ..., L_{B-1}]` as an owned `Vec<u32>`.
 pub fn RaggedBatchPlan.to_vec(p: RaggedBatchPlan) -> Vec<u32> {
     let n: u64 = p.lane_count.to_u64()
     let out: Vec<u32> = Vec.with_capacity<u32>(n)
-    for i in 0u64..n {
-        out.push(p.widths[i])
-    }
+    for i in 0u64..n { out.push(p.widths[i]) }
     out
 }
 
-/// Zero-allocation hot-path planner writing per-lane verify widths `L_b in 1..=4` into `out_widths`.
-/// Returns the sum of widths written (`0` if `lanes` or `out_widths` is empty).
 @overflow(wrap)
-pub fn plan_ragged_batch_into(
-    lanes: [LaneSpecState],
-    m_tot_max: u32,
-    max_k_single: u32,
-    mut out_widths: [u32],
-) -> u32 {
-    let raw_b: u64 = lanes.len()
-    let cap: u64 = out_widths.len()
-    let m: u64 = if raw_b < cap { raw_b } else { cap }
-    if m == 0u64 {
-        return 0u32
-    }
-    if raw_b > 32u64 {
-        for i in 0u64..m {
-            out_widths[i] = 1u32
-        }
-        return m.to_u32()
-    }
+pub fn plan_ragged_batch_into(lanes: [LaneSpecState], m_tot_max: u32, max_k_single: u32, mut out_widths: [u32]) -> u32 {
+    let m: u64 = if lanes.len() < out_widths.len() { lanes.len() } else { out_widths.len() }
+    if m == 0u64 { return 0u32 }
+    if lanes.len() > 32u64 { for i in 0u64..m { out_widths[i] = 1u32 }; return m.to_u32() }
     let plan: RaggedBatchPlan = RaggedBatchPlan.plan(lanes, m_tot_max, max_k_single)
     let sum: u32 = 0u32
-    for i in 0u64..m {
-        let w: u32 = plan.widths[i]
-        out_widths[i] = w
-        sum += w
-    }
+    for i in 0u64..m { let w: u32 = plan.widths[i]; out_widths[i] = w; sum += w }
     sum
 }
 
-/// Compute per-lane verify widths `L_b in 1..=4` for a ragged micro-batch (`sum(L_b) <= min(m_tot_max, 32)`).
-/// For `B > 32`, falls back to `[1; B]` matching OXIL's hard 32-row ceiling.
-pub fn plan_ragged_batch(
-    lanes: [LaneSpecState],
-    m_tot_max: u32,
-    max_k_single: u32,
-) -> Vec<u32> {
-    let raw_b: u64 = lanes.len()
-    if raw_b == 0u64 {
-        return Vec.new<u32>()
-    }
-    if raw_b > 32u64 {
-        return Vec.filled<u32>(raw_b, 1u32)
-    }
-    let plan: RaggedBatchPlan = RaggedBatchPlan.plan(lanes, m_tot_max, max_k_single)
-    plan.to_vec()
+pub fn plan_ragged_batch(lanes: [LaneSpecState], m_tot_max: u32, max_k_single: u32) -> Vec<u32> {
+    if lanes.len() == 0u64 { return [] }
+    if lanes.len() > 32u64 { return Vec.filled<u32>(lanes.len(), 1u32) }
+    RaggedBatchPlan.plan(lanes, m_tot_max, max_k_single).to_vec()
 }
 
-/// Uniform-`L` fallback planner for pipeline hops that require every lane to share the same draft count `K`
-/// (`L = K + 1 in 1..=4`, `B * (K + 1) <= min(m_tot_max, 32)`). Zero heap allocations.
-/// Returns `K = 0` (`L = 1`) if any lane is ineligible (`accept_ema < 1.25`, `remaining_tokens <= 1`,
-/// constrained mode, or `exclude_eos_next`), or if budget cannot afford `2` tokens per lane.
 @overflow(wrap)
-pub fn plan_uniform_batch_k(
-    lanes: [LaneSpecState],
-    m_tot_max: u32,
-    max_k_single: u32,
-) -> u32 {
+pub fn plan_uniform_batch_k(lanes: [LaneSpecState], m_tot_max: u32, max_k_single: u32) -> u32 {
     let raw_b: u64 = lanes.len()
-    if raw_b == 0u64 || raw_b > 32u64 || max_k_single == 0u32 {
-        return 0u32
-    }
-    let budget: u32 = clamp_budget(m_tot_max)
-    let b_u32: u32 = raw_b.to_u32()
-    let budget_cap_l: u32 = budget / b_u32
-    if budget_cap_l <= 1u32 {
-        return 0u32
-    }
-
+    if raw_b == 0u64 || raw_b > 32u64 || max_k_single == 0u32 { return 0u32 }
+    let budget_cap_l: u32 = clamp_budget(m_tot_max) / raw_b.to_u32()
+    if budget_cap_l <= 1u32 { return 0u32 }
     let max_l: u32 = max_verify_width_from_k(max_k_single)
     let uniform_l: u32 = if max_l < budget_cap_l { max_l } else { budget_cap_l }
-
     for i in 0u64..raw_b {
-        let ln: LaneSpecState = lanes[i]
-        if !ln.is_eligible() {
-            return 0u32
-        }
-        if ln.remaining_tokens < uniform_l {
-            uniform_l = ln.remaining_tokens
-        }
+        if !lanes[i].is_eligible() { return 0u32 }
+        if lanes[i].remaining_tokens < uniform_l { uniform_l = lanes[i].remaining_tokens }
     }
-
     if uniform_l > 1u32 { uniform_l - 1u32 } else { 0u32 }
 }
