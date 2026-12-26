@@ -382,13 +382,18 @@ static inline void ql_qmv_dispatch(
     const ulong Kg = (g_stride_in != 0u) ? ulong(g_stride_in) : ulong(K >> GS_SH);
     const uint valid_r = min(4u, N - out_row);
 
-    // Match the eight-value lane traversal of MLX's single-row Q8 projections.
-    if (BITS == 8u && M == 1u && (K & 255u) == 0u && valid_r == 4u) {
-        const float4 out = q4_q8_single4<GS_SH>(x, w, scales, biases, K, Kw, Kg, out_row, simd_lid);
+    if (BITS == 8u && M <= 4u && (M == 1u || (epilogue_flags & Q4_INDEPENDENT_ROWS)) &&
+        (K & 255u) == 0u && valid_r == 4u) {
+        float4 out[4] = {};
+        q4_q8_decode4<GS_SH>(x, w, scales, biases, K, Kw, Kg, out_row, simd_lid, M, out);
         if (simd_lid == 0u) {
             #pragma unroll
-            for (uint r = 0u; r < 4u; ++r)
-                ql_store_elem(y_base + out_col_off + out_row + r, out[r], epilogue_flags);
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t >= M) continue;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r)
+                    ql_store_elem(y_base + t * out_stride + out_col_off + out_row + r, out[t][r], epilogue_flags);
+            }
         }
         return;
     }
@@ -651,7 +656,7 @@ kernel void qwen4_qmv_fused4_q8_g64(
     ql_qmv_dispatch<8u, 64u>(
         x, w_sel, s_sel, b_sel, y_base,
         p.M, p.K, proj_N, p.w_stride, p.g_stride,
-        out_stride, out_col_off, local_row, 0u, simd_lid
+        out_stride, out_col_off, local_row, p.flags & Q4_INDEPENDENT_ROWS, simd_lid
     );
 }
 

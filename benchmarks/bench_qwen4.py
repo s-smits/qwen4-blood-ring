@@ -141,7 +141,7 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
         raise ValueError("min_tps must be finite and non-negative")
     print(f"concurrency=8 max_tokens={max_tokens} ignore_eos={ignore_eos}", flush=True)
 
-    def complete(prompt: str) -> int:
+    def complete(prompt: str) -> tuple[int, str, str]:
         body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": prompt}],
                 "stream": True, "temperature": 0.0, "max_tokens": max_tokens,
                 "dry_multiplier": 0.0, "stream_options": {"include_usage": True}}
@@ -150,6 +150,7 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
         req = urllib.request.Request(f"{url.rstrip('/')}/v1/chat/completions",
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         count = None
+        reasoning, content = [], []
         barrier.wait(timeout=10)
         with urllib.request.urlopen(req, timeout=60) as response:
             for line in response:
@@ -158,11 +159,15 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
                 payload = line[5:].strip()
                 if payload == b"[DONE]":
                     if type(count) is int and 0 < count <= max_tokens and (not ignore_eos or count == max_tokens):
-                        return count
+                        return count, "".join(reasoning), "".join(content)
                     raise ValueError(f"invalid or missing completion_tokens: {count!r}")
                 packet = json.loads(payload)
                 if "error" in packet:
                     raise RuntimeError(packet["error"])
+                for choice in packet.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    reasoning.append(delta.get("reasoning_content") or "")
+                    content.append(delta.get("content") or "")
                 if packet.get("usage"):
                     count = packet["usage"].get("completion_tokens")
         raise RuntimeError("stream ended without [DONE]")
@@ -170,13 +175,22 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
     total = 0
     elapsed = 0.0
     rates = []
+    previous = {}
+    matches = 0
     for group in [0, 1, 2, 3, 4, 4, 3, 2, 1, 0]:
         barrier = threading.Barrier(8)
         wave = prompts[group * 8:(group + 1) * 8]
         start = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as clients:
-            tokens = sum(clients.map(complete, wave))
+            replies = list(clients.map(complete, wave))
         wall = time.perf_counter() - start
+        tokens = sum(reply[0] for reply in replies)
+        # Compare by prompt, independent of event boundaries or arrival order.
+        # An empty stream cannot demonstrate repeatability.
+        for prompt, reply in zip(wave, replies):
+            if previous.get(prompt) == reply and any(reply[1:]):
+                matches += 1
+            previous[prompt] = reply
         total += tokens
         elapsed += wall
         rates.append(tokens / wall)
@@ -184,6 +198,7 @@ def cmd_eight(url: str, max_tokens: int = 64, *, ignore_eos: bool = False, min_t
     pooled = total / elapsed
     print(f"requests=80 tokens={total} wall={elapsed:.4f}s median={statistics.median(rates):.3f} "
           f"pooled={pooled:.3f} tok/s")
+    print(f"identical_replies={matches}/{len(prompts)}")
     if min_tps:
         hits = sum(rate >= min_tps for rate in rates)
         print(f"target={min_tps:g} tok/s waves={hits}/{len(rates)} pooled_pass={pooled >= min_tps}")

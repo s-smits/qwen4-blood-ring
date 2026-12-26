@@ -597,8 +597,9 @@ static inline void zn_topk_pair(
         out_scores[t0 * 8u + j] = tg_s[0][j];
     }
     uint pmask = 0u;
-    // Keep the original swap order so the down projection sees exactly the
-    // same reduction tree, including for experts without a matching slot.
+    // The mask also carries each second-row expert's original slot so
+    // pairing cannot change its order in the final FP32 sum.
+    uint original = j;
     uint second = tg_i[1][j];
     float score = tg_s[1][j];
     #pragma unroll
@@ -609,6 +610,7 @@ static inline void zn_topk_pair(
             const ushort src = ushort(j == s ? match : j == match ? s : j);
             second = simd_shuffle(second, src);
             score = simd_shuffle(score, src);
+            original = simd_shuffle(original, src);
             pmask |= 1u << s;
         }
     }
@@ -616,7 +618,8 @@ static inline void zn_topk_pair(
         out_inds[(t0 + 1u) * 8u + j] = second;
         out_scores[(t0 + 1u) * 8u + j] = score;
     }
-    if (lane == 0u) pair_masks[pair] = pmask;
+    const uint order = simd_or(original << (8u + 3u * j));
+    if (lane == 0u) pair_masks[pair] = pmask | order;
 }
 
 // 2. Exact BF16 Softmax + Top-8 + Pair-Aligned Slot Permutation
@@ -706,9 +709,15 @@ kernel void qwen4_zinc_topk_down(
         return;
     }
     const uint base = (group.x - params.num_pairs) * 8u + sg * 4u;
-    if (params.num_tokens == 1u) {
-        const float4 v = q4_q8_single4<7u>(h, wd, ds, db, 512u, 128ul, 4ul, base, lane);
-        if (lane == 0u) q4_st_bf16x4(y + base, v);
+    const uint n = params.num_tokens;
+    if (n == 1u || (params.flags & Q4_INDEPENDENT_ROWS)) {
+        float4 v[4] = {};
+        q4_q8_decode4<7u>(h, wd, ds, db, 512u, 128ul, 4ul, base, lane, n, v);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t)
+                if (t < n) q4_st_bf16x4(y + t * 2048u + base, v[t]);
+        }
     } else {
         #pragma unroll
         for (uint r = 0u; r < 4u; r += 2u) {
@@ -880,8 +889,9 @@ kernel void qwen4_zinc_v3_down_pairs(
         const float sx1 = q4_q4_load16(H + ulong((t0 + 1u) * 8u + slot) * K + lane * 16u, xt1);
         const uint e1 = inds[(t0 + 1u) * 8u + slot];
         const float sc1 = scores[(t0 + 1u) * 8u + slot];
-        const bool paired = ((pair_masks[pair] >> slot) & 1u) != 0u;
-        if (paired) {
+        const uint mask = pair_masks[pair];
+        const uint dst = (params.flags & Q4_INDEPENDENT_ROWS) ? (mask >> (8u + 3u * slot)) & 7u : slot;
+        if ((mask >> slot) & 1u) {
             for (uint r = 0u; r < RPS; ++r) {
                 const ulong ri = ulong(e0) * N + (row0 + r);
                 const ulong so = ri * GROUPS + g;
@@ -891,7 +901,7 @@ kernel void qwen4_zinc_v3_down_pairs(
                 a1 = simd_sum(a1);
                 if (lane == 0u) {
                     part[0][slot][r] = float(bfloat(a0)) * sc0;
-                    part[1][slot][r] = float(bfloat(a1)) * sc1;
+                    part[1][dst][r] = float(bfloat(a1)) * sc1;
                 }
             }
         } else {
@@ -904,7 +914,7 @@ kernel void qwen4_zinc_v3_down_pairs(
                 const float d1 = simd_sum(q4_q4_dot16(Wd2[ri1 * 32ul + lane], xt1, down_meta.load(so1), sx1));
                 if (lane == 0u) {
                     part[0][slot][r] = float(bfloat(d0)) * sc0;
-                    part[1][slot][r] = float(bfloat(d1)) * sc1;
+                    part[1][dst][r] = float(bfloat(d1)) * sc1;
                 }
             }
         }

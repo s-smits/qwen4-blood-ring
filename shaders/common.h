@@ -9,6 +9,8 @@ using namespace metal;
 // 1. Qwen4-35B-A3B Model & Quantization Constants
 // ============================================================================
 
+// Bit 8 of QLinear, QLinearFused4, Zinc and HC flags.
+constant constexpr uint Q4_INDEPENDENT_ROWS = 256u;
 constant constexpr uint Q4_VOCAB_SIZE       = 248320u;
 constant constexpr uint Q4_HIDDEN_SIZE      = 2048u;
 constant constexpr uint Q4_HC_COUNT         = 4u;
@@ -881,38 +883,59 @@ struct alignas(16) MtpFuseParams {
 };
 static_assert(sizeof(MtpFuseParams) == 32u, "MtpFuseParams must be 32 bytes");
 
-// The single-row Q8 path follows MLX's eight values per lane. Keep the
-// scalar sum order identical in the ordinary and shared-expert projections.
-template<uint GS_SH>
-static inline float4 q4_q8_single4(
+// Q8 decode reuses the weights across requests without changing the
+// eight-value lane traversal or FP32 sum order of an isolated request.
+template<uint GS_SH, uint ROWS>
+static inline void q4_q8_rows4(
     const device bfloat* x, const device uint* w,
     const device bfloat* scales, const device bfloat* biases,
-    uint K, ulong Kw, ulong Kg, uint out_row, uint simd_lid
+    uint K, ulong Kw, ulong Kg, uint out_row, uint lane, thread float4* accum
 ) {
     #pragma clang fp contract(off)
-    float4 accum = 0.0f;
-    for (uint k = simd_lid * 8u; k < K; k += 256u) {
-        float xv[8];
-        float sx = 0.0f;
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        float xv[ROWS][8], sx[ROWS] = {};
         #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) {
-            xv[i] = float(x[k + i]);
-            sx += xv[i];
+        for (uint t = 0u; t < ROWS; ++t) {
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                xv[t][i] = float(x[t * K + k + i]);
+                sx[t] += xv[t][i];
+            }
         }
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
             const ulong row = ulong(out_row + r);
             const ulong off = row * Kg + ulong(k >> GS_SH);
-            const device uchar* q = reinterpret_cast<const device uchar*>(w + row * Kw) + k;
-            float dot_q = 0.0f;
+            const device uint* codes = w + row * Kw + (k >> 2u);
+            const uchar4 lo = as_type<uchar4>(codes[0]), hi = as_type<uchar4>(codes[1]);
             #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) dot_q += xv[i] * float(q[i]);
-            accum[r] += fma(float(scales[off]), dot_q, sx * float(biases[off]));
+            for (uint t = 0u; t < ROWS; ++t) {
+                float dot_q = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) dot_q = fma(xv[t][i], float(lo[i]), dot_q);
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) dot_q = fma(xv[t][4u + i], float(hi[i]), dot_q);
+                accum[t][r] += fma(float(scales[off]), dot_q, sx[t] * float(biases[off]));
+            }
         }
     }
     #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) accum[r] = simd_sum(accum[r]);
-    return accum;
+    for (uint t = 0u; t < ROWS; ++t) {
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) accum[t][r] = simd_sum(accum[t][r]);
+    }
+}
+
+template<uint GS_SH>
+static inline void q4_q8_decode4(
+    const device bfloat* x, const device uint* w,
+    const device bfloat* scales, const device bfloat* biases,
+    uint K, ulong Kw, ulong Kg, uint row, uint lane, uint n, thread float4* out
+) {
+    if (n == 1u) q4_q8_rows4<GS_SH, 1u>(x, w, scales, biases, K, Kw, Kg, row, lane, out);
+    else if (n == 2u) q4_q8_rows4<GS_SH, 2u>(x, w, scales, biases, K, Kw, Kg, row, lane, out);
+    else if (n == 3u) q4_q8_rows4<GS_SH, 3u>(x, w, scales, biases, K, Kw, Kg, row, lane, out);
+    else q4_q8_rows4<GS_SH, 4u>(x, w, scales, biases, K, Kw, Kg, row, lane, out);
 }
 
 // Gate/up use two weight banks. Down uses two adjacent rows of one bank.

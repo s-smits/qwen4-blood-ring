@@ -4925,7 +4925,7 @@ priv fn coord_handle_completed_step(
                 let last_h_start: u64 = (step.tokens.len() - 1u64) * sw
                 let last_h = coda_out.raw_hidden_bf16.view_of()[last_h_start..(step.tokens.len() * sw)]
                 let nxt_arr: [i32; 1] = [nxt]
-                eng.active[active_idx_or(ai)].pending_drafts = coord_mtp_fold_and_draft_single(
+                eng.active[ai].pending_drafts = coord_mtp_fold_and_draft_single(
                     mut eng, ai, last_h, nxt_arr, has_other_q,
                 )
             }
@@ -4961,7 +4961,18 @@ priv fn coord_handle_completed_step(
     coord_maybe_intervene_or_continue(mut eng, ai, vo.bonus_tok, acc_h, vo.new_tokens.view_of(), has_other_q)
 }
 
-priv fn active_idx_or(i: u64) -> u64 { i }
+// The header identifies a batch. Its rows must still match each request
+// and step in the order sent, even when every activation has the same size.
+priv fn coord_batch_items_match(bs: CoordInFlightBatch, ret: CoordInboundReturn) -> bool {
+    if bs.steps.len() != ret.frame.batch_items.len() { return false }
+    for i in 0u64..bs.steps.len() {
+        let item = ret.frame.batch_items[i]
+        if item.req_id != bs.steps[i].req_id.to_u32() || item.step_id != bs.steps[i].step_id {
+            return false
+        }
+    }
+    true
+}
 
 priv fn coord_handle_completed_batch(
     mut eng: CoordEngine,
@@ -4969,6 +4980,11 @@ priv fn coord_handle_completed_batch(
     ret: CoordInboundReturn,
     extra: Option<CoordInboundReturn>,
 ) needs { std.Unsafe, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    // Both halves of a join were checked separately before appending steps.
+    // Reject an unjoined mismatch through the normal batch failure path.
+    if extra.is_none() && !coord_batch_items_match(bstep, ret) {
+        fail RuntimeError.InvalidState { msg: "mismatched batch return IDs for batch ${bstep.batch_id}" }
+    }
     let t_now_ns: u64 = std.sys.Clock.now()
     let r0_q_ms: f64 = coord_elapsed_ms(ret.recv_ns, t_now_ns)
     // Each frame keeps its own timing. Only join the activation rows when both
@@ -5260,6 +5276,7 @@ priv fn coord_is_decode_pair(eng: CoordEngine, bs: CoordInFlightBatch, ret: Coor
     if bs.is_verify || bs.steps.len() != 2u64 { return false }
     // A malformed frame must fail only its own requests. Validate before
     // removing another batch from the inbox or allocating a joined tensor.
+    if !coord_batch_items_match(bs, ret) { return false }
     let .Ok(h) = try coord_extract_h_bf16(ret.frame.tensors.view_of()) else { return false }
     if h.len() != 2u64 * coord_backend_stream_width(eng.backend) { return false }
     for st in bs.steps {
@@ -7646,6 +7663,59 @@ test "taking a ready return preserves FIFO order and leaves invalid indices alon
         assert coord_take_at(mut ids, 0u64) == .Some(id)
     }
     assert coord_take_at(mut ids, 0u64).is_none()
+}
+
+test "a malformed batch cannot join a pair and fails both original streams without running coda" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Threads.Live, SysmonSys,
+        qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let cfg = CoordinatorConfig.standalone_r0("", "")
+        cfg.pipeline_slots = 1u32
+        cfg.default_draft_k = 0u32
+        let mock = MockR0Config {
+            vocab_size: 160u32, eos_id: 130i32, script_tokens: [65i32, 66i32],
+            ..MockR0Config {}
+        }
+        let tok = coord_test_make_tokenizer()?
+        let coord = Coordinator.start_with_mock(cfg, move mock, move tok)?
+        defer coord.shutdown()
+        for variant in 0u32..4u32 {
+            let a = coord.submit(.Tokens { ids: [70i32] }, GenerateParams.greedy(2u32), WakeHook.none())?
+            defer a.release()
+            let b = coord.submit(.Tokens { ids: [71i32] }, GenerateParams.greedy(2u32), WakeHook.none())?
+            defer b.release()
+            // A single slot gives both prefills priority ahead of decode.
+            assert coord.step_once(0u64)
+            assert coord.step_once(0u64)
+            let ids: [u64; 2] = [a.req_id, b.req_id]
+            let rows: Vec<Vec<i32>> = [[65i32], [65i32]]
+            let bs = coord_dispatch_batch_step(mut coord.engine, ids, rows, 1u32, false, "raw", true)?
+            assert coord_is_decode_pair(coord.engine, bs, coord.engine.r3_batch_inbox[0u64])
+            coord.engine.in_flight_batches.push(move bs)
+            let x = coord.engine.r3_batch_inbox[0u64].frame.batch_items[0u64]
+            let y = coord.engine.r3_batch_inbox[0u64].frame.batch_items[1u64]
+            let bad_items: Vec<qwen4_wire.BatchItem> = match variant {
+                0u32 => [y, x],
+                1u32 => [x, qwen4_wire.BatchItem { step_id: y.step_id + 1u32, ..y }],
+                2u32 => [x],
+                _ => [x, x],
+            }
+            coord.engine.r3_batch_inbox[0u64].frame.batch_items = move bad_items
+            // A rejected second pair stays queued for its own error handling.
+            assert coord_pop_ready_batch(mut coord.engine, true).is_none()
+            assert coord.engine.in_flight_batches.len() == 1u64 && coord.engine.r3_batch_inbox.len() == 1u64
+            assert coord.step_once(0u64)
+            assert coord.engine.active.is_empty() && coord.engine.in_flight_batches.is_empty()
+            assert coord.engine.r3_batch_inbox.is_empty()
+            assert coord.engine.batch_cnt == 0u64
+            assert a.deltas.try_recv() is .Ok(.Content { .. })
+            assert b.deltas.try_recv() is .Ok(.Content { .. })
+            assert a.deltas.try_recv() is .Ok(.Error { .. })
+            assert b.deltas.try_recv() is .Ok(.Error { .. })
+        }
+    }
 }
 
 test "decode batches include imminent lanes and keep ready pairs while draining" {
