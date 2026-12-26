@@ -1,20 +1,8 @@
 namespace qwen4_cli
 
-// Live single-rank stage benchmark (`qwen4-blood bench-stage`).
-//
-// Measures:
-//   - Cold zero-copy mmap load time & Metal shader compile time
-//   - Initial vs post-load swap delta via `qwen4_runtime.read_swap_usage()`
-//   - Decode & speculative verify matrix:
-//       * B=1 L=1 @ ctx=256
-//       * B=1 L=2 @ ctx=256
-//       * B=2 L=2 @ ctx=256
-//       * B=4 L=2 @ ctx=256, 2040, 4096
-//   - Prefill throughput: L=64, 256, 512 (tok/s/rank)
-//   - Rank-0 Lossless MTP latency (B=1 L=1, B=1 L=2, B=2 L=2, B=4 L=2)
-//   - GPU kernel ms vs wall ms (median, p95, min, max), RSS, and swap delta.
+// Live single-rank stage benchmark (`qwen4-blood bench-stage`) and
+// HTTP/SSE coordinator ring benchmark client (`qwen4-blood bench-ring --url ...`).
 
-/// Aggregated latency and throughput statistics for one benchmark point.
 @derive(Copy, Show)
 pub struct BenchStats {
     pub samples: u32,
@@ -27,7 +15,6 @@ pub struct BenchStats {
     pub tok_per_sec: f64,
 }
 
-/// One decode/verify benchmark configuration point `(batch, seq_len, ctx_offset)`.
 @derive(Eq, Show)
 pub struct DecodeBenchCase {
     pub label: str,
@@ -37,108 +24,78 @@ pub struct DecodeBenchCase {
     pub speculative: bool,
 }
 
-/// Deterministic Box-Muller BF16 activation generator (`N(0, std^2)`) matching `extract_golden_refs.py`.
+@inline(always)
+@overflow(wrap)
+priv fn splitmix64_next(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z = (st ^ (st >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let zb = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    zb ^ (zb >> 31u64)
+}
+
+/// Deterministic Box-Muller BF16 activation generator (`N(0, std^2)`).
 @overflow(wrap)
 pub fn synth_det_bf16(count: u64, seed: u64, std_dev: f32) -> Vec<u16> {
-    let out: Vec<u16> = Vec.with_capacity<u16>(count)
-    let st: u64 = seed
-    let i: u64 = 0u64
+    let out = Vec.with_capacity<u16>(count)
+    let st = seed
+    let i = 0u64
     while i < count {
-        st = st + 0x9E37_79B9_7F4A_7C15u64
-        let z1: u64 = (st ^ (st >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
-        let z1b: u64 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
-        let u1_raw: u64 = (z1b ^ (z1b >> 31u64)) >> 40u64
-        let u1: f32 = (u1_raw.to_f32() + 1.0f32) / 16777217.0f32
-
-        st = st + 0x9E37_79B9_7F4A_7C15u64
-        let z2: u64 = (st ^ (st >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
-        let z2b: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
-        let u2_raw: u64 = (z2b ^ (z2b >> 31u64)) >> 40u64
-        let u2: f32 = u2_raw.to_f32() / 16777216.0f32
-
-        let r: f32 = std.f32.sqrt(-2.0f32 * std.f32.ln(u1))
-        let theta: f32 = 6.283185307179586f32 * u2
-        let (sn, cs) = std.f32.sin_cos(theta)
+        let u1 = ((splitmix64_next(mut st) >> 40u64).to_f32() + 1.0f32) / 16777217.0f32
+        let u2 = (splitmix64_next(mut st) >> 40u64).to_f32() / 16777216.0f32
+        let r = std.f32.sqrt(-2.0f32 * std.f32.ln(u1))
+        let (sn, cs) = std.f32.sin_cos(6.283185307179586f32 * u2)
         out.push(qwen4_wire.f32_to_bf16_rne(r * cs * std_dev))
-        if i + 1u64 < count {
-            out.push(qwen4_wire.f32_to_bf16_rne(r * sn * std_dev))
-        }
+        if i + 1u64 < count { out.push(qwen4_wire.f32_to_bf16_rne(r * sn * std_dev)) }
         i = i + 2u64
     }
     move out
 }
 
-/// Sort `f64` samples ascending and return `(median, p95, min, max, mean)`.
+priv fn synth_tokens(n: u64, base: u64, mod_n: u64) -> Vec<i32> {
+    let toks = Vec.with_capacity<i32>(n)
+    for i in 0u64..n {
+        let off = if mod_n > 0u64 { i % mod_n } else { i }
+        toks.push((base + off).to_i32())
+    }
+    move toks
+}
+
+priv fn sort_f64_copy(xs: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(xs.len())
+    for v in xs { out.push(v) }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    move out
+}
+
+priv fn median_of_sorted(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0u64 { return 0.0 }
+    let mid = n / 2u64
+    if (n & 1u64) == 1u64 { xs[mid] } else { 0.5 * (xs[mid - 1u64] + xs[mid]) }
+}
+
 pub fn summarize_ms(wall_samples: [f64], gpu_samples: [f64], tokens_per_iter: u64) -> BenchStats {
-    if wall_samples.len() == 0u64 {
-        return BenchStats {
-            samples: 0u32,
-            wall_median_ms: 0.0,
-            wall_p95_ms: 0.0,
-            wall_min_ms: 0.0,
-            wall_max_ms: 0.0,
-            wall_mean_ms: 0.0,
-            gpu_median_ms: 0.0,
-            tok_per_sec: 0.0,
-        }
+    if wall_samples.is_empty() {
+        return BenchStats { samples: 0u32, wall_median_ms: 0.0, wall_p95_ms: 0.0, wall_min_ms: 0.0, wall_max_ms: 0.0, wall_mean_ms: 0.0, gpu_median_ms: 0.0, tok_per_sec: 0.0 }
     }
-    let ws: Vec<f64> = Vec.with_capacity<f64>(wall_samples.len())
-    let sum: f64 = 0.0
-    for i in 0u64..wall_samples.len() {
-        let v: f64 = wall_samples[i]
-        ws.push(v)
-        sum += v
-    }
-    ws.sort_by { a, b =>
-        if a < b { .Less } else if a > b { .Greater } else { .Equal }
-    }
-    let n: u64 = ws.len()
-    let mid: u64 = n / 2u64
-    let med: f64 = if (n & 1u64) == 1u64 {
-        ws[mid]
-    } else {
-        0.5 * (ws[mid - 1u64] + ws[mid])
-    }
-    let p95_idx: u64 = n - 1u64 - n / 20u64
-    let p95: f64 = ws[p95_idx]
-
-    let gpu_med: f64 = 0.0
-    if gpu_samples.len() > 0u64 {
-        let gs: Vec<f64> = Vec.with_capacity<f64>(gpu_samples.len())
-        for i in 0u64..gpu_samples.len() {
-            gs.push(gpu_samples[i])
-        }
-        gs.sort_by { a, b =>
-            if a < b { .Less } else if a > b { .Greater } else { .Equal }
-        }
-        let gn: u64 = gs.len()
-        let gmid: u64 = gn / 2u64
-        gpu_med = if (gn & 1u64) == 1u64 {
-            gs[gmid]
-        } else {
-            0.5 * (gs[gmid - 1u64] + gs[gmid])
-        }
-    }
-
-    let tps: f64 = if med > 0.0 {
-        (tokens_per_iter.to_f64() * 1000.0) / med
-    } else {
-        0.0
-    }
-
+    let sum = 0.0
+    for v in wall_samples { sum += v }
+    let ws = sort_f64_copy(wall_samples)
+    let n = ws.len()
+    let med = median_of_sorted(ws.view_of())
+    let gpu_med = if gpu_samples.is_empty() { 0.0 } else { median_of_sorted(sort_f64_copy(gpu_samples).view_of()) }
     BenchStats {
         samples: n.to_u32(),
         wall_median_ms: med,
-        wall_p95_ms: p95,
+        wall_p95_ms: ws[n - 1u64 - n / 20u64],
         wall_min_ms: ws[0u64],
         wall_max_ms: ws[n - 1u64],
         wall_mean_ms: sum / n.to_f64(),
         gpu_median_ms: gpu_med,
-        tok_per_sec: tps,
+        tok_per_sec: if med > 0.0 { (tokens_per_iter.to_f64() * 1000.0) / med } else { 0.0 },
     }
 }
 
-/// Canonical stage benchmark matrix matching the target report.
 pub fn standard_decode_cases() -> Vec<DecodeBenchCase> {
     [
         DecodeBenchCase { label: "B=1 L=1 @ ctx=256",  batch: 1u32, seq_len: 1u32, ctx_offset: 256u32,  speculative: true },
@@ -156,102 +113,81 @@ priv fn print_bench_row(label: str, st: BenchStats) needs { std.sys.Stdio } {
     )
 }
 
-/// Free every `SequenceCache` inside `caches` cleanly.
 priv fn free_cache_vec(move caches: Vec<qwen4_model.SequenceCache>) needs { qwen4_metal.MetalSys } {
-    for c in move caches {
-        c.free_all()
-    }
+    for c in move caches { c.free_all() }
 }
 
-/// Dispatch one stage step (Rank-0 Coda+Head or Prelude/Middle layers) and return GPU ms.
+priv fn alloc_cache_vec(mut model: qwen4_model.StageModel, count: u32, tag: str) -> Vec<qwen4_model.SequenceCache>
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CliError }
+{
+    let caches = Vec.with_capacity<qwen4_model.SequenceCache>(count.to_u64())
+    for _i in 0u64..count.to_u64() {
+        match (try model.make_cache()) {
+            .Ok(c) => caches.push(move c),
+            .Err(e) => {
+                free_cache_vec(move caches)
+                fail CliError.RuntimeFailed { detail: "$tag failed: $e" }
+            }
+        }
+    }
+    move caches
+}
+
 priv fn bench_stage_dispatch(
-    mut model: qwen4_model.StageModel,
-    mut caches: [qwen4_model.SequenceCache],
-    batch: u32,
-    seq_len: u32,
-    h_in: [u16],
-    toks_in: [i32],
-    is_verify: bool,
-    last_only: bool,
-    skip_head: bool,
+    mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache],
+    batch: u32, seq_len: u32, h_in: [u16], toks_in: [i32],
+    is_verify: bool, last_only: bool, skip_head: bool,
 ) -> f64
-    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
-    fails { CliError }
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
 {
     if model.weights.manifest.has_head {
-        let out: qwen4_model.CodaOutput = try {
-            model.forward_coda_sampled(
-                mut caches, h_in, batch, seq_len, last_only, is_verify, skip_head, true,
-            )?
-        } catch {
-            e => fail CliError.RuntimeFailed { detail: "forward_coda_and_head_ex failed: $e" },
-        }
-        out.gpu_ms
-    } else if model.weights.manifest.has_embed {
-        let out: qwen4_model.StageOutput = try {
-            model.forward_prelude_and_layers(
-                mut caches, .Some(toks_in), .None, .None, batch, seq_len, is_verify,
-            )?
-        } catch {
-            e => fail CliError.RuntimeFailed { detail: "forward_prelude_and_layers(embed) failed: $e" },
-        }
+        let out = try {
+            model.forward_coda_sampled(mut caches, h_in, batch, seq_len, last_only, is_verify, skip_head, true)?
+        } catch { e => fail CliError.RuntimeFailed { detail: "forward_coda_and_head_ex failed: $e" } }
         out.gpu_ms
     } else {
-        let out: qwen4_model.StageOutput = try {
+        let has_embed = model.weights.manifest.has_embed
+        let out = try {
             model.forward_prelude_and_layers(
-                mut caches, .None, .Some(h_in), .None, batch, seq_len, is_verify,
+                mut caches,
+                if has_embed { .Some(toks_in) } else { .None },
+                if has_embed { .None } else { .Some(h_in) },
+                .None, batch, seq_len, is_verify,
             )?
         } catch {
-            e => fail CliError.RuntimeFailed { detail: "forward_prelude_and_layers(worker) failed: $e" },
+            e => fail CliError.RuntimeFailed { detail: "forward_prelude_and_layers(${if has_embed { "embed" } else { "worker" }}) failed: $e" },
         }
         out.gpu_ms
     }
 }
 
-/// Prefill `caches` to `ctx_offset` tokens in chunks of `chunk_len` (head skipped on R0).
-/// Fills one cache at a time (`batch=1`) so `B=4` never allocates `4 * 256 = 1024` rows
-/// (> 64 MiB) in an 8 GB node's scratch arena.
+/// Prefill one cache at a time (`batch=1`) so `B=4` never overflows an 8 GB scratch arena.
 priv fn prefill_caches_to_ctx(
-    mut model: qwen4_model.StageModel,
-    mut caches: [qwen4_model.SequenceCache],
-    ctx_offset: u32,
-    chunk_len: u32,
-    stream_w: u64,
+    mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache],
+    ctx_offset: u32, chunk_len: u32, stream_w: u64,
 ) needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError } {
-    if ctx_offset == 0u32 {
-        return
-    }
-    let max_chunk: u32 = if chunk_len > 0u32 { chunk_len } else { 256u32 }
-    let h_chunk: Vec<u16> = synth_det_bf16(max_chunk.to_u64() * stream_w, 77001u64, 0.25f32)
-    let toks_chunk: Vec<i32> = Vec.with_capacity<i32>(max_chunk.to_u64())
-    for i in 0u64..max_chunk.to_u64() {
-        toks_chunk.push((1000u64 + (i % 4096u64)).to_i32())
-    }
+    if ctx_offset == 0u32 { return }
+    let max_chunk = if chunk_len > 0u32 { chunk_len } else { 256u32 }
+    let h_chunk = synth_det_bf16(max_chunk.to_u64() * stream_w, 77001u64, 0.25f32)
+    let toks_chunk = synth_tokens(max_chunk.to_u64(), 1000u64, 4096u64)
     for bi in 0u64..caches.len() {
-        let done: u32 = 0u32
+        let done = 0u32
         while done < ctx_offset {
-            let step: u32 = if ctx_offset - done < max_chunk { ctx_offset - done } else { max_chunk }
+            let step = if ctx_offset - done < max_chunk { ctx_offset - done } else { max_chunk }
             let _ = bench_stage_dispatch(
-                mut model,
-                mut caches[bi..(bi + 1u64)],
-                1u32,
-                step,
+                mut model, mut caches[bi..(bi + 1u64)], 1u32, step,
                 h_chunk.view_of()[0u64..(step.to_u64() * stream_w)],
                 toks_chunk.view_of()[0u64..step.to_u64()],
-                false,
-                true,
-                true,
+                false, true, true,
             )?
             done += step
         }
     }
 }
 
-// Benchmark coalesced reads of the stage's mapped expert bank, using the
-// existing arena for checksums. No new weight buffers or serving-path PSOs.
-priv fn stream_read_ms(
-    mut ctx: qwen4_metal.MetalContext, src: qwen4_metal.BufferRef, sums: qwen4_metal.BufferRef,
-) -> f64 needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+priv fn stream_read_ms(mut ctx: qwen4_metal.MetalContext, src: qwen4_metal.BufferRef, sums: qwen4_metal.BufferRef) -> f64
+    needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
+{
     let groups = src.len / 32768u64
     if groups == 0u64 || src.len % 32768u64 != 0u64 || sums.len < groups * 32u64 {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid stream probe buffer size" }
@@ -273,12 +209,9 @@ kernel void read_bank(device const uint4 *src [[buffer(0)]], device uint *sums [
         let cmd = ctx.begin_batch()?
         try {
             cmd.set_pso(ctx, "read_bank")?
-            cmd.set_buf(0u64, src)?
-            cmd.set_buf(1u64, sums)?
+            cmd.set_bufs(0u64, [src, sums])?
             cmd.dispatch_tg(groups, 1u64, 1u64, 256u64, 1u64, 1u64)?
-        } catch {
-            e => { cmd.discard(); fail e },
-        }
+        } catch { e => { cmd.discard(); fail e } }
         let ms = cmd.commit_and_wait()?
         if i >= 3u64 { times.push(ms) }
     }
@@ -293,14 +226,12 @@ test "stream probe covers every vector and checks the output extent" {
         defer input.free()
         let sums = ctx.alloc_shared(64u64)?
         defer sums.free()
-        let words: Vec<i32> = []
-        for i in 0u64..16384u64 { words.push(i.to_i32()) }
+        let words = synth_tokens(16384u64, 0u64, 0u64)
         input.write_i32_slice(0u64, words.view_of())?
         assert (try stream_read_ms(mut ctx, input.as_ref(), sums.slice(0u64, 32u64))).is_err()
         let _ = stream_read_ms(mut ctx, input.as_ref(), sums.as_ref())?
         let got = Vec.filled<i32>(16u64, -1i32)
         sums.read_i32_slice(0u64, mut got)?
-        // Each SIMD group reads eight 128-word ranges spaced 1024 words apart.
         for j in 0u64..16u64 {
             let first = ((j / 8u64) * 8192u64 + (j % 8u64) * 128u64).to_i32()
             assert got[j] == first * 1024i32 + 3_735_040i32
@@ -309,25 +240,19 @@ test "stream probe covers every vector and checks the output extent" {
 }
 
 priv fn matrix_bytes(w: qwen4_model.QLinearWeights) -> u64 { w.w.len + w.s.len + w.b.len }
-
 priv fn hc_bytes(h: qwen4_model.HcWeights) -> u64 {
-    let inject = match h.inject { .Some(w) => matrix_bytes(w), .None => 0u64 }
-    matrix_bytes(h.down) + matrix_bytes(h.up) + inject
+    matrix_bytes(h.down) + matrix_bytes(h.up) + match h.inject { .Some(w) => matrix_bytes(w), .None => 0u64 }
 }
 
-// One copy of each active matrix at B1 L1. Includes affine metadata and
-// routed experts only. Excludes state, KV, activations, norm vectors and MTP.
 priv fn decode_matrix_bytes(w: qwen4_model.StageWeights) -> u64 {
     let total = 0u64
     for layer in w.layers {
         total += hc_bytes(layer.attn_hc) + hc_bytes(layer.mlp_hc)
         if layer.gdn is .Some(g) {
-            total += matrix_bytes(g.in_proj_qkv) + matrix_bytes(g.in_proj_z) + matrix_bytes(g.in_proj_b)
-                + matrix_bytes(g.in_proj_a) + matrix_bytes(g.out_proj)
+            total += matrix_bytes(g.in_proj_qkv) + matrix_bytes(g.in_proj_z) + matrix_bytes(g.in_proj_b) + matrix_bytes(g.in_proj_a) + matrix_bytes(g.out_proj)
         }
         if layer.qsa is .Some(q) {
-            total += matrix_bytes(q.q_proj) + matrix_bytes(q.k_proj) + matrix_bytes(q.v_proj)
-                + matrix_bytes(q.index_qk_proj) + matrix_bytes(q.o_proj)
+            total += matrix_bytes(q.q_proj) + matrix_bytes(q.k_proj) + matrix_bytes(q.v_proj) + matrix_bytes(q.index_qk_proj) + matrix_bytes(q.o_proj)
         }
         let m = layer.moe
         let experts = matrix_bytes(m.sw_gate) + matrix_bytes(m.sw_up) + matrix_bytes(m.sw_down)
@@ -340,20 +265,16 @@ priv fn decode_matrix_bytes(w: qwen4_model.StageWeights) -> u64 {
     total
 }
 
-priv fn profile_bandwidth(mut m: qwen4_model.StageModel, gpu_ms: f64)
-    needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { CliError }
-{
+priv fn profile_bandwidth(mut m: qwen4_model.StageModel, gpu_ms: f64) needs { std.sys.Stdio, qwen4_metal.MetalSys } fails { CliError } {
     if m.weights.layers.is_empty() || m.weights.manifest.has_ple || gpu_ms <= 0.0 { return }
     let bank = m.weights.layers[0u64].moe.sw_gate.w
     let size = 128u64 * 1_048_576u64
     if bank.len < size || m.weights.config.num_experts == 0u32 { return }
-    let ms = try {
-        stream_read_ms(mut m.ctx, bank.slice(0u64, size), m.scratch.buf.as_ref())?
-    } catch { e => fail CliError.RuntimeFailed { detail: "stream read failed: $e" } }
+    let ms = try { stream_read_ms(mut m.ctx, bank.slice(0u64, size), m.scratch.buf.as_ref())? } catch {
+        e => fail CliError.RuntimeFailed { detail: "stream read failed: $e" },
+    }
     if !(ms > 0.0) { fail CliError.RuntimeFailed { detail: "missing stream GPU time" } }
     let stream = size.to_f64() / ms / 1e6
-    // The scan always reads 1152 packed bytes per row in place of 1536.
-    // Its data-dependent Q6 rereads are excluded from this lower bound.
     let scan = m.head_msb.is_some()
     let bytes = decode_matrix_bytes(m.weights) - if scan { 248320u64 * 384u64 } else { 0u64 }
     let qualifier = if scan { "lower bound, excludes Q6 rereads, KV and state" } else { "excludes KV and state" }
@@ -367,7 +288,7 @@ priv fn print_op_timings(ops: [qwen4_metal.OpTiming]) needs { std.sys.Stdio } {
     let totals: Vec<f64> = []
     let counts: Vec<u64> = []
     for op in ops {
-        let j: u64 = 0u64
+        let j = 0u64
         while j < names.len() && names[j] != op.name { j += 1u64 }
         if j == names.len() {
             names.push(op.name.clone())
@@ -382,291 +303,140 @@ priv fn print_op_timings(ops: [qwen4_metal.OpTiming]) needs { std.sys.Stdio } {
     }
 }
 
-/// Measure real advancing decode or speculative verification at a pinned offset.
 priv fn bench_one_decode_case(
-    mut model: qwen4_model.StageModel,
-    dc: DecodeBenchCase,
-    warmup: u32,
-    iters: u32,
-    stream_w: u64,
+    mut model: qwen4_model.StageModel, dc: DecodeBenchCase, warmup: u32, iters: u32, stream_w: u64,
 ) -> BenchStats
-    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
-    fails { CliError }
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
 {
-    let caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(dc.batch.to_u64())
-    for _b in 0u64..dc.batch.to_u64() {
-        let c_res = try model.make_cache()
-        match move c_res {
-            .Ok(c) => caches.push(move c),
-            .Err(e) => {
-                free_cache_vec(move caches)
-                fail CliError.RuntimeFailed { detail: "make_cache failed: $e" }
-            }
-        }
-    }
+    let caches = alloc_cache_vec(mut model, dc.batch, "make_cache")?
+    defer free_cache_vec(move caches)
+
     let trace = model.trace_ops
     model.trace_ops = false
     let fill_res = try prefill_caches_to_ctx(mut model, mut caches, dc.ctx_offset, 256u32, stream_w)
     model.trace_ops = trace
-    match move fill_res {
-        .Ok(()) => (),
-        .Err(e) => {
-            free_cache_vec(move caches)
-            fail e
-        }
-    }
+    if fill_res is .Err(e) { fail e }
 
-    let rows: u64 = dc.batch.to_u64() * dc.seq_len.to_u64()
-    let h_step: Vec<u16> = synth_det_bf16(rows * stream_w, 88000u64 + dc.ctx_offset.to_u64(), 0.25f32)
-    let toks_step: Vec<i32> = Vec.with_capacity<i32>(rows)
-    for i in 0u64..rows {
-        toks_step.push((2000u64 + i).to_i32())
-    }
+    let rows = dc.batch.to_u64() * dc.seq_len.to_u64()
+    let h_step = synth_det_bf16(rows * stream_w, 88000u64 + dc.ctx_offset.to_u64(), 0.25f32)
+    let toks_step = synth_tokens(rows, 2000u64, 0u64)
+    let wall_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let gpu_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let warm_u64 = warmup.to_u64()
 
-    let wall_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let gpu_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let total_it: u64 = (warmup + iters).to_u64()
-    let warm_u64: u64 = warmup.to_u64()
-
-    for it in 0u64..total_it {
-        let t0: u64 = std.perf.now_ns()
-        let step_res = try bench_stage_dispatch(
-            mut model,
-            mut caches,
-            dc.batch,
-            dc.seq_len,
-            h_step.view_of(),
-            toks_step.view_of(),
-            dc.speculative,
-            false,
-            false,
-        )
-        let t1: u64 = std.perf.now_ns()
-        match move step_res {
-            .Ok(g_ms) => {
-                if dc.speculative {
-                    // Roll back speculative step so offset stays pinned at `dc.ctx_offset`.
-                    for bi in 0u64..caches.len() {
-                        let rb = try model.commit_speculative(mut caches[bi], 0u32, dc.seq_len)
-                        match move rb {
-                            .Ok(()) => (),
-                            .Err(e) => {
-                                free_cache_vec(move caches)
-                                fail CliError.RuntimeFailed { detail: "commit_speculative rollback failed: $e" }
-                            }
-                        }
-                    }
-                }
-                if it >= warm_u64 {
-                    wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
-                    gpu_ms.push(g_ms)
+    for it in 0u64..(warmup + iters).to_u64() {
+        let t0 = std.perf.now_ns()
+        let g_ms = bench_stage_dispatch(mut model, mut caches, dc.batch, dc.seq_len, h_step.view_of(), toks_step.view_of(), dc.speculative, false, false)?
+        let t1 = std.perf.now_ns()
+        if dc.speculative {
+            for bi in 0u64..caches.len() {
+                try { model.commit_speculative(mut caches[bi], 0u32, dc.seq_len)? } catch {
+                    e => fail CliError.RuntimeFailed { detail: "commit_speculative rollback failed: $e" },
                 }
             }
-            .Err(e) => {
-                free_cache_vec(move caches)
-                fail e
-            }
+        }
+        if it >= warm_u64 {
+            wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
+            gpu_ms.push(g_ms)
         }
     }
-    free_cache_vec(move caches)
     summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), rows)
 }
 
-/// Measure single- or multi-sequence prefill latency & tok/s/rank for `(batch, seq_len)`.
 priv fn bench_one_prefill_case(
-    mut model: qwen4_model.StageModel,
-    batch: u32,
-    seq_len: u32,
-    warmup: u32,
-    iters: u32,
-    stream_w: u64,
+    mut model: qwen4_model.StageModel, batch: u32, seq_len: u32, warmup: u32, iters: u32, stream_w: u64,
 ) -> BenchStats
-    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
-    fails { CliError }
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
 {
-    let total_rows: u64 = batch.to_u64() * seq_len.to_u64()
-    let h_pre: Vec<u16> = synth_det_bf16(total_rows * stream_w, 9000u64 + total_rows, 0.25f32)
-    let toks_pre: Vec<i32> = Vec.with_capacity<i32>(total_rows)
-    for i in 0u64..total_rows {
-        toks_pre.push((1000u64 + (i % 4096u64)).to_i32())
-    }
-    let wall_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let gpu_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let total_it: u64 = (warmup + iters).to_u64()
-    let warm_u64: u64 = warmup.to_u64()
+    let total_rows = batch.to_u64() * seq_len.to_u64()
+    let h_pre = synth_det_bf16(total_rows * stream_w, 9000u64 + total_rows, 0.25f32)
+    let toks_pre = synth_tokens(total_rows, 1000u64, 4096u64)
+    let wall_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let gpu_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let warm_u64 = warmup.to_u64()
 
-    for it in 0u64..total_it {
-        let caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(batch.to_u64())
-        for _b in 0u64..batch.to_u64() {
-            let c_res = try model.make_cache()
-            match move c_res {
-                .Ok(c) => caches.push(move c),
-                .Err(e) => {
-                    free_cache_vec(move caches)
-                    fail CliError.RuntimeFailed { detail: "make_cache failed: $e" }
-                }
-            }
-        }
-        let t0: u64 = std.perf.now_ns()
-        let res = try bench_stage_dispatch(
-            mut model,
-            mut caches,
-            batch,
-            seq_len,
-            h_pre.view_of(),
-            toks_pre.view_of(),
-            false,
-            true,
-            false,
-        )
-        let t1: u64 = std.perf.now_ns()
-        free_cache_vec(move caches)
-        match move res {
-            .Ok(g_ms) => {
-                if it >= warm_u64 {
-                    wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
-                    gpu_ms.push(g_ms)
-                }
-            }
-            .Err(e) => fail e,
+    for it in 0u64..(warmup + iters).to_u64() {
+        let caches = alloc_cache_vec(mut model, batch, "make_cache")?
+        defer free_cache_vec(move caches)
+        let t0 = std.perf.now_ns()
+        let g_ms = bench_stage_dispatch(mut model, mut caches, batch, seq_len, h_pre.view_of(), toks_pre.view_of(), false, true, false)?
+        let t1 = std.perf.now_ns()
+        if it >= warm_u64 {
+            wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
+            gpu_ms.push(g_ms)
         }
     }
     summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), total_rows)
 }
 
-/// Measure Rank-0 Lossless MTP latency (`B=1 L=1/2`, `B=2 L=2`, `B=4 L=2`) via `forward_mtp_ex`.
-priv fn bench_one_mtp_case(
-    mut model: qwen4_model.StageModel,
-    batch: u32,
-    seq_len: u32,
-    warmup: u32,
-    iters: u32,
-    stream_w: u64,
-    use_ane_vocab: bool = false,
-) -> BenchStats
-    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys }
-    fails { CliError }
-{
-    let caches: Vec<qwen4_model.SequenceCache> = Vec.with_capacity<qwen4_model.SequenceCache>(batch.to_u64())
-    for _b in 0u64..batch.to_u64() {
-        let c_res = try model.make_cache()
-        match move c_res {
-            .Ok(c) => caches.push(move c),
-            .Err(e) => {
-                free_cache_vec(move caches)
-                fail CliError.RuntimeFailed { detail: "make_cache(mtp) failed: $e" }
-            }
+priv fn trim_mtp_caches(mut caches: [qwen4_model.SequenceCache], seq_len: u32) fails { CliError } {
+    for bi in 0u64..caches.len() {
+        let opt_mc = std.mem.replace(mut caches[bi].mtp_qsa_cache, .None)
+        if move opt_mc is .Some(mc) {
+            let rb = try mc.trim(seq_len)
+            caches[bi].mtp_qsa_cache = .Some(move mc)
+            if move rb is .Err(e) { fail CliError.RuntimeFailed { detail: "mtp cache trim failed: $e" } }
         }
     }
-    let rows: u64 = batch.to_u64() * seq_len.to_u64()
-    let raw_h: Vec<u16> = synth_det_bf16(rows * stream_w, 95000u64 + rows, 0.25f32)
-    let toks: Vec<i32> = Vec.with_capacity<i32>(rows)
-    for i in 0u64..rows {
-        toks.push((1042u64 + i).to_i32())
-    }
-    let wall_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let gpu_ms: Vec<f64> = Vec.with_capacity<f64>(iters.to_u64())
-    let total_it: u64 = (warmup + iters).to_u64()
-    let warm_u64: u64 = warmup.to_u64()
-    let want_trace: bool = model.trace_ops
-    if want_trace && warm_u64 > 0u64 {
-        model.trace_ops = false
-    }
+}
 
-    for it in 0u64..total_it {
+priv fn bench_one_mtp_case(
+    mut model: qwen4_model.StageModel, batch: u32, seq_len: u32,
+    warmup: u32, iters: u32, stream_w: u64, use_ane_vocab: bool = false,
+) -> BenchStats
+    needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
+{
+    let caches = alloc_cache_vec(mut model, batch, "make_cache(mtp)")?
+    defer free_cache_vec(move caches)
+
+    let rows = batch.to_u64() * seq_len.to_u64()
+    let raw_h = synth_det_bf16(rows * stream_w, 95000u64 + rows, 0.25f32)
+    let toks = synth_tokens(rows, 1042u64, 0u64)
+    let wall_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let gpu_ms = Vec.with_capacity<f64>(iters.to_u64())
+    let warm_u64 = warmup.to_u64()
+    let want_trace = model.trace_ops
+    defer { model.trace_ops = want_trace }
+    if want_trace && warm_u64 > 0u64 { model.trace_ops = false }
+
+    for it in 0u64..(warmup + iters).to_u64() {
         if want_trace && it == warm_u64 {
             model.timings = []
             model.trace_ops = true
         }
-        let t0: u64 = std.perf.now_ns()
-        let res = try model.forward_mtp_ex(
-            mut caches,
-            toks.view_of(),
-            raw_h.view_of(),
-            batch,
-            seq_len,
-            true,
-            use_ane_vocab,
-            false,
-        )
-        let t1: u64 = std.perf.now_ns()
-        match move res {
-            .Ok(mout) => {
-                // Trim ONLY `mtp_qsa_cache` back by `seq_len` (forward_mtp touches only MTP cache,
-                // never main GDN/QSA caches, so `commit_speculative` must not be called here).
-                for bi in 0u64..caches.len() {
-                    let opt_mc = std.mem.replace(mut caches[bi].mtp_qsa_cache, .None)
-                    match move opt_mc {
-                        .Some(mc) => {
-                            let rb = try mc.trim(seq_len)
-                            caches[bi].mtp_qsa_cache = .Some(move mc)
-                            match move rb {
-                                .Ok(_) => (),
-                                .Err(e) => {
-                                    model.trace_ops = want_trace
-                                    free_cache_vec(move caches)
-                                    fail CliError.RuntimeFailed { detail: "mtp cache trim failed: $e" }
-                                }
-                            }
-                        }
-                        .None => ()
-                    }
-                }
-                if it >= warm_u64 {
-                    wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
-                    gpu_ms.push(mout.gpu_ms)
-                }
-            }
-            .Err(e) => {
-                model.trace_ops = want_trace
-                free_cache_vec(move caches)
-                fail CliError.RuntimeFailed { detail: "forward_mtp failed: $e" }
-            }
+        let t0 = std.perf.now_ns()
+        let mout = try {
+            model.forward_mtp_ex(mut caches, toks.view_of(), raw_h.view_of(), batch, seq_len, true, use_ane_vocab, false)?
+        } catch { e => fail CliError.RuntimeFailed { detail: "forward_mtp failed: $e" } }
+        let t1 = std.perf.now_ns()
+        trim_mtp_caches(mut caches, seq_len)?
+        if it >= warm_u64 {
+            wall_ms.push((t1 - t0).to_f64() / 1_000_000.0)
+            gpu_ms.push(mout.gpu_ms)
         }
     }
-    model.trace_ops = want_trace
-    free_cache_vec(move caches)
     summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), batch.to_u64())
 }
 
-/// Execute `qwen4-blood bench-stage`.
 pub fn run_bench_stage(opts: BenchStageOpts) -> u8
     needs {
-        std.sys.Stdio,
-        std.sys.Fs,
-        std.sys.Env,
-        std.sys.Process,
-        std.sys.Threads,
-        std.Unsafe,
-        std.tasks.Tasks,
-        qwen4_safetensors.SafetensorsSys,
-        qwen4_metal.MetalSys,
-        qwen4_ane.AneSys,
-        qwen4_runtime.SysmonSys,
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads, std.Unsafe, std.tasks.Tasks,
+        qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys, qwen4_runtime.SysmonSys,
     }
     fails { CliError }
 {
-    let cfg: qwen4_config.ClusterProfile = resolve_profile(opts.common)?
-    let stage_dir: str = resolve_stage_dir(opts.common.stage_dir, cfg, opts.rank)
-    let shaders_dir: str = resolve_shaders_dir(opts.common.shaders_dir)
-    let kv_bits: u32 = if opts.common.kv_bits >= 0i32 {
-        opts.common.kv_bits.to_u32()
-    } else {
-        cfg.kv_bits_for_rank(opts.rank)
-    }
-    let ane_mode: str = cfg.ane.prefill_mode.clone()
-
-    let snap0: qwen4_runtime.SysSnapshot = qwen4_runtime.read_sys_snapshot()
-    let wired_s: str = match snap0.wired_limit_mb {
-        .Some(mb) => "${mb} MiB",
-        .None => "n/a",
-    }
+    let cfg = resolve_profile(opts.common)?
+    let stage_dir = resolve_stage_dir(opts.common.stage_dir, cfg, opts.rank)
+    let shaders_dir = resolve_shaders_dir(opts.common.shaders_dir)
+    let kv_bits = if opts.common.kv_bits >= 0i32 { opts.common.kv_bits.to_u32() } else { cfg.kv_bits_for_rank(opts.rank) }
+    let ane_mode = cfg.ane.prefill_mode.clone()
+    let snap0 = qwen4_runtime.read_sys_snapshot()
 
     out_line("==============================================================================")
     out_line("qwen4-blood bench-stage | rank=${opts.rank} | profile=${cfg.profile} | kv_bits=$kv_bits | ane=$ane_mode")
     out_line("  stage_dir   : $stage_dir")
     out_line("  shaders_dir : $shaders_dir")
-    out_line("  host_mem    : ${snap0.hw_memsize_mb} MiB | wired_limit=$wired_s | thermal=${snap0.thermal_level} | mem_pressure=${snap0.memory_pressure}")
+    out_line("  host_mem    : ${snap0.hw_memsize_mb} MiB | wired_limit=${fmt_wired_mb(snap0.wired_limit_mb)} | thermal=${snap0.thermal_level} | mem_pressure=${snap0.memory_pressure}")
     out_line("  swap_init   : ${fmt_f64(snap0.swap.used_mb, 1u32)} MiB | rss=${fmt_f64(snap0.rss_mb, 1u32)} MiB")
     out_line("  params      : B=${opts.batch} L=${opts.seq_len} warmup=${opts.warmup} iters=${opts.iters} suite=${!opts.only_single}")
     if opts.live_decode && (!opts.only_single || opts.seq_len != 1u32) {
@@ -679,32 +449,23 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         out_line("  op_profile  : isolated Metal commands, includes per-command overhead, separate from normal samples")
     }
     out_line("==============================================================================")
+    if !path_exists(stage_dir) { fail CliError.IoFailed { path: move stage_dir, detail: "stage directory does not exist" } }
 
-    if !path_exists(stage_dir) {
-        fail CliError.IoFailed { path: move stage_dir, detail: "stage directory does not exist" }
-    }
-
-    // 1. Cold zero-copy mmap load + Metal shader compile + optional ANE init
-    let t_load0: u64 = std.perf.now_ns()
-    let model: qwen4_model.StageModel = try {
-        qwen4_model.StageModel.load(stage_dir, shaders_dir, opts.rank, kv_bits, ane_mode, 0u64)?
-    } catch {
+    let t_load0 = std.perf.now_ns()
+    let model = try { qwen4_model.StageModel.load(stage_dir, shaders_dir, opts.rank, kv_bits, ane_mode, 0u64)? } catch {
         e => fail CliError.RuntimeFailed { detail: "StageModel.load failed: $e" },
     }
     defer model.close()
-    let t_load1: u64 = std.perf.now_ns()
-    let cold_load_ms: f64 = (t_load1 - t_load0).to_f64() / 1_000_000.0
+    let cold_load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
 
-    let snap1: qwen4_runtime.SysSnapshot = qwen4_runtime.read_sys_snapshot_fast()
-    let load_swap_delta: f64 = snap1.swap.used_mb - snap0.swap.used_mb
-    let wt_gib: f64 = model.weights.total_weight_bytes().to_f64() / 1073741824.0
-    let stream_w: u64 = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
+    let snap1 = qwen4_runtime.read_sys_snapshot_fast()
+    let wt_gib = model.weights.total_weight_bytes().to_f64() / 1073741824.0
+    let stream_w = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
 
     out_line("  manifest    : rank=${model.weights.manifest.rank} topo=${model.topology} prelude=${model.weights.manifest.prelude.len()}L coda=${model.weights.manifest.coda.len()}L embed=${model.weights.manifest.has_embed} head=${model.weights.manifest.has_head} mtp=${model.weights.manifest.has_mtp} ple=${model.weights.manifest.has_ple}")
     out_line("  metal_dev   : ${model.ctx.device_name()} | weights=${fmt_f64(wt_gib, 2u32)} GiB | scratch=${model.scratch.buf.len / 1_048_576u64} MiB | 8gb_host=${model.is_8gb_host}")
-    out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(load_swap_delta, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
+    out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(snap1.swap.used_mb - snap0.swap.used_mb, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
 
-    // 2. Decode & speculative verify matrix
     out_line("--- Stage latency (GPU ms vs Wall ms) ---")
     if opts.only_single && opts.seq_len > qwen4_model.GDN_MAX_VERIFY_STEPS {
         let st = bench_one_prefill_case(mut model, opts.batch, opts.seq_len, opts.warmup, opts.iters, stream_w)?
@@ -716,14 +477,11 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
             print_op_timings(model.timings.view_of())
         }
     } else if opts.only_single {
-        let dc: DecodeBenchCase = DecodeBenchCase {
+        let dc = DecodeBenchCase {
             label: if opts.live_decode { "B=${opts.batch} L=1 ctx=256+" } else { "B=${opts.batch} L=${opts.seq_len} @ ctx=256" },
-            batch: opts.batch,
-            seq_len: opts.seq_len,
-            ctx_offset: 256u32,
-            speculative: !opts.live_decode,
+            batch: opts.batch, seq_len: opts.seq_len, ctx_offset: 256u32, speculative: !opts.live_decode,
         }
-        let st: BenchStats = bench_one_decode_case(mut model, dc, opts.warmup, opts.iters, stream_w)?
+        let st = bench_one_decode_case(mut model, dc, opts.warmup, opts.iters, stream_w)?
         print_bench_row(dc.label, st)
         if opts.profile_ops {
             if opts.live_decode && opts.batch == 1u32 { profile_bandwidth(mut model, st.gpu_median_ms)? }
@@ -741,38 +499,24 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
             }
         }
     } else {
-        let cases: Vec<DecodeBenchCase> = standard_decode_cases()
-        for ci in 0u64..cases.len() {
-            let dc: DecodeBenchCase = cases[ci]
-            let st: BenchStats = bench_one_decode_case(mut model, dc, opts.warmup, opts.iters, stream_w)?
-            print_bench_row(dc.label, st)
+        for dc in standard_decode_cases() {
+            print_bench_row(dc.label, bench_one_decode_case(mut model, dc, opts.warmup, opts.iters, stream_w)?)
         }
 
-        // 3. Prefill throughput (`L=64, 256, 512`)
         out_line("--- Prefill Throughput (tok/s/rank) ---")
-        let p_lens: Vec<u32> = [64u32, 256u32, 512u32]
-        let p_warm: u32 = if opts.warmup > 2u32 { 2u32 } else { opts.warmup }
-        let p_it: u32 = if opts.prefill_iters > 0u32 { opts.prefill_iters } else { 5u32 }
-        for pi in 0u64..p_lens.len() {
-            let sl: u32 = p_lens[pi]
-            let pst: BenchStats = bench_one_prefill_case(mut model, 1u32, sl, p_warm, p_it, stream_w)?
-            print_bench_row("Prefill B=1 L=${sl}", pst)
+        let p_warm = if opts.warmup > 2u32 { 2u32 } else { opts.warmup }
+        let p_it = if opts.prefill_iters > 0u32 { opts.prefill_iters } else { 5u32 }
+        for sl in [64u32, 256u32, 512u32] {
+            print_bench_row("Prefill B=1 L=$sl", bench_one_prefill_case(mut model, 1u32, sl, p_warm, p_it, stream_w)?)
         }
 
-        // 4. Rank-0 Lossless MTP latency
         if model.weights.manifest.has_mtp && !opts.no_mtp {
             out_line("--- Rank-0 Lossless MTP Latency ---")
-            let mtp_b1l1: BenchStats = bench_one_mtp_case(mut model, 1u32, 1u32, opts.warmup, opts.iters, stream_w, false)?
-            print_bench_row("MTP B=1 L=1", mtp_b1l1)
-            let mtp_b1l2: BenchStats = bench_one_mtp_case(mut model, 1u32, 2u32, opts.warmup, opts.iters, stream_w, false)?
-            print_bench_row("MTP B=1 L=2", mtp_b1l2)
-            let mtp_b2l2: BenchStats = bench_one_mtp_case(mut model, 2u32, 2u32, opts.warmup, opts.iters, stream_w, false)?
-            print_bench_row("MTP B=2 L=2", mtp_b2l2)
-            let mtp_b4l2: BenchStats = bench_one_mtp_case(mut model, 4u32, 2u32, opts.warmup, opts.iters, stream_w, false)?
-            print_bench_row("MTP B=4 L=2", mtp_b4l2)
+            for (mb, ml) in [(1u32, 1u32), (1u32, 2u32), (2u32, 2u32), (4u32, 2u32)] {
+                print_bench_row("MTP B=$mb L=$ml", bench_one_mtp_case(mut model, mb, ml, opts.warmup, opts.iters, stream_w, false)?)
+            }
             if model.ane is .Some(a) && a.has_vocab_lut4() {
-                let mtp_b4l2_ane: BenchStats = bench_one_mtp_case(mut model, 4u32, 2u32, opts.warmup, opts.iters, stream_w, true)?
-                print_bench_row("MTP B=4 L=2 (ANE vocab)", mtp_b4l2_ane)
+                print_bench_row("MTP B=4 L=2 (ANE vocab)", bench_one_mtp_case(mut model, 4u32, 2u32, opts.warmup, opts.iters, stream_w, true)?)
             }
         }
     }
@@ -780,10 +524,9 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
     if model.ane is .Some(a) && a.prefill_calls > 0u64 {
         out_line("  prefill     : ${a.prefill_calls} ANE calls, >= ${fmt_f64(a.prefill_overlap_ms, 2u32)} ms of GPU and ANE call overlap (including warm-up)")
     }
-    let snap2: qwen4_runtime.SysSnapshot = qwen4_runtime.read_sys_snapshot_fast()
-    let bench_swap_delta: f64 = snap2.swap.used_mb - snap1.swap.used_mb
-    let metal_gib: f64 = model.ctx.current_allocated_size().to_f64() / 1073741824.0
-    out_line("  post_bench  : metal=${fmt_f64(metal_gib, 3u32)} GiB | peak_rss=${fmt_f64(snap2.peak_rss_mb / 1024.0, 3u32)} GiB | swap=${fmt_f64(snap2.swap.used_mb, 1u32)} MiB (bench_delta=${fmt_signed_f64(bench_swap_delta, 1u32)} MiB)")
+    let snap2 = qwen4_runtime.read_sys_snapshot_fast()
+    let metal_gib = model.ctx.current_allocated_size().to_f64() / 1073741824.0
+    out_line("  post_bench  : metal=${fmt_f64(metal_gib, 3u32)} GiB | peak_rss=${fmt_f64(snap2.peak_rss_mb / 1024.0, 3u32)} GiB | swap=${fmt_f64(snap2.swap.used_mb, 1u32)} MiB (bench_delta=${fmt_signed_f64(snap2.swap.used_mb - snap1.swap.used_mb, 1u32)} MiB)")
     0u8
 }
 
@@ -791,7 +534,6 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
 // Live HTTP/SSE Coordinator Ring Benchmark Client (`qwen4-blood bench-ring --url ...`)
 // ---------------------------------------------------------------------------
 
-/// Result of one streaming `/v1/chat/completions` request against a live coordinator.
 @derive(Show)
 pub struct HttpStreamSample {
     pub ok: bool,
@@ -809,28 +551,26 @@ pub struct HttpStreamSample {
     pub error: str,
 }
 
-priv fn slice_owned_str(s: str, a: u64, b: u64) -> str {
-    let sub: view str = s[a..b]
-    sub.to_owned()
+priv fn HttpStreamSample.failed(error: str) -> HttpStreamSample {
+    HttpStreamSample { ok: false, status: 0u16, ttft_ms: 0.0, total_ms: 0.0, decode_ms: 0.0, completion_tokens: 0u64, prompt_tokens: 0u64, net_ms: 0.0, gpu_ms: 0.0, error: error.clone() }
 }
 
-/// Parse `http://<host>[:<port>][/<path>]` into `(host, port, base_path)`.
+priv fn slice_owned_str(s: str, a: u64, b: u64) -> str { s[a..b].clone() }
+
 pub fn parse_http_url(url: str) -> (str, u16, str) fails { CliError } {
-    let s: str = url.trim()
-    let rest: str = if s.starts_with("http://") {
+    let s = url.trim()
+    let rest = if s.starts_with("http://") {
         slice_owned_str(s, 7u64, s.len())
     } else if s.starts_with("https://") {
         fail CliError.InvalidValue { flag: "--url", detail: "plain http:// expected for local cluster coordinator" }
     } else { s }
-    let slash_idx: u64 = (try rest.find("/")).ok() ?? rest.len()
-    let authority: str = slice_owned_str(rest, 0u64, slash_idx)
-    let base_path: str = if slash_idx < rest.len() {
-        let p: str = slice_owned_str(rest, slash_idx, rest.len())
+    let slash_idx = (try rest.find("/")).ok() ?? rest.len()
+    let authority = slice_owned_str(rest, 0u64, slash_idx)
+    let base_path = if slash_idx < rest.len() {
+        let p = slice_owned_str(rest, slash_idx, rest.len())
         if p == "/" { "" } else { p }
     } else { "" }
-    if authority.is_empty() {
-        fail CliError.InvalidValue { flag: "--url", detail: "empty host in URL '$url'" }
-    }
+    if authority.is_empty() { fail CliError.InvalidValue { flag: "--url", detail: "empty host in URL '$url'" } }
     match (try authority.find(":")).ok() {
         .Some(ci) => (slice_owned_str(authority, 0u64, ci), parse_u16_flag("--url", slice_owned_str(authority, ci + 1u64, authority.len()))?, move base_path),
         .None => (move authority, 8126u16, move base_path),
@@ -838,104 +578,56 @@ pub fn parse_http_url(url: str) -> (str, u16, str) fails { CliError } {
 }
 
 priv fn parse_http_status_line(line: str) -> u16 {
-    let parts: Vec<str> = line.split(" ")
+    let parts = line.split(" ")
     if parts.len() >= 2u64 {
-        if try_parse_u64_opt(parts[1u64].trim()) is .Some(v) {
-            if v <= 999u64 {
-                return v.to_u16()
-            }
-        }
+        if try_parse_u64_opt(parts[1u64].trim()) is .Some(v) && v <= 999u64 { return v.to_u16() }
     }
     0u16
 }
 
 priv fn recv_some_fd(raw_fd: i32, mut buf: [u8]) -> i64 needs { qwen4_wire.WireSys } {
     loop {
-        let rc: i64 = try {
-            qwen4_wire.WireSys.recv(raw_fd, mut buf, 0i32)?
-        } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR {
-                    -2i64
-                } else {
-                    -1i64
-                }
-            }
+        let rc = try { qwen4_wire.WireSys.recv(raw_fd, mut buf, 0i32)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -2i64 } else { -1i64 },
         }
-        if rc != -2i64 {
-            return rc
-        }
+        if rc != -2i64 { return rc }
     }
 }
 
-priv fn http_get_body(host: str, port: u16, path: str) -> (u16, str)
-    needs { std.os.Libc, qwen4_wire.WireSys }
-    fails { CliError }
-{
-    let fd: std.os.Fd = try {
-        qwen4_wire.connect_tcp(host, port, 256u32, "be", 5_000u64)?
-    } catch {
+priv fn http_get_body(host: str, port: u16, path: str) -> (u16, str) needs { std.os.Libc, qwen4_wire.WireSys } fails { CliError } {
+    let fd = try { qwen4_wire.connect_tcp(host, port, 256u32, "be", 5_000u64)? } catch {
         e => fail CliError.RuntimeFailed { detail: "connect $host:$port failed: $e" },
     }
-    defer {
-        let _ = try std.os.close(move fd)
-    }
-    let req: str = "GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
-    let wr_ok: bool = try {
-        std.os.write_all(fd, req)?
-        true
-    } catch {
+    defer { let _ = try std.os.close(move fd) }
+    try { std.os.write_all(fd, "GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n")? } catch {
         std.os.Errno { code } => fail CliError.RuntimeFailed { detail: "HTTP GET write failed (errno=$code)" },
     }
-    let _ = wr_ok
-
-    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
     let chunk: [u8; 4096] = [0u8; 4096]
-    let rfd: i32 = fd.borrow().raw_fd()
+    let rfd = fd.borrow().raw_fd()
     loop {
-        let n: i64 = recv_some_fd(rfd, mut chunk)
-        if n <= 0i64 {
-            break
-        }
+        let n = recv_some_fd(rfd, mut chunk)
+        if n <= 0i64 { break }
         raw.push_bytes(chunk[0u64..n.to_u64()])
     }
-    let full: str = raw.into_str_lossy()
-    let sep_opt: Option<u64> = try {
-        .Some(full.find("\r\n\r\n")?)
-    } catch {
-        NotFound => .None,
-    }
-    match sep_opt {
+    let full = raw.into_str_lossy()
+    match (try full.find("\r\n\r\n")).ok() {
         .Some(sep) => {
-            let hdr: str = slice_owned_str(full, 0u64, sep)
-            let body: str = slice_owned_str(full, sep + 4u64, full.len())
-            let first_eol: u64 = try {
-                hdr.find("\r\n")?
-            } catch {
-                NotFound => hdr.len(),
-            }
-            let status_line: str = slice_owned_str(hdr, 0u64, first_eol)
-            let status: u16 = parse_http_status_line(status_line)
-            (status, move body)
+            let hdr = slice_owned_str(full, 0u64, sep)
+            let eol = (try hdr.find("\r\n")).ok() ?? hdr.len()
+            (parse_http_status_line(slice_owned_str(hdr, 0u64, eol)), slice_owned_str(full, sep + 4u64, full.len()))
         }
         .None => (0u16, move full),
     }
 }
 
-/// Single-pass SSE JSON parser extracting deltas, usage, timings/metrics, and error in one scan.
 priv fn parse_sse_json_payload(
-    payload: [u8],
-    mut reasoning_out: std.bytes.Bytes,
-    mut content_out: std.bytes.Bytes,
-    mut completion_tokens: Option<u64>,
-    mut prompt_tokens: u64,
-    mut net_ms: f64,
-    mut gpu_ms: f64,
-    mut seen_error: bool,
-    mut err_msg: str,
+    payload: [u8], mut reasoning_out: std.bytes.Bytes, mut content_out: std.bytes.Bytes,
+    mut completion_tokens: Option<u64>, mut prompt_tokens: u64,
+    mut net_ms: f64, mut gpu_ms: f64, mut seen_error: bool, mut err_msg: str,
 ) -> bool {
     let any_text = false
-    let _ok = try {
+    let _ = try {
         let root = std.json.Cursor.new(payload)
         while root.next_field()? is .Some(fld) {
             if fld.key_eq("choices") {
@@ -944,12 +636,12 @@ priv fn parse_sse_json_payload(
                     if c0.opt_field("delta")? is .Some(delta) {
                         let dcur = delta
                         while dcur.next_field()? is .Some(df) {
-                            if df.key_eq("content") && df.value.kind()? == .Str {
+                            if df.value.kind()? == .Str {
                                 let s = df.value.as_str()?
-                                if !s.is_empty() { content_out.push_str(s); any_text = true }
-                            } else if df.key_eq("reasoning_content") && df.value.kind()? == .Str {
-                                let s = df.value.as_str()?
-                                if !s.is_empty() { reasoning_out.push_str(s); any_text = true }
+                                if !s.is_empty() {
+                                    if df.key_eq("content") { content_out.push_str(s); any_text = true }
+                                    else if df.key_eq("reasoning_content") { reasoning_out.push_str(s); any_text = true }
+                                }
                             }
                         }
                     }
@@ -972,120 +664,84 @@ priv fn parse_sse_json_payload(
             }
         }
         true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
+    } catch { std.json.Bad { .. } => false }
     any_text
 }
 
-/// Run a single streaming OpenAI `/v1/chat/completions` request over raw TCP/HTTP1.1 with an explicit prompt.
-pub fn http_stream_chat_prompt(
-    host: str,
-    port: u16,
-    base_path: str,
-    prompt: str,
-    max_tokens: u32,
-    ignore_eos: bool = false,
-) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
-    let fd_res: Result<std.os.Fd, qwen4_wire.WireError> =
-        try qwen4_wire.connect_tcp(host, port, 256u32, "be", 15_000u64)
-    let fd: std.os.Fd = match move fd_res {
-        .Ok(f) => move f,
-        .Err(e) => {
-            return HttpStreamSample {
-                ok: false, status: 0u16, ttft_ms: 0.0, total_ms: 0.0, decode_ms: 0.0,
-                completion_tokens: 0u64, prompt_tokens: 0u64, net_ms: 0.0, gpu_ms: 0.0,
-                error: "connect failed: $e",
-            }
-        }
-    }
-    defer {
-        let _ = try std.os.close(move fd)
-    }
+priv fn default_bench_prompt(idx: u32) -> str {
+    "Request #${idx}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon."
+}
 
-    let body_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prompt.len() + 256u64)
+pub fn http_stream_chat_prompt(
+    host: str, port: u16, base_path: str, prompt: str, max_tokens: u32, ignore_eos: bool = false,
+) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
+    let fd = match (try qwen4_wire.connect_tcp(host, port, 256u32, "be", 15_000u64)) {
+        .Ok(f) => move f,
+        .Err(e) => return HttpStreamSample.failed("connect failed: $e"),
+    }
+    defer { let _ = try std.os.close(move fd) }
+
+    let body_b = std.bytes.Bytes.with_capacity(prompt.len() + 256u64)
     body_b.push_str("{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":")
     pa_json_escape(mut body_b, prompt)
     body_b.push_str("}],\"max_tokens\":")
     body_b.push_u64(max_tokens.to_u64())
-    if ignore_eos {
-        body_b.push_str(",\"ignore_eos\":true")
-    }
+    if ignore_eos { body_b.push_str(",\"ignore_eos\":true") }
     body_b.push_str(",\"temperature\":0.0,\"dry_multiplier\":0.0,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
-    let body: str = body_b.into_str_lossy()
-    let path: str = "$base_path/v1/chat/completions"
-    let req: str = "POST $path HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let body = body_b.into_str_lossy()
+    let req = "POST $base_path/v1/chat/completions HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 
-    let t0: u64 = std.perf.now_ns()
-    let wr_ok: bool = try {
-        std.os.write_all(fd, req)?
-        true
-    } catch {
-        std.os.Errno { code } => {
-            return HttpStreamSample {
-                ok: false, status: 0u16, ttft_ms: 0.0, total_ms: 0.0, decode_ms: 0.0,
-                completion_tokens: 0u64, prompt_tokens: 0u64, net_ms: 0.0, gpu_ms: 0.0,
-                error: "write failed errno=$code",
-            }
-        }
+    let t0 = std.perf.now_ns()
+    if (try std.os.write_all(fd, req)) is .Err(std.os.Errno { code }) {
+        return HttpStreamSample.failed("write failed errno=$code")
     }
-    let _ = wr_ok
 
-    let rfd: i32 = fd.borrow().raw_fd()
+    let rfd = fd.borrow().raw_fd()
     let chunk: [u8; 16384] = [0u8; 16384]
-    let line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let reasoning_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    let content_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    let headers_done: bool = false
-    let status: u16 = 0u16
-    let seen_first_line: bool = false
-    let ttft_ns: u64 = 0u64
-    let done: bool = false
-    let seen_error: bool = false
-    let err_msg: str = ""
-    let delta_count: u64 = 0u64
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let reasoning_buf = std.bytes.Bytes.with_capacity(512u64)
+    let content_buf = std.bytes.Bytes.with_capacity(512u64)
+    let headers_done = false
+    let seen_first_line = false
+    let status = 0u16
+    let ttft_ns = 0u64
+    let done = false
+    let seen_error = false
+    let err_msg = ""
+    let delta_count = 0u64
     let completion_tokens: Option<u64> = .None
-    let prompt_tokens: u64 = 0u64
-    let net_ms: f64 = 0.0
-    let gpu_ms: f64 = 0.0
+    let prompt_tokens = 0u64
+    let net_ms = 0.0
+    let gpu_ms = 0.0
 
     while !done {
-        let n: i64 = recv_some_fd(rfd, mut chunk)
+        let n = recv_some_fd(rfd, mut chunk)
         if n <= 0i64 { break }
-        let now: u64 = std.perf.now_ns()
-        let nu: u64 = n.to_u64()
-        let pos: u64 = 0u64
+        let now = std.perf.now_ns()
+        let nu = n.to_u64()
+        let pos = 0u64
         while pos < nu && !done {
-            let nl: u64 = pos
+            let nl = pos
             while nl < nu && chunk[nl] != 10u8 { nl += 1u64 }
             if nl >= nu {
                 if nl > pos { line_buf.push_bytes(chunk[pos..nl]) }
                 break
             }
-            let raw_line: [u8] = if line_buf.is_empty() {
-                chunk[pos..nl]
-            } else {
+            let raw_line = if line_buf.is_empty() { chunk[pos..nl] } else {
                 if nl > pos { line_buf.push_bytes(chunk[pos..nl]) }
                 line_buf.view_of()
             }
             pos = nl + 1u64
             let line = std.bytes.trim_ascii(raw_line)
             if !headers_done {
-                if !seen_first_line {
-                    status = parse_http_status_line(std.text.from_utf8_lossy(line))
-                    seen_first_line = true
-                } else if line.len() == 0u64 {
-                    headers_done = true
-                }
+                if !seen_first_line { status = parse_http_status_line(std.text.from_utf8_lossy(line)); seen_first_line = true }
+                else if line.is_empty() { headers_done = true }
             } else if line.len() >= 5u64 && std.bytes.eq(line[0u64..5u64], "data:") {
                 let payload = std.bytes.trim_ascii(line[5u64..line.len()])
                 if std.bytes.eq(payload, "[DONE]") {
                     done = true
-                } else if payload.len() > 0u64 {
-                    if parse_sse_json_payload(
-                        payload, mut reasoning_buf, mut content_buf, mut completion_tokens,
-                        mut prompt_tokens, mut net_ms, mut gpu_ms, mut seen_error, mut err_msg,
-                    ) {
+                } else if !payload.is_empty() {
+                    if parse_sse_json_payload(payload, mut reasoning_buf, mut content_buf, mut completion_tokens, mut prompt_tokens, mut net_ms, mut gpu_ms, mut seen_error, mut err_msg) {
                         if ttft_ns == 0u64 { ttft_ns = now - t0 }
                         delta_count += 1u64
                     }
@@ -1095,81 +751,38 @@ pub fn http_stream_chat_prompt(
         }
     }
 
-    let t_end: u64 = std.perf.now_ns()
-    let total_ms: f64 = (t_end - t0).to_f64() / 1_000_000.0
-    let eff_ttft_ms: f64 = if ttft_ns > 0u64 { ttft_ns.to_f64() / 1_000_000.0 } else { total_ms }
-    let decode_ms: f64 = if total_ms > eff_ttft_ms { total_ms - eff_ttft_ms } else { 0.0 }
-    // Only estimate from deltas when the server omitted usage. A reported zero is authoritative.
-    let eff_toks: u64 = match completion_tokens { .Some(n) => n, .None => delta_count }
-    let ok: bool = status == 200u16 && done && !seen_error && eff_toks > 0u64
-
+    let total_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let eff_ttft = if ttft_ns > 0u64 { ttft_ns.to_f64() / 1_000_000.0 } else { total_ms }
+    let eff_toks = completion_tokens ?? delta_count
+    let ok = status == 200u16 && done && !seen_error && eff_toks > 0u64
     HttpStreamSample {
-        ok,
-        status,
-        ttft_ms: eff_ttft_ms,
-        total_ms,
-        decode_ms,
-        completion_tokens: eff_toks,
-        has_usage: completion_tokens.is_some(),
-        prompt_tokens,
-        net_ms,
-        gpu_ms,
-        reasoning: reasoning_buf.into_str_lossy(),
-        content: content_buf.into_str_lossy(),
+        ok, status, ttft_ms: eff_ttft, total_ms,
+        decode_ms: if total_ms > eff_ttft { total_ms - eff_ttft } else { 0.0 },
+        completion_tokens: eff_toks, has_usage: completion_tokens.is_some(),
+        prompt_tokens, net_ms, gpu_ms,
+        reasoning: reasoning_buf.into_str_lossy(), content: content_buf.into_str_lossy(),
         error: if ok { "" } else if seen_error { "sse error: $err_msg" } else { "http status=$status done=$done toks=$eff_toks" },
     }
 }
 
-/// Run a single streaming OpenAI `/v1/chat/completions` request using the standard request prompt.
-pub fn http_stream_chat_once(
-    host: str,
-    port: u16,
-    base_path: str,
-    max_tokens: u32,
-    req_idx: u32,
-    ignore_eos: bool = false,
-) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
-    let prompt: str = "Request #${req_idx}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon."
-    http_stream_chat_prompt(host, port, base_path, prompt, max_tokens, ignore_eos)
+pub fn http_stream_chat_once(host: str, port: u16, base_path: str, max_tokens: u32, req_idx: u32, ignore_eos: bool = false) -> HttpStreamSample
+    needs { std.os.Libc, qwen4_wire.WireSys }
+{
+    http_stream_chat_prompt(host, port, base_path, default_bench_prompt(req_idx), max_tokens, ignore_eos)
 }
 
 priv struct HttpBenchRequest {
-    priv host: str,
-    priv port: u16,
-    priv base_path: str,
-    priv prompt: str,
-    priv max_tokens: u32,
-    priv idx: u32,
-    priv ignore_eos: bool,
+    priv host: str, priv port: u16, priv base_path: str,
+    priv prompt: str, priv max_tokens: u32, priv ignore_eos: bool,
 }
 
-// Each request blocks in recv until its stream finishes. Sharing the task pool
-// would limit simultaneous requests to the number of available pool workers.
 priv fn http_bench_wave_prompts(
-    host: str,
-    port: u16,
-    base_path: str,
-    prompts: [str],
-    max_tokens: u32,
-    ignore_eos: bool,
-) -> Vec<HttpStreamSample>
-    needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys }
-    fails { CliError }
-{
-    let conc: u64 = prompts.len()
+    host: str, port: u16, base_path: str, prompts: [str], max_tokens: u32, ignore_eos: bool,
+) -> Vec<HttpStreamSample> needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys } fails { CliError } {
     let threads = Vec.new_linear<std.sys.Thread<HttpStreamSample>>()
-    for idx in 0u64..conc {
-        let req = HttpBenchRequest {
-            host: host.clone(),
-            port,
-            base_path: base_path.clone(),
-            prompt: prompts[idx].clone(),
-            max_tokens,
-            idx: idx.to_u32(),
-            ignore_eos,
-        }
-        let opts = std.sys.Thread.Options { name: .Some("qwen4.bench.$idx") }
-        match std.sys.Thread.spawn(move req, opts, { move r =>
+    for idx in 0u64..prompts.len() {
+        let req = HttpBenchRequest { host: host.clone(), port, base_path: base_path.clone(), prompt: prompts[idx].clone(), max_tokens, ignore_eos }
+        match std.sys.Thread.spawn(move req, std.sys.Thread.Options { name: .Some("qwen4.bench.$idx") }, { move r =>
             http_stream_chat_prompt(r.host, r.port, r.base_path, r.prompt, r.max_tokens, r.ignore_eos)
         }) {
             .Ok(th) => threads.push_linear(move th),
@@ -1180,19 +793,16 @@ priv fn http_bench_wave_prompts(
             }
         }
     }
-    let samples = Vec.with_capacity<HttpStreamSample>(conc)
+    let samples = Vec.with_capacity<HttpStreamSample>(prompts.len())
     threads.drain_with { move th => samples.push(std.sys.Thread.join(move th)) }
     move samples
 }
 
 priv fn http_bench_wave(host: str, port: u16, base_path: str, max_tokens: u32, conc: u32, ignore_eos: bool) -> Vec<HttpStreamSample>
-    needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys }
-    fails { CliError }
+    needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys } fails { CliError }
 {
-    let prompts: Vec<str> = Vec.with_capacity<str>(conc.to_u64())
-    for idx in 0u32..conc {
-        prompts.push("Request #${idx}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon.")
-    }
+    let prompts = Vec.with_capacity<str>(conc.to_u64())
+    for idx in 0u32..conc { prompts.push(default_bench_prompt(idx)) }
     http_bench_wave_prompts(host, port, base_path, prompts.view_of(), max_tokens, ignore_eos)?
 }
 
@@ -1201,38 +811,24 @@ priv fn http_full_sample(sp: HttpStreamSample, limit: u32) -> bool {
 }
 
 priv fn http_valid_eight_sample(sp: HttpStreamSample, limit: u32, ignore_eos: bool) -> bool {
-    if !sp.ok || !sp.has_usage {
-        return false
-    }
-    let lim: u64 = limit.to_u64()
-    if sp.completion_tokens == 0u64 || sp.completion_tokens > lim {
-        return false
-    }
-    !ignore_eos || sp.completion_tokens == lim
+    if !sp.ok || !sp.has_usage { return false }
+    let lim = limit.to_u64()
+    sp.completion_tokens > 0u64 && sp.completion_tokens <= lim && (!ignore_eos || sp.completion_tokens == lim)
 }
 
-/// Pure-Blood 10-wave x 8-request HTTP benchmark (replaces `benchmarks/bench_qwen4.py eight`).
 priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Threads, qwen4_wire.WireSys }
-    fails { CliError }
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Threads, qwen4_wire.WireSys } fails { CliError }
 {
     let (host, port, base_path) = parse_http_url(opts.coordinator_url)?
     let prompts: Vec<str> = []
     let groups: [u64; 10] = if opts.standard_prompts {
-        for i in 0u32..8u32 {
-            prompts.push("Request #${i}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon.")
-        }
+        for i in 0u32..8u32 { prompts.push(default_bench_prompt(i)) }
         [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     } else {
-        let raw_txt: str = try {
-            std.sys.Fs.read_text(opts.prompts_file)?
-        } catch {
-            std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: opts.prompts_file.clone(), detail: kind.message() },
-            std.Malformed { .. } => fail CliError.IoFailed { path: opts.prompts_file.clone(), detail: "invalid UTF-8 in prompts file" },
-        }
-        let seen: Set<str> = Set.new<str>()
+        let raw_txt = st_read_text(opts.prompts_file)?
+        let seen = Set.new<str>()
         for ln in raw_txt.split("\n") {
-            let trimmed: str = ln.trim()
+            let trimmed = ln.trim()
             if trimmed.is_empty() { continue }
             let _ = seen.insert(trimmed.clone())
             prompts.push(move trimmed)
@@ -1243,26 +839,20 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8
         [0u64, 1u64, 2u64, 3u64, 4u64, 4u64, 3u64, 2u64, 1u64, 0u64]
     }
 
-    let mode_lbl: str = if opts.standard_prompts { "standard" } else { "varied" }
-    out_line("concurrency=8 max_tokens=${opts.max_tokens} ignore_eos=${opts.ignore_eos} prompts=$mode_lbl")
+    out_line("concurrency=8 max_tokens=${opts.max_tokens} ignore_eos=${opts.ignore_eos} prompts=${if opts.standard_prompts { "standard" } else { "varied" }}")
+    let total_tokens = 0u64
+    let elapsed_s = 0.0
+    let rates = Vec.with_capacity<f64>(10u64)
+    let first_reply = Map.new<str, (u64, str, str)>()
+    let matches = 0u64
 
-    let total_tokens: u64 = 0u64
-    let elapsed_s: f64 = 0.0
-    let rates: Vec<f64> = Vec.with_capacity<f64>(10u64)
-    let first_reply: Map<str, (u64, str, str)> = Map.new<str, (u64, str, str)>()
-    let matches: u64 = 0u64
-
-    for wi in 0u64..10u64 {
-        let grp: u64 = groups[wi]
-        let wave_prompts: Vec<str> = Vec.with_capacity<str>(8u64)
-        for j in 0u64..8u64 {
-            wave_prompts.push(prompts[grp * 8u64 + j].clone())
-        }
-        let t0: u64 = std.perf.now_ns()
+    for grp in groups {
+        let wave_prompts = Vec.with_capacity<str>(8u64)
+        for j in 0u64..8u64 { wave_prompts.push(prompts[grp * 8u64 + j].clone()) }
+        let t0 = std.perf.now_ns()
         let samples = http_bench_wave_prompts(host, port, base_path, wave_prompts.view_of(), opts.max_tokens, opts.ignore_eos)?
-        let t1: u64 = std.perf.now_ns()
-        let wall_s: f64 = (t1 - t0).to_f64() / 1_000_000_000.0
-        let wave_toks: u64 = 0u64
+        let wall_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+        let wave_toks = 0u64
         for j in 0u64..8u64 {
             let sp = samples[j]
             if !http_valid_eight_sample(sp, opts.max_tokens, opts.ignore_eos) {
@@ -1270,10 +860,9 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8
             }
             wave_toks += sp.completion_tokens
             let pr = wave_prompts[j]
-            let key_tuple: (u64, str, str) = (sp.completion_tokens, sp.reasoning.clone(), sp.content.clone())
+            let key_tuple = (sp.completion_tokens, sp.reasoning.clone(), sp.content.clone())
             if first_reply.get_view(pr) is .Some(prev) {
-                let non_empty: bool = !sp.reasoning.is_empty() || !sp.content.is_empty()
-                if non_empty && prev.0 == key_tuple.0 && prev.1 == key_tuple.1 && prev.2 == key_tuple.2 {
+                if (!sp.reasoning.is_empty() || !sp.content.is_empty()) && prev.0 == key_tuple.0 && prev.1 == key_tuple.1 && prev.2 == key_tuple.2 {
                     matches += 1u64
                 }
             } else {
@@ -1282,41 +871,30 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8
         }
         total_tokens += wave_toks
         elapsed_s += wall_s
-        let rate: f64 = if wall_s > 0.0 { wave_toks.to_f64() / wall_s } else { 0.0 }
+        let rate = if wall_s > 0.0 { wave_toks.to_f64() / wall_s } else { 0.0 }
         rates.push(rate)
         out_line("group=${grp + 1u64} tokens=$wave_toks wall=${fmt_f64(wall_s, 4u32)}s tok/s=${fmt_f64(rate, 3u32)}")
     }
 
-    let pooled: f64 = if elapsed_s > 0.0 { total_tokens.to_f64() / elapsed_s } else { 0.0 }
-    let sorted_rates: Vec<f64> = rates.clone()
-    sorted_rates.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let median: f64 = (sorted_rates[4u64] + sorted_rates[5u64]) * 0.5
-    let expected_repeats: u64 = 80u64 - first_reply.len()
+    let pooled = if elapsed_s > 0.0 { total_tokens.to_f64() / elapsed_s } else { 0.0 }
+    let median = median_of_sorted(sort_f64_copy(rates.view_of()).view_of())
     out_line("requests=80 tokens=$total_tokens wall=${fmt_f64(elapsed_s, 4u32)}s median=${fmt_f64(median, 3u32)} pooled=${fmt_f64(pooled, 3u32)} tok/s")
-    out_line("identical_replies=$matches/$expected_repeats")
+    out_line("identical_replies=$matches/${80u64 - first_reply.len()}")
     if opts.min_tps > 0.0 {
-        let hits: u64 = 0u64
-        for r in rates {
-            if r >= opts.min_tps { hits += 1u64 }
-        }
-        let pass: bool = pooled >= opts.min_tps
+        let hits = 0u64
+        for r in rates { if r >= opts.min_tps { hits += 1u64 } }
+        let pass = pooled >= opts.min_tps
         out_line("target=${fmt_f64(opts.min_tps, 1u32)} tok/s waves=$hits/10 pooled_pass=$pass")
         return if pass { 0u8 } else { 1u8 }
     }
     0u8
 }
 
-/// Drive a live coordinator and report TTFT, whole-wave throughput, net ms, and GPU ms.
 pub fn run_bench_ring_http(opts: BenchRingOpts) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Threads, qwen4_wire.WireSys }
-    fails { CliError }
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Threads, qwen4_wire.WireSys } fails { CliError }
 {
-    if opts.eight {
-        return run_bench_ring_eight(opts)?
-    }
-    // Match the coordinator's maximum concurrency and bound the thread count.
-    for ci in 0u64..opts.conc_list.len() {
-        let conc: u32 = opts.conc_list[ci]
+    if opts.eight { return run_bench_ring_eight(opts)? }
+    for conc in opts.conc_list {
         if conc == 0u32 || conc > 32u32 {
             fail CliError.InvalidValue { flag: "--conc", detail: "HTTP concurrency must be in 1..=32, got $conc" }
         }
@@ -1327,38 +905,30 @@ pub fn run_bench_ring_http(opts: BenchRingOpts) -> u8
     out_line("  concurrencies : ${format_u32_slash(opts.conc_list.view_of())} | max_tokens=${opts.max_tokens} | ignore_eos=${opts.ignore_eos}")
 
     let (h_status, h_body) = http_get_body(host, port, "$base_path/health")?
-    if h_status != 200u16 {
-        fail CliError.RuntimeFailed { detail: "GET /health returned status $h_status: $h_body" }
-    }
-    let wire_mode: str = try {
-        std.json.Cursor.new(h_body).field("wire_mode")?.as_str()?.clone()
-    } catch {
-        std.json.Bad { .. } => "unknown",
-    }
+    if h_status != 200u16 { fail CliError.RuntimeFailed { detail: "GET /health returned status $h_status: $h_body" } }
+    let wire_mode = try { std.json.Cursor.new(h_body).field("wire_mode")?.as_str()?.clone() } catch { std.json.Bad { .. } => "unknown" }
     out_line("  coordinator   : HTTP 200 OK | wire_mode=$wire_mode")
     out_line("==============================================================================")
     out_line("  conc | ok/N | TTFT med (ms) | TTFT p95 (ms) | agg tok/s | per-req tok/s | net ms | gpu ms")
     out_line("  -----+------+---------------+---------------+-----------+---------------+--------+-------")
 
-    let any_fail: bool = false
-    for ci in 0u64..opts.conc_list.len() {
-        let conc: u32 = opts.conc_list[ci]
-        let t_wave0: u64 = std.perf.now_ns()
+    let any_fail = false
+    for conc in opts.conc_list {
+        let t_wave0 = std.perf.now_ns()
         let samples = http_bench_wave(host, port, base_path, opts.max_tokens, conc, opts.ignore_eos)?
-        let t_wave1: u64 = std.perf.now_ns()
-        let wave_s: f64 = (t_wave1 - t_wave0).to_f64() / 1_000_000_000.0
+        let wave_ns = std.perf.now_ns() - t_wave0
+        let wave_s = wave_ns.to_f64() / 1_000_000_000.0
 
-        let ok_cnt: u32 = 0u32
-        let full_cnt: u32 = 0u32
-        let sum_toks: u64 = 0u64
-        let ttfts: Vec<f64> = Vec.with_capacity<f64>(samples.len())
-        let sum_net: f64 = 0.0
-        let sum_gpu: f64 = 0.0
+        let ok_cnt = 0u32
+        let full_cnt = 0u32
+        let sum_toks = 0u64
+        let ttfts = Vec.with_capacity<f64>(samples.len())
+        let sum_net = 0.0
+        let sum_gpu = 0.0
         for s_i in 0u64..samples.len() {
-            let sp: HttpStreamSample = samples[s_i]
-            if http_full_sample(sp, opts.max_tokens) {
-                full_cnt += 1u32
-            } else if opts.require_full {
+            let sp = samples[s_i]
+            if http_full_sample(sp, opts.max_tokens) { full_cnt += 1u32 }
+            else if opts.require_full {
                 any_fail = true
                 out_line("  incomplete request=$s_i tokens=${sp.completion_tokens} usage=${sp.has_usage} error=${sp.error}")
             }
@@ -1372,17 +942,17 @@ pub fn run_bench_ring_http(opts: BenchRingOpts) -> u8
                 any_fail = true
             }
         }
-        let ttft_stats: BenchStats = summarize_ms(ttfts.view_of(), Vec.new<f64>().view_of(), 1u64)
-        let agg_tps: f64 = if wave_s > 0.0 { sum_toks.to_f64() / wave_s } else { 0.0 }
-        let per_req_tps: f64 = if ok_cnt > 0u32 { agg_tps / ok_cnt.to_f64() } else { 0.0 }
-        let avg_net: f64 = if ok_cnt > 0u32 { sum_net / ok_cnt.to_f64() } else { 0.0 }
-        let avg_gpu: f64 = if ok_cnt > 0u32 { sum_gpu / ok_cnt.to_f64() } else { 0.0 }
+        let ttft_stats = summarize_ms(ttfts.view_of(), [], 1u64)
+        let agg_tps = if wave_s > 0.0 { sum_toks.to_f64() / wave_s } else { 0.0 }
+        let ok_f = ok_cnt.to_f64()
+        let per_req_tps = if ok_cnt > 0u32 { agg_tps / ok_f } else { 0.0 }
+        let avg_net = if ok_cnt > 0u32 { sum_net / ok_f } else { 0.0 }
+        let avg_gpu = if ok_cnt > 0u32 { sum_gpu / ok_f } else { 0.0 }
 
-        out_line("  wave full=$full_cnt/$conc tokens=$sum_toks wall_ns=${t_wave1 - t_wave0} tok/s=$agg_tps")
+        out_line("  wave full=$full_cnt/$conc tokens=$sum_toks wall_ns=$wave_ns tok/s=$agg_tps")
         out_line(
-            "  ${pad_left("${conc}", 4u64)} | ${pad_left("${ok_cnt}/${conc}", 4u64)} | ${pad_left(fmt_f64(ttft_stats.wall_median_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(ttft_stats.wall_p95_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(agg_tps, 1u32), 9u64)} | ${pad_left(fmt_f64(per_req_tps, 1u32), 13u64)} | ${pad_left(fmt_f64(avg_net, 2u32), 6u64)} | ${pad_left(fmt_f64(avg_gpu, 2u32), 6u64)}"
+            "  ${pad_left("$conc", 4u64)} | ${pad_left("$ok_cnt/$conc", 4u64)} | ${pad_left(fmt_f64(ttft_stats.wall_median_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(ttft_stats.wall_p95_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(agg_tps, 1u32), 9u64)} | ${pad_left(fmt_f64(per_req_tps, 1u32), 13u64)} | ${pad_left(fmt_f64(avg_net, 2u32), 6u64)} | ${pad_left(fmt_f64(avg_gpu, 2u32), 6u64)}"
         )
     }
-
     if any_fail { 1u8 } else { 0u8 }
 }

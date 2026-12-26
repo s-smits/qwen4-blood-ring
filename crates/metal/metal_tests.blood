@@ -142,3 +142,53 @@ test "live metal map_nocopy_chunk zero-copy reads 16 KiB PROT_READ mmap on GPU" 
         let discarded = begin_batch(ctx)?; discarded.blit_zero(r0, 256u64)?; discarded.discard()
     }
 }
+
+test "live metal 3.2 queue-level MTLResidencySet pins shared and mmap weight buffers" {
+    provide { std.Unsafe, MetalSys, qwen4_safetensors.SafetensorsSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_residency_")?; defer tmp.close()?
+        let page_len = VM_PAGE_SIZE
+        let file_bytes = Vec.with_capacity<u8>(page_len)
+        for i in 0u64..page_len { file_bytes.push(((i * 19u64 + 7u64) & 0xFFu64).to_u8()) }
+        let file_path = std.path.join(tmp.path(), "residency_16k.bin")
+        std.sys.Fs.write(file_path, file_bytes)?
+        let mm = qwen4_safetensors.mmap_file_ro(file_path)?; defer qwen4_safetensors.munmap_file(mm.ptr, mm.mmap_len)
+
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        assert ctx.residency_count() == 0u64 && ctx.residency_allocated_size() == 0u64
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["xor_u8_to_u32"])?
+
+        let w_idx = ctx.register_weight_chunk(mm.ptr, page_len)?
+        let w_handle = ctx.weight_chunks[w_idx]
+        let out_buf = ctx.alloc_shared(page_len * 4u64)?; defer out_buf.free()
+        out_buf.zero_cpu()
+
+        ctx.pin_weight_chunks()?
+        ctx.pin_residency([out_buf.as_ref()])?
+        ctx.request_residency()
+        assert ctx.residency_count() == 2u64
+        assert MetalSys.residency_contains(ctx.residency_set, w_handle) != 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, out_buf.handle) != 0u8
+        assert ctx.residency_allocated_size() >= page_len * 5u64
+
+        let count_bytes = pack_u32_le(page_len.to_u32())
+        let b = ctx.begin_batch_unretained()?
+        b.set_pso(ctx, "xor_u8_to_u32")?
+        b.set_buf(0u64, BufferRef.new(w_handle, 0u64, page_len))?
+        b.set_buf(1u64, out_buf.as_ref())?
+        b.set_bytes(2u64, count_bytes.view_of())?
+        b.dispatch_threads(page_len, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        assert b.commit_and_wait()? > 0.0f64
+
+        let host_out = Vec.filled<i32>(page_len, 0i32)
+        out_buf.read_i32_slice(0u64, mut host_out)?
+        for i in 0u64..page_len {
+            assert host_out[i] == (file_bytes[i].to_u32() ^ 0x5Au32).to_i32()
+        }
+
+        ctx.unpin_residency([out_buf.as_ref()])
+        assert ctx.residency_count() == 1u64
+        assert MetalSys.residency_contains(ctx.residency_set, out_buf.handle) == 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, w_handle) != 0u8
+        ctx.end_residency()
+    }
+}
