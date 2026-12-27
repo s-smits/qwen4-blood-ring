@@ -1,5 +1,7 @@
 #include "common.h"
 
+#pragma clang fp reassociate(off)
+
 // ============================================================================
 // OXIL 1-TG Cross-Stream MoE Route-Pack & Count-Specialized Q4 g64 Kernels
 // Metal 3.2, Apple7-compatible (zero Apple9-only bfloat MMA or Metal 4 ops).
@@ -71,7 +73,7 @@ static inline float2 ox_msb2_sb(float2 sb) {
 static inline bfloat ox_bf16_swiglu(float g, float u) {
     const float gr = float(bfloat(g));
     const float ur = float(bfloat(u));
-    return bfloat((gr * (1.0f / (1.0f + precise::exp(-gr)))) * ur);
+    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
 }
 
 // Zero-I2F Apple7 half2 SWAR unpack of 8 Q4 nibbles into 2 half4 vectors (half the regs of float4).
@@ -230,7 +232,8 @@ static inline void ox_gu_2rows(
             if (EXACT || t < chunk) {
                 const device bfloat* xp = X + (x_off[t] + k_off);
                 const float4 x2 = q4_ld_bf16x4(xp + 8u), x3 = q4_ld_bf16x4(xp + 12u);
-                sx[t] += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+                sx[t] += (x2.x + x2.y) + (x2.z + x2.w);
+                sx[t] += (x3.x + x3.y) + (x3.z + x3.w);
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, qg0[t], qu0[t], qg1[t], qu1[t]);
                 g0[t] += fma(sbg0.x, qg0[t], sbg0.y * sx[t]);
                 u0[t] += fma(sbu0.x, qu0[t], sbu0.y * sx[t]);
@@ -371,7 +374,8 @@ static inline void ox_down_4rows(
         if (EXACT || t < chunk) {
             const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
             const float4 x2 = q4_ld_bf16x4(hp + 8u), x3 = q4_ld_bf16x4(hp + 12u);
-            sx[t] += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            sx[t] += (x2.x + x2.y) + (x2.z + x2.w);
+            sx[t] += (x3.x + x3.y) + (x3.z + x3.w);
             ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, q0[t], q1[t], q2[t], q3[t]);
             const float v0 = simd_sum(fma(sb0.x, q0[t], sb0.y * sx[t]));
             const float v1 = simd_sum(fma(sb1.x, q1[t], sb1.y * sx[t]));
@@ -484,7 +488,7 @@ static inline void ox_exact_topk8(
         n = simd_sum(n);
         lane_sum = (lane == s) ? n : lane_sum;
     }
-    const float normalizer = 1.0f / simd_sum(lane_sum);
+    const float normalizer = precise::divide(1.0f, simd_sum(lane_sum));
     out_maxval = maxval;
     out_normalizer = normalizer;
 
@@ -648,7 +652,7 @@ static inline void ox_route_pack_256_impl(
                 const float denom = float(bfloat(total));
                 #pragma unroll
                 for (uint j = 0u; j < 8u; ++j) {
-                    const float w = float(bfloat(sel_p[j] / denom));
+                    const float w = float(bfloat(precise::divide(sel_p[j], denom)));
                     raw_exp[tok * 8u + j] = sel_i[j];
                     if (EXP && prune_mode != 0u) {
                         raw_p[tok * 8u + j] = sel_p[j];
@@ -1329,7 +1333,7 @@ kernel void qwen4_oxil_reduce_bf16(
         const float4 p5 = (s5 != 0.0f) ? (q4_ld_bf16x4(D_part + (base_ts + 5ul) * Q4_HIDDEN_SIZE + col_off) * s5) : float4(0.0f);
         const float4 p6 = (s6 != 0.0f) ? (q4_ld_bf16x4(D_part + (base_ts + 6ul) * Q4_HIDDEN_SIZE + col_off) * s6) : float4(0.0f);
         const float4 p7 = (s7 != 0.0f) ? (q4_ld_bf16x4(D_part + (base_ts + 7ul) * Q4_HIDDEN_SIZE + col_off) * s7) : float4(0.0f);
-        tot = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        tot = (((p0 + p1) + (p2 + p3)) + (p4 + p5)) + (p6 + p7);
     } else {
         const float4 p0 = q4_ld_bf16x4(D_part + (base_ts + 0ul) * Q4_HIDDEN_SIZE + col_off) * scores[tok * 8u + 0u];
         const float4 p1 = q4_ld_bf16x4(D_part + (base_ts + 1ul) * Q4_HIDDEN_SIZE + col_off) * scores[tok * 8u + 1u];
@@ -1339,7 +1343,7 @@ kernel void qwen4_oxil_reduce_bf16(
         const float4 p5 = q4_ld_bf16x4(D_part + (base_ts + 5ul) * Q4_HIDDEN_SIZE + col_off) * scores[tok * 8u + 5u];
         const float4 p6 = q4_ld_bf16x4(D_part + (base_ts + 6ul) * Q4_HIDDEN_SIZE + col_off) * scores[tok * 8u + 6u];
         const float4 p7 = q4_ld_bf16x4(D_part + (base_ts + 7ul) * Q4_HIDDEN_SIZE + col_off) * scores[tok * 8u + 7u];
-        tot = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        tot = (((p0 + p1) + (p2 + p3)) + (p4 + p5)) + (p6 + p7);
     }
     const ulong y_off = ulong(tok) * Q4_HIDDEN_SIZE + col_off;
     if ((params.flags & OX_FLAG_ADD_SHARED) != 0u) {
