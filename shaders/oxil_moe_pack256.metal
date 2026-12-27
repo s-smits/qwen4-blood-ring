@@ -554,18 +554,35 @@ static inline void ox_exact_topk8(
 //        [ 6.. 8] gu_c2   (1, 128, tot_a1)   [ 9..11] down_c2 (128, tot_a1, 1)
 //        [12..14] gu_c1   (1, 128, tot_a2)   [15..17] down_c1 (128, tot_a2, 1)
 // ============================================================================
-kernel void qwen4_oxil_route_pack_256(
-    const device bfloat* logits             [[buffer(0)]],
-    device uint32_t*     active_experts     [[buffer(1)]],
-    device uint32_t*     exp_offsets        [[buffer(2)]],
-    device uint32_t*     sorted_slots       [[buffer(3)]],
-    device float*        out_scores         [[buffer(4)]],
-    device uint32_t*     num_active_experts [[buffer(5)]],
-    device uint32_t*     indirect_args      [[buffer(6)]],
-    constant ZincParams& params             [[buffer(7)]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+template <bool EXP>
+struct OxRouteSmem {
+    uint raw_exp[256];
+    float raw_p[EXP ? 256 : 1];
+    float raw_w[EXP ? 256 : 1];
+    float tok_maxval[EXP ? 32 : 1];
+    float tok_norm[EXP ? 32 : 1];
+    uchar slot_prunable[EXP ? 256 : 1];
+    atomic_uint counts[256];
+    atomic_uint surviving[EXP ? 256 : 1];
+    atomic_uint is_core_tg[EXP ? 256 : 1];
+    atomic_uint cursors[256];
+    uint sg_ae_tot[3][8], sg_ae_off[3][8];
+    uint sg_sl_tot[3][8], sg_sl_off[3][8];
+    uint tier_ae_base[3], tier_sl_base[3];
+};
+
+template <bool EXP>
+static inline void ox_route_pack_256_impl(
+    threadgroup OxRouteSmem<EXP>& sm,
+    const device bfloat* logits,
+    device uint32_t*     active_experts,
+    device uint32_t*     exp_offsets,
+    device uint32_t*     sorted_slots,
+    device float*        out_scores,
+    device uint32_t*     num_active_experts,
+    device uint32_t*     indirect_args,
+    constant ZincParams& params,
+    uint tid, uint sg, uint lane
 ) {
     const uint T = params.num_tokens;
     if (T == 0u || T > 32u) {
@@ -585,28 +602,31 @@ kernel void qwen4_oxil_route_pack_256(
 
     const uint total_slots = T * Q4_MOE_TOPK;
     const bool norm_topk = (params.flags & OX_FLAG_NORM_TOPK) != 0u;
-    const uint exp_flags = params.flags & OX_EXP_MASK;
-    const uint prune_mode = (params.flags >> OX_EXP_PRUNE_SHIFT) & 3u;
-    const uint msb2_mode = (params.flags >> OX_EXP_MSB2_SHIFT) & 3u;
-    const bool want_core = (msb2_mode == 1u || msb2_mode == 2u || ((params.flags & OX_EXP_HALF_BIT) != 0u));
+    const uint exp_flags = EXP ? (params.flags & OX_EXP_MASK) : 0u;
+    const uint prune_mode = EXP ? ((params.flags >> OX_EXP_PRUNE_SHIFT) & 3u) : 0u;
+    const uint msb2_mode = EXP ? ((params.flags >> OX_EXP_MSB2_SHIFT) & 3u) : 0u;
+    const bool want_core = EXP && (msb2_mode == 1u || msb2_mode == 2u || ((params.flags & OX_EXP_HALF_BIT) != 0u));
 
-    threadgroup uint raw_exp[256];
-    threadgroup float raw_p[256];
-    threadgroup float raw_w[256];
-    threadgroup float tok_maxval[32];
-    threadgroup float tok_norm[32];
-    threadgroup uchar slot_prunable[256];
-    threadgroup atomic_uint counts[256];
-    threadgroup atomic_uint surviving[256];
-    threadgroup atomic_uint is_core_tg[256];
-    threadgroup atomic_uint cursors[256];
+    threadgroup uint* raw_exp = sm.raw_exp;
+    threadgroup float* raw_p = sm.raw_p;
+    threadgroup float* raw_w = sm.raw_w;
+    threadgroup float* tok_maxval = sm.tok_maxval;
+    threadgroup float* tok_norm = sm.tok_norm;
+    threadgroup uchar* slot_prunable = sm.slot_prunable;
+    threadgroup atomic_uint* counts = sm.counts;
+    threadgroup atomic_uint* surviving = sm.surviving;
+    threadgroup atomic_uint* is_core_tg = sm.is_core_tg;
+    threadgroup atomic_uint* cursors = sm.cursors;
     // 3 LPT tiers: tier 0 = (cnt >= 3), tier 1 = (cnt == 2), tier 2 = (cnt == 1)
-    threadgroup uint sg_ae_tot[3][8], sg_ae_off[3][8];
-    threadgroup uint sg_sl_tot[3][8], sg_sl_off[3][8];
-    threadgroup uint tier_ae_base[3], tier_sl_base[3];
+    threadgroup uint (&sg_ae_tot)[3][8] = sm.sg_ae_tot;
+    threadgroup uint (&sg_ae_off)[3][8] = sm.sg_ae_off;
+    threadgroup uint (&sg_sl_tot)[3][8] = sm.sg_sl_tot;
+    threadgroup uint (&sg_sl_off)[3][8] = sm.sg_sl_off;
+    threadgroup uint* tier_ae_base = sm.tier_ae_base;
+    threadgroup uint* tier_sl_base = sm.tier_sl_base;
 
     atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
-    if (exp_flags != 0u) {
+    if (EXP && exp_flags != 0u) {
         atomic_store_explicit(&surviving[tid], 0u, memory_order_relaxed);
         atomic_store_explicit(&is_core_tg[tid], 0u, memory_order_relaxed);
         slot_prunable[tid] = 0u;
@@ -617,7 +637,7 @@ kernel void qwen4_oxil_route_pack_256(
         float mv = 0.0f, nrm = 1.0f;
         ox_exact_topk8(logits + ulong(tok) * Q4_MOE_EXPERTS, lane, sel_i, sel_p, mv, nrm);
         if (lane == 0u) {
-            if (prune_mode != 0u) {
+            if (EXP && prune_mode != 0u) {
                 tok_maxval[tok] = mv;
                 tok_norm[tok] = nrm;
             }
@@ -630,7 +650,7 @@ kernel void qwen4_oxil_route_pack_256(
                 for (uint j = 0u; j < 8u; ++j) {
                     const float w = float(bfloat(sel_p[j] / denom));
                     raw_exp[tok * 8u + j] = sel_i[j];
-                    if (prune_mode != 0u) {
+                    if (EXP && prune_mode != 0u) {
                         raw_p[tok * 8u + j] = sel_p[j];
                         raw_w[tok * 8u + j] = w;
                     } else {
@@ -641,7 +661,7 @@ kernel void qwen4_oxil_route_pack_256(
                 #pragma unroll
                 for (uint j = 0u; j < 8u; ++j) {
                     raw_exp[tok * 8u + j] = sel_i[j];
-                    if (prune_mode != 0u) {
+                    if (EXP && prune_mode != 0u) {
                         raw_p[tok * 8u + j] = sel_p[j];
                         raw_w[tok * 8u + j] = sel_p[j];
                     } else {
@@ -662,7 +682,7 @@ kernel void qwen4_oxil_route_pack_256(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Breakthrough #1: Opt-in FSTP / batch-invariant drop / runner-up snap.
-    if (prune_mode != 0u) {
+    if (EXP && prune_mode != 0u) {
         const uint min_k = (params.flags >> OX_EXP_MINK_SHIFT) & 7u;
         const float tau = ox_decode_tau(params.flags);
         const float beta = ox_decode_beta(params.flags);
@@ -790,7 +810,7 @@ kernel void qwen4_oxil_route_pack_256(
     }
 
     // Breakthroughs #2 & #3: Mark core experts (selected at rank j < top_full by any token).
-    if (want_core) {
+    if (EXP && want_core) {
         const uint top_full = (params.flags >> OX_EXP_TOPF_SHIFT) & 7u;
         if (tid < total_slots) {
             const uint j = tid & 7u;
@@ -897,7 +917,7 @@ kernel void qwen4_oxil_route_pack_256(
             ae        = tier_ae_base[2] + sg_ae_off[2][sg] + a2_ex;
             slot_base = tier_sl_base[2] + sg_sl_off[2][sg] + s2_ex;
         }
-        const uint core_bit = (want_core && atomic_load_explicit(&is_core_tg[tid], memory_order_relaxed) != 0u)
+        const uint core_bit = (EXP && want_core && atomic_load_explicit(&is_core_tg[tid], memory_order_relaxed) != 0u)
             ? 0x80000000u : 0u;
         active_experts[ae] = tid | core_bit;
         exp_offsets[ae]    = slot_base;
@@ -914,12 +934,47 @@ kernel void qwen4_oxil_route_pack_256(
     }
 }
 
+kernel void qwen4_oxil_route_pack_256(
+    const device bfloat* logits             [[buffer(0)]],
+    device uint32_t*     active_experts     [[buffer(1)]],
+    device uint32_t*     exp_offsets        [[buffer(2)]],
+    device uint32_t*     sorted_slots       [[buffer(3)]],
+    device float*        out_scores         [[buffer(4)]],
+    device uint32_t*     num_active_experts [[buffer(5)]],
+    device uint32_t*     indirect_args      [[buffer(6)]],
+    constant ZincParams& params             [[buffer(7)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup OxRouteSmem<false> sm;
+    ox_route_pack_256_impl<false>(sm, logits, active_experts, exp_offsets, sorted_slots, out_scores, num_active_experts, indirect_args, params, tid, sg, lane);
+}
+
+kernel void qwen4_oxil_route_pack_256_exp(
+    const device bfloat* logits             [[buffer(0)]],
+    device uint32_t*     active_experts     [[buffer(1)]],
+    device uint32_t*     exp_offsets        [[buffer(2)]],
+    device uint32_t*     sorted_slots       [[buffer(3)]],
+    device float*        out_scores         [[buffer(4)]],
+    device uint32_t*     num_active_experts [[buffer(5)]],
+    device uint32_t*     indirect_args      [[buffer(6)]],
+    constant ZincParams& params             [[buffer(7)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup OxRouteSmem<true> sm;
+    ox_route_pack_256_impl<true>(sm, logits, active_experts, exp_offsets, sorted_slots, out_scores, num_active_experts, indirect_args, params, tid, sg, lane);
+}
+
 // ============================================================================
 // 2. Count-Specialized Zero-SRAM Q4 g64 Gate + Up + SwiGLU (`c1`, `c2`, `m3`)
 //    Dispatch (Indirect): indirect_args[{48,24,0}B], TG = (32, 2, 1)
 //    TIER: 1 = singleton (cnt==1), 2 = pair (cnt==2), 0 = multi (cnt>=3)
+//    EXP: false = pure lean production PSO; true = opt-in experimental modes
 // ============================================================================
-template <uint TIER>
+template <uint TIER, bool EXP>
 static inline void ox_gu_entry(
     const device bfloat*   X,
     const device uint32_t* active_experts,
@@ -944,28 +999,26 @@ static inline void ox_gu_entry(
     const uint ae = ae_base + tgpig.z;
     const uint row0 = tgpig.y * 4u + sg * 2u;
     const uint ae_word = active_experts[ae];
-    const uint exp_id = ae_word & 0x7FFFFFFFu;
-    const bool is_core = (ae_word >> 31u) != 0u;
-    // Breakthrough #3: Half-width tail experts skip rows 256..511 (50% DRAM saved on W_gate/W_up).
-    const bool half_tail = ((flags & OX_EXP_HALF_BIT) != 0u) && !is_core;
-    if (half_tail && row0 >= 256u) {
+    const uint exp_id = EXP ? (ae_word & 0x7FFFFFFFu) : ae_word;
+    const bool is_core = EXP && ((ae_word >> 31u) != 0u);
+    const bool half_tail = EXP && ((flags & OX_EXP_HALF_BIT) != 0u) && !is_core;
+    if (EXP && half_tail && row0 >= 256u) {
         return;
     }
-    const uint msb2_mode = (flags >> OX_EXP_MSB2_SHIFT) & 3u;
-    // Breakthrough #2: 2b-MSB MMSE simulation on tail-only experts.
-    const bool msb2_gu = (msb2_mode == 1u || msb2_mode == 2u) && !is_core;
+    const uint msb2_mode = EXP ? ((flags >> OX_EXP_MSB2_SHIFT) & 3u) : 0u;
+    const bool msb2_gu = EXP && (msb2_mode == 1u || msb2_mode == 2u) && !is_core;
     const uint start  = exp_offsets[ae];
     const device uint2* Wg2 = reinterpret_cast<const device uint2*>(Wg);
     const device uint2* Wu2 = reinterpret_cast<const device uint2*>(Wu);
     const ulong base_r0 = ulong(exp_id) * M + row0;
 
     // Optional Gate-First Wu-Skip on c1 singletons (msb2_mode == 3u).
-    if (TIER == 1u && msb2_mode == 3u) {
+    if (EXP && TIER == 1u && msb2_mode == 3u) {
         ox_gu_2rows_c1_gateskip(X, Wg2, gate_meta, Wu2, up_meta, sorted_slots, H, base_r0, row0, start, lane, ox_decode_gateskip_eps(flags));
         return;
     }
 
-    if (!msb2_gu) {
+    if (!EXP || !msb2_gu) {
         if (TIER == 1u) {
             ox_gu_2rows<1u, true, false>(X, Wg2, gate_meta, Wu2, up_meta, sorted_slots, H, base_r0, row0, start, 1u, lane);
         } else if (TIER == 2u) {
@@ -996,7 +1049,7 @@ static inline void ox_gu_entry(
     }
 }
 
-#define OX_GU_KERNEL(NAME, TIER)                                                              \
+#define OX_GU_KERNEL(NAME, TIER, EXP)                                                         \
 kernel void NAME(                                                                             \
     const device bfloat*   X                  [[buffer(0)]],                                  \
     const device uint32_t* active_experts     [[buffer(1)]],                                  \
@@ -1015,20 +1068,23 @@ kernel void NAME(                                                               
     uint  sg    [[simdgroup_index_in_threadgroup]],                                           \
     uint  lane  [[thread_index_in_simdgroup]]                                                 \
 ) {                                                                                           \
-    ox_gu_entry<TIER>(X, active_experts, exp_offsets, sorted_slots, num_active_experts,       \
-                      Wg, Sg, Bg, Wu, Su, Bu, H, params.flags, tgpig, sg, lane);              \
+    ox_gu_entry<TIER, EXP>(X, active_experts, exp_offsets, sorted_slots, num_active_experts,  \
+                           Wg, Sg, Bg, Wu, Su, Bu, H, params.flags, tgpig, sg, lane);         \
 }
 
-OX_GU_KERNEL(qwen4_oxil_gu_pack256_c1, 1u)
-OX_GU_KERNEL(qwen4_oxil_gu_pack256_c2, 2u)
-OX_GU_KERNEL(qwen4_oxil_gu_pack256_m3, 0u)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_c1,     1u, false)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_c2,     2u, false)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_m3,     0u, false)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_c1_exp, 1u, true)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_c2_exp, 2u, true)
+OX_GU_KERNEL(qwen4_oxil_gu_pack256_m3_exp, 0u, true)
 
 // ============================================================================
 // 3. Count-Specialized Zero-SRAM Q4 g64 Down Projection (`c1`, `c2`, `m3`)
 //    Dispatch (Indirect): indirect_args[{60,36,12}B], TG = (32, 2, 1)
 //    0 B SRAM, 0 barriers, 8 rows/SG (16 rows/TG).
 // ============================================================================
-template <uint TIER>
+template <uint TIER, bool EXP>
 static inline void ox_down_entry(
     const device bfloat*   H,
     const device uint32_t* active_experts,
@@ -1052,16 +1108,16 @@ static inline void ox_down_entry(
     const uint ae = ae_base + tgpig.y;
     const uint row0 = tgpig.x * 16u + sg * RPS;
     const uint ae_word = active_experts[ae];
-    const uint exp_id = ae_word & 0x7FFFFFFFu;
-    const bool is_core = (ae_word >> 31u) != 0u;
-    const bool half_tail = ((flags & OX_EXP_HALF_BIT) != 0u) && !is_core;
-    const bool msb2_down = (((flags >> OX_EXP_MSB2_SHIFT) & 3u) == 2u) && !is_core;
+    const uint exp_id = EXP ? (ae_word & 0x7FFFFFFFu) : ae_word;
+    const bool is_core = EXP && ((ae_word >> 31u) != 0u);
+    const bool half_tail = EXP && ((flags & OX_EXP_HALF_BIT) != 0u) && !is_core;
+    const bool msb2_down = EXP && (((flags >> OX_EXP_MSB2_SHIFT) & 3u) == 2u) && !is_core;
     const uint start  = exp_offsets[ae];
     const ulong base0 = ulong(exp_id) * N + row0;
     const device uint2* wd_p = reinterpret_cast<const device uint2*>(Wd) + base0 * 32ul + lane;
     const ulong s0_base = base0 * GROUPS + (lane >> 2u);
 
-    if (half_tail || msb2_down) {
+    if (EXP && (half_tail || msb2_down)) {
         const bool active_k = !half_tail || (lane < 16u);
         if (TIER == 1u) {
             const uint ts0 = sorted_slots[start];
@@ -1208,7 +1264,7 @@ static inline void ox_down_entry(
     }
 }
 
-#define OX_DOWN_KERNEL(NAME, TIER)                                                            \
+#define OX_DOWN_KERNEL(NAME, TIER, EXP)                                                       \
 kernel void NAME(                                                                             \
     const device bfloat*   H                  [[buffer(0)]],                                  \
     const device uint32_t* active_experts     [[buffer(1)]],                                  \
@@ -1224,13 +1280,16 @@ kernel void NAME(                                                               
     uint  sg    [[simdgroup_index_in_threadgroup]],                                           \
     uint  lane  [[thread_index_in_simdgroup]]                                                 \
 ) {                                                                                           \
-    ox_down_entry<TIER>(H, active_experts, exp_offsets, sorted_slots, num_active_experts,     \
-                        Wd, Sd, Bd, D_part, params.flags, tgpig, sg, lane);                   \
+    ox_down_entry<TIER, EXP>(H, active_experts, exp_offsets, sorted_slots, num_active_experts,\
+                             Wd, Sd, Bd, D_part, params.flags, tgpig, sg, lane);              \
 }
 
-OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c1, 1u)
-OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c2, 2u)
-OX_DOWN_KERNEL(qwen4_oxil_down_pack256_m3, 0u)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c1,     1u, false)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c2,     2u, false)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_m3,     0u, false)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c1_exp, 1u, true)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_c2_exp, 2u, true)
+OX_DOWN_KERNEL(qwen4_oxil_down_pack256_m3_exp, 0u, true)
 
 // ============================================================================
 // 4. Vectorized 8-Expert Weighted Sum + Optional Shared Expert Add
