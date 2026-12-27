@@ -263,13 +263,15 @@ priv fn ane_worker_loop(
     move last_bf16_tokens: Shared<std.sync.Atomic<u64>>, opts: ObjcHandle,
 ) needs { AneSys } {
     let (vocab_fp16_work, bf16_fp16_work, bf16_work, raw_scratch): (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) = ([], [], [], [])
+    let (work_vocab_surf, work_vocab_prev, work_bf16_surf, work_bf16_prev) = (0u64, 0u64, 0u64, 0u64)
     loop {
         let job = rx.recv() catch { std.sync.ChannelClosed {} => break }
         match move job {
             .VocabArgmax { io_in, parts, cin, vocab_rows, seq, batch, input_ready, x_bf16, reply } => {
                 let sid = io_in.raw_addr()
-                let prev = if atomic_get(last_vocab_surf) == sid { atomic_get(last_vocab_batch) } else { seq }
+                let prev = if work_vocab_surf == sid { work_vocab_prev } else { seq }
                 let res = try run_vocab_argmax(io_in, parts, opts, cin, vocab_rows, seq, batch, prev, input_ready, x_bf16, mut vocab_fp16_work, mut raw_scratch)
+                if !input_ready { work_vocab_surf = sid; work_vocab_prev = if res.is_ok() { batch } else { seq } }
                 atomic_set(last_vocab_surf, sid); atomic_set(last_vocab_batch, if res.is_ok() { batch } else { seq })
                 let _ = Shared.with(vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
                 finish_worker_job(inflight, move reply, move res)
@@ -284,8 +286,9 @@ priv fn ane_worker_loop(
             },
             .EvalBf16 { mdl, req, surfaces, cin, cout, seq, tokens, src_bf16, dst_bf16, reply } => {
                 let sid = surfaces.in_0.raw_addr()
-                let prev = if atomic_get(last_bf16_surf) == sid { atomic_get(last_bf16_tokens) } else { seq }
+                let prev = if work_bf16_surf == sid { work_bf16_prev } else { seq }
                 let res = try { with_autorelease_pool() { eval_bf16_impl(mdl, req, surfaces, opts, cin, cout, seq, tokens, prev, src_bf16, dst_bf16, mut bf16_work, mut bf16_fp16_work)? }? }
+                work_bf16_surf = sid; work_bf16_prev = if res.is_ok() { tokens } else { seq }
                 atomic_set(last_bf16_surf, sid); atomic_set(last_bf16_tokens, if res.is_ok() { tokens } else { seq })
                 finish_worker_job(inflight, move reply, move res)
             },
@@ -307,8 +310,9 @@ priv fn ane_worker_loop(
                                 packed_idx = end_idx; ns
                             } else {
                                 let sid = st.surfaces.in_0.raw_addr()
-                                let prev = if atomic_get(last_bf16_surf) == sid { atomic_get(last_bf16_tokens) } else { st.seq }
+                                let prev = if work_bf16_surf == sid { work_bf16_prev } else { st.seq }
                                 let ns = eval_bf16_impl(st.mdl, st.req, st.surfaces, opts, st.cin, st.cout, st.seq, st.tokens, prev, st.src_bf16, st.dst_bf16, mut bf16_work, mut bf16_fp16_work)?
+                                work_bf16_surf = sid; work_bf16_prev = st.tokens
                                 atomic_set(last_bf16_surf, sid); atomic_set(last_bf16_tokens, st.tokens)
                                 ns
                             }
@@ -896,42 +900,47 @@ test "vocab overlap holds a busy ring but resets on drain" {
 }
 
 pub fn AneVocabLut4.argmax_ptr_async(ctx: AneContext, vocab: AneVocabLut4, x_ptr: std.ffi.Ptr<u16>, batch: u64) -> AneVocabWaitHandle needs { AneSys, std.Unsafe } fails { AneError } {
-    if batch == 0u64 || batch > vocab.seq || x_ptr.is_null() { fail .InvalidArgs { detail: "AneVocabLut4.argmax_ptr_async invalid args" } }
-    let prev_vinf = Shared.with(ctx.vocab_inflight) { a => a.fetch_add(1u64, .AcqRel) }
-    let (input_ready, x_bf16): (bool, Vec<u16>) = if prev_vinf == 0u64 {
-        let sid = vocab.io_in.raw_addr()
-        let prev_b = if atomic_get(ctx.last_vocab_surf) == sid { atomic_get(ctx.last_vocab_batch) } else { vocab.seq }
-        let locked = try iosurface_lock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
-        match locked {
-            .Ok(in_base) => {
-                bf16_to_fp16_norm_transpose_ptr(x_ptr, batch, vocab.cin, vocab.seq, prev_b, std.ffi.MutPtr.from_raw<u16>(in_base.raw()))
-                let unlocked = try iosurface_unlock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
-                if unlocked is .Err(e) {
+    if batch == 0u64 || batch > vocab.seq || batch > 32u64 || x_ptr.is_null() { fail .InvalidArgs { detail: "AneVocabLut4.argmax_ptr_async invalid args" } }
+    // Serialize direct io_in write + worker enqueue via ctx.pool mutex (never held across ANE eval)
+    // so concurrent callers cannot overtake an input_ready==true job in the worker FIFO.
+    let enq_res = Shared.with_mutex(ctx.pool) { _ =>
+        let prev_vinf = Shared.with(ctx.vocab_inflight) { a => a.fetch_add(1u64, .AcqRel) }
+        let (input_ready, x_bf16): (bool, Vec<u16>) = if prev_vinf == 0u64 {
+            let sid = vocab.io_in.raw_addr()
+            let prev_b = if atomic_get(ctx.last_vocab_surf) == sid { atomic_get(ctx.last_vocab_batch) } else { vocab.seq }
+            let locked = try iosurface_lock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
+            match locked {
+                .Ok(in_base) => {
+                    bf16_to_fp16_norm_transpose_ptr(x_ptr, batch, vocab.cin, vocab.seq, prev_b, std.ffi.MutPtr.from_raw<u16>(in_base.raw()))
+                    let unlocked = try iosurface_unlock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
+                    if unlocked is .Err(e) {
+                        let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
+                        return Result<AneVocabWaitHandle, AneError>.Err(e)
+                    }
+                    atomic_set(ctx.last_vocab_surf, sid); atomic_set(ctx.last_vocab_batch, batch)
+                    (true, [])
+                },
+                .Err(e) => {
                     let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
-                    fail e
-                }
-                atomic_set(ctx.last_vocab_surf, sid); atomic_set(ctx.last_vocab_batch, batch)
-                (true, [])
-            },
-            .Err(e) => {
-                let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
-                fail e
-            },
+                    return Result<AneVocabWaitHandle, AneError>.Err(e)
+                },
+            }
+        } else {
+            let n_elems = batch * vocab.cin
+            let buf = Vec.filled<u16>(n_elems, 0u16)
+            let _ = AneSys.mem_copy_from_const_raw(mut buf, std.ffi.Ptr.from_raw<u8>(x_ptr.raw()), n_elems * 2u64)
+            (false, move buf)
         }
-    } else {
-        let n_elems = batch * vocab.cin
-        let buf = Vec.filled<u16>(n_elems, 0u16)
-        let _ = AneSys.mem_copy_from_const_raw(mut buf, std.ffi.Ptr.from_raw<u8>(x_ptr.raw()), n_elems * 2u64)
-        (false, move buf)
+        let ch = std.sync.Channel.new<Result<Vec<i32>, AneError>>(1u64); let tx = ch.sink()
+        let enq = try enqueue_worker_job(ctx, move ch, WorkerJob.VocabArgmax {
+            io_in: vocab.io_in, parts: std.slice.to_vec(vocab.parts), cin: vocab.cin, vocab_rows: vocab.vocab_rows, seq: vocab.seq, batch, input_ready, x_bf16: move x_bf16, reply: move tx,
+        }, "AneVocabLut4 job")
+        match move enq {
+            .Ok(rx) => Result<AneVocabWaitHandle, AneError>.Ok(AneVocabWaitHandle { rx: move rx }),
+            .Err(e) => { let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }; Result<AneVocabWaitHandle, AneError>.Err(e) },
+        }
     }
-    let ch = std.sync.Channel.new<Result<Vec<i32>, AneError>>(1u64); let tx = ch.sink()
-    let enq = try enqueue_worker_job(ctx, move ch, WorkerJob.VocabArgmax {
-        io_in: vocab.io_in, parts: std.slice.to_vec(vocab.parts), cin: vocab.cin, vocab_rows: vocab.vocab_rows, seq: vocab.seq, batch, input_ready, x_bf16: move x_bf16, reply: move tx,
-    }, "AneVocabLut4 job")
-    match move enq {
-        .Ok(rx) => AneVocabWaitHandle { rx: move rx },
-        .Err(e) => { let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }; fail e },
-    }
+    match move enq_res { .Ok(h) => move h, .Err(e) => fail e }
 }
 
 pub fn AneVocabLut4.close(ctx: AneContext, move vocab: AneVocabLut4) needs { AneSys } {
