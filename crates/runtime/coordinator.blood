@@ -7,6 +7,7 @@ namespace qwen4_runtime
 // BF16 sampling, thinking loop/budget breaker, Cancel-Preserve, /health, /config, /tap, bench.
 
 pub const COORD_BATCH_HOLD_MAX_NS: u64 = 1_500_000u64
+pub const COORD_WIRED_BATCH_HOLD_MAX_NS: u64 = 200_000u64
 priv const COORD_TCP_POLL_MS: i32 = 25i32
 priv const COORD_TAP_CHAN_CAP: u64 = 512u64
 priv const COORD_DEFAULT_PREFIX_MIN_TOKENS: u64 = 10u64
@@ -42,11 +43,14 @@ pub struct CoordinatorConfig {
 }
 
 pub fn CoordinatorConfig.from_profile(cfg: qwen4_config.ClusterProfile, mode: RingTopologyMode, stage_dir: str, shaders_dir: str) -> CoordinatorConfig {
-    let (eff_slots, eff_mb, eff_conc, eff_inflight): (u32, u32, u32, u32) = match mode {
-        .FiveAirWired => (5u32, 4u32, 20u32, 20u32),
-        .FourAirWifi => (std.num.clamp(cfg.pipeline.pipeline_slots, 1u32, 8u32), std.num.clamp(cfg.pipeline.micro_batch_max, 1u32, 8u32), std.num.clamp(cfg.pipeline.max_concurrency, 1u32, 32u32), std.num.clamp(cfg.pipeline.max_ring_inflight, 1u32, 32u32)),
-        _ => (4u32, 4u32, 16u32, 16u32),
+    let eff_slots: u32 = match mode {
+        .FiveAirWired => 5u32,
+        .FourAirEthernet | .FourAirUsb4Pairing1 => 4u32,
+        _ => std.num.clamp(cfg.pipeline.pipeline_slots, 1u32, 8u32),
     }
+    let eff_mb = std.num.clamp(cfg.pipeline.micro_batch_max, 1u32, 8u32)
+    let eff_conc = std.num.clamp(cfg.pipeline.max_concurrency, 1u32, 32u32)
+    let eff_inflight = std.num.clamp(cfg.pipeline.max_ring_inflight, 1u32, 32u32)
     let eff_wire = cfg.transport.wire_mode.clone()
     CoordinatorConfig {
         gdn_ssm_mode: if cfg.model.gdn_ssm_fp16 { qwen4_model.GDN_SSM_MODE_FP16 } else { qwen4_model.GDN_SSM_MODE_FP32 },
@@ -98,8 +102,8 @@ pub fn CoordinatorConfig.validate(cfg: CoordinatorConfig) fails { RuntimeError }
     if (cfg.topology_mode is .FourAirEthernet || cfg.topology_mode is .FourAirUsb4Pairing1) && cfg.pipeline_slots != 4u32 { fail RuntimeError.InvalidConfig { msg: "4-Air wired locks pipeline_slots=4 (use FiveAirWired / --5air for pipeline_slots=5)" } }
 }
 
-pub fn should_hold_partial_batch(ready: u64, target_b: u64, in_flight: u64, pipeline_slots: u64, held_ns: u64) -> bool {
-    target_b >= 2u64 && ready > 0u64 && ready < target_b && in_flight > 0u64 && (in_flight >= pipeline_slots || held_ns < COORD_BATCH_HOLD_MAX_NS)
+pub fn should_hold_partial_batch(ready: u64, target_b: u64, in_flight: u64, pipeline_slots: u64, held_ns: u64, hold_max_ns: u64 = COORD_BATCH_HOLD_MAX_NS) -> bool {
+    target_b >= 2u64 && ready > 0u64 && ready < target_b && in_flight > 0u64 && (in_flight >= pipeline_slots || held_ns < hold_max_ns)
 }
 priv fn coord_vocab_query(mode: str, queued: bool, inflight: u64, slots: u64, net: f64, queue: f64, cfg: qwen4_config.AneConfig) -> qwen4_ane.VocabOverlapQuery {
     let thr = cfg.decode_min_inflight_batches.to_u64()
@@ -372,9 +376,39 @@ priv fn coord_tx_loop(move st: CoordTxThreadStart) needs { std.os.Libc, std.task
     coord_drop_tx_start(CoordTxThreadStart { rx: move rx, downstream: move downstream, reset_seen: move reset_seen })
 }
 
+priv fn coord_rx_spin_us(cfg: CoordinatorConfig) -> u64 {
+    if cfg.topology_mode.is_wired() || cfg.wire_mode == "raw" { qwen4_wire.DEFAULT_WIRED_RX_SPIN_US } else { 0u64 }
+}
+priv fn coord_eff_tcp_buf_kb(cfg: CoordinatorConfig) -> u32 {
+    if cfg.topology_mode.is_wired() && cfg.tcp_buf_kb < 4096u32 { 4096u32 } else { cfg.tcp_buf_kb }
+}
+priv fn coord_eff_tcp_qos(cfg: CoordinatorConfig) -> str {
+    if (cfg.use_usb4 || cfg.topology_mode.uses_usb4()) && cfg.tcp_qos == "be" { "vo" } else { cfg.tcp_qos.clone() }
+}
+priv const COORD_RX_POOL_MAX_BYTES: u64 = 2_097_152u64
+priv const COORD_RX_POOL_MAX_SLOTS: u64 = 16u64
+priv fn coord_rx_pool_take(pool: view Shared<Mutex<Vec<Vec<u8>>>>, min_len: u64) -> Vec<u8> {
+    let got: Option<Vec<u8>> = Shared.with_mutex(pool) { mut v => match (try v.pop()) { .Ok(b) => .Some(move b), .Err(_) => .None } }
+    match move got {
+        .Some(b) => if b.len() < min_len { Vec.filled<u8>(min_len, 0u8) } else { move b },
+        .None => Vec.filled<u8>(min_len, 0u8),
+    }
+}
+priv fn coord_rx_pool_return(pool: view Shared<Mutex<Vec<Vec<u8>>>>, move buf: Vec<u8>) {
+    if buf.is_empty() || buf.len() > COORD_RX_POOL_MAX_BYTES { return }
+    Shared.with_mutex(pool) { mut v => if v.len() < COORD_RX_POOL_MAX_SLOTS { v.push(move buf) } }
+}
+
 priv struct CoordPongEvent { priv ping_id: u32, priv round: u32, priv recv_ns: u64 }
 priv struct CoordRestoreAck { priv old_rid: u32, priv new_rid: u32, priv ok: bool }
-priv struct CoordInboundReturn { priv frame: qwen4_wire.DecodedFrame, priv recv_ns: u64 }
+priv struct CoordInboundReturn {
+    priv frame: qwen4_wire.DecodedFrame, priv recv_ns: u64,
+    priv raw_payload: Vec<u8> = [], priv raw_h_off: u64 = 0u64, priv raw_h_len: u64 = 0u64,
+}
+priv fn coord_recycle_return(eng: CoordEngine, move ret: CoordInboundReturn) {
+    let CoordInboundReturn { raw_payload, .. } = move ret
+    coord_rx_pool_return(eng.rx_pool, move raw_payload)
+}
 priv linear struct CoordSubmittedReq { priv req_id: u64, priv input: GenerateInput, priv params: GenerateParams, priv delta_sink: std.sync.Sink<TokenDelta>, priv cancel: CancelFlag, priv wake: WakeHook }
 priv linear enum CoordEngineEvent {
     Submit { req: CoordSubmittedReq }, ReturnFrame { ret: CoordInboundReturn },
@@ -392,45 +426,78 @@ priv fn coord_drop_engine_event(move ev: CoordEngineEvent) {
     }
 }
 priv fn coord_send_engine_event(tx: std.sync.Sink<CoordEngineEvent>, move ev: CoordEngineEvent) -> bool { match tx.send(move ev) { .Ok(()) => true, .Err(.Closed { item }) | .Err(.Full { item }) => { coord_drop_engine_event(move item); false } } }
-priv linear struct CoordReaderStart { priv conn: std.os.Fd, priv stop: Shared<Atomic<bool>>, priv event_tx: std.sync.Sink<CoordEngineEvent>, priv pong_tx: std.sync.Sink<CoordPongEvent>, priv restore_tx: std.sync.Sink<CoordRestoreAck> }
+priv linear struct CoordReaderStart {
+    priv conn: std.os.Fd, priv stop: Shared<Atomic<bool>>, priv event_tx: std.sync.Sink<CoordEngineEvent>,
+    priv pong_tx: std.sync.Sink<CoordPongEvent>, priv restore_tx: std.sync.Sink<CoordRestoreAck>,
+    priv rx_pool: Shared<Mutex<Vec<Vec<u8>>>>, priv rx_spin_us: u64,
+}
 priv fn coord_drop_reader_start(move st: CoordReaderStart) needs { std.os.Libc } {
-    let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx } = move st; rt_close_fd_quiet(move conn); Shared.release_atomic<bool>(move stop); event_tx.release(); pong_tx.release(); restore_tx.release()
+    let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx, rx_pool, .. } = move st
+    rt_close_fd_quiet(move conn); Shared.release_atomic<bool>(move stop); event_tx.release(); pong_tx.release(); restore_tx.release(); Shared.release_mutex(move rx_pool)
 }
 priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.tasks.Tasks, SysmonSys } {
     let _ = pin_thread_for_role(.NetHot)
-    let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx } = move st
-    let raw_fd = conn.borrow().raw_fd(); let rx_slab = Vec.filled<u8>(266_240u64, 0u8); let hdr_buf: [u8; 18] = [0u8; 18]
-    while coord_poll_fd(raw_fd, stop, COORD_TCP_POLL_MS) > 0i32 {
-        let .Ok(hdr) = (try { qwen4_wire.recv_exact(conn.borrow(), mut hdr_buf)?; qwen4_wire.unpack_header(hdr_buf)? }) else { break }
-        let plen = hdr.payload_len.to_u64(); let big_buf: Vec<u8> = if plen > rx_slab.len() { Vec.filled<u8>(plen, 0u8) } else { [] }
-        let recv_ok = if plen == 0u64 { true } else if plen <= rx_slab.len() { (try qwen4_wire.recv_exact(conn.borrow(), mut rx_slab[0u64..plen])).is_ok() } else { (try qwen4_wire.recv_exact(conn.borrow(), mut big_buf)).is_ok() }
-        if !recv_ok { break }
+    let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx, rx_pool, rx_spin_us } = move st
+    let raw_fd = conn.borrow().raw_fd(); let hdr_buf: [u8; 18] = [0u8; 18]; let link_active = false
+    loop {
+        let have_hdr = if link_active && rx_spin_us > 0u64 {
+            match (try qwen4_wire.try_recv_exact_spin(conn.borrow(), mut hdr_buf, rx_spin_us)) { .Ok(v) => v, .Err(_) => break }
+        } else { false }
+        if !have_hdr {
+            link_active = false
+            if coord_poll_fd(raw_fd, stop, COORD_TCP_POLL_MS) <= 0i32 { break }
+            if (try qwen4_wire.recv_exact(conn.borrow(), mut hdr_buf, rx_spin_us)).is_err() { break }
+        }
+        let .Ok(hdr) = (try qwen4_wire.unpack_header(hdr_buf)) else { break }
+        let plen = hdr.payload_len.to_u64(); link_active = true
+        let payload: Vec<u8> = if plen == 0u64 { [] } else { coord_rx_pool_take(rx_pool, plen) }
+        if plen > 0u64 && (try qwen4_wire.recv_exact(conn.borrow(), mut payload[0u64..plen], rx_spin_us)).is_err() {
+            coord_rx_pool_return(rx_pool, move payload); break
+        }
         let recv_ns = std.sys.Clock.now(); let mt = hdr.msg_type
-        if mt == qwen4_wire.MSG_PONG { let _ = pong_tx.try_send(CoordPongEvent { ping_id: hdr.req_id, round: hdr.step_id, recv_ns }) }
-        else if mt == qwen4_wire.MSG_RESTORE_PREFIX { let _ = restore_tx.try_send(CoordRestoreAck { old_rid: hdr.req_id, new_rid: hdr.aux, ok: (hdr.flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8 }) }
-        else if mt == qwen4_wire.MSG_STEP || mt == qwen4_wire.MSG_STEP_BATCH {
-            let p_slice: [u8] = if plen == 0u64 { b"" } else if plen <= rx_slab.len() { rx_slab[0u64..plen] } else { big_buf.view_of() }
-            let .Ok(dec) = (try qwen4_wire.unpack_payload_par(mt, p_slice)) else { break }
-            let _ = coord_send_engine_event(event_tx, .ReturnFrame { ret: CoordInboundReturn { frame: qwen4_wire.DecodedFrame { header: hdr, batch_items: move dec.batch_items, tensors: move dec.tensors, meta: move dec.meta }, recv_ns } })
+        if mt == qwen4_wire.MSG_PONG {
+            coord_rx_pool_return(rx_pool, move payload); let _ = pong_tx.try_send(CoordPongEvent { ping_id: hdr.req_id, round: hdr.step_id, recv_ns })
+        } else if mt == qwen4_wire.MSG_RESTORE_PREFIX {
+            coord_rx_pool_return(rx_pool, move payload); let _ = restore_tx.try_send(CoordRestoreAck { old_rid: hdr.req_id, new_rid: hdr.aux, ok: (hdr.flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8 })
+        } else if mt == qwen4_wire.MSG_STEP || mt == qwen4_wire.MSG_STEP_BATCH {
+            let p_slice: [u8] = if plen == 0u64 { b"" } else { payload.view_of()[0u64..plen] }
+            if plen > 0u64 && qwen4_wire.try_parse_raw_bf16_view(mt, p_slice) is .Some(fast) {
+                let ret = CoordInboundReturn {
+                    frame: qwen4_wire.DecodedFrame { header: hdr, batch_items: move fast.batch_items, tensors: [], meta: move fast.meta },
+                    recv_ns, raw_payload: move payload, raw_h_off: fast.data_off, raw_h_len: fast.data_len,
+                }
+                let _ = coord_send_engine_event(event_tx, .ReturnFrame { ret: move ret })
+            } else {
+                let dec_res = try qwen4_wire.unpack_payload_par(mt, p_slice)
+                coord_rx_pool_return(rx_pool, move payload)
+                let .Ok(dec) = move dec_res else { break }
+                let _ = coord_send_engine_event(event_tx, .ReturnFrame { ret: CoordInboundReturn { frame: qwen4_wire.DecodedFrame { header: hdr, batch_items: move dec.batch_items, tensors: move dec.tensors, meta: move dec.meta }, recv_ns } })
+            }
+        } else {
+            coord_rx_pool_return(rx_pool, move payload)
         }
     }
-    coord_drop_reader_start(CoordReaderStart { conn: move conn, stop: move stop, event_tx: move event_tx, pong_tx: move pong_tx, restore_tx: move restore_tx })
+    coord_drop_reader_start(CoordReaderStart { conn: move conn, stop: move stop, event_tx: move event_tx, pong_tx: move pong_tx, restore_tx: move restore_tx, rx_pool: move rx_pool, rx_spin_us })
 }
-priv linear struct CoordReturnListenerStart { priv listener: std.os.Fd, priv buf_kb: u32, priv qos: str, priv stop: Shared<Atomic<bool>>, priv event_tx: std.sync.Sink<CoordEngineEvent>, priv pong_tx: std.sync.Sink<CoordPongEvent>, priv restore_tx: std.sync.Sink<CoordRestoreAck> }
+priv linear struct CoordReturnListenerStart {
+    priv listener: std.os.Fd, priv buf_kb: u32, priv qos: str, priv stop: Shared<Atomic<bool>>,
+    priv event_tx: std.sync.Sink<CoordEngineEvent>, priv pong_tx: std.sync.Sink<CoordPongEvent>,
+    priv restore_tx: std.sync.Sink<CoordRestoreAck>, priv rx_pool: Shared<Mutex<Vec<Vec<u8>>>>, priv rx_spin_us: u64,
+}
 priv fn coord_return_listener_loop(move st: CoordReturnListenerStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, SysmonSys } {
     let _ = pin_thread_for_role(.NetHot)
-    let CoordReturnListenerStart { listener, buf_kb, qos, stop, event_tx, pong_tx, restore_tx } = move st
+    let CoordReturnListenerStart { listener, buf_kb, qos, stop, event_tx, pong_tx, restore_tx, rx_pool, rx_spin_us } = move st
     let readers = Vec.new_linear<std.sys.Thread<()>>()
     while coord_poll_fd(listener.borrow().raw_fd(), stop, COORD_TCP_POLL_MS) > 0i32 {
         if (try qwen4_wire.accept_tcp(listener, buf_kb, qos)) is .Ok(conn) {
-            let rs = CoordReaderStart { conn: move conn, stop: stop.share(), event_tx: event_tx.share(), pong_tx: pong_tx.share(), restore_tx: restore_tx.share() }
+            let rs = CoordReaderStart { conn: move conn, stop: stop.share(), event_tx: event_tx.share(), pong_tx: pong_tx.share(), restore_tx: restore_tx.share(), rx_pool: rx_pool.share(), rx_spin_us }
             match std.sys.Thread.spawn(move rs, std.sys.Thread.Options { name: .Some("qwen4.coord.r3_rx") }, { move s => coord_return_reader_loop(move s) }) {
                 .Ok(th) => readers.push_linear(move th), .Err(err) => { let std.sys.Thread.SpawnError { arg, .. } = move err; coord_drop_reader_start(move arg) },
             }
         }
     }
     rt_close_fd_quiet(move listener); readers.drain_with { move th => std.sys.Thread.join(move th) }
-    Shared.release_atomic<bool>(move stop); event_tx.release(); pong_tx.release(); restore_tx.release()
+    Shared.release_atomic<bool>(move stop); event_tx.release(); pong_tx.release(); restore_tx.release(); Shared.release_mutex(move rx_pool)
 }
 priv linear struct CoordDownstreamAcceptStart { priv listener: std.os.Fd, priv buf_kb: u32, priv qos: str, priv stop: Shared<Atomic<bool>>, priv downstream: Shared<Mutex<CoordDownstreamState>> }
 priv fn coord_drop_down_accept(move st: CoordDownstreamAcceptStart) needs { std.os.Libc } {
@@ -468,7 +535,7 @@ priv fn coord_prefix_snap_free_opt(move opt: Option<CoordPrefixSnap>) needs { qw
 priv linear enum CoordStage { Live(qwen4_model.StageModel), Mock(CoordMockStage) }
 priv struct CoordBackendInfo {
     priv embed: Option<qwen4_model.QLinearWeights>, priv vocab_size: u64, priv stream_width: u64,
-    priv topology: str, priv has_mtp: bool, priv has_ane_vocab: bool, priv ane_vocab_fast_path: bool, priv is_live: bool,
+    priv topology: str, priv layer_split: str, priv has_mtp: bool, priv has_shortlist: bool, priv has_ane_vocab: bool, priv ane_vocab_fast_path: bool, priv is_live: bool,
 }
 @overflow(wrap) priv fn coord_mock_next_token(ms: CoordMockStage, pos: u64) -> i32 {
     if !ms.cfg.script_tokens.is_empty() { return if pos < ms.cfg.script_tokens.len() { ms.cfg.script_tokens[pos] } else { ms.cfg.eos_id } }
@@ -483,13 +550,15 @@ priv fn coord_mock_draft_token(ms: CoordMockStage, pos: u64) -> i32 {
     for _i in 0u64..vocab_size { dst.push(base_bf16) }
     if target_tok >= 0i32 && target_tok.to_u64() < vocab_size { dst[start + target_tok.to_u64()] = qwen4_sampler.f32_to_bf16_rne(12.0f32) }
 }
-priv fn coord_stage_live(move m: qwen4_model.StageModel) -> (CoordStage, CoordBackendInfo) {
+priv fn coord_stage_live(cfg: CoordinatorConfig, move m: qwen4_model.StageModel) -> (CoordStage, CoordBackendInfo) {
     let (has_ane_vocab, ane_vocab_fast_path) = match m.ane { .Some(a) => match a.vocab_lut4 { .Some(vl) => (true, vl.fast_path), .None => (false, false) }, .None => (false, false) }
-    let info = CoordBackendInfo { embed: m.weights.embed_tokens, vocab_size: m.weights.config.vocab_size.to_u64(), stream_width: m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64(), topology: m.topology.clone(), has_mtp: m.weights.mtp.is_some(), has_ane_vocab, ane_vocab_fast_path, is_live: true }
+    let has_shortlist = m.shortlist_buf.is_some() && !m.use_full_mtp_vocab
+    let layer_split = qwen4_config.resolve_layer_split_label(cfg.profile.sharding, cfg.stage_dir, m.weights.layers.len().to_u32(), m.weights.config.num_hidden_layers, cfg.world_size())
+    let info = CoordBackendInfo { embed: m.weights.embed_tokens, vocab_size: m.weights.config.vocab_size.to_u64(), stream_width: m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64(), topology: m.topology.clone(), layer_split: move layer_split, has_mtp: m.weights.mtp.is_some(), has_shortlist, has_ane_vocab, ane_vocab_fast_path, is_live: true }
     (.Live(move m), move info)
 }
-priv fn coord_stage_mock(move ms: CoordMockStage) -> (CoordStage, CoordBackendInfo) {
-    let info = CoordBackendInfo { embed: .None, vocab_size: ms.cfg.vocab_size.to_u64(), stream_width: ms.cfg.stream_width.to_u64(), topology: "F", has_mtp: true, has_ane_vocab: ms.cfg.enable_ane_vocab, ane_vocab_fast_path: ms.cfg.ane_fast_path, is_live: false }
+priv fn coord_stage_mock(cfg: CoordinatorConfig, move ms: CoordMockStage) -> (CoordStage, CoordBackendInfo) {
+    let info = CoordBackendInfo { embed: .None, vocab_size: ms.cfg.vocab_size.to_u64(), stream_width: ms.cfg.stream_width.to_u64(), topology: "F", layer_split: cfg.profile.sharding.split_label.clone(), has_mtp: true, has_shortlist: false, has_ane_vocab: ms.cfg.enable_ane_vocab, ane_vocab_fast_path: ms.cfg.ane_fast_path, is_live: false }
     (.Mock(move ms), move info)
 }
 priv fn coord_unwrap_live_caches(move caches: Vec<CoordReqCache>) -> (Vec<qwen4_model.SequenceCache>, bool) {
@@ -648,12 +717,12 @@ priv fn coord_send_embeddings(shared: view Shared<Mutex<CoordDownstreamState>>, 
     }
     if !coord_send_tx_job(tx, .EncodedActivation { hdr: qwen4_wire.FrameHeader { flags, ..hdr }, items: std.slice.to_vec(items), h_bf16: move h_out, shape: shape_out, codec, meta: move meta_out, conn_epoch: epoch_out }) { fail RuntimeError.ChannelClosed { msg: "coordinator TX thread closed" } }
 }
-priv fn coord_stage_forward_coda(mut stage: CoordStage, move caches: Vec<CoordReqCache>, h_in: [u16], batch: u32, seq_len: u32, last_only_logits: bool, is_verify: bool, skip_head: bool, greedy: bool, gen_offsets: [u64], need_raw_hidden: bool = true, retain_hidden_gpu: bool = false) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput) needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+priv fn coord_stage_forward_coda(mut stage: CoordStage, move caches: Vec<CoordReqCache>, h_in: [u16], batch: u32, seq_len: u32, last_only_logits: bool, is_verify: bool, skip_head: bool, greedy: bool, gen_offsets: [u64], need_raw_hidden: bool = true, retain_hidden_gpu: bool = false, h_in_raw: Option<[u8]> = .None) -> (Vec<CoordReqCache>, qwen4_model.CodaOutput) needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     match move stage {
         .Live(m) => {
             let (live_c, ok) = coord_unwrap_live_caches(move caches)
             if !ok { for sc0 in move live_c { sc0.free_all() }; stage = .Live(move m); fail RuntimeError.InvalidState { msg: "mock cache passed to live stage" } }
-            let res = try m.forward_coda_sampled(mut live_c.view_of_mut(), h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy, need_raw_hidden, retain_hidden_gpu)
+            let res = try m.forward_coda_sampled(mut live_c.view_of_mut(), h_in, batch, seq_len, last_only_logits, is_verify, skip_head, greedy, need_raw_hidden, retain_hidden_gpu, h_in_raw)
             stage = .Live(move m); let restored = coord_wrap_live_caches(move live_c)
             match move res { .Ok(out) => (move restored, move out), .Err(me) => { for rc in move restored { coord_cache_free(move rc) }; fail RuntimeError.Model { err: me } } }
         },
@@ -768,13 +837,13 @@ priv linear struct CoordEngine {
     priv vocab_sched: qwen4_ane.WiredOverlapScheduler = qwen4_ane.WiredOverlapScheduler.new(4u8), priv vocab_completed: u64 = 0u64, priv vocab_failed: u64 = 0u64, priv coda_during_vocab: u64 = 0u64, priv vocab_rids: Vec<u64> = [],
     priv sampler_scratch: qwen4_sampler.SamplerScratch, priv shared_ngram: qwen4_sampler.SharedNgramCache,
     priv eos_ids: Vec<i32>, priv loop_nudge_toks: Vec<i32>, priv soft_nudge_toks: Vec<i32>, priv force_close_toks: Vec<i32>,
-    priv prefix_disk: Option<qwen4_prefix_disk.SpillSink>, priv downstream: Shared<Mutex<CoordDownstreamState>>, priv tx_sink: Option<std.sync.Sink<CoordTxJob>>, priv tx_reset_seen: Shared<Atomic<bool>>,
+    priv prefix_disk: Option<qwen4_prefix_disk.SpillSink>, priv downstream: Shared<Mutex<CoordDownstreamState>>, priv tx_sink: Option<std.sync.Sink<CoordTxJob>>, priv tx_reset_seen: Shared<Atomic<bool>>, priv rx_pool: Shared<Mutex<Vec<Vec<u8>>>>,
     priv event_rx: std.sync.Channel<CoordEngineEvent>, priv pong_rx: std.sync.Channel<CoordPongEvent>, priv restore_rx: std.sync.Channel<CoordRestoreAck>,
     priv waiting: Vec<CoordActiveReq>, priv active: Vec<CoordActiveReq>, priv in_flight: Vec<CoordInFlightStep> = [], priv in_flight_batches: Vec<CoordInFlightBatch> = [],
     priv r3_inbox: Vec<CoordInboundReturn> = [], priv r3_batch_inbox: Vec<CoordInboundReturn> = [], priv ram_prefixes: Vec<CoordRamPrefixEntry> = [], priv disk_prefixes: Vec<CoordDiskPrefixEntry> = [],
     priv tap_subs: Vec<CoordTapSub>, priv group_hold_since_ns: Map<u64, u64>,
     priv scratch_rids: Vec<u64> = [], priv scratch_held_rids: Vec<u64> = [], priv scratch_flat_toks: Vec<i32> = [], priv scratch_batch_items: Vec<qwen4_wire.BatchItem> = [],
-    priv scratch_sample_hist: Vec<i32> = [], priv scratch_verify_preds: Vec<i32> = [],
+    priv scratch_sample_hist: Vec<i32> = [], priv scratch_verify_preds: Vec<i32> = [], priv scratch_rx_raw: Vec<u8> = [],
     priv scratch_deltas: Vec<qwen4_tokenizer.StreamDelta> = [], priv scratch_tx_payload: std.bytes.Bytes,
     priv next_tap_id: u64 = 1u64, priv next_batch_id: u32 = 1u32, priv next_ping_id: u32 = 1u32, priv next_fallback_rid: u64 = 1_000_000_000u64,
     priv started_ns: u64, priv last_activity_ns: u64, priv last_prune_ns: u64, priv last_r0_sysmon_ns: u64 = 0u64,
@@ -818,7 +887,7 @@ priv fn coord_use_vocab(mut eng: CoordEngine, queued: bool) -> bool needs { std.
     if eng.vocab_job.is_some() { return false }
     if eng.live_cfg.ane_decode == "off" || !eng.info.has_ane_vocab { eng.vocab_sched.reset(); return false }
     let q = coord_vocab_query(eng.live_cfg.ane_decode, queued, eng.in_flight.len() + eng.in_flight_batches.len(), eng.live_cfg.pipeline_slots.to_u64(), eng.net_ms_ema, eng.r0_q_ms_ema, eng.cfg.profile.ane)
-    eng.vocab_sched.decide(q, eng.info.ane_vocab_fast_path, false)
+    eng.vocab_sched.decide(q, eng.info.ane_vocab_fast_path, eng.info.has_shortlist)
 }
 priv fn coord_return_caches(mut eng: CoordEngine, rids: [u64], move caches: Vec<CoordReqCache>) needs { qwen4_metal.MetalSys } {
     let i = 0u64
@@ -830,7 +899,12 @@ priv fn coord_fail_req_by_id(mut eng: CoordEngine, rid: u64, msg: str) needs { s
 
 priv fn coord_send_ring_frame(mut eng: CoordEngine, hdr: qwen4_wire.FrameHeader, payload: [u8]) needs { std.os.Libc, std.sys.Fs, qwen4_metal.MetalSys } fails { RuntimeError } {
     if eng.cfg.topology_mode.is_standalone() { return }
-    let .Some(tx) = eng.tx_sink else { fail RuntimeError.ChannelClosed { msg: "coordinator TX thread closed" } }
+    let .Some(tx) = eng.tx_sink else {
+        // Direct zero-hop TCP send for 4-Air/5-Air token frames (no thread wakeup or [u8; 256] copy).
+        let did_reset = Shared.with_mutex(eng.downstream) { mut ds => coord_downstream_send(mut ds, hdr, payload)? }
+        if did_reset { coord_clear_all_prefixes(mut eng) }
+        return
+    }
     if hdr.msg_type == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 { Shared.with_mutex(eng.downstream) { mut st => st.embed_ids = embed_ids_new(); st.conn_epoch += 1u64 } }
     if hdr.msg_type == qwen4_wire.MSG_PING || hdr.msg_type == qwen4_wire.MSG_RESTORE_PREFIX {
         let rch = std.sync.Channel.new<Result<bool, RuntimeError>>(1u64); let rtx = rch.sink()
@@ -938,6 +1012,12 @@ priv fn coord_apply_prefix_hit(mut r: CoordActiveReq, best_len: u64, mtp_off: u3
 priv fn coord_reset_req_fields(mut req: CoordActiveReq, fallback_rid: u64) { req.req_id = fallback_rid; req.prefill_pos = 0u64; req.cached_prefix_tokens = 0u64; req.mtp_hist_offset = 0u32; req.mtp_pending_hidden = [] }
 priv fn coord_finish_prefill_first_tok(mut eng: CoordEngine, ai: u64, first_tok: i32, has_other_q: bool) -> bool needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     eng.active[ai].prefill_done = true; eng.active[ai].t_prefill_end_ns = std.sys.Clock.now()
+    if eng.active[ai].use_mtp {
+        let sl = std.mem.replace(mut eng.scratch_flat_toks, [])
+        coord_collect_shortlist_into(eng, [ai], [first_tok], mut sl)
+        coord_stage_update_shortlist(mut eng.stage, sl.view_of())
+        eng.scratch_flat_toks = move sl
+    }
     let (ft, done) = coord_emit_tokens(mut eng, ai, [first_tok]); if done { return true }
     eng.active[ai].t_dec0_ns = std.sys.Clock.now(); eng.active[ai].pending_anchor = .Some(ft)
     if eng.active[ai].use_mtp { let pend_h = std.mem.replace(mut eng.active[ai].mtp_pending_hidden, []); coord_mtp_draft_single(mut eng, ai, pend_h.view_of(), [ft], has_other_q) }
@@ -1279,13 +1359,22 @@ priv fn coord_mtp_draft_single(mut eng: CoordEngine, ai: u64, acc_h: [u16], acc_
     eng.active[ai].pending_drafts.clear(); let td0 = std.sys.Clock.now(); if !eng.active[ai].use_mtp || acc_toks.is_empty() { return }
     let eff_req_dk = coord_eff_draft_k(eng, eng.active[ai].draft_k); if eff_req_dk == 0u32 { return }
     let sl = eng.active[ai].spec_lane; if sl.in_grammar_or_constrained || sl.exclude_eos_next || sl.remaining_tokens <= 1u32 { return }
-    let active_cnt_i = eng.active.len().to_i32(); let eff_k_i = eng.active[ai].adaptive_k.next_k(active_cnt_i, eng.live_cfg.adaptive_k0_at.to_i32(), eff_req_dk.to_i32())
+    let active_cnt_i = eng.active.len().to_i32()
     let est_b = coord_target_batch(eng.active.len(), eng.active.len(), eng.live_cfg.pipeline_slots.to_u64(), coord_eff_micro_batch_max(eng).to_u64())
-    if est_b > 2u64 && eff_k_i > 3i32 { eff_k_i = 3i32 }
-    if (eff_k_i <= 0i32 || !sl.is_eligible()) && (eng.active[ai].rounds % 6u64) == 0u64 && eff_req_dk > 0u32 {
+    let wired = eng.cfg.topology_mode.is_wired()
+    let eff_k_i = if wired && est_b <= 1u64 {
+        eng.active[ai].adaptive_k.recommended_single_k_cost_aware(eff_req_dk, eng.cfg.world_size()).to_i32()
+    } else {
+        let rk = eng.active[ai].adaptive_k.next_k(active_cnt_i, eng.live_cfg.adaptive_k0_at.to_i32(), eff_req_dk.to_i32())
+        if wired && est_b >= 2u64 && eng.active[ai].rounds < eng.active[ai].adaptive_k.config.warmup_rounds.to_u64() {
+            let warm_cap = if est_b == 2u64 { 3i32 } else { 1i32 }
+            if rk > warm_cap { warm_cap } else { rk }
+        } else if est_b > 2u64 && rk > 3i32 { 3i32 } else { rk }
+    }
+    if (eff_k_i <= 0i32 || !sl.is_eligible()) && (eng.active[ai].rounds % 4u64) == 0u64 && eff_req_dk > 0u32 {
         if !sl.is_eligible() { eng.active[ai].spec_lane.accept_ema = 1.40f64 }
-        let k1_probe = eng.active[ai].adaptive_k.config.k1_ema_thresh.to_f64() + 0.05f64
-        if eng.active[ai].adaptive_k.accept_ema < k1_probe { eng.active[ai].adaptive_k.accept_ema = k1_probe }; eff_k_i = 1i32
+        eng.active[ai].adaptive_k.nudge_prob_floor(eng.active[ai].adaptive_k.config.k2_ema_thresh.to_f64())
+        eff_k_i = 1i32
     }
     let hist_off = eng.active[ai].mtp_hist_offset
     if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c) { coord_cache_trim_mtp_to(mut c, hist_off); eng.active[ai].cache = .Some(move c) } else { return }
@@ -1299,10 +1388,12 @@ priv fn coord_mtp_draft_single(mut eng: CoordEngine, ai: u64, acc_h: [u16], acc_
             eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(td0, std.sys.Clock.now()); for j in 0u64..raw_pl.to_u64() { eng.active[ai].pending_drafts.push(pl_out[j]) }; return
         }
     }
-    if eff_k_i <= 0i32 || !eng.active[ai].spec_lane.is_eligible() { return }
+    if eff_k_i <= 0i32 || !eng.active[ai].spec_lane.is_eligible() {
+        coord_prime_mtp_single(mut eng, ai, acc_h, acc_toks, false, true, coda_off); return
+    }
     let rem_k = eng.active[ai].spec_lane.remaining_tokens - 1u32
     let planned_k = if eff_k_i.to_u32() > 3u32 { if eff_k_i.to_u32() < rem_k { eff_k_i.to_u32() } else { rem_k } } else { plan_decode_microbatch([eng.active[ai].spec_lane], 1u32, eff_k_i.to_u32()).draft_k(0u64) }
-    if planned_k == 0u32 { return }
+    if planned_k == 0u32 { coord_prime_mtp_single(mut eng, ai, acc_h, acc_toks, false, true, coda_off); return }
     let (rid, gen_off) = (eng.active[ai].req_id, eng.active[ai].generated.len())
     let .Some(c0) = std.mem.replace(mut eng.active[ai].cache, .None) else { return }
     let co_arr: [u32; 1] = [coda_off ?? 0u32]
@@ -1333,7 +1424,7 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
         let eff_req_dk = coord_eff_draft_k(eng, eng.active[ai].draft_k)
         let base_lk = if wired && lanes.len() <= 2u64 { eff_req_dk } else if eff_req_dk < pk { eff_req_dk } else { pk }
         let eff_lk = if base_lk < rem - 1u32 { base_lk } else { rem - 1u32 }; if eff_lk < target_k { target_k = eff_lk }
-        rate_sum += eng.active[ai].adaptive_k.accept_ema; if eng.active[ai].spec_lane.rounds < min_rounds { min_rounds = eng.active[ai].spec_lane.rounds }
+        rate_sum += eng.active[ai].adaptive_k.token_accept_prob(); if eng.active[ai].spec_lane.rounds < min_rounds { min_rounds = eng.active[ai].spec_lane.rounds }
         elig.push((i, ai)); elig_lanes.push(eng.active[ai].spec_lane)
     }
     if elig.is_empty() { return }
@@ -1343,7 +1434,10 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
     let max_k_m = if (m_cap / n_elig) > 1u32 { (m_cap / n_elig) - 1u32 } else { 0u32 }; if target_k > max_k_m { target_k = max_k_m }
     if target_k >= 1u32 {
         let tr = eng.active[fai].adaptive_k
-        if min_rounds >= tr.config.warmup_rounds.to_u64() { tr.accept_ema = rate_sum / elig.len().to_f64() }
+        if min_rounds >= tr.config.warmup_rounds.to_u64() {
+            tr.accept_ema = rate_sum / elig.len().to_f64()
+            tr.total_proposed = 0u64
+        }
         // At B<=2 on wired rings when configured for K=4 (e.g. usb4_2x2), unlock K=5 as the cost-model
         // ceiling so the M1 cost model can skip the K=4 (L=5, BM=16) dead zone and jump K=3 <-> K=5 directly.
         let cost_cap_k = target_k
@@ -1360,10 +1454,10 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
         if rec_k == 0u32 {
             // Periodic recovery probe mirrors coord_mtp_draft_single so wired K=0 backoff never latches off permanently.
             let probe = false
-            for (_, ai) in elig { if (eng.active[ai].rounds % 6u64) == 0u64 { probe = true; break } }
+            for (_, ai) in elig { if (eng.active[ai].rounds % 4u64) == 0u64 { probe = true; break } }
             if probe {
-                let k1_probe = tr.config.k1_ema_thresh.to_f64() + 0.05f64
-                for (_, ai) in elig { if eng.active[ai].adaptive_k.accept_ema < k1_probe { eng.active[ai].adaptive_k.accept_ema = k1_probe } }
+                let k2_probe = tr.config.k2_ema_thresh.to_f64()
+                for (_, ai) in elig { eng.active[ai].adaptive_k.nudge_prob_floor(k2_probe) }
                 target_k = 1u32
             } else {
                 target_k = 0u32
@@ -1372,8 +1466,11 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
     }
     let mtp_sel: Vec<(u64, u64)> = []; let pl_sel: Vec<(u64, u64)> = []
     if target_k == 0u32 {
-        // Still allow free CPU prompt-lookup and prime MTP KV (p_cnt == 0 -> skip_head_all) so mtp_hist_offset stays synced.
-        for (idx, ai) in elig { let _ = coord_cpu_extend_exact(mut eng, ai, 1u64); pl_sel.push((idx, ai)) }
+        // Keep B>=2 waves phase-locked (do not shatter batch with single-lane PL hits); still prime MTP KV so mtp_hist_offset stays synced.
+        for (idx, ai) in elig {
+            if elig.len() == 1u64 { let _ = coord_cpu_extend_exact(mut eng, ai, 1u64) }
+            pl_sel.push((idx, ai))
+        }
     } else {
         // Probe CPU prompt-lookup across all eligible lanes first (0.000 ms GPU).
         // When target_k > 3 (e.g. B=2 K=5) and any lane gets a >=3-token partial prompt-lookup hit,
@@ -1437,7 +1534,7 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
     qwen4_sampler.sample_logits_bf16(row, hist[off..hist.len()], eng.dry_breakers.view_of(), sp, mut eng.sampler_scratch)
 }
 @inline(always) priv fn coord_sample_one(mut eng: CoordEngine, ai: u64, out: qwen4_model.CodaOutput, row_idx: u64) -> i32 { let g = coord_req_is_pure_greedy(eng.active[ai]); coord_sample_row(mut eng, ai, out, row_idx, .None, g) }
-priv fn coord_sample_verify_rows_into(mut eng: CoordEngine, ai: u64, out: qwen4_model.CodaOutput, start: u64, proposals: [i32], mut preds: Vec<i32>) {
+priv fn coord_sample_verify_rows_into(mut eng: CoordEngine, ai: u64, out: qwen4_model.CodaOutput, start: u64, proposals: [i32], mut preds: Vec<i32>, stop_on_mismatch: bool = false) {
     let (count, greedy, last_n) = (proposals.len() + 1u64, coord_req_is_pure_greedy(eng.active[ai]), eng.active[ai].dry_penalty_last_n.to_u64())
     preds.clear()
     let hist = std.mem.replace(mut eng.scratch_sample_hist, []); hist.clear()
@@ -1448,13 +1545,15 @@ priv fn coord_sample_verify_rows_into(mut eng: CoordEngine, ai: u64, out: qwen4_
     }
     for i in 0u64..count {
         if !greedy && i > 0u64 { hist.push(proposals[i - 1u64]) }
-        preds.push(coord_sample_row(mut eng, ai, out, start + i, if greedy { .None } else { .Some(hist.view_of()) }, greedy))
+        let tok = coord_sample_row(mut eng, ai, out, start + i, if greedy { .None } else { .Some(hist.view_of()) }, greedy)
+        preds.push(tok)
+        if stop_on_mismatch && i < proposals.len() && tok != proposals[i] { break }
     }
     eng.scratch_sample_hist = move hist
 }
 priv fn coord_verify_step_tokens(mut eng: CoordEngine, ai: u64, out: qwen4_model.CodaOutput, start: u64, step_tokens: [i32], defer_commit: bool = false) -> CoordVerifyOutcome needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys } fails { RuntimeError } {
     let preds = std.mem.replace(mut eng.scratch_verify_preds, [])
-    coord_sample_verify_rows_into(mut eng, ai, out, start, step_tokens[1u64..step_tokens.len()], mut preds)
+    coord_sample_verify_rows_into(mut eng, ai, out, start, step_tokens[1u64..step_tokens.len()], mut preds, true)
     let res = try coord_accept_verify_tokens(mut eng, ai, step_tokens, preds.view_of(), defer_commit)
     eng.scratch_verify_preds = move preds
     res?
@@ -1611,9 +1710,13 @@ priv fn coord_extract_h_bf16(tensors: [qwen4_wire.WireTensor]) -> [u16] from { t
     for i in 0u64..tensors.len() { if tensors[i].name == "h" { match tensors[i].data { .Bf16 { values } => return values.view_of(), _ => fail RuntimeError.InvalidState { msg: "wire tensor 'h' is not BF16" } } } }
     fail RuntimeError.InvalidState { msg: "missing 'h' tensor in return frame" }
 }
-priv fn coord_run_coda_timed(mut eng: CoordEngine, rids: [u64], move caches: Vec<CoordReqCache>, h_in: [u16], seq_len: u32, last_only_logits: bool, is_verify: bool, skip_head: bool, greedy: bool, gen_offsets: [u64], need_raw_hidden: bool, retain_hidden_gpu: bool = false) -> (qwen4_model.CodaOutput, f64, u64, u64) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+priv fn coord_return_h_elems(ret: CoordInboundReturn) -> u64 fails { RuntimeError } {
+    if ret.raw_h_len > 0u64 { return ret.raw_h_len / 2u64 }
+    coord_extract_h_bf16(ret.frame.tensors.view_of())?.len()
+}
+priv fn coord_run_coda_timed(mut eng: CoordEngine, rids: [u64], move caches: Vec<CoordReqCache>, h_in: [u16], seq_len: u32, last_only_logits: bool, is_verify: bool, skip_head: bool, greedy: bool, gen_offsets: [u64], need_raw_hidden: bool, retain_hidden_gpu: bool = false, h_in_raw: Option<[u8]> = .None) -> (qwen4_model.CodaOutput, f64, u64, u64) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     let t0 = std.sys.Clock.now(); if eng.vocab_job is .Some(job) && !job.poll() { eng.coda_during_vocab += 1u64 }
-    let (rest, out) = coord_stage_forward_coda(mut eng.stage, move caches, h_in, rids.len().to_u32(), seq_len, last_only_logits, is_verify, skip_head, greedy, gen_offsets, need_raw_hidden, retain_hidden_gpu)?
+    let (rest, out) = coord_stage_forward_coda(mut eng.stage, move caches, h_in, rids.len().to_u32(), seq_len, last_only_logits, is_verify, skip_head, greedy, gen_offsets, need_raw_hidden, retain_hidden_gpu, h_in_raw)?
     coord_return_caches(mut eng, rids, move rest); let t1 = std.sys.Clock.now(); (move out, if out.gpu_ms > 0.0f64 { out.gpu_ms } else { coord_elapsed_ms(t0, t1) }, t0, t1)
 }
 priv fn coord_dispatch_unlocked_vocab(mut eng: CoordEngine) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
@@ -1623,11 +1726,11 @@ priv fn coord_dispatch_unlocked_vocab(mut eng: CoordEngine) needs { std.Unsafe, 
     let max_inf = if cfg_inf == 0u64 || p_slots == 0u64 { 1u64 } else if cfg_inf < p_slots { cfg_inf } else { p_slots }
     if eng.in_flight.len() + eng.in_flight_batches.len() < max_inf { let _ = coord_dispatch_ready(mut eng, max_inf, p_slots) }
 }
-priv fn coord_handle_completed_step(mut eng: CoordEngine, step: CoordInFlightStep, ret: CoordInboundReturn) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
-    let .Some(ai) = coord_find_active_idx(eng.active.view_of(), step.req_id) else { return }
+priv fn coord_handle_completed_step(mut eng: CoordEngine, step: CoordInFlightStep, move ret: CoordInboundReturn) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    let .Some(ai) = coord_find_active_idx(eng.active.view_of(), step.req_id) else { coord_recycle_return(eng, move ret); return }
     if step.kind is .Prefill { if eng.active[ai].prefill_inflight > 0u32 { eng.active[ai].prefill_inflight -= 1u32 }; if eng.active[ai].prefill_inflight == 0u32 { eng.active[ai].busy = false } } else { eng.active[ai].busy = false }
-    if eng.active[ai].cache.is_none() || eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished { return }
-    let (h_in, seq_len) = (coord_extract_h_bf16(ret.frame.tensors.view_of())?, step.tokens.len().to_u32())
+    if eng.active[ai].cache.is_none() || eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished { coord_recycle_return(eng, move ret); return }
+    let seq_len = step.tokens.len().to_u32()
     let is_verify = step.kind is .Decode && eng.active[ai].use_mtp && step.tokens.len() > 1u64
     let (skip_head, last_only) = (step.kind is .Prefill && !step.is_final_prefill, (step.kind is .Prefill && step.is_final_prefill) || (step.kind is .Inject) || !is_verify)
     let prime_off: Option<u64> = if !eng.active[ai].use_mtp || !(step.kind is .Prefill) { .None } else {
@@ -1635,9 +1738,21 @@ priv fn coord_handle_completed_step(mut eng: CoordEngine, step: CoordInFlightSte
         if tail > 0u64 && plen > tail { let ts = plen - tail; if step.chunk_start + step.tokens.len() > ts { .Some(if ts > step.chunk_start { ts - step.chunk_start } else { 0u64 }) } else { .None } } else { .Some(0u64) }
     }
     let retain_gpu_h = (step.kind is .Decode) && eng.active[ai].use_mtp
-    let .Some(c) = std.mem.replace(mut eng.active[ai].cache, .None) else { return }
-    let (out, r0_ms, t0, t1) = coord_run_coda_timed(mut eng, [step.req_id], [move c], h_in, seq_len, last_only, is_verify, skip_head, coord_req_is_pure_greedy(eng.active[ai]), [eng.active[ai].generated.len()], eng.active[ai].use_mtp && (!(step.kind is .Prefill) || prime_off.is_some()), retain_gpu_h)?
-    let st_timing = coord_ingest_step_meta(mut eng, ret.frame.meta.view_of(), coord_elapsed_ms(step.t_send_ns, t1), r0_ms, coord_elapsed_ms(ret.recv_ns, t0))
+    let .Some(c) = std.mem.replace(mut eng.active[ai].cache, .None) else { coord_recycle_return(eng, move ret); return }
+    let need_rh = eng.active[ai].use_mtp && (!(step.kind is .Prefill) || prime_off.is_some())
+    let is_greedy = coord_req_is_pure_greedy(eng.active[ai]); let gen_len0 = eng.active[ai].generated.len()
+    let coda_res: Result<(qwen4_model.CodaOutput, f64, u64, u64), RuntimeError> = if ret.raw_h_len > 0u64 {
+        try coord_run_coda_timed(mut eng, [step.req_id], [move c], [], seq_len, last_only, is_verify, skip_head, is_greedy, [gen_len0], need_rh, retain_gpu_h, .Some(ret.raw_payload.view_of()[ret.raw_h_off..(ret.raw_h_off + ret.raw_h_len)]))
+    } else {
+        match (try coord_extract_h_bf16(ret.frame.tensors.view_of())) {
+            .Ok(h_in) => try coord_run_coda_timed(mut eng, [step.req_id], [move c], h_in, seq_len, last_only, is_verify, skip_head, is_greedy, [gen_len0], need_rh, retain_gpu_h),
+            .Err(e) => { coord_return_caches(mut eng, [step.req_id], [move c]); .Err(e) },
+        }
+    }
+    let ret_meta = std.mem.replace(mut ret.frame.meta, []); let ret_recv_ns = ret.recv_ns
+    coord_recycle_return(eng, move ret)
+    let (out, r0_ms, t0, t1) = coda_res?
+    let st_timing = coord_ingest_step_meta(mut eng, ret_meta.view_of(), coord_elapsed_ms(step.t_send_ns, t1), r0_ms, coord_elapsed_ms(ret_recv_ns, t0))
     let (sw, has_other_q) = (eng.info.stream_width, !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty())
     if coord_collect_vocab(mut eng) { coord_dispatch_unlocked_vocab(mut eng) }
     let .Some(ai) = coord_find_active_idx(eng.active.view_of(), step.req_id) else { return }
@@ -1678,16 +1793,32 @@ priv fn coord_batch_items_match(bs: CoordInFlightBatch, ret: CoordInboundReturn)
     if bs.steps.len() != ret.frame.batch_items.len() { return false }
     for i in 0u64..bs.steps.len() { let it = ret.frame.batch_items[i]; if it.req_id != bs.steps[i].req_id.to_u32() || it.step_id != bs.steps[i].step_id { return false } }; true
 }
-priv fn coord_handle_completed_batch(mut eng: CoordEngine, bstep: CoordInFlightBatch, ret: CoordInboundReturn, extra: Option<CoordInboundReturn>) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
-    if extra.is_none() && !coord_batch_items_match(bstep, ret) { fail RuntimeError.InvalidState { msg: "mismatched batch return IDs for batch ${bstep.batch_id}" } }
-    let (t_now_ns, first) = (std.sys.Clock.now(), coord_extract_h_bf16(ret.frame.tensors.view_of())?); let (r0_q_ms, both): (f64, Vec<u16>) = (coord_elapsed_ms(ret.recv_ns, t_now_ns), [])
-    if extra is .Some(second) {
-        let more = coord_extract_h_bf16(second.frame.tensors.view_of())?; if first.len() != more.len() || bstep.steps.len() != 4u64 { fail RuntimeError.InvalidState { msg: "mismatched decode pairs" } }
-        both = Vec.filled<u16>(first.len() * 2u64, 0u16); let _ = std.slice.copy_from(mut both[0u64..first.len()], first); let _ = std.slice.copy_from(mut both[first.len()..both.len()], more)
+priv fn coord_handle_completed_batch(mut eng: CoordEngine, bstep: CoordInFlightBatch, move ret: CoordInboundReturn, move extra: Option<CoordInboundReturn>) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    if extra.is_none() && !coord_batch_items_match(bstep, ret) {
+        coord_recycle_return(eng, move ret)
+        if move extra is .Some(ex) { coord_recycle_return(eng, move ex) }
+        fail RuntimeError.InvalidState { msg: "mismatched batch return IDs for batch ${bstep.batch_id}" }
     }
-    let (h_in, b_cnt) = (if both.is_empty() { first } else { both.view_of() }, bstep.steps.len()); if b_cnt == 0u64 { return }
-    let (seq_len, sw) = (bstep.steps[0u64].tokens.len().to_u32(), eng.info.stream_width); let row_elems = seq_len.to_u64() * sw
-    if h_in.len() != b_cnt * row_elems { fail RuntimeError.InvalidState { msg: "invalid batch activation length" } }
+    let t_now_ns = std.sys.Clock.now(); let r0_q_ms = coord_elapsed_ms(ret.recv_ns, t_now_ns)
+    let b_cnt = bstep.steps.len()
+    if b_cnt == 0u64 {
+        coord_recycle_return(eng, move ret)
+        if move extra is .Some(ex) { coord_recycle_return(eng, move ex) }
+        return
+    }
+    let (seq_len, sw) = (bstep.steps[0u64].tokens.len().to_u32(), eng.info.stream_width)
+    let row_elems = seq_len.to_u64() * sw; let row_bytes = row_elems * 2u64
+    let both_raw = ret.raw_h_len > 0u64 && match extra { .Some(second) => second.raw_h_len > 0u64, .None => true }
+    let expect_elems = b_cnt * row_elems
+    if both_raw {
+        let total_raw_bytes = ret.raw_h_len + match extra { .Some(second) => second.raw_h_len, .None => 0u64 }
+        let bad_join = match extra { .Some(second) => ret.raw_h_len != second.raw_h_len || b_cnt != 4u64, .None => false }
+        if bad_join || total_raw_bytes != expect_elems * 2u64 {
+            coord_recycle_return(eng, move ret)
+            if move extra is .Some(ex) { coord_recycle_return(eng, move ex) }
+            fail RuntimeError.InvalidState { msg: if bad_join { "mismatched decode pairs" } else { "invalid batch activation length" } }
+        }
+    }
     let live_rids = Vec.with_capacity<u64>(b_cnt); let step_indices = Vec.with_capacity<u64>(b_cnt); let caches = Vec.with_capacity<CoordReqCache>(b_cnt); let goffs = Vec.with_capacity<u64>(b_cnt); let (greedy, any_use_mtp) = (true, false)
     for bi in 0u64..b_cnt {
         let rid = bstep.steps[bi].req_id
@@ -1698,12 +1829,72 @@ priv fn coord_handle_completed_batch(mut eng: CoordEngine, bstep: CoordInFlightB
             }
         }
     }
-    if caches.is_empty() { return }
-    let filtered: Vec<u16> = []
-    if live_rids.len() < b_cnt { filtered = Vec.filled<u16>(live_rids.len() * row_elems, 0u16); for i in 0u64..live_rids.len() { let src = step_indices[i] * row_elems; let _ = std.slice.copy_from(mut filtered[(i * row_elems)..((i + 1u64) * row_elems)], h_in[src..(src + row_elems)]) } }
-    let (out, r0_ms, _, t1) = coord_run_coda_timed(mut eng, live_rids.view_of(), move caches, if filtered.is_empty() { h_in } else { filtered.view_of() }, seq_len, !bstep.is_verify, bstep.is_verify, false, greedy, goffs.view_of(), any_use_mtp, any_use_mtp)?
-    let base_st = coord_ingest_step_meta(mut eng, ret.frame.meta.view_of(), coord_elapsed_ms(bstep.t_send_ns, t1), r0_ms, r0_q_ms)
-    let second_st = if extra is .Some(second) { eng.joined_coda_calls += 1u64; coord_ingest_step_meta(mut eng, second.frame.meta.view_of(), coord_elapsed_ms(bstep.steps[2u64].t_send_ns, t1), r0_ms, coord_elapsed_ms(second.recv_ns, t_now_ns)) } else { base_st }
+    if caches.is_empty() {
+        coord_recycle_return(eng, move ret)
+        if move extra is .Some(ex) { coord_recycle_return(eng, move ex) }
+        return
+    }
+    let ret_meta = std.mem.replace(mut ret.frame.meta, [])
+    let has_extra = extra.is_some()
+    let extra_meta: Vec<qwen4_wire.WireMeta> = []
+    let extra_recv_ns = 0u64
+    let coda_res: Result<(qwen4_model.CodaOutput, f64, u64, u64), RuntimeError> = if both_raw {
+        if live_rids.len() == b_cnt && extra.is_none() {
+            try coord_run_coda_timed(mut eng, live_rids.view_of(), move caches, [], seq_len, !bstep.is_verify, bstep.is_verify, false, greedy, goffs.view_of(), any_use_mtp, any_use_mtp, .Some(ret.raw_payload.view_of()[ret.raw_h_off..(ret.raw_h_off + ret.raw_h_len)]))
+        } else {
+            let need_b = live_rids.len() * row_bytes
+            let scratch_raw = std.mem.replace(mut eng.scratch_rx_raw, [])
+            if scratch_raw.len() < need_b { scratch_raw = Vec.filled<u8>(need_b, 0u8) }
+            let r1_slice = ret.raw_payload.view_of()[ret.raw_h_off..(ret.raw_h_off + ret.raw_h_len)]
+            for i in 0u64..live_rids.len() {
+                let si = step_indices[i]
+                let dst = i * row_bytes
+                if si < 2u64 || extra.is_none() {
+                    let src = si * row_bytes
+                    let _ = std.slice.copy_from(mut scratch_raw[dst..(dst + row_bytes)], r1_slice[src..(src + row_bytes)])
+                } else if extra is .Some(second) {
+                    let src = (si - 2u64) * row_bytes
+                    let r2_slice = second.raw_payload.view_of()[second.raw_h_off..(second.raw_h_off + second.raw_h_len)]
+                    let _ = std.slice.copy_from(mut scratch_raw[dst..(dst + row_bytes)], r2_slice[src..(src + row_bytes)])
+                }
+            }
+            let r = try coord_run_coda_timed(mut eng, live_rids.view_of(), move caches, [], seq_len, !bstep.is_verify, bstep.is_verify, false, greedy, goffs.view_of(), any_use_mtp, any_use_mtp, .Some(scratch_raw.view_of()[0u64..need_b]))
+            eng.scratch_rx_raw = move scratch_raw
+            move r
+        }
+    } else {
+        match (try coord_extract_h_bf16(ret.frame.tensors.view_of())) {
+            .Err(e) => { coord_return_caches(mut eng, live_rids.view_of(), move caches); .Err(e) },
+            .Ok(first) => {
+                let both: Vec<u16> = []
+                let join_err: Option<RuntimeError> = .None
+                if extra is .Some(second) {
+                    match (try coord_extract_h_bf16(second.frame.tensors.view_of())) {
+                        .Ok(more) => {
+                            if first.len() != more.len() || b_cnt != 4u64 { join_err = .Some(RuntimeError.InvalidState { msg: "mismatched decode pairs" }) }
+                            else { both = Vec.filled<u16>(first.len() * 2u64, 0u16); let _ = std.slice.copy_from(mut both[0u64..first.len()], first); let _ = std.slice.copy_from(mut both[first.len()..both.len()], more) }
+                        },
+                        .Err(e) => join_err = .Some(e),
+                    }
+                }
+                if move join_err is .Some(je) { coord_return_caches(mut eng, live_rids.view_of(), move caches); .Err(je) }
+                else {
+                    let h_in = if both.is_empty() { first } else { both.view_of() }
+                    if h_in.len() != expect_elems { coord_return_caches(mut eng, live_rids.view_of(), move caches); .Err(RuntimeError.InvalidState { msg: "invalid batch activation length" }) }
+                    else {
+                        let filtered: Vec<u16> = []
+                        if live_rids.len() < b_cnt { filtered = Vec.filled<u16>(live_rids.len() * row_elems, 0u16); for i in 0u64..live_rids.len() { let src = step_indices[i] * row_elems; let _ = std.slice.copy_from(mut filtered[(i * row_elems)..((i + 1u64) * row_elems)], h_in[src..(src + row_elems)]) } }
+                        try coord_run_coda_timed(mut eng, live_rids.view_of(), move caches, if filtered.is_empty() { h_in } else { filtered.view_of() }, seq_len, !bstep.is_verify, bstep.is_verify, false, greedy, goffs.view_of(), any_use_mtp, any_use_mtp)
+                    }
+                }
+            },
+        }
+    }
+    coord_recycle_return(eng, move ret)
+    if move extra is .Some(second) { extra_meta = std.mem.replace(mut second.frame.meta, []); extra_recv_ns = second.recv_ns; coord_recycle_return(eng, move second) }
+    let (out, r0_ms, _, t1) = coda_res?
+    let base_st = coord_ingest_step_meta(mut eng, ret_meta.view_of(), coord_elapsed_ms(bstep.t_send_ns, t1), r0_ms, r0_q_ms)
+    let second_st = if has_extra { eng.joined_coda_calls += 1u64; coord_ingest_step_meta(mut eng, extra_meta.view_of(), coord_elapsed_ms(bstep.steps[2u64].t_send_ns, t1), r0_ms, coord_elapsed_ms(extra_recv_ns, t_now_ns)) } else { base_st }
     let (q_ms, net) = ((r0_q_ms + second_st.r0_q_ms) * 0.5f64, (base_st.net_ms + second_st.net_ms) * 0.5f64)
     eng.net_ms_ema = if eng.net_ms_ema <= 0.0f64 { net } else { 0.8f64 * eng.net_ms_ema + 0.2f64 * net }; eng.r0_q_ms_ema = if eng.batch_cnt == 0u64 { q_ms } else { 0.8f64 * eng.r0_q_ms_ema + 0.2f64 * q_ms }; eng.batch_cnt += 1u64; eng.vocab_sched.observe(net, q_ms)
     let (l_u64, has_other_q) = (seq_len.to_u64(), !eng.r3_batch_inbox.is_empty() || !eng.r3_inbox.is_empty())
@@ -1728,7 +1919,7 @@ priv fn coord_handle_completed_batch(mut eng: CoordEngine, bstep: CoordInFlightB
         if std.mem.replace(mut eng.active[ai].cache, .None) is .Some(vc) { commit_rids.push(rid); commit_caches.push(move vc); commit_keeps.push(vo.keep_now); commit_vlens.push(seq_len) }
         if vo.stopped { continue }
         let sl_lane = eng.active[ai].spec_lane
-        if !sl_lane.is_eligible() && (eng.active[ai].rounds % 6u64) == 0u64 && !sl_lane.in_grammar_or_constrained && !sl_lane.exclude_eos_next && sl_lane.remaining_tokens > 1u32 { eng.active[ai].spec_lane.accept_ema = 1.40f64 }
+        if !sl_lane.is_eligible() && (eng.active[ai].rounds % 4u64) == 0u64 && !sl_lane.in_grammar_or_constrained && !sl_lane.exclude_eos_next && sl_lane.remaining_tokens > 1u32 { eng.active[ai].spec_lane.accept_ema = 1.40f64 }
         if !coord_try_queue_batched_mtp(mut eng, ai, rid, vo.bonus_tok, vo.new_tokens.view_of(), coda_row_base, vo.keep_now, live_rids.len(), mut mtp_lanes, mut mtp_toks, false) {
             fb_lanes.push(CoordFallbackLane { rid, anchor: vo.bonus_tok, off: fb_toks.len().to_u32(), len: vo.new_tokens.len().to_u32(), coda_off: coda_row_base }); for t in vo.new_tokens { fb_toks.push(t) }
         }
@@ -1744,8 +1935,8 @@ priv fn coord_is_decode_pair(eng: CoordEngine, bs: CoordInFlightBatch, ret: Coor
     if bs.steps.len() != 2u64 || (match_verify is .Some(mv) && bs.is_verify != mv) { return false }
     let expect_len = bs.steps[0u64].tokens.len()
     if (if bs.is_verify { expect_len < 2u64 || expect_len > 4u64 } else { expect_len != 1u64 }) || (match_len is .Some(ml) && expect_len != ml) || !coord_batch_items_match(bs, ret) { return false }
-    let .Ok(h) = (try coord_extract_h_bf16(ret.frame.tensors.view_of())) else { return false }
-    if h.len() != 2u64 * expect_len * eng.info.stream_width { return false }
+    let .Ok(h_elems) = (try coord_return_h_elems(ret)) else { return false }
+    if h_elems != 2u64 * expect_len * eng.info.stream_width { return false }
     for st in bs.steps {
         if st.tokens.len() != expect_len || !(st.kind is .Decode) { return false }
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), st.req_id) else { return false }
@@ -1791,13 +1982,13 @@ priv fn coord_prune_and_check_stalls(mut eng: CoordEngine, now_ns: u64) needs { 
         for ret in move old_s {
             let h = ret.frame.header; let live = false
             for st in eng.in_flight { if st.req_id.to_u32() == h.req_id && st.step_id == h.step_id { live = true; break } }
-            if live || now_ns <= ret.recv_ns + tmo { eng.r3_inbox.push(move ret) }
+            if live || now_ns <= ret.recv_ns + tmo { eng.r3_inbox.push(move ret) } else { coord_recycle_return(eng, move ret) }
         }
         let old_b = std.mem.replace(mut eng.r3_batch_inbox, [])
         for ret in move old_b {
             let bid = ret.frame.header.step_id; let live = false
             for bs in eng.in_flight_batches { if bs.batch_id == bid { live = true; break } }
-            if live || now_ns <= ret.recv_ns + tmo { eng.r3_batch_inbox.push(move ret) }
+            if live || now_ns <= ret.recv_ns + tmo { eng.r3_batch_inbox.push(move ret) } else { coord_recycle_return(eng, move ret) }
         }
     }
     if eng.in_flight.is_empty() && eng.in_flight_batches.is_empty() { return }
@@ -1818,7 +2009,7 @@ priv fn coord_build_health(mut eng: CoordEngine, do_ping: bool) -> CoordinatorHe
     CoordinatorHealth {
         status: if eng.ring_stalled { "degraded" } else { "ok" }, ready: !eng.ring_stalled,
         world_size: eng.cfg.world_size(), topology: eng.info.topology.clone(), topology_mode: eng.cfg.topology_mode.label(),
-        profile: eng.cfg.profile.profile.clone(), layer_split: eng.cfg.profile.sharding.split_label.clone(),
+        profile: eng.cfg.profile.profile.clone(), layer_split: eng.info.layer_split.clone(),
         wire_mode: eng.live_cfg.wire_mode.clone(), draft_k: eng.live_cfg.draft_k, pipeline_slots: eng.live_cfg.pipeline_slots,
         micro_batch_max: eng.live_cfg.micro_batch_max, prefill_chunk: eng.live_cfg.prefill_chunk,
         adaptive_k0_at: eng.live_cfg.adaptive_k0_at, batch_draft_k: eng.live_cfg.batch_draft_k, fast_verify: eng.live_cfg.fast_verify,
@@ -2000,7 +2191,10 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
     eng.scratch_held_rids.clear(); let min_hold_rem_ns = 0u64; let now_sched_ns = std.sys.Clock.now(); let eff_bk = coord_effective_batch_draft_k(eng); let eff_mb = coord_eff_micro_batch_max(eng)
     if eff_mb > 1u32 && eng.active.len() >= 2u64 {
         let est_b_all = coord_target_batch(eng.active.len(), eng.active.len(), p_slots, eff_mb.to_u64())
-        let imm_bk = if est_b_all > 2u64 && eff_bk > 3u32 { 3u32 } else { eff_bk }; let groups: Vec<CoordBatchGroup> = []
+        let imm_bk = if eng.cfg.topology_mode.is_wired() && est_b_all >= 3u64 { if eff_bk > 1u32 { 1u32 } else { eff_bk } }
+            else if est_b_all >= 2u64 && eff_bk > 3u32 { 3u32 }
+            else { eff_bk }
+        let groups: Vec<CoordBatchGroup> = []
         for i in 0u64..eng.active.len() {
             let r = eng.active[i]; if r.finished || r.cancel.is_cancelled() || !r.pending_inject.is_empty() || (r.use_mtp && !r.fast_verify) { continue }
             if !r.prefill_done && !(r.prefill_inflight > 0u32 && r.prefill_pos == r.prompt_tokens.len()) { continue }
@@ -2032,9 +2226,10 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                     else {
                         let since_ns = match eng.group_hold_since_ns.lookup(gkey) { .Some(t0) => t0, .None => { eng.group_hold_since_ns.insert(gkey, now_sched_ns); now_sched_ns } }
                         let held_ns = if now_sched_ns >= since_ns { now_sched_ns - since_ns } else { 0u64 }
-                        if should_hold_partial_batch(rem, target_b, cur_inf, p_slots, held_ns) {
+                        let hold_max = if eng.cfg.topology_mode.is_wired() || eng.live_cfg.wire_mode == "raw" { COORD_WIRED_BATCH_HOLD_MAX_NS } else { COORD_BATCH_HOLD_MAX_NS }
+                        if should_hold_partial_batch(rem, target_b, cur_inf, p_slots, held_ns, hold_max) {
                             for j in cursor..ready_n { eng.scratch_held_rids.push(groups[gi].ready_rids[j]) }
-                            let hold_rem = if cur_inf < p_slots && COORD_BATCH_HOLD_MAX_NS > held_ns { COORD_BATCH_HOLD_MAX_NS - held_ns } else { 50_000u64 }
+                            let hold_rem = if cur_inf < p_slots && hold_max > held_ns { hold_max - held_ns } else { 50_000u64 }
                             if min_hold_rem_ns == 0u64 || hold_rem < min_hold_rem_ns { min_hold_rem_ns = hold_rem }
                             break
                         }
@@ -2080,9 +2275,9 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
     (dispatched, min_hold_rem_ns)
 }
 
-priv fn coord_finish_step_return(mut eng: CoordEngine, step: CoordInFlightStep, ret: CoordInboundReturn) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+priv fn coord_finish_step_return(mut eng: CoordEngine, step: CoordInFlightStep, move ret: CoordInboundReturn) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     eng.last_activity_ns = std.sys.Clock.now(); eng.ring_stalled = false; let rid = step.req_id
-    match (try coord_handle_completed_step(mut eng, step, ret)) { .Ok(()) => coord_finalize_if_done(mut eng, rid), .Err(err) => coord_fail_req_by_id(mut eng, rid, err.message()) }
+    match (try coord_handle_completed_step(mut eng, step, move ret)) { .Ok(()) => coord_finalize_if_done(mut eng, rid), .Err(err) => coord_fail_req_by_id(mut eng, rid, err.message()) }
 }
 
 priv fn coord_common_prefix_len_capped(a: [i32], b: [i32], cap: u64) -> u64 {
@@ -2150,10 +2345,13 @@ priv fn coord_reorder_pairs_by_affinity(active: [CoordActiveReq], mut ready_rids
 }
 
 priv fn coord_process_one_return(mut eng: CoordEngine) -> bool needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
-    if coord_pop_ready_step(mut eng, true) is .Some((step, ret)) { coord_finish_step_return(mut eng, step, ret); return true }
+    if coord_pop_ready_step(mut eng, true) is .Some((step, ret)) { coord_finish_step_return(mut eng, step, move ret); return true }
     if coord_pop_ready_batch(mut eng) is .Some((bstep, ret)) {
         eng.last_activity_ns = std.sys.Clock.now(); eng.ring_stalled = false; let extra: Option<CoordInboundReturn> = .None
-        if coord_eff_micro_batch_max(eng) >= 4u32 && (eng.cfg.topology_mode.is_three_air() || !eng.r3_batch_inbox.is_empty()) && coord_is_decode_pair(eng, bstep, ret) {
+        // Never join two B=2 waves on wired/raw rings: joining crosses the Apple7 BM=16 cliff (+7.7 ms r0_gpu)
+        // AND passes n_elig=4 to coord_run_batched_mtp (slamming K down to 1) while locking R0 into an r0_q convoy.
+        let allow_join_here = eng.cfg.topology_mode.is_three_air() || (!eng.cfg.topology_mode.is_wired() && eng.live_cfg.wire_mode != "raw" && !eng.r3_batch_inbox.is_empty())
+        if coord_eff_micro_batch_max(eng) >= 4u32 && allow_join_here && coord_is_decode_pair(eng, bstep, ret) {
             if eng.cfg.topology_mode.is_three_air() && eng.r3_batch_inbox.is_empty() && !eng.in_flight_batches.is_empty() {
                 let join_dl = std.sys.Clock.now() + 1_200_000u64
                 while eng.r3_batch_inbox.is_empty() {
@@ -2167,13 +2365,13 @@ priv fn coord_process_one_return(mut eng: CoordEngine) -> bool needs { std.Unsaf
         }
         let rids_done: [u64; 8] = [0u64; 8]; let n_cap = if bstep.steps.len() <= 8u64 { bstep.steps.len() } else { 8u64 }
         for i in 0u64..n_cap { rids_done[i] = bstep.steps[i].req_id }
-        match (try coord_handle_completed_batch(mut eng, bstep, ret, extra)) {
+        match (try coord_handle_completed_batch(mut eng, bstep, move ret, move extra)) {
             .Ok(()) => for i in 0u64..n_cap { coord_finalize_if_done(mut eng, rids_done[i]) },
             .Err(err) => for i in 0u64..n_cap { coord_fail_req_by_id(mut eng, rids_done[i], err.message()) },
         }
         return true
     }
-    if coord_pop_ready_step(mut eng) is .Some((step, ret)) { coord_finish_step_return(mut eng, step, ret); return true }
+    if coord_pop_ready_step(mut eng) is .Some((step, ret)) { coord_finish_step_return(mut eng, step, move ret); return true }
     false
 }
 
@@ -2224,8 +2422,8 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
 priv fn coord_engine_teardown(move eng: CoordEngine)
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let CoordEngine { stage, vocab_job, prefix_disk, downstream, tx_sink, tx_reset_seen, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, .. } = move eng
-    coord_tx_shutdown_and_release(move tx_sink); Shared.release_atomic<bool>(move tx_reset_seen)
+    let CoordEngine { stage, vocab_job, prefix_disk, downstream, tx_sink, tx_reset_seen, rx_pool, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, .. } = move eng
+    coord_tx_shutdown_and_release(move tx_sink); Shared.release_atomic<bool>(move tx_reset_seen); Shared.release_mutex(move rx_pool)
     if move prefix_disk is .Some(pd) { pd.close() }
     for e in move ram_prefixes { coord_prefix_snap_free(move e.snap) }
     waiting.drain_with { move w => coord_drop_active_req(move w) }
@@ -2257,11 +2455,11 @@ priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordIn
             let eos: Vec<i32> = []
             for id in [qwen4_tokenizer.ID_ENDOFTEXT, qwen4_tokenizer.ID_IM_END, tok.eos_id, tok.im_end_id] { coord_push_eos_unique(mut eos, id) }
             for eid in model.weights.config.eos_token_id { coord_push_eos_unique(mut eos, eid) }
-            let (st, info) = coord_stage_live(move model); (move st, move info, move tok, move eos)
+            let (st, info) = coord_stage_live(cfg, move model); (move st, move info, move tok, move eos)
         },
         .Mock { cfg: mcfg, tokenizer: tok } => {
             let eos: Vec<i32> = []; for id in [mcfg.eos_id, qwen4_tokenizer.ID_ENDOFTEXT, qwen4_tokenizer.ID_IM_END, tok.eos_id] { coord_push_eos_unique(mut eos, id) }
-            let (st, info) = coord_stage_mock(CoordMockStage { cfg: move mcfg }); (move st, move info, move tok, move eos)
+            let (st, info) = coord_stage_mock(cfg, CoordMockStage { cfg: move mcfg }); (move st, move info, move tok, move eos)
         },
     }
 }
@@ -2282,6 +2480,7 @@ priv fn coord_open_ecore_spill_sink(cfg: CoordinatorConfig) -> Option<qwen4_pref
 priv fn coord_build_engine(
     cfg: CoordinatorConfig, move stage: CoordStage, move info: CoordBackendInfo, move tokenizer: qwen4_tokenizer.Tokenizer, move eos_ids: Vec<i32>,
     move downstream: Shared<Mutex<CoordDownstreamState>>, move tx_sink: Option<std.sync.Sink<CoordTxJob>>, move tx_reset_seen: Shared<Atomic<bool>>,
+    move rx_pool: Shared<Mutex<Vec<Vec<u8>>>>,
     move event_rx: std.sync.Channel<CoordEngineEvent>, move pong_rx: std.sync.Channel<CoordPongEvent>, move restore_rx: std.sync.Channel<CoordRestoreAck>,
     thermal_gov_enabled: bool = true,
 ) -> CoordEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, SysmonSys } {
@@ -2295,7 +2494,7 @@ priv fn coord_build_engine(
         dry_breakers: qwen4_tokenizer.dry_breaker_mask(tokenizer), sampler_scratch: qwen4_sampler.SamplerScratch.new(), shared_ngram: qwen4_sampler.SharedNgramCache.new(), eos_ids: move eos_ids,
         loop_nudge_toks: qwen4_tokenizer.encode_ordinary(tokenizer, "\n\nWait - I am stalling and repeating myself. Let me rethink concisely and move directly to concrete action.\n\n"),
         soft_nudge_toks: qwen4_tokenizer.encode_ordinary(tokenizer, "\n\nI have spent enough time deliberating. Let me finalize my plan concisely and act now.\n\n"),
-        force_close_toks: move force_close, prefix_disk: move prefix_disk_opt, downstream: move downstream, tx_sink: move tx_sink, tx_reset_seen: move tx_reset_seen,
+        force_close_toks: move force_close, prefix_disk: move prefix_disk_opt, downstream: move downstream, tx_sink: move tx_sink, tx_reset_seen: move tx_reset_seen, rx_pool: move rx_pool,
         event_rx: move event_rx, pong_rx: move pong_rx, restore_rx: move restore_rx, waiting: Vec.new_linear<CoordActiveReq>(), active: Vec.new_linear<CoordActiveReq>(),
         tap_subs: Vec.new_linear<CoordTapSub>(), group_hold_since_ns: Map.new<u64, u64>(),
         scratch_sample_hist: Vec.with_capacity<i32>(2048u64), scratch_verify_preds: Vec.with_capacity<i32>(8u64),
@@ -2370,22 +2569,27 @@ priv linear struct CoordRingThreads {
 }
 
 priv fn coord_spawn_ring_threads(
-    cfg: CoordinatorConfig, downstream: view Shared<Mutex<CoordDownstreamState>>, tx_reset_seen: view Shared<Atomic<bool>>, stop_flag: view Shared<Atomic<bool>>,
+    cfg: CoordinatorConfig, downstream: view Shared<Mutex<CoordDownstreamState>>, tx_reset_seen: view Shared<Atomic<bool>>,
+    rx_pool: view Shared<Mutex<Vec<Vec<u8>>>>, stop_flag: view Shared<Atomic<bool>>,
     event_tx: std.sync.Sink<CoordEngineEvent>, pong_ch: std.sync.Channel<CoordPongEvent>, restore_ch: std.sync.Channel<CoordRestoreAck>,
 ) -> CoordRingThreads needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys } fails { RuntimeError } {
     if cfg.topology_mode.is_standalone() { return CoordRingThreads { tx_sink: .None, tx_thread: .None, return_thread: .None, downstream_accept_thread: .None, bound_return_port: 0u16, bound_downstream_port: cfg.downstream_port } }
-    let tx_ch = std.sync.Channel.unbounded<CoordTxJob>(); let tx_s = tx_ch.sink()
-    let tx_th = match std.sys.Thread.spawn(CoordTxThreadStart { rx: move tx_ch, downstream: downstream.share(), reset_seen: tx_reset_seen.share() }, std.sys.Thread.Options { name: .Some("qwen4.coord.tx") }, { move s => coord_tx_loop(move s) }) {
-        .Ok(th) => th, .Err(err) => { let std.sys.Thread.SpawnError { arg, error } = move err; std.sync.Sink.release(move tx_s); coord_drop_tx_start(move arg); fail RuntimeError.Io { msg: "failed to spawn coordinator TX thread: ${error.kind}" } },
-    }
-    errdefer { let _ = coord_send_tx_job(tx_s, .Shutdown); std.sync.Sink.release(move tx_s); std.sys.Thread.join(move tx_th) }
+    let (tx_s_opt, tx_th_opt): (Option<std.sync.Sink<CoordTxJob>>, Option<std.sys.Thread<()>>) = if cfg.topology_mode.is_three_air() {
+        let tx_ch = std.sync.Channel.unbounded<CoordTxJob>(); let tx_s = tx_ch.sink()
+        match std.sys.Thread.spawn(CoordTxThreadStart { rx: move tx_ch, downstream: downstream.share(), reset_seen: tx_reset_seen.share() }, std.sys.Thread.Options { name: .Some("qwen4.coord.tx") }, { move s => coord_tx_loop(move s) }) {
+            .Ok(th) => (.Some(move tx_s), .Some(move th)),
+            .Err(err) => { let std.sys.Thread.SpawnError { arg, error } = move err; std.sync.Sink.release(move tx_s); coord_drop_tx_start(move arg); fail RuntimeError.Io { msg: "failed to spawn coordinator TX thread: ${error.kind}" } },
+        }
+    } else { (.None, .None) }
+    errdefer { coord_tx_shutdown_and_release(move tx_s_opt); if move tx_th_opt is .Some(th) { std.sys.Thread.join(move th) } }
 
+    let eff_buf_kb = coord_eff_tcp_buf_kb(cfg); let eff_qos = coord_eff_tcp_qos(cfg); let spin_us = coord_rx_spin_us(cfg)
     let (ret_fd, ret_port) = try { qwen4_wire.listen_tcp(cfg.return_listen_host, cfg.return_listen_port, 16i32)? } catch { we => fail RuntimeError.Wire { err: we } }
-    let ret_th = match std.sys.Thread.spawn(CoordReturnListenerStart { listener: move ret_fd, buf_kb: cfg.tcp_buf_kb, qos: cfg.tcp_qos.clone(), stop: stop_flag.share(), event_tx: event_tx.share(), pong_tx: pong_ch.sink(), restore_tx: restore_ch.sink() }, std.sys.Thread.Options { name: .Some("qwen4.coord.r3_listen") }, { move s => coord_return_listener_loop(move s) }) {
+    let ret_th = match std.sys.Thread.spawn(CoordReturnListenerStart { listener: move ret_fd, buf_kb: eff_buf_kb, qos: eff_qos.clone(), stop: stop_flag.share(), event_tx: event_tx.share(), pong_tx: pong_ch.sink(), restore_tx: restore_ch.sink(), rx_pool: rx_pool.share(), rx_spin_us: spin_us }, std.sys.Thread.Options { name: .Some("qwen4.coord.r3_listen") }, { move s => coord_return_listener_loop(move s) }) {
         .Ok(th) => th,
         .Err(err) => {
-            let std.sys.Thread.SpawnError { arg, error } = move err; let CoordReturnListenerStart { listener, stop, event_tx: etx, pong_tx, restore_tx, .. } = move arg
-            coord_drop_reader_start(CoordReaderStart { conn: move listener, stop: move stop, event_tx: move etx, pong_tx: move pong_tx, restore_tx: move restore_tx })
+            let std.sys.Thread.SpawnError { arg, error } = move err; let CoordReturnListenerStart { listener, stop, event_tx: etx, pong_tx, restore_tx, rx_pool: rp, .. } = move arg
+            coord_drop_reader_start(CoordReaderStart { conn: move listener, stop: move stop, event_tx: move etx, pong_tx: move pong_tx, restore_tx: move restore_tx, rx_pool: move rp, rx_spin_us: 0u64 })
             fail RuntimeError.Io { msg: "failed to spawn return listener thread: ${error.kind}" }
         },
     }
@@ -2394,12 +2598,12 @@ priv fn coord_spawn_ring_threads(
     let (down_th, down_port): (Option<std.sys.Thread<()>>, u16) = if cfg.downstream_host == "listen" {
         let (d_fd, d_port) = try { qwen4_wire.listen_tcp(cfg.return_listen_host, cfg.downstream_port, 16i32)? } catch { we => fail RuntimeError.Wire { err: we } }
         Shared.with_mutex(downstream) { mut ds => ds.port = d_port }
-        match std.sys.Thread.spawn(CoordDownstreamAcceptStart { listener: move d_fd, buf_kb: cfg.tcp_buf_kb, qos: cfg.tcp_qos.clone(), stop: stop_flag.share(), downstream: downstream.share() }, std.sys.Thread.Options { name: .Some("qwen4.coord.r1_accept") }, { move s => coord_downstream_accept_loop(move s) }) {
+        match std.sys.Thread.spawn(CoordDownstreamAcceptStart { listener: move d_fd, buf_kb: eff_buf_kb, qos: eff_qos.clone(), stop: stop_flag.share(), downstream: downstream.share() }, std.sys.Thread.Options { name: .Some("qwen4.coord.r1_accept") }, { move s => coord_downstream_accept_loop(move s) }) {
             .Ok(th) => (.Some(move th), d_port),
             .Err(err) => { let std.sys.Thread.SpawnError { arg, error } = move err; coord_drop_down_accept(move arg); fail RuntimeError.Io { msg: "failed to spawn downstream acceptor thread: ${error.kind}" } },
         }
     } else { (.None, cfg.downstream_port) }
-    CoordRingThreads { tx_sink: .Some(move tx_s), tx_thread: .Some(move tx_th), return_thread: .Some(move ret_th), downstream_accept_thread: move down_th, bound_return_port: ret_port, bound_downstream_port: down_port }
+    CoordRingThreads { tx_sink: move tx_s_opt, tx_thread: move tx_th_opt, return_thread: .Some(move ret_th), downstream_accept_thread: move down_th, bound_return_port: ret_port, bound_downstream_port: down_port }
 }
 
 priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, use_full_mtp_vocab: bool = false, disable_head_msb: bool = false, thermal_gov_enabled: bool = true, mtp_shortlist_static: Option<u32> = .None) -> Coordinator
@@ -2414,11 +2618,13 @@ priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, 
     let pong_ch = std.sync.Channel.new<CoordPongEvent>(64u64); errdefer pong_ch.release()
     let restore_ch = std.sync.Channel.new<CoordRestoreAck>(64u64); errdefer restore_ch.release()
     let tx_reset_seen = Shared.new_atomic<bool>(false); errdefer Shared.release_atomic<bool>(move tx_reset_seen)
-    let downstream = Shared.new_mutex(CoordDownstreamState { embed_ids: embed_ids_new(), pool: .None, needs_session_reset: true, host: cfg.downstream_host.clone(), port: cfg.downstream_port, tcp_conns: cfg.tcp_conns.to_u64(), tcp_buf_kb: cfg.tcp_buf_kb, tcp_qos: cfg.tcp_qos.clone() })
+    let rx_pool = Shared.new_mutex(Vec.with_capacity<Vec<u8>>(COORD_RX_POOL_MAX_SLOTS)); errdefer Shared.release_mutex(move rx_pool)
+    let eff_buf_kb = coord_eff_tcp_buf_kb(cfg); let eff_qos = coord_eff_tcp_qos(cfg)
+    let downstream = Shared.new_mutex(CoordDownstreamState { embed_ids: embed_ids_new(), pool: .None, needs_session_reset: true, host: cfg.downstream_host.clone(), port: cfg.downstream_port, tcp_conns: cfg.tcp_conns.to_u64(), tcp_buf_kb: eff_buf_kb, tcp_qos: move eff_qos })
     errdefer Shared.release_mutex_with(move downstream) { move ds => coord_downstream_drop(move ds) }
-    let CoordRingThreads { tx_sink, tx_thread, return_thread, downstream_accept_thread, bound_return_port, bound_downstream_port } = coord_spawn_ring_threads(cfg, downstream, tx_reset_seen, stop_flag, event_tx, pong_ch, restore_ch)?
+    let CoordRingThreads { tx_sink, tx_thread, return_thread, downstream_accept_thread, bound_return_port, bound_downstream_port } = coord_spawn_ring_threads(cfg, downstream, tx_reset_seen, rx_pool, stop_flag, event_tx, pong_ch, restore_ch)?
     let topology = info.topology.clone()
-    let engine = coord_build_engine(cfg.clone(), move stage, move info, move tokenizer, move eos_ids, move downstream, move tx_sink, move tx_reset_seen, move event_ch, move pong_ch, move restore_ch, thermal_gov_enabled)
+    let engine = coord_build_engine(cfg.clone(), move stage, move info, move tokenizer, move eos_ids, move downstream, move tx_sink, move tx_reset_seen, move rx_pool, move event_ch, move pong_ch, move restore_ch, thermal_gov_enabled)
     Coordinator { config: cfg.clone(), topology: move topology, world_size: cfg.world_size(), bound_downstream_port, bound_return_port, engine: move engine, event_tx: move event_tx, stop_flag: move stop_flag, next_req_id: move next_req_id, return_thread: move return_thread, downstream_accept_thread: move downstream_accept_thread, tx_thread: move tx_thread }
 }
 
@@ -3096,5 +3302,52 @@ test "B=2..4 micro-batch locality pairing prioritizes Cascade QSA shared_prefix_
         coord_reorder_batches_by_affinity(active.view_of(), mut r8, 4u64)
         for i in 0u64..4u64 { assert (r8[i] & 1u64) == 1u64 }
         for i in 4u64..8u64 { assert (r8[i] & 1u64) == 0u64 }
+    }
+}
+
+test "Wave-18 coordinator: lazy verify early-exit, wired direct TX / no B=2 convoy join, custom pipeline profile" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        // 1) CoordinatorConfig.from_profile respects custom pipeline micro_batch_max / max_concurrency / max_ring_inflight
+        let p = qwen4_config.default_usb4_2x2_profile()
+        p.pipeline.micro_batch_max = 2u32; p.pipeline.max_concurrency = 8u32; p.pipeline.max_ring_inflight = 8u32
+        let cp = CoordinatorConfig.from_profile(p, .FourAirUsb4Pairing1, "/tmp/w", "/tmp/s")
+        assert cp.pipeline_slots == 4u32 && cp.micro_batch_max == 2u32 && cp.max_concurrency == 8u32 && cp.max_ring_inflight == 8u32
+        assert COORD_WIRED_BATCH_HOLD_MAX_NS == 200_000u64
+        assert should_hold_partial_batch(1u64, 2u64, 2u64, 4u64, 199_999u64, COORD_WIRED_BATCH_HOLD_MAX_NS)
+        assert !should_hold_partial_batch(1u64, 2u64, 2u64, 4u64, 200_000u64, COORD_WIRED_BATCH_HOLD_MAX_NS)
+
+        // 2) Lazy early-exit verify sampling stops at first mismatch with bit-exact accepted + bonus tokens
+        let cfg = CoordinatorConfig.standalone_r0("", "")
+        let coord = coord_test_mock_coord(cfg, MockR0Config { vocab_size: 256u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 })?; defer coord.shutdown()
+        let req = coord_test_make_affinity_req(88u64, [1i32, 2i32, 3i32], [10i32, 20i32], 20i32, [40i32, 50i32, 60i32, 70i32])
+        req.sample = qwen4_sampler.SampleParams { temp: 0.0f32, rng_seed: 42u64, ..qwen4_sampler.SampleParams.greedy() }
+        coord.engine.active.push_linear(move req)
+        let vocab = coord.engine.info.vocab_size
+        let logits = Vec.filled<u16>(5u64 * vocab, qwen4_sampler.f32_to_bf16_rne(-4.0f32))
+        logits[0u64 * vocab + 40u64] = qwen4_sampler.f32_to_bf16_rne(10.0f32) // matches proposal[0]=40
+        logits[1u64 * vocab + 99u64] = qwen4_sampler.f32_to_bf16_rne(10.0f32) // mismatches proposal[1]=50 -> bonus=99, stop!
+        logits[2u64 * vocab + 60u64] = qwen4_sampler.f32_to_bf16_rne(10.0f32)
+        logits[3u64 * vocab + 70u64] = qwen4_sampler.f32_to_bf16_rne(10.0f32)
+        logits[4u64 * vocab + 80u64] = qwen4_sampler.f32_to_bf16_rne(10.0f32)
+        let coda_out = qwen4_model.CodaOutput { logits_bf16: move logits, raw_hidden_bf16: [], batch: 1u32, seq_len: 5u32, logits_rows: 5u32, gpu_ms: 0.0f64 }
+        let proposals: [i32; 4] = [40i32, 50i32, 60i32, 70i32]
+        let preds_lazy: Vec<i32> = []; let preds_full: Vec<i32> = []
+        coord_sample_verify_rows_into(mut coord.engine, 0u64, coda_out, 0u64, proposals, mut preds_lazy, true)
+        coord_sample_verify_rows_into(mut coord.engine, 0u64, coda_out, 0u64, proposals, mut preds_full, false)
+        assert preds_lazy.len() == 2u64 && preds_full.len() == 5u64
+        assert preds_lazy[0u64] == preds_full[0u64] && preds_lazy[1u64] == preds_full[1u64]
+
+        // 3) Live 4-Air wired loopback uses direct zero-hop TX (tx_sink.is_none()), pooled raw BF16 RX, and zero B=2 convoy joins!
+        let wcfg = CoordinatorConfig.four_air_ethernet("", "", true, false)
+        wcfg.downstream_host = "listen"; wcfg.downstream_port = 0u16; wcfg.return_listen_host = "127.0.0.1"; wcfg.return_listen_port = 0u16
+        wcfg.prefill_chunk = 32u32; wcfg.default_draft_k = 4u32; wcfg.batch_draft_k = 4u32; wcfg.adaptive_k0_at = 5u32; wcfg.max_cached_prefixes = 0u64
+        let script = Vec.with_capacity<i32>(24u64); for i in 0u64..20u64 { script.push((97u64 + (i % 16u64)).to_i32()) }; script.push(130i32)
+        let wcoord = coord_test_mock_coord(wcfg, MockR0Config { vocab_size: 160u32, stream_width: 64u32, script_tokens: move script, eos_id: 130i32, simulate_gpu_ms: 0.05f64 })?; defer wcoord.shutdown()
+        assert wcoord.engine.tx_sink.is_none()
+        let worker = coord_test_start_ring_worker(mut wcoord, 1u32, 20i64)?; defer coord_test_stop_ring_worker(move worker)
+        let ref_r = wcoord.generate(.Tokens { ids: [65i32, 66i32, 67i32, 68i32] }, GenerateParams.greedy(12u32))?
+        assert coord_test_run_wave_conc(mut wcoord, 8u64, 65i32, ref_r.tokens.view_of(), 12u32)? == 4u64
+        assert wcoord.engine.joined_coda_calls == 0u64
+        assert Shared.with_mutex(wcoord.engine.rx_pool) { v => !v.is_empty() }
     }
 }
