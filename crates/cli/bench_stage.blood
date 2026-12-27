@@ -314,7 +314,8 @@ priv fn print_op_timings(ops: [qwen4_metal.OpTiming]) needs { std.sys.Stdio } {
 priv enum StageBenchKind {
     Decode { batch: u32, seq_len: u32, ctx_offset: u32, speculative: bool },
     Prefill { batch: u32, seq_len: u32 },
-    Mtp { batch: u32, seq_len: u32, use_ane_vocab: bool },
+    Mtp { batch: u32, seq_len: u32, use_ane_vocab: bool, full_vocab: bool },
+    MtpChain { batch: u32, seq_len: u32, steps: u32, full_vocab: bool },
 }
 
 priv fn bench_run_case(
@@ -326,6 +327,7 @@ priv fn bench_run_case(
         .Decode { batch, seq_len, ctx_offset, .. } => (batch, seq_len, 88000u64 + ctx_offset.to_u64(), 2000u64, 0u64, batch.to_u64() * seq_len.to_u64()),
         .Prefill { batch, seq_len } => (batch, seq_len, 9000u64 + batch.to_u64() * seq_len.to_u64(), 1000u64, 4096u64, batch.to_u64() * seq_len.to_u64()),
         .Mtp { batch, seq_len, .. } => (batch, seq_len, 95000u64 + batch.to_u64() * seq_len.to_u64(), 1042u64, 0u64, batch.to_u64()),
+        .MtpChain { batch, seq_len, steps, .. } => (batch, seq_len, 96000u64 + batch.to_u64() * steps.to_u64(), 1042u64, 0u64, batch.to_u64() * steps.to_u64()),
     }
     let rows = batch.to_u64() * seq_len.to_u64()
     let h_buf = synth_det_bf16(rows * stream_w, seed, 0.25f32)
@@ -349,8 +351,17 @@ priv fn bench_run_case(
             move cs
         },
         .Mtp { batch: mb, .. } => alloc_cache_vec(mut model, mb, "make_cache(mtp)")?,
+        .MtpChain { batch: mb, .. } => alloc_cache_vec(mut model, mb, "make_cache(mtp_chain)")?,
     }
     defer free_cache_vec(move persistent)
+
+    let saved_full_vocab = model.use_full_mtp_vocab
+    defer { model.use_full_mtp_vocab = saved_full_vocab }
+    match kind {
+        .Mtp { full_vocab, .. } => { model.use_full_mtp_vocab = full_vocab },
+        .MtpChain { full_vocab, .. } => { model.use_full_mtp_vocab = full_vocab },
+        _ => {},
+    }
 
     let want_trace = model.trace_ops
     defer { model.trace_ops = want_trace }
@@ -384,7 +395,7 @@ priv fn bench_run_case(
                 g_ms = bench_stage_dispatch(mut model, mut cs, pb, pl, h_buf.view_of(), toks.view_of(), false, true, false)?
                 t1 = std.perf.now_ns()
             },
-            .Mtp { batch: mb, seq_len: ml, use_ane_vocab } => {
+            .Mtp { batch: mb, seq_len: ml, use_ane_vocab, .. } => {
                 t0 = std.perf.now_ns()
                 let mout = try {
                     model.forward_mtp_ex(mut persistent, toks.view_of(), h_buf.view_of(), mb, ml, true, use_ane_vocab, false)?
@@ -396,6 +407,22 @@ priv fn bench_run_case(
                         let rb = try mc.trim(ml)
                         persistent[bi].mtp_qsa_cache = .Some(move mc)
                         if move rb is .Err(e) { fail CliError.RuntimeFailed { detail: "mtp cache trim failed: $e" } }
+                    }
+                }
+            },
+            .MtpChain { batch: mb, seq_len: ml, steps: mk, .. } => {
+                t0 = std.perf.now_ns()
+                let mout = try {
+                    model.forward_mtp_chain(mut persistent, toks.view_of(), h_buf.view_of(), [], [], mb, ml, mk, mb)?
+                } catch { e => fail CliError.RuntimeFailed { detail: "forward_mtp_chain failed: $e" } }
+                t1 = std.perf.now_ns()
+                g_ms = mout.gpu_ms
+                let trim_n = ml + if mk > 1u32 { mk - 1u32 } else { 0u32 }
+                for bi in 0u64..persistent.len() {
+                    if std.mem.replace(mut persistent[bi].mtp_qsa_cache, .None) is .Some(mc) {
+                        let rb = try mc.trim(trim_n)
+                        persistent[bi].mtp_qsa_cache = .Some(move mc)
+                        if move rb is .Err(e) { fail CliError.RuntimeFailed { detail: "mtp_chain cache trim failed: $e" } }
                     }
                 }
             },
@@ -460,6 +487,7 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         e => fail CliError.RuntimeFailed { detail: "StageModel.load failed: $e" },
     }
     defer model.close()
+    model.use_full_mtp_vocab = qwen4_model.mtp_full_vocab_from_env()
     let cold_load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
 
     let snap1 = qwen4_runtime.read_sys_snapshot_fast()
@@ -471,7 +499,20 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
     out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(snap1.swap.used_mb - snap0.swap.used_mb, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
 
     out_line("--- Stage latency (GPU ms vs Wall ms) ---")
-    if opts.only_single && opts.seq_len > qwen4_model.GDN_MAX_VERIFY_STEPS {
+    let only_mtp_chain = match std.sys.Env.var("QWEN4_BENCH_MTP_CHAIN") {
+        .Some(v) => { let s = v.trim().lower(); s == "1" || s == "true" || s == "yes" },
+        .None => false,
+    }
+    if only_mtp_chain && model.weights.manifest.has_mtp && !opts.no_mtp {
+        out_line("--- Rank-0 Lossless MTP Latency (shortlist vs full + GPU-chained K=3..4) ---")
+        print_bench_row("MTP B=1 L=1 shortlist", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=1 L=1 full 248k", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 L=1 shortlist", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 L=1 full 248k", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=1 K=3 chain", bench_run_case(mut model, .MtpChain { batch: 1u32, seq_len: 1u32, steps: 3u32, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 K=3 chain", bench_run_case(mut model, .MtpChain { batch: 2u32, seq_len: 1u32, steps: 3u32, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 K=4 chain", bench_run_case(mut model, .MtpChain { batch: 2u32, seq_len: 1u32, steps: 4u32, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+    } else if opts.only_single && opts.seq_len > qwen4_model.GDN_MAX_VERIFY_STEPS {
         let kind: StageBenchKind = .Prefill { batch: opts.batch, seq_len: opts.seq_len }
         let st = bench_run_case(mut model, kind, opts.warmup, opts.iters, stream_w)?
         print_bench_row("Prefill B=${opts.batch} L=${opts.seq_len}", st)
@@ -485,8 +526,10 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
             if opts.live_decode && opts.batch == 1u32 { profile_bandwidth(mut model, st.gpu_median_ms)? }
             profile_stage_ops(mut model, kind, 0u32, stream_w)?
             if model.weights.manifest.has_mtp && !opts.no_mtp {
-                out_line("--- Isolated draft step ---")
-                profile_stage_ops(mut model, .Mtp { batch: opts.batch, seq_len: opts.seq_len, use_ane_vocab: false }, 1u32, stream_w)?
+                out_line("--- Isolated draft step (shortlist) ---")
+                profile_stage_ops(mut model, .Mtp { batch: opts.batch, seq_len: opts.seq_len, use_ane_vocab: false, full_vocab: model.use_full_mtp_vocab }, 1u32, stream_w)?
+                out_line("--- Isolated chained MTP B=${opts.batch} K=3 (shortlist) ---")
+                profile_stage_ops(mut model, .MtpChain { batch: opts.batch, seq_len: 1u32, steps: 3u32, full_vocab: model.use_full_mtp_vocab }, 1u32, stream_w)?
             }
         }
     } else {
@@ -503,12 +546,17 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         }
 
         if model.weights.manifest.has_mtp && !opts.no_mtp {
-            out_line("--- Rank-0 Lossless MTP Latency ---")
-            for (mb, ml) in [(1u32, 1u32), (1u32, 2u32), (2u32, 2u32), (4u32, 2u32)] {
-                print_bench_row("MTP B=$mb L=$ml", bench_run_case(mut model, .Mtp { batch: mb, seq_len: ml, use_ane_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+            out_line("--- Rank-0 Lossless MTP Latency (shortlist vs full + GPU-chained K=3..4) ---")
+            print_bench_row("MTP B=1 L=1 shortlist", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+            print_bench_row("MTP B=1 L=1 full 248k", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+            for (mb, ml) in [(1u32, 2u32), (2u32, 2u32), (4u32, 2u32)] {
+                print_bench_row("MTP B=$mb L=$ml", bench_run_case(mut model, .Mtp { batch: mb, seq_len: ml, use_ane_vocab: false, full_vocab: model.use_full_mtp_vocab }, opts.warmup, opts.iters, stream_w)?)
             }
+            print_bench_row("MTP B=1 K=3 chain", bench_run_case(mut model, .MtpChain { batch: 1u32, seq_len: 1u32, steps: 3u32, full_vocab: model.use_full_mtp_vocab }, opts.warmup, opts.iters, stream_w)?)
+            print_bench_row("MTP B=2 K=3 chain", bench_run_case(mut model, .MtpChain { batch: 2u32, seq_len: 1u32, steps: 3u32, full_vocab: model.use_full_mtp_vocab }, opts.warmup, opts.iters, stream_w)?)
+            print_bench_row("MTP B=2 K=4 chain", bench_run_case(mut model, .MtpChain { batch: 2u32, seq_len: 1u32, steps: 4u32, full_vocab: model.use_full_mtp_vocab }, opts.warmup, opts.iters, stream_w)?)
             if model.ane is .Some(a) && a.has_vocab_lut4() {
-                print_bench_row("MTP B=4 L=2 (ANE vocab)", bench_run_case(mut model, .Mtp { batch: 4u32, seq_len: 2u32, use_ane_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+                print_bench_row("MTP B=4 L=2 (ANE vocab)", bench_run_case(mut model, .Mtp { batch: 4u32, seq_len: 2u32, use_ane_vocab: true, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
             }
         }
     }
