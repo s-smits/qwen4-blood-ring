@@ -1129,9 +1129,10 @@ static inline void qsa_sdpa_mma64_impl(
 
     const size_t lhq = size_t(abs_l) * hq + h_kv * GQA + sg, out_idx = lhq * n_sp + sp, q_base = lhq * D;
     const size_t g_base = (p.flags & QSA_FLAG_Q_INTERLEAVED_GATE) ? (lhq * (2ul * D) + D) : q_base;
-    if (lane == 0u) { a_diag[sg][0] = m_i; a_diag[sg][1] = l_i; }
     threadgroup float* o_half = reinterpret_cast<threadgroup float*>(&q_sh[0][0]);
-    const float inv_l = (!IS_P1 && a_diag[sg][1] > 0.0f) ? (1.0f / a_diag[sg][1]) : 0.0f;
+    // l_i and m_i are already uniform across all 32 lanes (from simd_sum / full branch);
+    // reading l_i directly avoids an unsynchronized threadgroup write->read race on a_diag.
+    const float inv_l = (!IS_P1 && l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
 
     #pragma unroll
     for (uint hi = 0u; hi < 2u; ++hi) {
@@ -1164,7 +1165,7 @@ static inline void qsa_sdpa_mma64_impl(
         }
         if (hi == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (IS_P1 && lane == 0u) { M_part[out_idx] = a_diag[sg][0]; L_part[out_idx] = a_diag[sg][1]; }
+    if (IS_P1 && lane == 0u) { M_part[out_idx] = m_i; L_part[out_idx] = l_i; }
 }
 
 // ============================================================================
