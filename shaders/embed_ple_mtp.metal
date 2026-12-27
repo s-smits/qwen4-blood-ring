@@ -253,6 +253,11 @@ struct alignas(16) EpmArgmaxParams {
 };
 static_assert(sizeof(EpmArgmaxParams) == 16u, "EpmArgmaxParams must be 16 bytes");
 
+struct alignas(16) EpmShortlistGreedyParams {
+    uint32_t M, N, K, shortlist_len, w_stride, g_stride, num_blocks, _pad0;
+};
+static_assert(sizeof(EpmShortlistGreedyParams) == 32u, "EpmShortlistGreedyParams must be 32 bytes");
+
 // ============================================================================
 // 1. qwen4_embed_q8_g64_tile4
 // ============================================================================
@@ -825,3 +830,150 @@ kernel void qwen4_argmax_bf16_248k(
         epm_store_argmax_final(out_idxs, out_vals, b, best_i, best_ord, row, p.write_vals);
     }
 }
+
+// ============================================================================
+// 7. qwen4_q6_shortlist_greedy (0-ULP Q6_g64 shortlist fused greedy, M = 1..4)
+// ============================================================================
+
+static inline void epm_unpack16_q6_h4(
+    const device uint32_t* w,
+    thread half4& o0, thread half4& o1, thread half4& o2, thread half4& o3
+) {
+    const uint w0 = w[0], w1 = w[1], w2 = w[2];
+    const ushort s0 = ushort(w0), s1 = ushort(w0 >> 16u);
+    const ushort s2 = ushort(w1), s3 = ushort(w1 >> 16u);
+    const ushort s4 = ushort(w2), s5 = ushort(w2 >> 16u);
+    const ushort4 u0 = ushort4(s0, s0 >> 6u, (s0 >> 12u) | (s1 << 4u), s1 >> 2u) & 63u;
+    const ushort4 u1 = ushort4(s1 >> 8u, (s1 >> 14u) | (s2 << 2u), s2 >> 4u, s2 >> 10u) & 63u;
+    const ushort4 u2 = ushort4(s3, s3 >> 6u, (s3 >> 12u) | (s4 << 4u), s4 >> 2u) & 63u;
+    const ushort4 u3 = ushort4(s4 >> 8u, (s4 >> 14u) | (s5 << 2u), s5 >> 4u, s5 >> 10u) & 63u;
+    o0 = as_type<half4>(u0 | 0x6400u) - 1024.0h;
+    o1 = as_type<half4>(u1 | 0x6400u) - 1024.0h;
+    o2 = as_type<half4>(u2 | 0x6400u) - 1024.0h;
+    o3 = as_type<half4>(u3 | 0x6400u) - 1024.0h;
+}
+
+static inline void epm_shortlist_update(float v, int idx, thread float& best_v, thread int& best_i) {
+    if (!epm_isnan(v) && (best_i < 0 || v > best_v || (v == best_v && idx < best_i))) {
+        best_v = v;
+        best_i = idx;
+    }
+}
+
+// Reads existing Q6_g64 lm_head weights over shortlist_ids[shortlist_len] and emits
+// partial_vals[M * num_blocks] / partial_idxs[M * num_blocks] with original vocab IDs
+// for qwen4_argmax_bf16_248k_stage2.
+// M=1,2: TG=(32,2,1), RPS=4; M=3,4: TG=(32,4,1), RPS=2 (8 shortlist rows/TG).
+template <uint M>
+kernel void qwen4_q6_shortlist_greedy(
+    const device bfloat*   x             [[buffer(0)]],
+    const device uint32_t* w             [[buffer(1)]],
+    const device bfloat*   scales        [[buffer(2)]],
+    const device bfloat*   biases        [[buffer(3)]],
+    const device uint32_t* shortlist_ids [[buffer(4)]],
+    device float*          partial_vals  [[buffer(5)]],
+    device int32_t*        partial_idxs  [[buffer(6)]],
+    constant EpmShortlistGreedyParams& p [[buffer(7)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg     [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    if (group.x >= p.num_blocks) return;
+
+    constexpr uint NSG = (M >= 3u) ? 4u : 2u;
+    constexpr uint RPS = 8u / NSG;
+    threadgroup float vs[M][NSG];
+    threadgroup int   is[M][NSG];
+
+    float best[M];
+    int   id[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; ++r) { best[r] = epm_neg_inf(); id[r] = -1; }
+
+    const uint first = group.x * 8u + sg * RPS;
+    const uint end   = min(first + RPS, p.shortlist_len);
+    const uint lk    = lane << 4u;
+    const ulong Kw   = ulong(p.w_stride);
+    const ulong Kg   = ulong(p.g_stride);
+
+    for (uint s_idx = first; s_idx < end; s_idx += 2u) {
+        const uint raw_a   = shortlist_ids[s_idx];
+        const bool valid_a = (raw_a < p.N);
+        const uint row_a   = valid_a ? raw_a : 0u;
+        const bool has_c   = (s_idx + 1u) < p.shortlist_len;
+        const uint raw_c   = has_c ? shortlist_ids[s_idx + 1u] : 0u;
+        const bool valid_c = has_c && (raw_c < p.N);
+        const uint row_c   = valid_c ? raw_c : row_a;
+
+        const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * 3ul;
+        const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * 3ul;
+        const ulong ga = ulong(row_a) * Kg;
+        const ulong gc = ulong(row_c) * Kg;
+
+        float a[M] = {}, c[M] = {};
+        for (uint k = 0u; k < p.K; k += 512u) {
+            if (k + lk >= p.K) break;
+            const uint g   = (k + lk) >> 6u;
+            const ulong kw = ulong(k >> 4u) * 3ul;
+            const float sa = float(scales[ga + g]), ba = float(biases[ga + g]);
+            const float sc = float(scales[gc + g]), bc = float(biases[gc + g]);
+            half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
+            epm_unpack16_q6_h4(wa_base + kw, wa0, wa1, wa2, wa3);
+            epm_unpack16_q6_h4(wc_base + kw, wc0, wc1, wc2, wc3);
+
+            const device bfloat* xk = x + k + lk;
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) {
+                const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + ulong(r) * ulong(p.K));
+                const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+                const float4 xs = (x0 + x1) + (x2 + x3);
+                const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
+                const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
+                const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
+                a[r] = fma(sa, da, fma(ba, sx, a[r]));
+                c[r] = fma(sc, dc, fma(bc, sx, c[r]));
+            }
+        }
+
+        #pragma unroll
+        for (uint r = 0u; r < M; ++r) {
+            const float av = float(bfloat(simd_sum(a[r])));
+            const float cv = float(bfloat(simd_sum(c[r])));
+            if (lane == 0u) {
+                if (valid_a) epm_shortlist_update(av, int(row_a), best[r], id[r]);
+                if (valid_c) epm_shortlist_update(cv, int(row_c), best[r], id[r]);
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint r = 0u; r < M; ++r) { vs[r][sg] = best[r]; is[r][sg] = id[r]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < M) {
+        float bv = epm_neg_inf();
+        int   bi = -1;
+        #pragma unroll
+        for (uint s = 0u; s < NSG; ++s) {
+            if (epm_better(vs[lane][s], is[lane][s], bv, bi)) {
+                bv = vs[lane][s];
+                bi = is[lane][s];
+            }
+        }
+        const uint idx = lane * p.num_blocks + group.x;
+        partial_vals[idx] = bv;
+        partial_idxs[idx] = bi;
+    }
+}
+
+#define EPM_SHORTLIST_GREEDY(NAME, M) \
+    template [[host_name(#NAME)]] kernel void qwen4_q6_shortlist_greedy<M>( \
+        const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, device float*, device int32_t*, constant EpmShortlistGreedyParams&, \
+        uint3, uint, uint);
+EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m1, 1u)
+EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m2, 2u)
+EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m3, 3u)
+EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m4, 4u)
+#undef EPM_SHORTLIST_GREEDY
