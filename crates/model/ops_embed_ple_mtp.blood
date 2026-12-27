@@ -333,21 +333,11 @@ pub fn encode_argmax_248k(
     encode_greedy_head(mut cmd, ctx, mut scratch, logits_buf, out_idxs_buf, out_vals_opt, batch, vocab_size, .None)?
 }
 
-/// Returns true when `QWEN4_HEAD_MSB_BATCH` is explicitly disabled (`0`, `false`, `off`, `no`).
-pub fn head_msb_batch_disabled_from_env() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var("QWEN4_HEAD_MSB_BATCH") is .Some(v) {
-        let s = v.trim().lower()
-        return s == "0" || s == "false" || s == "off" || s == "no"
-    }
-    false
-}
-
 priv fn encode_greedy_head(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     logits_buf: qwen4_metal.BufferRef, out_idxs_buf: qwen4_metal.BufferRef,
     out_vals_opt: Option<qwen4_metal.BufferRef>, batch: u32, vocab_size: u32,
     projection: Option<QLinearWeights>, msb: Option<qwen4_metal.BufferRef> = .None,
-    allow_msb_batch: bool = true,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if batch == 0u32 || vocab_size == 0u32 { return }
     let write_vals: u32 = if out_vals_opt is .Some(_) { 1u32 } else { 0u32 }
@@ -362,19 +352,17 @@ priv fn encode_greedy_head(
         return
     }
 
-    // Exact MSB-4 + Q6-Refine across M = 1..16 (254.3 MiB Q4_g64 upper nibbles, -31% DRAM vs Q6, 0-ULP exact):
-    // M = 1 uses FP32 QMV; M = 2..16 uses half8x8 MMA (BM=8 BK=128 / BM=16 BK=64, BN=32) + deduplicated union refine.
-    let has_msb = projection.is_some()
-        && vocab_size == 248320u32
+    // Exact MSB-4 + Q6-Refine for M = 1 (254.3 MB Q4_g64 upper nibbles, -31% DRAM vs Q6, 0-ULP exact);
+    // M >= 2 uses brute-force skinny Q6 greedy (strictly faster on Apple7 M1 than multi-row coarse+refine).
+    let prune = batch == 1u32 && vocab_size == 248320u32
+        && scratch.remaining() >= 248320u64 * 6u64 + 16_384u64
+        && projection.is_some()
         && match msb { .Some(b) => b.len >= 248320u64 * 1024u64, .None => false }
-    let prune_m1 = has_msb && batch == 1u32 && scratch.remaining() >= 248320u64 * 6u64 + 16_384u64
-    let prune_batch = has_msb && allow_msb_batch && batch >= 2u32 && batch <= 16u32
-        && scratch.remaining() >= b_u64 * 248320u64 * 2u64 + 248320u64 * 6u64 + 16u64 * 7760u64 * 4u64 + 131_072u64
     let use_skinny8 = projection.is_some() && batch >= 4u32 && batch <= 8u32
     let use_skinny16 = projection.is_some() && batch >= 9u32 && batch <= 16u32
-    let num_blocks: u32 = if prune_m1 { 1024u32 }
-        else if prune_batch { 256u32 }
-        else if use_skinny8 || use_skinny16 { (vocab_size + 31u32) / 32u32 }
+    let num_blocks: u32 = if prune { 1024u32 }
+        else if use_skinny8 { (vocab_size + 31u32) / 32u32 }
+        else if use_skinny16 { (vocab_size + 63u32) / 64u32 }
         else if projection.is_some() { (vocab_size + 7u32) / 8u32 }
         else { 128u32 }
 
@@ -386,7 +374,7 @@ priv fn encode_greedy_head(
     let params = params_16([batch, vocab_size, num_blocks, write_vals])
     let empty_b: [u8; 0] = []
 
-    if prune_m1 && projection is .Some(w) && msb is .Some(high) {
+    if prune && projection is .Some(w) && msb is .Some(high) {
         let sx_blk = scratch.alloc(32u64 * 4u64)?
         let ee_blk = scratch.alloc(32u64 * 8u64)?
         let gd_row = scratch.alloc(4u64)?
@@ -402,27 +390,6 @@ priv fn encode_greedy_head(
         epm_tg(mut cmd, ctx, "qwen4_head_seed", [logits_buf, w.w, w.s, w.b, seed_keys, lb], empty_b, 16u64, 1u64, 128u64, 1u64)?
         epm_tg(mut cmd, ctx, "qwen4_head_filter", [ub, lb, ids, count], empty_b, 1940u64, 1u64, 128u64, 1u64)?
         epm_tg(mut cmd, ctx, "qwen4_head_refine", [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs], empty_b, 256u64, 1u64, 128u64, 1u64)?
-    } else if prune_batch && projection is .Some(w) && msb is .Some(high) {
-        let coarse_tiles: u32 = 7760u32
-        let ax_eff = scratch.alloc(32u64 * 16u64 * 4u64)?
-        let x_half = scratch.alloc(16u64 * 2048u64 * 2u64)?
-        let gd_row = scratch.alloc(16u64 * 4u64)?
-        let ub = scratch.alloc(b_u64 * 248320u64 * 2u64)?
-        let union_ids = scratch.alloc(248320u64 * 4u64)?
-        let union_masks = scratch.alloc(248320u64 * 2u64)?
-        let lb = scratch.alloc(b_u64 * 4u64)?
-        let count = scratch.alloc(b_u64 * 4u64)?
-        let seed_keys = scratch.alloc(16u64 * coarse_tiles.to_u64() * 4u64)?
-        let prep_p = params_16([batch, 1u32, 0u32, 0u32])
-        let seed_p = params_16([coarse_tiles, 0u32, 0u32, 0u32])
-        let batch_p = params_16([batch, num_blocks, 0u32, 0u32])
-        let coarse_pso = if batch <= 8u32 { "qwen4_head_coarse_msb4_m8" } else { "qwen4_head_coarse_msb4_m16" }
-
-        epm_tg(mut cmd, ctx, "qwen4_head_prep_x_msb4", [logits_buf, ax_eff, x_half, gd_row, lb, count, seed_keys], prep_p, 1u64, b_u64, 32u64, 1u64)?
-        epm_tg(mut cmd, ctx, coarse_pso, [x_half, ax_eff, gd_row, high, w.s, w.b, ub, seed_keys], prep_p, coarse_tiles.to_u64(), 1u64, 128u64, 1u64)?
-        epm_tg(mut cmd, ctx, "qwen4_head_seed_batch", [logits_buf, w.w, w.s, w.b, seed_keys, lb], seed_p, 4u64, b_u64, 128u64, 1u64)?
-        epm_tg(mut cmd, ctx, "qwen4_head_filter_batch", [ub, lb, union_ids, union_masks, count], batch_p, 1940u64, 1u64, 128u64, 1u64)?
-        epm_tg(mut cmd, ctx, "qwen4_head_refine_batch", [logits_buf, w.w, w.s, w.b, union_ids, union_masks, count, partial_vals, partial_idxs], batch_p, (num_blocks / 4u32).to_u64(), 1u64, 128u64, 1u64)?
     } else if projection is .Some(w) {
         if use_skinny8 || use_skinny16 || batch <= 3u32 {
             let pso = if use_skinny8 { "qwen4_qmm_skinny8_q6_greedy" }

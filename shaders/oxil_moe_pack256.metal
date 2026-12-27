@@ -790,7 +790,7 @@ kernel void qwen4_oxil_gu_pack256_m5(
     uint  sg    [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half smem_h[48u * 72u]; // 6,912 B <= 8 KiB
+    alignas(16) threadgroup half smem_h[48u * 72u]; // 6,912 B <= 8 KiB
     const uint tid = sg * 32u + lane;
     const uint ae = tgpig.z;
     const uint row0 = tgpig.y * 16u;
@@ -1080,7 +1080,7 @@ kernel void qwen4_oxil_down_pack256_m5(
     uint  sg    [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half smem_h[48u * 72u]; // 6,912 B <= 8 KiB
+    alignas(16) threadgroup half smem_h[48u * 72u]; // 6,912 B <= 8 KiB
     const uint tid = sg * 32u + lane;
     const uint ae = tgpig.y;
     const uint row0 = tgpig.x * 32u;
