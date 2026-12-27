@@ -12,7 +12,6 @@ pub fn qlinear_kernel_names() -> Vec<str> {
         "qwen4_q6_greedy", "qwen4_q6_greedy_pair", "qwen4_q6_greedy_3",
         "qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy",
         "qwen4_head_pack", "qwen4_head_prep_x", "qwen4_head_coarse",
-        "qwen4_head_coarse_m2", "qwen4_head_coarse_m3", "qwen4_head_coarse_mma8",
         "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine",
         "qwen4_qmm_skinny8_q4_g64", "qwen4_qmm_skinny8_q6_g64", "qwen4_qmm_skinny8_q8_g64",
         "qwen4_qmm_skinny8_q8_g128", "qwen4_qmm_skinny8_fused4_q8_g64",
@@ -304,7 +303,7 @@ pub fn encode_hc_forward_ex(
             cmd.set_pso(ctx, "qwen4_hc_down_reduce")?
             cmd.set_bufs(0u64, [partials, act, inj_buf])?
             cmd.set_bytes(3u64, hc_params)?
-            cmd.dispatch_tg(1u64, 1u64, rows_u64, 256u64, 1u64, 1u64)?
+            cmd.dispatch_tg(1u64, 1u64, rows_u64, 96u64, 1u64, 1u64)?
             scratch.offset = part_mark
         }
 
@@ -1382,7 +1381,7 @@ test "live metal GPU: hc_down split16 + hc_up mma parity across M=3..16 with non
             for j in 0u64..4u64 { ref_inj[r * 4u64 + j] = row_i[j] }
         }
 
-        for rows in [3u32, 4u32, 8u32, 12u32, 16u32] {
+        for rows in [3u32, 4u32, 8u32, 10u32, 12u32, 16u32] {
             let r_u64 = rows.to_u64()
             scratch.reset()
             let cmd = ctx.begin_batch()?
@@ -1404,6 +1403,301 @@ test "live metal GPU: hc_down split16 + hc_up mma parity across M=3..16 with non
                 if d > max_di { max_di = d }
             }
             assert max_dm <= 0.02f32 && max_di <= 0.02f32
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ql_test_lcg(mut st: u64) -> u64 {
+    st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    st
+}
+
+priv fn ql_test_alloc_rand_q(
+    ctx: qwen4_metal.MetalContext, n: u32, k: u32, bits: u32, gs: u32, mut seed: u64,
+) -> (QLinearWeights, qwen4_metal.GpuBuffer, qwen4_metal.GpuBuffer, qwen4_metal.GpuBuffer, u64)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
+{
+    let kw = ((k / 16u32) * ((16u32 * bits) / 32u32)).to_u64()
+    let kg = (k / gs).to_u64()
+    let wb = ctx.alloc_shared(n.to_u64() * kw * 4u64)?
+    let sb = ctx.alloc_shared(n.to_u64() * kg * 2u64)?
+    let bb = ctx.alloc_shared(n.to_u64() * kg * 2u64)?
+    let half_q: f32 = if bits == 4u32 { 7.5f32 } else if bits == 6u32 { 31.5f32 } else { 127.5f32 }
+    let s_base: f32 = if bits == 4u32 { 0.01f32 } else if bits == 6u32 { 0.002f32 } else { 0.0008f32 }
+    for r in 0u64..n.to_u64() {
+        let wv = Vec.with_capacity<i32>(kw)
+        for _ in 0u64..kw { wv.push((ql_test_lcg(mut seed) >> 32u64).to_u32().to_i32()) }
+        let sv = Vec.with_capacity<u16>(kg)
+        let bv = Vec.with_capacity<u16>(kg)
+        for _ in 0u64..kg {
+            let sv_f = s_base * (0.5f32 + ((ql_test_lcg(mut seed) >> 56u64).to_f32() / 255.0f32))
+            sv.push(f32_to_bf16_rne(sv_f))
+            bv.push(f32_to_bf16_rne(-half_q * sv_f))
+        }
+        wb.write_i32_slice(r * kw * 4u64, wv.view_of())?
+        sb.write_u16_slice(r * kg * 2u64, sv.view_of())?
+        bb.write_u16_slice(r * kg * 2u64, bv.view_of())?
+    }
+    let ql = QLinearWeights { w: wb.as_ref(), s: sb.as_ref(), b: bb.as_ref(), n, k, bits, gs }
+    (ql, wb, sb, bb, seed)
+}
+
+priv fn ql_test_check_skinny16_vs_qmv(
+    ctx: qwen4_metal.MetalContext, ql: QLinearWeights,
+    x16: qwen4_metal.GpuBuffer, y_ref: qwen4_metal.GpuBuffer, y_got: qwen4_metal.GpuBuffer,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let nu = ql.n.to_u64()
+    let ku = ql.k.to_u64()
+    let cmd_ref = ctx.begin_batch()?
+    for r in 0u64..16u64 {
+        encode_qlinear(mut cmd_ref, ctx, ql, x16.slice(r * ku * 2u64, ku * 2u64), y_ref.slice(r * nu * 2u64, nu * 2u64), 1u32)?
+    }
+    let _ = cmd_ref.commit_and_wait()?
+    let ref_v = Vec.filled<u16>(16u64 * nu, 0u16)
+    y_ref.read_u16_slice(0u64, mut ref_v)?
+
+    for m in [10u32, 12u32, 16u32] {
+        y_got.zero_cpu()
+        let cmd = ctx.begin_batch()?
+        encode_qlinear(mut cmd, ctx, ql, x16.as_ref(), y_got.as_ref(), m)?
+        let _ = cmd.commit_and_wait()?
+        let got_v = Vec.filled<u16>(m.to_u64() * nu, 0u16)
+        y_got.read_u16_slice(0u64, mut got_v)?
+        let max_d = 0.0f32
+        for i in 0u64..(m.to_u64() * nu) {
+            let d = abs_f32(bf16_to_f32_bits(got_v[i]) - bf16_to_f32_bits(ref_v[i]))
+            if d > max_d { max_d = d }
+        }
+        assert max_d <= 0.02f32
+    }
+}
+
+test "live metal GPU: M=10,12,16 skinny16 (Q8/fused4/Q6/Q6-greedy) & zinc_route_gu_mma16 parity" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir(
+            "shaders",
+            ["qlinear.metal", "embed_ple_mtp.metal", "zinc_moe.metal"],
+            [qlinear_kernel_names(), embed_ple_mtp_kernel_names(), zinc_moe_kernel_names()],
+        )?
+
+        let st = 0xD1B5_4A32_D192_ED03u64
+        let k_dim: u32 = 256u32
+        let x16 = ctx.alloc_shared(16u64 * k_dim.to_u64() * 2u64)?
+        defer x16.free()
+        let x_host = Vec.with_capacity<u16>(16u64 * k_dim.to_u64())
+        for _ in 0u64..(16u64 * k_dim.to_u64()) {
+            let v = (((ql_test_lcg(mut st) >> 48u64) & 65535u64).to_f32() / 32768.0f32 - 1.0f32) * 1.25f32
+            x_host.push(f32_to_bf16_rne(v))
+        }
+        x16.write_u16_slice(0u64, x_host.view_of())?
+
+        // 1. Skinny16 Q8 g64, Q8 g128, Q6 g64, Q4 g64 non-uniform parity vs M=1 FP32 QMV + fused4 0-ULP parity
+        let n0: u32 = 67u32
+        let n1: u32 = 33u32
+        let n2: u32 = 16u32
+        let n3: u32 = 19u32
+        let n_tot: u64 = (n0 + n1 + n2 + n3).to_u64()
+
+        let (w0, w0b, s0b, b0b, st1) = ql_test_alloc_rand_q(ctx, n0, k_dim, 8u32, 64u32, mut st)?
+        let (w1, w1b, s1b, b1b, st2) = ql_test_alloc_rand_q(ctx, n1, k_dim, 8u32, 64u32, mut st1)?
+        let (w2, w2b, s2b, b2b, st3) = ql_test_alloc_rand_q(ctx, n2, k_dim, 8u32, 64u32, mut st2)?
+        let (w3, w3b, s3b, b3b, st4) = ql_test_alloc_rand_q(ctx, n3, k_dim, 8u32, 64u32, mut st3)?
+        let (wq8_128, w128b, s128b, b128b, st5) = ql_test_alloc_rand_q(ctx, n0, k_dim, 8u32, 128u32, mut st4)?
+        let (wq6, wq6b, sq6b, bq6b, st6) = ql_test_alloc_rand_q(ctx, 515u32, k_dim, 6u32, 64u32, mut st5)?
+        let (wq4, wq4b, sq4b, bq4b, st7) = ql_test_alloc_rand_q(ctx, n0, k_dim, 4u32, 64u32, mut st6)?
+        st = st7
+        defer {
+            w0b.free(); s0b.free(); b0b.free()
+            w1b.free(); s1b.free(); b1b.free()
+            w2b.free(); s2b.free(); b2b.free()
+            w3b.free(); s3b.free(); b3b.free()
+            w128b.free(); s128b.free(); b128b.free()
+            wq6b.free(); sq6b.free(); bq6b.free()
+            wq4b.free(); sq4b.free(); bq4b.free()
+        }
+
+        let y_ref = ctx.alloc_shared(16u64 * 515u64 * 2u64)?
+        let y_got = ctx.alloc_shared(16u64 * 515u64 * 2u64)?
+        let y_f4 = ctx.alloc_shared(16u64 * n_tot * 2u64)?
+        defer { y_ref.free(); y_got.free(); y_f4.free() }
+
+        ql_test_check_skinny16_vs_qmv(ctx, w0, x16, y_ref, y_got)?
+        ql_test_check_skinny16_vs_qmv(ctx, wq8_128, x16, y_ref, y_got)?
+        ql_test_check_skinny16_vs_qmv(ctx, wq6, x16, y_ref, y_got)?
+        ql_test_check_skinny16_vs_qmv(ctx, wq4, x16, y_ref, y_got)?
+
+        // Exact 0-ULP parity: skinny16_fused4_q8_g64 vs individual skinny16_q8_g64 at M=10, 12, 16
+        for m in [10u32, 12u32, 16u32] {
+            let mu = m.to_u64()
+            let cmd = ctx.begin_batch()?
+            encode_qlinear_fused4(mut cmd, ctx, w0, w1, w2, w3, x16.as_ref(), y_f4.as_ref(), m)?
+            let ys0 = ctx.alloc_shared(mu * n0.to_u64() * 2u64)?
+            let ys1 = ctx.alloc_shared(mu * n1.to_u64() * 2u64)?
+            let ys2 = ctx.alloc_shared(mu * n2.to_u64() * 2u64)?
+            let ys3 = ctx.alloc_shared(mu * n3.to_u64() * 2u64)?
+            defer { ys0.free(); ys1.free(); ys2.free(); ys3.free() }
+            encode_qlinear(mut cmd, ctx, w0, x16.as_ref(), ys0.as_ref(), m)?
+            encode_qlinear(mut cmd, ctx, w1, x16.as_ref(), ys1.as_ref(), m)?
+            encode_qlinear(mut cmd, ctx, w2, x16.as_ref(), ys2.as_ref(), m)?
+            encode_qlinear(mut cmd, ctx, w3, x16.as_ref(), ys3.as_ref(), m)?
+            let _ = cmd.commit_and_wait()?
+
+            let f4_v = Vec.filled<u16>(mu * n_tot, 0u16)
+            let v0 = Vec.filled<u16>(mu * n0.to_u64(), 0u16)
+            let v1 = Vec.filled<u16>(mu * n1.to_u64(), 0u16)
+            let v2 = Vec.filled<u16>(mu * n2.to_u64(), 0u16)
+            let v3 = Vec.filled<u16>(mu * n3.to_u64(), 0u16)
+            y_f4.read_u16_slice(0u64, mut f4_v)?
+            ys0.read_u16_slice(0u64, mut v0)?
+            ys1.read_u16_slice(0u64, mut v1)?
+            ys2.read_u16_slice(0u64, mut v2)?
+            ys3.read_u16_slice(0u64, mut v3)?
+            for r in 0u64..mu {
+                for c in 0u64..n0.to_u64() { assert f4_v[r * n_tot + c] == v0[r * n0.to_u64() + c] }
+                for c in 0u64..n1.to_u64() { assert f4_v[r * n_tot + n0.to_u64() + c] == v1[r * n1.to_u64() + c] }
+                for c in 0u64..n2.to_u64() { assert f4_v[r * n_tot + (n0 + n1).to_u64() + c] == v2[r * n2.to_u64() + c] }
+                for c in 0u64..n3.to_u64() { assert f4_v[r * n_tot + (n0 + n1 + n2).to_u64() + c] == v3[r * n3.to_u64() + c] }
+            }
+        }
+
+        // 2. Exact 0-ULP parity: qwen4_qmm_skinny16_q6_greedy (BN=32) vs skinny16_q6_g64 + argmax_248k at M=10, 12, 16
+        let vocab: u32 = 515u32
+        let num_blk: u32 = (vocab + 31u32) / 32u32
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?
+        let ref_ids = ctx.alloc_shared(16u64 * 4u64)?
+        let grd_ids = ctx.alloc_shared(16u64 * 4u64)?
+        let p_vals = ctx.alloc_shared(16u64 * num_blk.to_u64() * 4u64)?
+        let p_idxs = ctx.alloc_shared(16u64 * num_blk.to_u64() * 4u64)?
+        defer { scratch.free(); ref_ids.free(); grd_ids.free(); p_vals.free(); p_idxs.free() }
+
+        for m in [10u32, 12u32, 16u32] {
+            scratch.reset()
+            let cmd = ctx.begin_batch()?
+            encode_qlinear(mut cmd, ctx, wq6, x16.as_ref(), y_got.as_ref(), m)?
+            encode_argmax_248k(mut cmd, ctx, mut scratch, y_got.as_ref(), ref_ids.as_ref(), .None, m, vocab)?
+
+            let qp = pack_qlinear_params(m, vocab, k_dim, 6u32, 64u32, wq6.w_stride(), wq6.g_stride(), 0u32)
+            cmd.set_pso(ctx, "qwen4_qmm_skinny16_q6_greedy")?
+            cmd.set_bufs(0u64, [x16.as_ref(), wq6.w, wq6.s, wq6.b, p_vals.as_ref(), p_idxs.as_ref()])?
+            cmd.set_bytes(6u64, qp)?
+            cmd.dispatch_tg(num_blk.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
+
+            let s2p = params_16([m, vocab, num_blk, 0u32])
+            cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage2")?
+            cmd.set_bufs(0u64, [p_vals.as_ref(), p_idxs.as_ref(), grd_ids.as_ref(), grd_ids.as_ref()])?
+            cmd.set_bytes(4u64, s2p)?
+            cmd.dispatch_tg(1u64, m.to_u64(), 1u64, 256u64, 1u64, 1u64)?
+            let _ = cmd.commit_and_wait()?
+
+            let r_out = Vec.filled<i32>(m.to_u64(), -1i32)
+            let g_out = Vec.filled<i32>(m.to_u64(), -2i32)
+            ref_ids.read_i32_slice(0u64, mut r_out)?
+            grd_ids.read_i32_slice(0u64, mut g_out)?
+            assert g_out == r_out
+        }
+
+        // 3. qwen4_zinc_route_gu_mma16 parity vs M=1 qwen4_zinc_route_gu across M=10, 12, 16
+        let zx = ctx.alloc_shared(16u64 * 2048u64 * 2u64)?
+        let rtr = ctx.alloc_shared(256u64 * 2048u64 * 2u64)?
+        defer { zx.free(); rtr.free() }
+        let zx_h = Vec.with_capacity<u16>(16u64 * 2048u64)
+        for _ in 0u64..(16u64 * 2048u64) {
+            zx_h.push(f32_to_bf16_rne((((ql_test_lcg(mut st) >> 48u64) & 65535u64).to_f32() / 32768.0f32 - 1.0f32) * 0.5f32))
+        }
+        zx.write_u16_slice(0u64, zx_h.view_of())?
+        let rtr_h = Vec.with_capacity<u16>(256u64 * 2048u64)
+        for _ in 0u64..(256u64 * 2048u64) {
+            rtr_h.push(f32_to_bf16_rne((((ql_test_lcg(mut st) >> 48u64) & 65535u64).to_f32() / 32768.0f32 - 1.0f32) * 0.05f32))
+        }
+        rtr.write_u16_slice(0u64, rtr_h.view_of())?
+
+        let (shg, shgw, shgs, shgb, st8) = ql_test_alloc_rand_q(ctx, 1u32, 2048u32, 8u32, 64u32, mut st)?
+        let (seg, segw, segs, segb, st9) = ql_test_alloc_rand_q(ctx, 512u32, 2048u32, 8u32, 128u32, mut st8)?
+        let (seu, seuw, seus, seub, _) = ql_test_alloc_rand_q(ctx, 512u32, 2048u32, 8u32, 128u32, mut st9)?
+        let log_ref = ctx.alloc_shared(16u64 * 256u64 * 2u64)?
+        let shg_ref = ctx.alloc_shared(16u64 * 4u64)?
+        let h_ref = ctx.alloc_shared(16u64 * 512u64 * 2u64)?
+        let log_got = ctx.alloc_shared(16u64 * 256u64 * 2u64)?
+        let shg_got = ctx.alloc_shared(16u64 * 4u64)?
+        let h_got = ctx.alloc_shared(16u64 * 512u64 * 2u64)?
+        defer {
+            shgw.free(); shgs.free(); shgb.free()
+            segw.free(); segs.free(); segb.free()
+            seuw.free(); seus.free(); seub.free()
+            log_ref.free(); shg_ref.free(); h_ref.free()
+            log_got.free(); shg_got.free(); h_got.free()
+        }
+
+        let cmd_zr = ctx.begin_batch()?
+        let zp1 = pack_zinc_params(1u32, 2048u32, 512u32, 256u32, 8u32, 64u32, 1u32, ZN_FLAG_NORM_TOPK | ZN_FLAG_ADD_SHARED | ZN_FLAG_SHGATE_Q8)
+        cmd_zr.set_pso(ctx, "qwen4_zinc_route_gu")?
+        cmd_zr.set_bytes(14u64, zp1)?
+        for r in 0u64..16u64 {
+            cmd_zr.set_bufs(0u64, [
+                zx.slice(r * 4096u64, 4096u64), rtr.as_ref(), shg.w, shg.s, shg.b,
+                log_ref.slice(r * 512u64, 512u64), shg_ref.slice(r * 4u64, 4u64),
+                seg.w, seg.s, seg.b, seu.w, seu.s, seu.b, h_ref.slice(r * 1024u64, 1024u64),
+            ])?
+            cmd_zr.dispatch_tg(257u64, 1u64, 1u64, 32u64, 2u64, 1u64)?
+        }
+        let _ = cmd_zr.commit_and_wait()?
+
+        let lr_v = Vec.filled<u16>(16u64 * 256u64, 0u16)
+        let sr_v = Vec.filled<f32>(16u64, 0.0f32)
+        let hr_v = Vec.filled<u16>(16u64 * 512u64, 0u16)
+        log_ref.read_u16_slice(0u64, mut lr_v)?
+        shg_ref.read_f32_slice(0u64, mut sr_v)?
+        h_ref.read_u16_slice(0u64, mut hr_v)?
+
+        for m in [10u32, 12u32, 16u32] {
+            let mu = m.to_u64()
+            log_got.zero_cpu(); shg_got.zero_cpu(); h_got.zero_cpu()
+            let zpm = pack_zinc_params(m, 2048u32, 512u32, 256u32, 8u32, 64u32, (m + 1u32) / 2u32, ZN_FLAG_NORM_TOPK | ZN_FLAG_ADD_SHARED | ZN_FLAG_SHGATE_Q8)
+            let cmd_zm = ctx.begin_batch()?
+            cmd_zm.set_pso(ctx, "qwen4_zinc_route_gu_mma16")?
+            cmd_zm.set_bufs(0u64, [
+                zx.as_ref(), rtr.as_ref(), shg.w, shg.s, shg.b,
+                log_got.as_ref(), shg_got.as_ref(),
+                seg.w, seg.s, seg.b, seu.w, seu.s, seu.b, h_got.as_ref(),
+            ])?
+            cmd_zm.set_bytes(14u64, zpm)?
+            cmd_zm.dispatch_tg(41u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            let _ = cmd_zm.commit_and_wait()?
+
+            let lg_v = Vec.filled<u16>(mu * 256u64, 0u16)
+            let sg_v = Vec.filled<f32>(mu, 0.0f32)
+            let hg_v = Vec.filled<u16>(mu * 512u64, 0u16)
+            log_got.read_u16_slice(0u64, mut lg_v)?
+            shg_got.read_f32_slice(0u64, mut sg_v)?
+            h_got.read_u16_slice(0u64, mut hg_v)?
+
+            for r in 0u64..mu { assert sg_v[r] == sr_v[r] }
+            let max_dl = 0.0f32
+            for i in 0u64..(mu * 256u64) {
+                let d = abs_f32(bf16_to_f32_bits(lg_v[i]) - bf16_to_f32_bits(lr_v[i]))
+                if d > max_dl { max_dl = d }
+                if lg_v[i] != lr_v[i] {
+                    let a = lg_v[i].to_i32()
+                    let b = lr_v[i].to_i32()
+                    let ulp = if a > b { a - b } else { b - a }
+                    assert ulp <= 1i32 || d <= 1e-3f32
+                }
+            }
+            let max_dh = 0.0f32
+            for i in 0u64..(mu * 512u64) {
+                let d = abs_f32(bf16_to_f32_bits(hg_v[i]) - bf16_to_f32_bits(hr_v[i]))
+                if d > max_dh { max_dh = d }
+                if hg_v[i] != hr_v[i] {
+                    let a = hg_v[i].to_i32()
+                    let b = hr_v[i].to_i32()
+                    let ulp = if a > b { a - b } else { b - a }
+                    assert ulp <= 2i32 || d <= 0.01f32
+                }
+            }
+            assert max_dl <= 0.04f32 && max_dh <= 0.04f32
         }
     }
 }
