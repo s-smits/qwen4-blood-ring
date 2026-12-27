@@ -108,6 +108,7 @@ pub fn set_pso_handle(mut b: CmdBatch, pso: ObjcHandle) needs { MetalSys } fails
     if b.current_pso != pso { MetalSys.set_pso(enc, pso); b.current_pso = pso }
 }
 
+@inline(always)
 priv fn bind_buffer(mut b: CmdBatch, enc: ObjcHandle, idx: u64, r: BufferRef) needs { MetalSys } {
     if idx < 32u64 {
         let handle = r.handle.raw_bits()
@@ -345,3 +346,104 @@ pub fn CmdBatch.commit_async(move b: CmdBatch) -> ObjcHandle needs { MetalSys } 
 pub fn CmdBatch.commit_and_wait(move b: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } { commit_and_wait(move b)? }
 pub fn CmdBatch.commit_wait(move b: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } { commit_and_wait(move b)? }
 pub fn CmdBatch.discard(move b: CmdBatch) needs { MetalSys } { discard_batch(move b) }
+
+// ============================================================================
+// Depth-2 MTLCommandBuffer Pipeliner (Single Serial Queue, Zero Extra Selectors)
+// ============================================================================
+
+/// Retained, already-committed `MTLCommandBuffer` handle returned by `MetalPipeliner.submit`.
+/// Linear ownership prevents handle leaks across normal and error paths.
+pub linear struct InFlightHandle { priv cmd: ObjcHandle }
+
+pub fn InFlightHandle.wait(move h: InFlightHandle) -> f64 needs { MetalSys } fails { MetalError } {
+    let InFlightHandle { cmd } = move h
+    if cmd.is_null() { return 0.0f64 }
+    wait_cmd(cmd)?
+}
+
+/// Infallible error-path cleanup: waits until GPU finishes touching unretained buffers, then releases.
+pub fn InFlightHandle.abort(move h: InFlightHandle) needs { MetalSys } {
+    let InFlightHandle { cmd } = move h
+    if !cmd.is_null() {
+        MetalSys.wait_completed(cmd)
+        MetalSys.release(cmd)
+    }
+}
+
+pub fn InFlightHandle.raw_handle(h: InFlightHandle) -> ObjcHandle { h.cmd }
+
+/// Zero-bubble depth-2 `MTLCommandBuffer` pipeliner on a single serial `MTLCommandQueue`.
+/// Shared buffers allocated with `HAZARD_TRACKING_DEFAULT` auto-serialize across consecutive CBs.
+pub linear struct MetalPipeliner {
+    priv pending: ObjcHandle,
+    pub max_depth: u64,
+}
+
+pub fn MetalPipeliner.new(max_depth: u64 = 2u64) -> MetalPipeliner {
+    let eff = if max_depth <= 1u64 { 1u64 } else { 2u64 }
+    MetalPipeliner { pending: ObjcHandle.zero(), max_depth: eff }
+}
+
+@inline(always)
+pub fn MetalPipeliner.in_flight_count(p: MetalPipeliner) -> u64 {
+    if p.pending.is_null() { 0u64 } else { 1u64 }
+}
+
+/// Commits `cmd` asynchronously on the serial queue.
+/// - Depth 2: stores the 1st CB and returns `.None`; on subsequent submits, commits `cmd` to overlap
+///   on the GPU and returns `.Some(prev)` (the previous in-flight handle to wait on).
+/// - Depth 1: commits `cmd` and returns `.Some(handle)` immediately (zero-penalty B=1 single-in-flight path).
+pub fn MetalPipeliner.submit(mut p: MetalPipeliner, move cmd: CmdBatch) -> Option<InFlightHandle> needs { MetalSys } {
+    let h = commit_async(move cmd)
+    if p.max_depth <= 1u64 {
+        if p.pending.is_null() { return .Some(InFlightHandle { cmd: h }) }
+        let prev = p.pending
+        p.pending = h
+        return .Some(InFlightHandle { cmd: prev })
+    }
+    if p.pending.is_null() {
+        p.pending = h
+        .None
+    } else {
+        let prev = p.pending
+        p.pending = h
+        .Some(InFlightHandle { cmd: prev })
+    }
+}
+
+/// Commits `cmd` asynchronously and immediately waits on the previous CB (if any), returning its GPU ms.
+pub fn MetalPipeliner.submit_and_wait_prev(mut p: MetalPipeliner, move cmd: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } {
+    match p.submit(move cmd) {
+        .Some(prev) => prev.wait()?,
+        .None => 0.0f64,
+    }
+}
+
+/// Waits for and releases the oldest tracked command buffer, returning its GPU execution time in ms.
+pub fn MetalPipeliner.wait_oldest(mut p: MetalPipeliner) -> f64 needs { MetalSys } fails { MetalError } {
+    if p.pending.is_null() { return 0.0f64 }
+    let oldest = p.pending
+    p.pending = ObjcHandle.zero()
+    wait_cmd(oldest)?
+}
+
+/// Waits for and releases any remaining in-flight command buffer, returning its GPU ms.
+pub fn MetalPipeliner.drain(mut p: MetalPipeliner) -> f64 needs { MetalSys } fails { MetalError } {
+    p.wait_oldest()?
+}
+
+/// Infallible error-path cleanup: waits until GPU completes any tracked CB and releases its handle.
+pub fn MetalPipeliner.abort_all(mut p: MetalPipeliner) needs { MetalSys } {
+    let h = p.pending
+    p.pending = ObjcHandle.zero()
+    if !h.is_null() {
+        MetalSys.wait_completed(h)
+        MetalSys.release(h)
+    }
+}
+
+/// Consumes the pipeliner, waiting and releasing any remaining in-flight command buffer safely.
+pub fn MetalPipeliner.close(move p: MetalPipeliner) needs { MetalSys } {
+    p.abort_all()
+    let MetalPipeliner { .. } = move p
+}

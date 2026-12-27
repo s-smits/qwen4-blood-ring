@@ -282,3 +282,137 @@ test "live metal 2-stage parallel load_shader_dir, PSO cache overwrite, and batc
         assert got == [5.0f32, 10.0f32, 15.0f32, 20.0f32]
     }
 }
+
+priv fn encode_dep_chain_step(
+    ctx: MetalContext, src: BufferRef, dst: BufferRef, acc: BufferRef, count: u64, step: u64,
+) -> CmdBatch needs { MetalSys } fails { MetalError } {
+    let scale = 1.0f32 + ((step & 3u64).to_f32() * 0.0625f32)
+    let bias = ((step % 5u64).to_f32() - 2.0f32) * 0.25f32
+    let p = pack_affine_params(scale, bias, count.to_u32())
+    let cb = ctx.begin_batch_unretained()?
+    errdefer cb.discard()
+    cb.set_pso(ctx, "affine_f32")?
+    cb.set_bufs(0u64, [src, dst])?
+    cb.set_bytes(2u64, p.view_of())?
+    cb.dispatch_threads(count, 1u64, 1u64, 64u64, 1u64, 1u64)?
+    // Dependent RAW + WAR on `dst` and `acc` within and across consecutive CBs:
+    cb.set_pso(ctx, "tg_sum_add_f32")?
+    cb.set_bufs(0u64, [dst, acc, acc])?
+    cb.set_tg_mem(0u64, 256u64)?
+    cb.dispatch_tg(count / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+    move cb
+}
+
+test "live metal MetalPipeliner depth-2 hazard-tracked parity, B=1 fast path, and abort hygiene" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32", "tg_sum_add_f32"])?
+
+        let count = 4096u64
+        let nbytes = count * 4u64
+        let n_steps = 16u64
+        let arena = ScratchArena.new(ctx, nbytes * 8u64)?; defer arena.free()
+        let buf_a = arena.alloc_aligned(nbytes, 256u64)?
+        let buf_b = arena.alloc_aligned(nbytes, 256u64)?
+        let buf_acc = arena.alloc_aligned(nbytes, 256u64)?
+        let init_a = Vec.with_capacity<f32>(count)
+        let init_acc = Vec.filled<f32>(count, 0.125f32)
+        for i in 0u64..count { init_a.push(((i % 97u64).to_f32() - 48.0f32) * 0.03125f32) }
+
+        // 1. Reference serial execution (commit_and_wait per step)
+        arena.buf.write_f32_slice(buf_a.offset, init_a.view_of())?
+        arena.buf.write_f32_slice(buf_acc.offset, init_acc.view_of())?
+        for s in 0u64..n_steps {
+            let src = if (s & 1u64) == 0u64 { buf_a } else { buf_b }
+            let dst = if (s & 1u64) == 0u64 { buf_b } else { buf_a }
+            let cb = encode_dep_chain_step(ctx, src, dst, buf_acc, count, s)?
+            assert cb.commit_and_wait()? > 0.0f64
+        }
+        let ref_state = Vec.filled<f32>(count, 0.0f32)
+        let ref_acc = Vec.filled<f32>(count, 0.0f32)
+        arena.buf.read_f32_slice(buf_a.offset, mut ref_state)?
+        arena.buf.read_f32_slice(buf_acc.offset, mut ref_acc)?
+
+        // 2. Depth-2 overlapping execution on 1 serial MTLCommandQueue (HAZARD_TRACKING_DEFAULT)
+        arena.buf.write_f32_slice(buf_a.offset, init_a.view_of())?
+        arena.buf.write_f32_slice(buf_acc.offset, init_acc.view_of())?
+        let pipe2 = ctx.pipeliner(2u64)
+        defer pipe2.close()
+        assert pipe2.max_depth == 2u64 && pipe2.in_flight_count() == 0u64
+        let total_d2_ms = 0.0f64
+        for s in 0u64..n_steps {
+            let src = if (s & 1u64) == 0u64 { buf_a } else { buf_b }
+            let dst = if (s & 1u64) == 0u64 { buf_b } else { buf_a }
+            let cb = encode_dep_chain_step(ctx, src, dst, buf_acc, count, s)?
+            let prev_opt = pipe2.submit(move cb)
+            assert pipe2.in_flight_count() == 1u64
+            if s == 0u64 {
+                assert prev_opt.is_none()
+                if move prev_opt is .Some(h) { h.abort() }
+            } else {
+                let .Some(prev) = move prev_opt else { assert false; return }
+                assert !prev.raw_handle().is_null()
+                let ms = prev.wait()?
+                assert ms > 0.0f64
+                total_d2_ms += ms
+            }
+        }
+        let tail_ms = pipe2.drain()?
+        assert tail_ms > 0.0f64 && total_d2_ms > 0.0f64 && pipe2.in_flight_count() == 0u64
+
+        let got_state = Vec.filled<f32>(count, 0.0f32)
+        let got_acc = Vec.filled<f32>(count, 0.0f32)
+        arena.buf.read_f32_slice(buf_a.offset, mut got_state)?
+        arena.buf.read_f32_slice(buf_acc.offset, mut got_acc)?
+        // Bit-exact 0.000 diff proof against serial sync across 16 dependent RAW+WAR steps
+        for i in 0u64..count {
+            assert got_state[i] == ref_state[i] && got_acc[i] == ref_acc[i]
+        }
+
+        // 3. B=1 zero-penalty single-in-flight path (max_depth == 1)
+        arena.buf.write_f32_slice(buf_a.offset, init_a.view_of())?
+        arena.buf.write_f32_slice(buf_acc.offset, init_acc.view_of())?
+        let pipe1 = ctx.pipeliner(1u64)
+        defer pipe1.close()
+        assert pipe1.max_depth == 1u64 && pipe1.in_flight_count() == 0u64
+        for s in 0u64..n_steps {
+            let src = if (s & 1u64) == 0u64 { buf_a } else { buf_b }
+            let dst = if (s & 1u64) == 0u64 { buf_b } else { buf_a }
+            let cb = encode_dep_chain_step(ctx, src, dst, buf_acc, count, s)?
+            let ms = pipe1.submit_and_wait_prev(move cb)?
+            assert ms > 0.0f64 && pipe1.in_flight_count() == 0u64
+        }
+        assert pipe1.drain()? == 0.0f64
+        arena.buf.read_f32_slice(buf_a.offset, mut got_state)?
+        arena.buf.read_f32_slice(buf_acc.offset, mut got_acc)?
+        for i in 0u64..count {
+            assert got_state[i] == ref_state[i] && got_acc[i] == ref_acc[i]
+        }
+
+        // 4. Error / abort drain hygiene + wait_oldest + un-drained close() safety (zero leaks/UAF)
+        let cb_w = encode_dep_chain_step(ctx, buf_a, buf_b, buf_acc, count, 0u64)?
+        let r0 = pipe2.submit(move cb_w)
+        assert r0.is_none() && pipe2.in_flight_count() == 1u64
+        if move r0 is .Some(h) { h.abort() }
+        assert pipe2.wait_oldest()? > 0.0f64 && pipe2.in_flight_count() == 0u64
+        assert pipe2.wait_oldest()? == 0.0f64
+
+        let cb_e0 = encode_dep_chain_step(ctx, buf_a, buf_b, buf_acc, count, 1u64)?
+        let cb_e1 = encode_dep_chain_step(ctx, buf_b, buf_a, buf_acc, count, 2u64)?
+        let r1 = pipe2.submit(move cb_e0)
+        if move r1 is .Some(h) { h.abort() }
+        let r2 = pipe2.submit(move cb_e1)
+        let .Some(h_abort) = move r2 else { assert false; return }
+        h_abort.abort()
+        pipe2.abort_all()
+        assert pipe2.in_flight_count() == 0u64 && pipe2.drain()? == 0.0f64
+
+        // Leave 1 unretained CB in flight and rely on close() to wait+release cleanly before arena.free()
+        let cb_c = encode_dep_chain_step(ctx, buf_a, buf_b, buf_acc, count, 3u64)?
+        let pipe_close = MetalPipeliner.new(2u64)
+        let rc = pipe_close.submit(move cb_c)
+        if move rc is .Some(h) { h.abort() }
+        assert pipe_close.in_flight_count() == 1u64
+        pipe_close.close()
+    }
+}

@@ -653,3 +653,149 @@ test "wire codec SNR and latency benchmark on correlated or real Layer-39 activa
         assert snrs[5u64] > snrs[2u64] && snrs[5u64] > snrs[3u64] + 4.0 && coss[5u64] > 0.9985
     }
 }
+
+priv fn getsockopt_i32(fd: std.os.BorrowedFd, level: i32, name: i32) -> Option<i32> needs { std.os.Libc } {
+    let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let slen: std.os.SockLen = std.os.SockLen { len: 4u32 }
+    match (try std.os.Libc.getsockopt(fd.raw_fd(), level, name, mut val, mut slen)) {
+        .Ok(_) => .Some(val.load_u32_le(0u64).to_i32()),
+        .Err(_) => .None,
+    }
+}
+
+priv linear struct SpinPingPongArg { fd: std.os.Fd, payload_bytes: u64, iters: u64, spin_us: u64 }
+
+priv fn spin_echo_worker(move a: SpinPingPongArg) needs { std.os.Libc, WireSys } {
+    let SpinPingPongArg { fd: sfd, payload_bytes, iters: n_it, spin_us: sp } = move a
+    let buf = Vec.filled<u8>(payload_bytes, 0u8)
+    for _k in 0u64..n_it {
+        if (try recv_exact(sfd.borrow(), mut buf, sp)).is_err() { break }
+        let iov: [[u8]; 1] = [buf.view_of()]
+        if (try send_vectored_all(sfd.borrow(), iov)).is_err() { break }
+    }
+    let _ = try std.os.close(move sfd)
+}
+
+priv fn spin_partial_writer(cfd: i32, pat: Vec<u8>) needs { std.os.Libc, std.sys.Clock } {
+    let _ = try std.os.Libc.write(cfd, pat.view_of()[0u64..17u64])
+    std.sys.Clock.sleep(std.time.Duration { ns: 30_000i64 })
+    let _ = try std.os.Libc.write(cfd, pat.view_of()[17u64..4096u64])
+    std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+    let _ = try std.os.Libc.write(cfd, pat.view_of()[4096u64..16384u64])
+}
+
+priv fn spin_hdr_writer(cfd: i32, hp: [u8; 18]) needs { std.os.Libc, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000i64 })
+    let _ = try std.os.Libc.write(cfd, hp[6u64..18u64])
+}
+
+test "TCP_SENDMOREACKS + hybrid busy-spin RX partial reads, EAGAIN fallback, EOF, and 16K/64K latency" {
+    provide { std.os.Libc, WireSys, std.sys.Host, std.sys.Threads.Live } {
+        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?
+        defer { let _ = try std.os.close(move listener) }
+        let client: std.os.Fd = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?
+        defer { let _ = try std.os.close(move client) }
+        let server: std.os.Fd = accept_tcp(listener, 256u32, "vo")?
+        defer { let _ = try std.os.close(move server) }
+
+        // 1. Verify Darwin TCP tuning options on both endpoints (XNU returns TF_NODELAY=4 for TCP_NODELAY)
+        assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY) is .Some(v) && v != 0i32
+        assert getsockopt_i32(server.borrow(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY) is .Some(v) && v != 0i32
+        assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, TCP_NOPUSH) == .Some(0i32)
+        assert getsockopt_i32(server.borrow(), std.os.IPPROTO_TCP, TCP_NOPUSH) == .Some(0i32)
+        if std.os.target() is .MacOs {
+            assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, TCP_SENDMOREACKS) is .Some(v) && v != 0i32
+            assert getsockopt_i32(server.borrow(), std.os.IPPROTO_TCP, TCP_SENDMOREACKS) is .Some(v) && v != 0i32
+        }
+
+        // 2. Idle socket EAGAIN bounded spin -> returns false cleanly (0% CPU after poll fallback)
+        let idle_buf: [u8; 18] = [0u8; 18]
+        let t_idle0 = std.perf.now_ns()
+        assert !try_recv_exact_spin(server.borrow(), mut idle_buf, 100u64)?
+        let idle_us = (std.perf.now_ns() - t_idle0) / 1000u64
+        assert idle_us >= 80u64 && idle_us < 50_000u64
+        // Zero-spin probe returns immediately on empty socket
+        assert !try_recv_exact_spin(server.borrow(), mut idle_buf, 0u64)?
+
+        // 3. Partial reads across spin window + blocking MSG_WAITALL fallback beyond spin_us
+        let pattern = Vec.with_capacity<u8>(16384u64)
+        for i in 0u64..16384u64 { pattern.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8()) }
+        let client_raw: i32 = client.borrow().raw_fd()
+        let tx_partial = std.sys.Thread.spawn(
+            (client_raw, pattern.clone()),
+            std.sys.Thread.Options {},
+            { move arg => let (cfd, pat) = move arg; spin_partial_writer(cfd, pat) },
+        )
+        let .Ok(th_partial) = move tx_partial else { assert false; return }
+        let got_partial = Vec.filled<u8>(16384u64, 0u8)
+        let r_partial = try recv_exact_hybrid_spin(server.borrow(), mut got_partial, 100u64)
+        std.sys.Thread.join(move th_partial)
+        let _ = r_partial?
+        assert got_partial == pattern
+
+        // 4. try_recv_exact_spin partial header before deadline completes remaining bytes via blocking fallback
+        let hdr_pat: [u8; 18] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8]
+        let _ = try std.os.Libc.write(client_raw, hdr_pat[0u64..6u64])
+        let tx_hdr = std.sys.Thread.spawn(
+            (client_raw, hdr_pat),
+            std.sys.Thread.Options {},
+            { move arg => let (cfd, hp) = move arg; spin_hdr_writer(cfd, hp) },
+        )
+        let .Ok(th_hdr) = move tx_hdr else { assert false; return }
+        let got_hdr: [u8; 18] = [0u8; 18]
+        let r_hdr = try try_recv_exact_spin(server.borrow(), mut got_hdr, 100u64)
+        std.sys.Thread.join(move th_hdr)
+        assert r_hdr? && got_hdr == hdr_pat
+
+        // 5. Loopback 16 KiB & 64 KiB ping-pong latency (spin=0 vs spin=100us)
+        for sz in [16384u64, 65536u64] {
+            for spin_us in [0u64, DEFAULT_WIRED_RX_SPIN_US] {
+                let c2: std.os.Fd = connect_tcp("127.0.0.1", port, 4096u32, "vo", 5000u64)?
+                defer { let _ = try std.os.close(move c2) }
+                let s2: std.os.Fd = accept_tcp(listener, 4096u32, "vo")?
+                let warmup = 4u64
+                let iters = 64u64
+                let echo_res = std.sys.Thread.spawn(
+                    SpinPingPongArg { fd: move s2, payload_bytes: sz, iters: warmup + iters, spin_us },
+                    std.sys.Thread.Options {},
+                    { move a => spin_echo_worker(move a) },
+                )
+                let th_echo = match move echo_res {
+                    .Ok(th) => th,
+                    .Err(se) => { let SpinPingPongArg { fd: sfd, .. } = move se.arg; let _ = try std.os.close(move sfd); assert false; return },
+                }
+                let tx_buf = Vec.filled<u8>(sz, 0xA5u8)
+                let rx_buf = Vec.filled<u8>(sz, 0u8)
+                let iov: [[u8]; 1] = [tx_buf.view_of()]
+                let t0 = 0u64
+                let bench_res = try {
+                    for _w in 0u64..warmup {
+                        send_vectored_all(c2.borrow(), iov)?
+                        recv_exact(c2.borrow(), mut rx_buf, spin_us)?
+                    }
+                    t0 = std.perf.now_ns()
+                    for _k in 0u64..iters {
+                        send_vectored_all(c2.borrow(), iov)?
+                        recv_exact(c2.borrow(), mut rx_buf, spin_us)?
+                    }
+                }
+                let rtt_us = (std.perf.now_ns() - t0).to_f64() / (iters.to_f64() * 1000.0)
+                std.sys.Thread.join(move th_echo)
+                let _ = bench_res?
+                assert rx_buf[0u64] == 0xA5u8 && rx_buf[sz - 1u64] == 0xA5u8 && rtt_us > 0.0
+                std.sys.Stdio.eprintln("[wire-spin-bench] bytes=$sz spin_us=$spin_us rtt_us=$rtt_us hop_us=${rtt_us / 2.0}")
+            }
+        }
+
+        // 6. Clean EOF detection (both empty EOF and mid-stream truncated EOF)
+        let c_eof: std.os.Fd = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?
+        errdefer { let _ = try std.os.close(move c_eof) }
+        let s_eof: std.os.Fd = accept_tcp(listener, 256u32, "vo")?
+        defer { let _ = try std.os.close(move s_eof) }
+        let _ = try std.os.Libc.write(c_eof.borrow().raw_fd(), b"abc")
+        let _ = try std.os.close(move c_eof)
+        let eof_buf: [u8; 16] = [0u8; 16]
+        assert (try recv_exact_hybrid_spin(s_eof.borrow(), mut eof_buf, 100u64)) is .Err(.PeerClosed)
+        assert (try try_recv_exact_spin(s_eof.borrow(), mut eof_buf, 100u64)) is .Err(.PeerClosed)
+    }
+}

@@ -5,9 +5,13 @@ namespace qwen4_wire
 // and 1..4 striped `RingConnPool`.
 
 pub const MSG_WAITALL: i32 = 0x40i32
+pub const MSG_DONTWAIT: i32 = 0x80i32
 pub const IPPROTO_IP: i32 = 0i32
 pub const IP_TOS: i32 = 3i32
 pub const SO_NET_SERVICE_TYPE: i32 = 0x1116i32
+pub const TCP_NOPUSH: i32 = 0x04i32
+pub const TCP_SENDMOREACKS: i32 = 0x103i32
+pub const DEFAULT_WIRED_RX_SPIN_US: u64 = 100u64
 
 pub const NET_SERVICE_TYPE_BE: i32 = 0i32
 pub const NET_SERVICE_TYPE_VI: i32 = 3i32
@@ -57,11 +61,11 @@ priv fn try_set_sockopt(fd: std.os.BorrowedFd, level: i32, name: i32, value: i32
     }
 }
 
-/// Apply low-latency TCP socket tuning (`TCP_NODELAY`, `SO_NOSIGPIPE`, QoS, and send/recv buffers).
+/// Apply low-latency TCP socket tuning (`TCP_NODELAY`, `TCP_NOPUSH=0`, `TCP_SENDMOREACKS=1`, `SO_NOSIGPIPE`, QoS, and send/recv buffers).
 pub fn tune_tcp_socket(fd: std.os.BorrowedFd, buf_kb: u32, qos: str) needs { std.os.Libc } {
     let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
-    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, 0x04i32, 0i32)   // Darwin TCP_NOPUSH
-    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, 0x103i32, 1i32)  // Darwin TCP_SENDMOREACKS
+    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, TCP_NOPUSH, 0i32)
+    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, TCP_SENDMOREACKS, 1i32)
     let _ = try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1i32)
     let q: QosClass = QosClass.from_str(qos)
     let _ = try_set_sockopt(fd, IPPROTO_IP, IP_TOS, q.ip_tos())
@@ -137,9 +141,41 @@ pub fn send_vectored_all(fd: std.os.BorrowedFd, parts: [[u8]]) needs { std.os.Li
     }
 }
 
-/// Receive exactly `dst.len()` bytes via `WireSys.recv(..., MSG_WAITALL)`.
-pub fn recv_exact(fd: std.os.BorrowedFd, mut dst: [u8]) needs { WireSys } fails { WireError } {
-    let raw: i32 = fd.raw_fd(); let total: u64 = dst.len(); let got: u64 = 0u64
+/// Non-blocking `MSG_DONTWAIT` recv loop for up to `spin_us` microseconds (`0` = single non-blocking probe).
+/// Handles partial reads, `EINTR`, `EAGAIN`/`EWOULDBLOCK`, and clean EOF detection.
+priv fn recv_spin_nonblock(raw: i32, mut dst: [u8], spin_us: u64) -> u64 needs { WireSys } fails { WireError } {
+    let total: u64 = dst.len()
+    let got: u64 = 0u64
+    let deadline: u64 = 0u64
+    while got < total {
+        let n: i64 = try { WireSys.recv(raw, mut dst[got..total], MSG_DONTWAIT)? }
+            catch {
+                std.os.Errno { code } =>
+                    if code == std.os.EINTR { -2i64 }
+                    else if code == std.os.EAGAIN { -3i64 }
+                    else { fail .Os { code, op: "recv" } }
+            }
+        if n == -2i64 { continue }
+        if n == -3i64 {
+            if spin_us == 0u64 { break }
+            let now: u64 = std.perf.now_ns()
+            if deadline == 0u64 { deadline = now + spin_us * 1000u64 }
+            else if now >= deadline { break }
+            continue
+        }
+        if n <= 0i64 { fail .PeerClosed }
+        got += n.to_u64()
+    }
+    got
+}
+
+/// Receive exactly `dst.len()` bytes. When `spin_us > 0`, polls `MSG_DONTWAIT` for up to `spin_us` µs
+/// before falling back to blocking `MSG_WAITALL` so idle sockets burn 0% CPU.
+pub fn recv_exact(fd: std.os.BorrowedFd, mut dst: [u8], spin_us: u64 = 0u64) needs { WireSys } fails { WireError } {
+    let total: u64 = dst.len()
+    if total == 0u64 { return }
+    let raw: i32 = fd.raw_fd()
+    let got: u64 = if spin_us > 0u64 { recv_spin_nonblock(raw, mut dst, spin_us)? } else { 0u64 }
     while got < total {
         let n: i64 = try { WireSys.recv(raw, mut dst[got..total], MSG_WAITALL)? }
             catch { std.os.Errno { code } => if code == std.os.EINTR { -2i64 } else { fail .Os { code, op: "recv" } } }
@@ -147,6 +183,24 @@ pub fn recv_exact(fd: std.os.BorrowedFd, mut dst: [u8]) needs { WireSys } fails 
         if n <= 0i64 { fail .PeerClosed }
         got += n.to_u64()
     }
+}
+
+/// Explicit hybrid busy-spin then blocking `recv_exact` entry point.
+pub fn recv_exact_hybrid_spin(fd: std.os.BorrowedFd, mut dst: [u8], spin_us: u64) needs { WireSys } fails { WireError } {
+    recv_exact(fd, mut dst, spin_us)?
+}
+
+/// Spins non-blocking `MSG_DONTWAIT` up to `spin_us` µs for the start of a frame.
+/// Returns `false` if zero bytes arrived before the deadline (caller should `poll` at 0% CPU);
+/// once >= 1 byte arrives, completes the full `dst` (blocking if needed) and returns `true`.
+pub fn try_recv_exact_spin(fd: std.os.BorrowedFd, mut dst: [u8], spin_us: u64) -> bool needs { WireSys } fails { WireError } {
+    let total: u64 = dst.len()
+    if total == 0u64 { return true }
+    let raw: i32 = fd.raw_fd()
+    let got: u64 = recv_spin_nonblock(raw, mut dst, spin_us)?
+    if got == 0u64 { return false }
+    if got < total { recv_exact(fd, mut dst[got..total], 0u64)? }
+    true
 }
 
 pub fn send_frame(fd: std.os.BorrowedFd, hdr: FrameHeader, payload: [u8]) needs { std.os.Libc } fails { WireError } {
@@ -195,19 +249,19 @@ pub fn send_raw_bf16_gpu_fast(
     writev3_raw_all(fd, b0, hdr_len, gpu_raw_ptr, raw_byte_len, 0u64, 0u64)?
 }
 
-pub fn recv_frame_raw(fd: std.os.BorrowedFd) -> (FrameHeader, Vec<u8>) needs { WireSys } fails { WireError } {
+pub fn recv_frame_raw(fd: std.os.BorrowedFd, spin_us: u64 = 0u64) -> (FrameHeader, Vec<u8>) needs { WireSys } fails { WireError } {
     let hdr_buf: [u8; 18] = [0u8; 18]
-    recv_exact(fd, mut hdr_buf)?
+    recv_exact(fd, mut hdr_buf, spin_us)?
     let hdr: FrameHeader = unpack_header(hdr_buf)?
     let plen: u64 = hdr.payload_len.to_u64()
     if plen == 0u64 { return (hdr, []) }
     let payload: Vec<u8> = Vec.filled<u8>(plen, 0u8)
-    recv_exact(fd, mut payload)?
+    recv_exact(fd, mut payload, spin_us)?
     (hdr, move payload)
 }
 
-pub fn recv_frame(fd: std.os.BorrowedFd) -> DecodedFrame needs { WireSys } fails { WireError } {
-    let (hdr, payload) = recv_frame_raw(fd)?
+pub fn recv_frame(fd: std.os.BorrowedFd, spin_us: u64 = 0u64) -> DecodedFrame needs { WireSys } fails { WireError } {
+    let (hdr, payload) = recv_frame_raw(fd, spin_us)?
     let dec: DecodedPayload = unpack_payload(hdr.msg_type, payload)?
     DecodedFrame { header: hdr, batch_items: move dec.batch_items, tensors: move dec.tensors, meta: move dec.meta }
 }
