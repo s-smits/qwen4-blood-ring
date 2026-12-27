@@ -647,10 +647,11 @@ static inline void zn_route_gu_mma_impl(
     #pragma unroll
     for (uint m = 0u; m < NM; ++m) acc[m] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    uint4 pf_wv = w_src4[0];
+    // 2-step unrolled double-prefetch matching gs=128 (zero modulo branches, 2x weight MLP, same 5.76/6.91 KiB SRAM).
+    uint4 pf_w0 = w_src4[0], pf_w1 = w_src4[4];
     half pf_sc_h = half(float(s_src[0]) * 64.0f), pf_bi_h = half(float(b_src[0]) * 64.0f);
 
-    for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
+    for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += 128u) {
         if (TILE_M == 8u) {
             const ushort4 raw = (*reinterpret_cast<const device ushort4*>(x_row + k)) & ushort(xm32);
             xdst[0] = half4(q4_u16x4_to_f4(raw));
@@ -659,20 +660,35 @@ static inline void zn_route_gu_mma_impl(
             q4_uint4_to_f32x2((*reinterpret_cast<const device uint4*>(x_row + k)) & xm32, f0, f1);
             xdst[0] = half4(f0); xdst[1] = half4(f1);
         }
-        wdst[0] = fma(q4_q8_unpack4_h4(pf_wv.x), pf_sc_h, pf_bi_h);
-        wdst[1] = fma(q4_q8_unpack4_h4(pf_wv.y), pf_sc_h, pf_bi_h);
-        wdst[2] = fma(q4_q8_unpack4_h4(pf_wv.z), pf_sc_h, pf_bi_h);
-        wdst[3] = fma(q4_q8_unpack4_h4(pf_wv.w), pf_sc_h, pf_bi_h);
+        wdst[0] = fma(q4_q8_unpack4_h4(pf_w0.x), pf_sc_h, pf_bi_h);
+        wdst[1] = fma(q4_q8_unpack4_h4(pf_w0.y), pf_sc_h, pf_bi_h);
+        wdst[2] = fma(q4_q8_unpack4_h4(pf_w0.z), pf_sc_h, pf_bi_h);
+        wdst[3] = fma(q4_q8_unpack4_h4(pf_w0.w), pf_sc_h, pf_bi_h);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint nk = k + BK;
-        if (nk < Q4_HIDDEN_SIZE) {
-            pf_wv = w_src4[nk >> 4u];
-            if ((nk & 127u) == 0u) {
-                const uint ng = nk >> 7u;
-                pf_sc_h = half(float(s_src[ng]) * 64.0f);
-                pf_bi_h = half(float(b_src[ng]) * 64.0f);
-            }
+        if (k + 128u < Q4_HIDDEN_SIZE) pf_w0 = w_src4[(k + 128u) >> 4u];
+        zn_route_gu_mma_kstep_acc<NM, BK, BK_PAD>(Xs, (sg < 2u) ? Wgs : Wus, sg_col, acc);
+
+        const uint k1 = k + 64u;
+        if (TILE_M == 8u) {
+            const ushort4 raw = (*reinterpret_cast<const device ushort4*>(x_row + k1)) & ushort(xm32);
+            xdst[0] = half4(q4_u16x4_to_f4(raw));
+        } else {
+            float4 f0, f1;
+            q4_uint4_to_f32x2((*reinterpret_cast<const device uint4*>(x_row + k1)) & xm32, f0, f1);
+            xdst[0] = half4(f0); xdst[1] = half4(f1);
+        }
+        wdst[0] = fma(q4_q8_unpack4_h4(pf_w1.x), pf_sc_h, pf_bi_h);
+        wdst[1] = fma(q4_q8_unpack4_h4(pf_w1.y), pf_sc_h, pf_bi_h);
+        wdst[2] = fma(q4_q8_unpack4_h4(pf_w1.z), pf_sc_h, pf_bi_h);
+        wdst[3] = fma(q4_q8_unpack4_h4(pf_w1.w), pf_sc_h, pf_bi_h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k + 128u < Q4_HIDDEN_SIZE) {
+            const uint ng = (k + 128u) >> 7u;
+            pf_w1 = w_src4[(k + 192u) >> 4u];
+            pf_sc_h = half(float(s_src[ng]) * 64.0f);
+            pf_bi_h = half(float(b_src[ng]) * 64.0f);
         }
         zn_route_gu_mma_kstep_acc<NM, BK, BK_PAD>(Xs, (sg < 2u) ? Wgs : Wus, sg_col, acc);
     }

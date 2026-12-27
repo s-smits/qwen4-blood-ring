@@ -445,10 +445,11 @@ pub fn encode_shortlist_greedy_head(
     let write_vals: u32 = if out_vals_opt is .Some(_) { 1u32 } else { 0u32 }
     let out_vals_ref = match out_vals_opt { .Some(v) => v, .None => out_idxs_buf }
     let b_u64 = batch.to_u64()
-    let num_blocks = (shortlist_len + 7u32) / 8u32
+    let use_msb4 = match msb { .Some(b) => b.len >= head.n.to_u64() * (head.k.to_u64() / 2u64), .None => false }
+    let rows_per_block = if use_msb4 { 8u32 } else { 16u32 }
+    let num_blocks = (shortlist_len + rows_per_block - 1u32) / rows_per_block
     let nb_u64 = num_blocks.to_u64()
 
-    let use_msb4 = match msb { .Some(b) => b.len >= head.n.to_u64() * (head.k.to_u64() / 2u64), .None => false }
     let w_buf = if use_msb4 { match msb { .Some(b) => b, .None => head.w } } else { head.w }
     let w_stride = if use_msb4 { head.k / 8u32 } else { head.w_stride() }
     let g_stride = head.g_stride()
@@ -480,7 +481,6 @@ pub fn encode_shortlist_greedy_head(
                 _ => "qwen4_q6_shortlist_greedy_m4",
             }
         }
-        let ty: u64 = if chunk >= 3u32 { 4u64 } else { 2u64 }
         let d_u64 = done.to_u64()
         let c_u64 = chunk.to_u64()
         let sp = params_32([chunk, head.n, head.k, shortlist_len, w_stride, g_stride, num_blocks, 0u32])
@@ -490,7 +490,7 @@ pub fn encode_shortlist_greedy_head(
                 x_buf.slice(d_u64 * x_rb, c_u64 * x_rb), w_buf, head.s, head.b, shortlist_buf,
                 partial_vals.slice(d_u64 * p_rb, c_u64 * p_rb), partial_idxs.slice(d_u64 * p_rb, c_u64 * p_rb),
             ],
-            sp, nb_u64, 1u64, 32u64, ty,
+            sp, nb_u64, 1u64, 32u64, 4u64,
         )?
         done += chunk
     }
@@ -999,5 +999,146 @@ test "live metal GPU: qwen4_msb4_shortlist_greedy matches brute-force Q4-midpoin
         let tie_out: [i32; 1] = [-1i32]
         sl_ids.read_i32_slice(0u64, mut tie_out)?
         assert tie_out[0u64] == 10i32
+    }
+}
+
+test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M=1..4, OOB ID, tie-break, NaN)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+
+        let k_dim = 2048u32
+        let vocab = 512u32
+        let gs = 64u32
+        let kw = ((k_dim / 16u32) * 3u32).to_u64()
+        let kg = (k_dim / gs).to_u64()
+        let w_buf = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
+        let s_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let b_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let s4_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let b4_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let msb_buf = ctx.alloc_shared(vocab.to_u64() * (k_dim / 2u32).to_u64())?
+        let x_buf = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
+        let ref_q4 = ctx.alloc_shared(4u64 * vocab.to_u64() * 2u64)?
+        let ref_q6 = ctx.alloc_shared(4u64 * vocab.to_u64() * 2u64)?
+        let sl_ids = ctx.alloc_shared(16u64)?
+        let sl_vals = ctx.alloc_shared(16u64)?
+        let sl_table = ctx.alloc_shared(vocab.to_u64() * 4u64)?
+        defer {
+            w_buf.free(); s_buf.free(); b_buf.free(); s4_buf.free(); b4_buf.free()
+            msb_buf.free(); x_buf.free(); ref_q4.free(); ref_q6.free()
+            sl_ids.free(); sl_vals.free(); sl_table.free()
+        }
+
+        let st = 0x51A7_CAFE_BEEF_1024u64
+        for r in 0u64..vocab.to_u64() {
+            let rw = Vec.with_capacity<i32>(kw)
+            for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
+            let rs = Vec.with_capacity<u16>(kg); let rb = Vec.with_capacity<u16>(kg)
+            let rs4 = Vec.with_capacity<u16>(kg); let rb4 = Vec.with_capacity<u16>(kg)
+            for _ in 0u64..kg {
+                let v = epm_test_lcg(mut st)
+                let sf = ((((v >> 40u64) & 31u64).to_i32() - 16i32).to_f32()) * 0.001953125f32
+                let bf = ((((v >> 32u64) & 31u64).to_i32() - 16i32).to_f32()) * 0.00390625f32
+                rs.push(f32_to_bf16_rne(sf)); rb.push(f32_to_bf16_rne(bf))
+                let s_ex = bf16_to_f32_bits(f32_to_bf16_rne(sf))
+                let b_ex = bf16_to_f32_bits(f32_to_bf16_rne(bf))
+                rs4.push(f32_to_bf16_rne(4.0f32 * s_ex)); rb4.push(f32_to_bf16_rne(b_ex + 1.5f32 * s_ex))
+            }
+            w_buf.write_i32_slice(r * kw * 4u64, rw.view_of())?
+            s_buf.write_u16_slice(r * kg * 2u64, rs.view_of())?
+            b_buf.write_u16_slice(r * kg * 2u64, rb.view_of())?
+            s4_buf.write_u16_slice(r * kg * 2u64, rs4.view_of())?
+            b4_buf.write_u16_slice(r * kg * 2u64, rb4.view_of())?
+        }
+
+        // Plant a NaN scale in row 77 to verify NaN rows are safely ignored by both MSB-4 and Q6 paths.
+        s_buf.write_u16_slice(77u64 * kg * 2u64, [0x7FC0u16])?
+        s4_buf.write_u16_slice(77u64 * kg * 2u64, [0x7FC0u16])?
+
+        let n_blks = vocab * (k_dim / 16u32)
+        let cmd_pk = ctx.begin_batch()?
+        epm_tg(mut cmd_pk, ctx, "qwen4_head_pack_msb4", [w_buf.as_ref(), msb_buf.as_ref()], params_16([n_blks, 0u32, 0u32, 0u32]), ceil_div_u64(n_blks.to_u64(), 256u64), 1u64, 256u64, 1u64)?
+        let _ = cmd_pk.commit_and_wait()?
+
+        let x_host = Vec.with_capacity<u16>(4u64 * k_dim.to_u64())
+        for _ in 0u64..(4u64 * k_dim.to_u64()) {
+            x_host.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.01f32))
+        }
+        x_buf.write_u16_slice(0u64, x_host.view_of())?
+
+        let ql_q6 = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
+        let ql_q4 = QLinearWeights { w: msb_buf.as_ref(), s: s4_buf.as_ref(), b: b4_buf.as_ref(), n: vocab, k: k_dim, bits: 4u32, gs }
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?; defer scratch.free()
+
+        let cmd_ref = ctx.begin_batch()?
+        encode_qlinear(mut cmd_ref, ctx, ql_q4, x_buf.as_ref(), ref_q4.as_ref(), 4u32)?
+        encode_qlinear(mut cmd_ref, ctx, ql_q6, x_buf.as_ref(), ref_q6.as_ref(), 4u32)?
+        let _ = cmd_ref.commit_and_wait()?
+        let l4 = Vec.filled<u16>(4u64 * vocab.to_u64(), 0u16); ref_q4.read_u16_slice(0u64, mut l4)?
+        let l6 = Vec.filled<u16>(4u64 * vocab.to_u64(), 0u16); ref_q6.read_u16_slice(0u64, mut l6)?
+
+        // Unsorted non-multiple-of-16 shortlist (S=277) including NaN row 77 and OOB ID 999.
+        let sl_host = Vec.with_capacity<i32>(277u64)
+        sl_host.push(77i32)
+        sl_host.push(999i32)
+        for i in 0u32..275u32 { sl_host.push(((i * 5u32 + 13u32) % vocab).to_i32()) }
+        sl_table.write_i32_slice(0u64, sl_host.view_of())?
+
+        let ref4_i: [i32; 4] = [-1i32; 4]; let ref4_v: [f32; 4] = [0.0f32; 4]
+        let ref6_i: [i32; 4] = [-1i32; 4]; let ref6_v: [f32; 4] = [0.0f32; 4]
+        for r in 0u64..4u64 {
+            for s_idx in 0u64..277u64 {
+                let vid = sl_host[s_idx]
+                if vid < 0i32 || vid.to_u32() >= vocab || vid == 77i32 { continue }
+                let v4 = bf16_to_f32_bits(l4[r * vocab.to_u64() + vid.to_u64()])
+                if ref4_i[r] < 0i32 || v4 > ref4_v[r] || (v4 == ref4_v[r] && vid < ref4_i[r]) { ref4_v[r] = v4; ref4_i[r] = vid }
+                let v6 = bf16_to_f32_bits(l6[r * vocab.to_u64() + vid.to_u64()])
+                if ref6_i[r] < 0i32 || v6 > ref6_v[r] || (v6 == ref6_v[r] && vid < ref6_i[r]) { ref6_v[r] = v6; ref6_i[r] = vid }
+            }
+        }
+
+        for m_u32 in [1u32, 2u32, 3u32, 4u32] {
+            let m_u64 = m_u32.to_u64()
+            let cmd = ctx.begin_batch()?
+            encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 277u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32, .Some(msb_buf.as_ref()))?
+            let _ = cmd.commit_and_wait()?
+            assert scratch.offset == 0u64
+            let gi = Vec.filled<i32>(m_u64, -1i32); let gv = Vec.filled<f32>(m_u64, 0.0f32)
+            sl_ids.read_i32_slice(0u64, mut gi)?; sl_vals.read_f32_slice(0u64, mut gv)?
+            for r in 0u64..m_u64 {
+                assert gi[r] == ref4_i[r]
+                assert std.f32.to_bits(gv[r]) == std.f32.to_bits(ref4_v[r])
+            }
+
+            let cmd6 = ctx.begin_batch()?
+            encode_shortlist_greedy_head(mut cmd6, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 277u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32)?
+            let _ = cmd6.commit_and_wait()?
+            assert scratch.offset == 0u64
+            sl_ids.read_i32_slice(0u64, mut gi)?; sl_vals.read_f32_slice(0u64, mut gv)?
+            for r in 0u64..m_u64 {
+                assert gi[r] == ref6_i[r]
+                assert std.f32.to_bits(gv[r]) == std.f32.to_bits(ref6_v[r])
+            }
+        }
+
+        // Reverse-order tie-break on K=2048 MSB-4 M=2 (uint4 fast path): duplicate row 25 -> 480, place [480, 25] -> 25 wins.
+        let r25_m = Vec.filled<i32>((k_dim / 8u32).to_u64(), 0i32)
+        let r25_s = Vec.filled<u16>(kg, 0u16); let r25_b = Vec.filled<u16>(kg, 0u16)
+        msb_buf.read_i32_slice(25u64 * (k_dim / 2u32).to_u64(), mut r25_m)?
+        s_buf.read_u16_slice(25u64 * kg * 2u64, mut r25_s)?
+        b_buf.read_u16_slice(25u64 * kg * 2u64, mut r25_b)?
+        msb_buf.write_i32_slice(480u64 * (k_dim / 2u32).to_u64(), r25_m.view_of())?
+        s_buf.write_u16_slice(480u64 * kg * 2u64, r25_s.view_of())?
+        b_buf.write_u16_slice(480u64 * kg * 2u64, r25_b.view_of())?
+        let tie_list: [i32; 3] = [77i32, 480i32, 25i32]
+        sl_table.write_i32_slice(0u64, tie_list)?
+        let cmd_t = ctx.begin_batch()?
+        encode_shortlist_greedy_head(mut cmd_t, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 3u32, sl_ids.as_ref(), .None, 2u32, .Some(msb_buf.as_ref()))?
+        let _ = cmd_t.commit_and_wait()?
+        let tout: [i32; 2] = [-1i32; 2]
+        sl_ids.read_i32_slice(0u64, mut tout)?
+        assert tout[0u64] == 25i32 && tout[1u64] == 25i32
     }
 }

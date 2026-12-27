@@ -922,13 +922,45 @@ test "live metal GPU: hc_down split16 + hc_up mma parity across M=3..16 with non
             let _ = std.slice.copy_from(mut ref_mixed[(r * 2048u64)..((r + 1u64) * 2048u64)], ql_test_read_u16(scratch.buf, m_ref.offset, 2048u64)?.view_of())
             let _ = std.slice.copy_from(mut ref_inj[(r * 4u64)..((r + 1u64) * 4u64)], ql_test_read_u16(scratch.buf, i_ref.offset, 4u64)?.view_of())
         }
-        for rows in [3u32, 4u32, 8u32, 10u32, 12u32, 16u32] {
+        for rows in [1u32, 2u32, 3u32, 4u32, 8u32, 10u32, 12u32, 16u32] {
             let ru = rows.to_u64(); scratch.reset(); let cmd = ctx.begin_batch()?
             let (m_got, i_opt) = encode_hc_forward(mut cmd, ctx, mut scratch, hc_layer, h_buf.as_ref(), .None, .None, rows)?
             let .Some(i_got) = i_opt else { assert false; return }
             let _ = cmd.commit_and_wait()?
             assert ql_test_max_diff_bf16(ql_test_read_u16(scratch.buf, m_got.offset, ru * 2048u64)?.view_of(), ref_mixed.view_of()[0u64..(ru * 2048u64)]) <= 0.02f32
             assert ql_test_max_diff_bf16(ql_test_read_u16(scratch.buf, i_got.offset, ru * 4u64)?.view_of(), ref_inj.view_of()[0u64..(ru * 4u64)]) <= 0.02f32
+        }
+
+        // Vectorized qwen4_hc_fused_write_norm (in-place h_out == h) & qwen4_hc_write_only parity vs M=1 across rows=1,2,8,16.
+        let br_buf = ctx.alloc_shared(16u64 * 4096u64)?; let pi_buf = ctx.alloc_shared(16u64 * 8u64)?
+        let h_copy = ctx.alloc_shared(16u64 * 16384u64)?; let h_ref_w = ctx.alloc_shared(16u64 * 16384u64)?
+        defer free_bufs([br_buf, pi_buf, h_copy, h_ref_w])
+        let st4 = ql_test_fill_rand_bf16(br_buf, 16u64 * 2048u64, 0.5f32, mut st3)?
+        let _ = ql_test_fill_rand_bf16(pi_buf, 16u64 * 4u64, 1.0f32, mut st4)?
+        let h_init = ql_test_read_u16(h_buf, 0u64, 16u64 * 8192u64)?
+        h_ref_w.write_u16_slice(0u64, h_init.view_of())?
+        let ref_wm = Vec.filled<u16>(16u64 * 2048u64, 0u16)
+        for r in 0u64..16u64 {
+            scratch.reset(); let cw = ctx.begin_batch()?
+            let (mr, _) = encode_hc_forward(mut cw, ctx, mut scratch, hc_layer, h_ref_w.slice(r * 16384u64, 16384u64), .Some(br_buf.slice(r * 4096u64, 4096u64)), .Some(pi_buf.slice(r * 8u64, 8u64)), 1u32)?
+            let _ = cw.commit_and_wait()?
+            let _ = std.slice.copy_from(mut ref_wm[(r * 2048u64)..((r + 1u64) * 2048u64)], ql_test_read_u16(scratch.buf, mr.offset, 2048u64)?.view_of())
+        }
+        let h_ref_out = ql_test_read_u16(h_ref_w, 0u64, 16u64 * 8192u64)?
+        for rows in [1u32, 2u32, 8u32, 16u32] {
+            let ru = rows.to_u64()
+            h_copy.write_u16_slice(0u64, h_init.view_of())?
+            scratch.reset(); let cw = ctx.begin_batch()?
+            let (mg, _) = encode_hc_forward(mut cw, ctx, mut scratch, hc_layer, h_copy.as_ref(), .Some(br_buf.as_ref()), .Some(pi_buf.as_ref()), rows)?
+            let _ = cw.commit_and_wait()?
+            assert ql_test_read_u16(h_copy, 0u64, ru * 8192u64)? == h_ref_out.view_of()[0u64..(ru * 8192u64)]
+            assert ql_test_max_diff_bf16(ql_test_read_u16(scratch.buf, mg.offset, ru * 2048u64)?.view_of(), ref_wm.view_of()[0u64..(ru * 2048u64)]) <= 0.02f32
+
+            h_copy.write_u16_slice(0u64, h_init.view_of())?
+            let cwo = ctx.begin_batch()?
+            encode_hc_write_only(mut cwo, ctx, h_copy.as_ref(), br_buf.as_ref(), pi_buf.as_ref(), rows)?
+            let _ = cwo.commit_and_wait()?
+            assert ql_test_read_u16(h_copy, 0u64, ru * 8192u64)? == h_ref_out.view_of()[0u64..(ru * 8192u64)]
         }
     }
 }
@@ -1012,11 +1044,12 @@ test "live metal GPU: M=10,12,16 skinny16 (Q8/fused4/Q6/Q6-greedy) & zinc_route_
         let _ = cmd_zr.commit_and_wait()?
         let lr_v = ql_test_read_u16(log_ref, 0u64, 16u64 * 256u64)?; let sr_v = ql_test_read_f32(shg_ref, 0u64, 16u64)?; let hr_v = ql_test_read_u16(h_ref, 0u64, 16u64 * 512u64)?
 
-        for m in [10u32, 12u32, 16u32] {
+        for m in [6u32, 8u32, 10u32, 12u32, 16u32] {
             let mu = m.to_u64(); log_got.zero_cpu(); shg_got.zero_cpu(); h_got.zero_cpu()
             let zpm = pack_zinc_params(m, 2048u32, 512u32, 256u32, 8u32, 64u32, (m + 1u32) / 2u32, zflags)
+            let zn_k = if m > 8u32 { "qwen4_zinc_route_gu_mma16" } else { "qwen4_zinc_route_gu_mma" }
             let cmd_zm = ctx.begin_batch()?
-            dispatch_k(mut cmd_zm, ctx, "qwen4_zinc_route_gu_mma16", [zx.as_ref(), rtr.as_ref(), shg.ql.w, shg.ql.s, shg.ql.b, log_got.as_ref(), shg_got.as_ref(), seg.ql.w, seg.ql.s, seg.ql.b, seu.ql.w, seu.ql.s, seu.ql.b, h_got.as_ref()], zpm, 41u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            dispatch_k(mut cmd_zm, ctx, zn_k, [zx.as_ref(), rtr.as_ref(), shg.ql.w, shg.ql.s, shg.ql.b, log_got.as_ref(), shg_got.as_ref(), seg.ql.w, seg.ql.s, seg.ql.b, seu.ql.w, seu.ql.s, seu.ql.b, h_got.as_ref()], zpm, 41u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
             let _ = cmd_zm.commit_and_wait()?
             let sg_v = ql_test_read_f32(shg_got, 0u64, mu)?; for r in 0u64..mu { assert sg_v[r] == sr_v[r] }
             ql_test_check_bf16_ulp(ql_test_read_u16(log_got, 0u64, mu * 256u64)?.view_of(), lr_v.view_of()[0u64..(mu * 256u64)], 1i32, 1e-3f32, 0.04f32)
