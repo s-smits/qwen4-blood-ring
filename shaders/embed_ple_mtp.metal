@@ -863,9 +863,9 @@ static inline void epm_shortlist_update(float v, int idx, thread float& best_v, 
 // Reads Q6_g64 (BITS=6) or MSB-4 Q4_g64 midpoint (BITS=4: 4*s, b+1.5*s) lm_head weights
 // over shortlist_ids[shortlist_len] and emits partial_vals / partial_idxs with original
 // vocab IDs for qwen4_argmax_bf16_248k_stage2.
-// All M=1..4 use NSG=4 (TG=(32,4,1), 128 threads/TG):
-//   - MSB-4 (BITS=4): 1 pair/SG (8 rows/TG); M=1,2 uses 128-bit uint4 (32 w/lane, 2 K-steps)
-//     when K%1024==0, halving weight/scale/bias loads; M=3,4 uses zero-loop 16 w/lane.
+// All M=1..4 use NSG=4 (TG=(32,4,1), 128 threads/TG) with 64-bit uint2 loads (16 w/lane):
+//   - MSB-4 (BITS=4): 1 pair/SG (8 rows/TG, zero register spill on Apple7; 128-bit uint4
+//     regressed +0.26..+0.59 ms on real M1 B=2 K=3..4).
 //   - Q6    (BITS=6): 2 pairs/SG (16 rows/TG, half grid & stage2 partials).
 template <uint BITS, uint M>
 kernel void qwen4_shortlist_greedy(
@@ -924,74 +924,39 @@ kernel void qwen4_shortlist_greedy(
         const device bfloat* bc_p = biases + ulong(row_c) * Kg;
 
         float a[M] = {}, c[M] = {};
-        if (BITS == 4u && M <= 2u && (p.K & 1023u) == 0u) {
-            const uint lk = lane << 5u;
-            const device uint4* wa4 = reinterpret_cast<const device uint4*>(w + ulong(row_a) * Kw) + lane;
-            const device uint4* wc4 = reinterpret_cast<const device uint4*>(w + ulong(row_c) * Kw) + lane;
-            for (uint k = 0u; k < p.K; k += 1024u) {
-                const uint g   = (k + lk) >> 6u;
-                const uint kw4 = k >> 5u;
-                const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
-                const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
-                const float sa = 4.0f * sa_raw, ba = fma(1.5f, sa_raw, ba_raw);
-                const float sc = 4.0f * sc_raw, bc = fma(1.5f, sc_raw, bc_raw);
-                const uint4 w4a = wa4[kw4], w4c = wc4[kw4];
-                const device bfloat* xk = x + k + lk;
-
-                #pragma unroll
-                for (uint half_i = 0u; half_i < 2u; ++half_i) {
-                    half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-                    q4_q4_unpack16_swar((half_i == 0u) ? w4a.xy : w4a.zw, wa0, wa1, wa2, wa3);
-                    q4_q4_unpack16_swar((half_i == 0u) ? w4c.xy : w4c.zw, wc0, wc1, wc2, wc3);
-                    const uint xoff = half_i * 16u;
-                    #pragma unroll
-                    for (uint r = 0u; r < M; ++r) {
-                        const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + ulong(r) * ulong(p.K) + xoff);
-                        const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                        const float4 xs = (x0 + x1) + (x2 + x3);
-                        const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
-                        const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
-                        const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
-                        a[r] = fma(sa, da, fma(ba, sx, a[r]));
-                        c[r] = fma(sc, dc, fma(bc, sx, c[r]));
-                    }
-                }
+        const uint lk = lane << 4u;
+        const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * WORDS;
+        const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * WORDS;
+        for (uint k = 0u; k < p.K; k += 512u) {
+            if (k + lk >= p.K) break;
+            const uint g   = (k + lk) >> 6u;
+            const ulong kw = ulong(k >> 4u) * WORDS;
+            const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
+            const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
+            const float sa = (BITS == 4u) ? (4.0f * sa_raw) : sa_raw;
+            const float ba = (BITS == 4u) ? fma(1.5f, sa_raw, ba_raw) : ba_raw;
+            const float sc = (BITS == 4u) ? (4.0f * sc_raw) : sc_raw;
+            const float bc = (BITS == 4u) ? fma(1.5f, sc_raw, bc_raw) : bc_raw;
+            half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
+            if (BITS == 4u) {
+                q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wa_base + kw), wa0, wa1, wa2, wa3);
+                q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wc_base + kw), wc0, wc1, wc2, wc3);
+            } else {
+                epm_unpack16_q6_h4(wa_base + kw, wa0, wa1, wa2, wa3);
+                epm_unpack16_q6_h4(wc_base + kw, wc0, wc1, wc2, wc3);
             }
-        } else {
-            const uint lk = lane << 4u;
-            const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * WORDS;
-            const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * WORDS;
-            for (uint k = 0u; k < p.K; k += 512u) {
-                if (k + lk >= p.K) break;
-                const uint g   = (k + lk) >> 6u;
-                const ulong kw = ulong(k >> 4u) * WORDS;
-                const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
-                const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
-                const float sa = (BITS == 4u) ? (4.0f * sa_raw) : sa_raw;
-                const float ba = (BITS == 4u) ? fma(1.5f, sa_raw, ba_raw) : ba_raw;
-                const float sc = (BITS == 4u) ? (4.0f * sc_raw) : sc_raw;
-                const float bc = (BITS == 4u) ? fma(1.5f, sc_raw, bc_raw) : bc_raw;
-                half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-                if (BITS == 4u) {
-                    q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wa_base + kw), wa0, wa1, wa2, wa3);
-                    q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wc_base + kw), wc0, wc1, wc2, wc3);
-                } else {
-                    epm_unpack16_q6_h4(wa_base + kw, wa0, wa1, wa2, wa3);
-                    epm_unpack16_q6_h4(wc_base + kw, wc0, wc1, wc2, wc3);
-                }
 
-                const device bfloat* xk = x + k + lk;
-                #pragma unroll
-                for (uint r = 0u; r < M; ++r) {
-                    const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + ulong(r) * ulong(p.K));
-                    const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
-                    const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
-                    const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
-                    a[r] = fma(sa, da, fma(ba, sx, a[r]));
-                    c[r] = fma(sc, dc, fma(bc, sx, c[r]));
-                }
+            const device bfloat* xk = x + k + lk;
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) {
+                const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + ulong(r) * ulong(p.K));
+                const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+                const float4 xs = (x0 + x1) + (x2 + x3);
+                const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
+                const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
+                const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
+                a[r] = fma(sa, da, fma(ba, sx, a[r]));
+                c[r] = fma(sc, dc, fma(bc, sx, c[r]));
             }
         }
 

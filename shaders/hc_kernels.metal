@@ -70,18 +70,25 @@ static inline void hc_norm_impl(
     if (row >= params.rows || s >= HC_S) return;
 
     const size_t base = (size_t)row * HC_K + (size_t)s * HC_H;
-    const uint k8 = t << 3u; // 256 threads * 8 elems = 2048 (single 128-bit uint4 load/store)
-    float4 v0, v1;
-    q4_ld_bf16x8(h + base + k8, v0, v1);
-    if (WITH_WRITE) {
-        const float g = float(prev_inj[(size_t)row * HC_S + s]);
-        float4 b0, b1;
-        q4_ld_bf16x8(branch + (size_t)row * HC_H + k8, b0, b1);
-        v0 = q4_round_bf16x4(v0 + q4_round_bf16x4(b0 * g));
-        v1 = q4_round_bf16x4(v1 + q4_round_bf16x4(b1 * g));
-    }
+    const device bfloat* xp = h + base;
+    const device bfloat* bp = WITH_WRITE ? (branch + (size_t)row * HC_H) : nullptr;
+    const float          g  = WITH_WRITE ? float(prev_inj[(size_t)row * HC_S + s]) : 0.0f;
+    const device bfloat* wp = w + (size_t)s * HC_H;
 
-    float ss = simd_sum(dot(v0, v0) + dot(v1, v1));
+    // Keep strided `k = t + i * 256` to match MLX's exact simd_sum reduction order (0-ULP
+    // parity on `inv`, avoiding near-tie top-8 MoE router flips across 10-layer prefill64).
+    float v[HC_NORM_PER];
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < HC_NORM_PER; ++i) {
+        const uint k = t + i * 256u;
+        const float y = WITH_WRITE
+            ? q4_round_bf16(float(xp[k]) + q4_round_bf16(float(bp[k]) * g))
+            : float(xp[k]);
+        v[i] = y;
+        ss += y * y;
+    }
+    ss = simd_sum(ss);
     if (lane == 0u) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -89,13 +96,16 @@ static inline void hc_norm_impl(
                     + ((part[4] + part[5]) + (part[6] + part[7]));
     const float inv = hc_inv_rms(tot, params);
     const bool zero_centered = (params.flags & HC_FLAG_ZERO_CENTERED) != 0u;
+    device bfloat* op_h = WITH_WRITE ? (h_out + base) : nullptr;
+    device bfloat* op_x = xn + base;
 
-    float4 w0, w1;
-    q4_ld_bf16x8(w + (size_t)s * HC_H + k8, w0, w1);
-    if (zero_centered) { w0 += 1.0f; w1 += 1.0f; }
-
-    if (WITH_WRITE) q4_st_bf16x8(h_out + base + k8, v0, v1);
-    q4_st_bf16x8(xn + base + k8, (v0 * inv) * w0, (v1 * inv) * w1);
+    #pragma unroll
+    for (uint i = 0u; i < HC_NORM_PER; ++i) {
+        const uint k = t + i * 256u;
+        const float sc = zero_centered ? (1.0f + float(wp[k])) : float(wp[k]);
+        if (WITH_WRITE) op_h[k] = bfloat(v[i]);
+        op_x[k] = bfloat(v[i] * inv * sc);
+    }
 }
 
 kernel void qwen4_hc_fused_norm(

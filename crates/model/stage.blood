@@ -701,13 +701,14 @@ priv fn stage_init_ane(
     let attach_linear = !prefill_off && (is_full || mode_l == "linear" || (is_auto && !is_8gb_host))
     let attach_se = !prefill_off && (is_full || mode_l == "se" || mode_l == "shared_expert" || (is_auto && !is_8gb_host))
     let dec_explicit_se = dec_l == "se" || dec_l == "se_decode" || dec_l == "se_lut4" || dec_l == "both" || dec_l == "on"
+    let dec_auto = dec_l == "auto"
     let dec_off = !dec_l.is_empty() && stage_is_off_mode(dec_l)
-    let attach_se_lut4 = if dec_off { false } else if !dec_l.is_empty() && dec_l != "auto" { dec_explicit_se || dec_l == "decode" || dec_l == "full" || dec_l == "all" }
+    let attach_se_lut4 = if dec_off { false } else if !dec_l.is_empty() && !dec_auto { dec_explicit_se || dec_l == "decode" || dec_l == "full" || dec_l == "all" }
         else { is_decode || is_full || mode_l == "se_decode" || mode_l == "se_lut4" }
     let has_head = weights.manifest.has_head && weights.lm_head.is_some()
     let attach_vocab = has_head && if dec_off { false }
-        else if !dec_l.is_empty() && dec_l != "auto" { dec_l == "vocab" || dec_l == "both" || dec_l == "on" || dec_l == "decode" || dec_l == "full" || dec_l == "all" }
-        else { is_decode || is_full || mode_l == "vocab" || (is_auto && !is_8gb_host) }
+        else if !dec_l.is_empty() && !dec_auto { dec_l == "vocab" || dec_l == "both" || dec_l == "on" || dec_l == "decode" || dec_l == "full" || dec_l == "all" }
+        else { is_decode || is_full || mode_l == "vocab" || ((is_auto || dec_auto) && !is_8gb_host) }
     let decode_min_rows: u32 = if dec_explicit_se { 1u32 } else { 4u32 }
     if !attach_linear && !attach_se && !attach_se_lut4 && !attach_vocab { return .None }
 
@@ -1219,6 +1220,9 @@ priv fn stage_run_layers(
     let rewind_per_layer = total_rows > 16u32 || (m.scratch.buf.len <= 16u64 * 1_048_576u64 && total_rows > 4u32)
     let ane_prefill_active = !m.trace_ops && match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
     let ane_decode_active = !ane_prefill_active && !m.trace_ops && match m.ane { .Some(a) => a.active_for_decode(total_rows), .None => false }
+    // Zero-copy DIRECT ANE decode operates on IOSurface-backed MTLBuffers and waits before layer li+1,
+    // so only CPU-fallback ANE decode (reading/writing m.scratch.buf) must suppress per-layer rewind.
+    let ane_decode_uses_scratch = ane_decode_active && match m.ane { .Some(a) => !a.has_s32_layout_pso, .None => false }
     let do_early_kickoff = !ane_prefill_active && !ane_decode_active && !m.trace_ops && (end_clamped - layer_start) >= 4u64 && total_rows <= 16u32
     let (kickoff_layer, pending_branch, pending_inj): (u64, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = (layer_start + 1u64, .None, .None)
     let (gdn_views, replay_keeps) = (Vec.with_capacity<GdnStateView>(batch.to_u64()), Vec.with_capacity<u32>(batch.to_u64()))
@@ -1229,7 +1233,7 @@ priv fn stage_run_layers(
                 stage_split_cmd_batch(mut cmd, m.ctx, mut early_cbs, stage_wants_concurrent(total_rows), indep_rows)?
             }
             let (lw, is_last) = (m.weights.layers[li], (li + 1u64) == end_clamped)
-            if rewind_per_layer && !ane_decode_active { m.scratch.offset = loop_mark }
+            if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
 
             if run_ple && lw.ple is .Some(ple_w) {
                 let .Some(pe_buf) = ple_emb_opt else { fail ModelError.MissingComponent { what: "PLE embeddings required for PLE layer $li" } }
@@ -1357,7 +1361,7 @@ priv fn stage_run_layers(
                 pending_branch = .None; pending_inj = .None
             } else {
                 pending_branch = .Some(mlp_branch)
-                if rewind_per_layer && !ane_decode_active {
+                if rewind_per_layer && !ane_decode_uses_scratch {
                     if inj_m is .Some(im) {
                         let inj_bytes = mlp_rows.to_u64() * hc_cnt * 2u64
                         try { cmd.blit_copy(im, persistent_inj, inj_bytes)? } catch { err => fail ModelError.Metal { err } }
@@ -1369,7 +1373,7 @@ priv fn stage_run_layers(
     }
     if loop_res is .Err(e) { cmd.discard(); fail e }
 
-    if rewind_per_layer && !ane_decode_active { m.scratch.offset = loop_mark }
+    if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
     for b in 0u64..batch.to_u64() { caches[b].offset += seq_len }
 
     let early_out = std.mem.replace(mut early_cbs, [])
@@ -2366,12 +2370,13 @@ priv fn pack_qsa_snapshot_bytes(qs: QsaMetaSnapshot, head_dim: u64, idx_d: u64, 
     if off > 0u64 { raw.push_bytes(qs.k_w_bytes.view_of()); if quantized { raw.push_bytes(qs.k_s_bytes.view_of()); if has_bias { raw.push_bytes(qs.k_b_bytes.view_of()) } } }
     let vals_meta = make_kv_half_meta(quantized, has_bias, hkv, off, head_dim, v_bits, group_size)?
     if off > 0u64 { raw.push_bytes(qs.v_w_bytes.view_of()); if quantized { raw.push_bytes(qs.v_s_bytes.view_of()); if has_bias { raw.push_bytes(qs.v_b_bytes.view_of()) } } }
-    let p_blocks = if is_ring_tail { qs.pooled_blocks.to_u64() } else { 0u64 }
-    let pooled_keys: Option<qwen4_prefix_disk.TensorDesc> = if is_ring_tail && p_blocks > 0u64 {
+    let use_ring = is_ring_tail || qs.pooled_blocks > 0u32
+    let p_blocks = if use_ring { qs.pooled_blocks.to_u64() } else { 0u64 }
+    let pooled_keys: Option<qwen4_prefix_disk.TensorDesc> = if use_ring && p_blocks > 0u64 {
         let td = stage_make_td([1u64, p_blocks, idx_d], .Bf16)?; raw.push_bytes(qs.pooled_k_bytes.view_of()); .Some(move td)
     } else { .None }
-    let (tk, tp) = append_tail_index_bytes(if is_ring_tail { qs.tail_len.to_u64() } else { qs.index_offset.to_u64() }, idx_d, qs.tail_k_bf16.view_of(), qs.tail_pos.view_of(), mut raw)?
-    stage_make_qsa_meta(quantized, off, k_bits, v_bits, group_size, move keys_meta, move vals_meta, is_ring_tail, p_blocks, qs.raw_base_offset.to_u64(), qs.index_offset.to_u64(), move pooled_keys, move tk, move tp)
+    let (tk, tp) = append_tail_index_bytes(if use_ring { qs.tail_len.to_u64() } else { qs.index_offset.to_u64() }, idx_d, qs.tail_k_bf16.view_of(), qs.tail_pos.view_of(), mut raw)?
+    stage_make_qsa_meta(quantized, off, k_bits, v_bits, group_size, move keys_meta, move vals_meta, use_ring, p_blocks, qs.raw_base_offset.to_u64(), qs.index_offset.to_u64(), move pooled_keys, move tk, move tp)
 }
 priv fn stage_restore_qsa_cache_bytes(
     ctx: qwen4_metal.MetalContext, mut q: RingTailQsaCache, qm: qwen4_prefix_disk.QsaLayerMeta, raw: [u8], mut pos: u64,
@@ -2883,6 +2888,23 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + forward_mtp_chain(K=3
             let lz4_sc = lz4.CompressScratch.new()
             let encoded_blob = qwen4_prefix_disk.encode_prefix(pmeta, praw.view_of(), mut lz4_sc)?
             let decoded = qwen4_prefix_disk.decode_prefix(encoded_blob.view_of(), 0u32, KV_MODE_Q8)?
+
+            // Regression check: Rank-0 MTP NVMe spill via SequencePrefixSnapshot.to_prefix_bytes when
+            // mtp_qsa_cache.pooled_blocks > 0 (index_offset >= 10) must encode & restore without LengthMismatch.
+            let c_mtp_spill: Vec<SequenceCache> = [m.make_cache()?]
+            let toks10: [i32; 10] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32]
+            let h10 = Vec.filled<u16>(10u64 * 8192u64, f32_to_bf16_rne(0.125f32))
+            let _ = m.forward_mtp(mut c_mtp_spill.view_of_mut(), toks10, h10.view_of(), 1u32, 10u32, true, false)?
+            let .Some(mq_check) = c_mtp_spill[0u64].mtp_qsa_cache else { assert false; return }
+            assert mq_check.index_offset == 10u32 && mq_check.pooled_blocks >= 2u32
+            let (ms_meta, ms_raw) = c_mtp_spill[0u64].snapshot_prefix()?.to_prefix_bytes(m.weights, KV_MODE_Q8)?
+            let ms_blob = qwen4_prefix_disk.encode_prefix(ms_meta, ms_raw.view_of(), mut lz4_sc)?
+            let ms_dec = qwen4_prefix_disk.decode_prefix(ms_blob.view_of(), 0u32, KV_MODE_Q8)?
+            let c_mtp_rest = m.make_cache()?
+            m.restore_prefix_bytes(mut c_mtp_rest, ms_dec.meta, ms_dec.raw_payload.view_of())?
+            let .Some(mq_rest) = c_mtp_rest.mtp_qsa_cache else { assert false; return }
+            assert mq_rest.index_offset == 10u32 && mq_rest.pooled_blocks == mq_check.pooled_blocks
+            c_mtp_rest.free_all(); for c in move c_mtp_spill { c.free_all() }
 
             let toks3: [i32; 3] = [1i32, 2i32, 3i32]
             let ple3 = Vec.filled<u16>(3u64 * 2048u64, f32_to_bf16_rne(0.25f32))
