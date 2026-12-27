@@ -437,6 +437,8 @@ static inline void qsa_kv_quantize_g64_impl(
     float x0 = float(src[src_base + lane * 2u]), x1 = float(src[src_base + lane * 2u + 1u]);
 
     if (IS_TQ4) {
+        x0 = ((as_type<uint>(x0) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x0;
+        x1 = ((as_type<uint>(x1) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x1;
         qsa_tq4_fwd64(x0, x1, lane);
         const float max_a = simd_max(max(metal::abs(x0), metal::abs(x1)));
         if (max_a <= 1e-30f) {
@@ -444,26 +446,30 @@ static inline void qsa_kv_quantize_g64_impl(
             if (lane == 0u) dst_s[tok_slot * 4ul + sg] = bfloat(0.0f);
             return;
         }
-        const float inv_max = precise::divide(1.0f, max_a);
-        const float u0 = x0 * inv_max, u1 = x1 * inv_max;
+        const bool huge = (max_a > 1e30f);
+        const float prescale = huge ? 1.52587890625e-5f : 1.0f;
+        const float postscale = huge ? 65536.0f : 1.0f;
+        const float max_s = max_a * prescale;
+        const float inv_max = precise::divide(1.0f, max_s);
+        const float u0 = (x0 * prescale) * inv_max, u1 = (x1 * prescale) * inv_max;
         const float sigma_u = metal::sqrt(simd_sum(fma(u0, u0, u1 * u1)) * 0.015625f);
         const float cands[4] = { sigma_u * 0.88f, sigma_u, 0.36595318f, 0.30769231f };
-        float best_score = -INFINITY;
+        float best_score = 0.0f;
         uint best_q0 = 8u, best_q1 = 8u;
         bfloat best_sc_bf = bfloat(0.0f);
         #pragma unroll
         for (uint ci = 0u; ci < 4u; ++ci) {
-            const float inv_c = precise::divide(1.0f, cands[ci]);
+            const float inv_c = precise::divide(1.0f, max(cands[ci], 1e-6f));
             const uint q0 = qsa_tq4_quantize_scalar(u0 * inv_c);
             const uint q1 = qsa_tq4_quantize_scalar(u1 * inv_c);
             const float c0 = QSA_TQ4_CENT[q0], c1 = QSA_TQ4_CENT[q1];
             const float uc = simd_sum(fma(u0, c0, u1 * c1));
             const float cc = simd_sum(fma(c0, c0, c1 * c1));
-            const float sc_opt = (cc > 0.0f) ? (precise::divide(uc, cc) * max_a) : 0.0f;
+            const float sc_opt = (cc > 0.0f) ? ((precise::divide(uc, cc) * max_s) * postscale) : 0.0f;
             const bfloat sc_bf = bfloat(sc_opt);
-            const float sc_u = float(sc_bf) * inv_max;
+            const float sc_u = (float(sc_bf) * prescale) * inv_max;
             const float score = sc_u * fma(-sc_u, cc, 2.0f * uc);
-            if (score > best_score) {
+            if (ci == 0u || score > best_score) {
                 best_score = score; best_q0 = q0; best_q1 = q1; best_sc_bf = sc_bf;
             }
         }
