@@ -54,8 +54,7 @@ pub fn gdn_kernel_names() -> Vec<str> {
         for sfx in ["", "_i16", "_f16"] { out.push("$base$sfx") }
     }
     for k in [
-        "qwen4_gdn_copy_states",
-        "qwen4_gdn_prefill_prework", "qwen4_gdn_compute_g_beta",
+        "qwen4_gdn_copy_states", "qwen4_gdn_prefill_prework",
         "qwen4_gdn_wy_solve16", "qwen4_gdn_wy_scan16", "qwen4_gdn_prefill_norm_gate",
     ] { out.push(k.clone()) }
     out
@@ -724,21 +723,6 @@ pub fn encode_gdn_rollback_replay(
 // 4. Single & Batched GDN Prefill (GPU-only short/WY + GPU||ANE overlap)
 // ============================================================================
 
-pub fn encode_gdn_compute_g_beta(
-    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, lw: GdnLayerWeights,
-    b_in: qwen4_metal.BufferRef, a_in: qwen4_metal.BufferRef,
-    g_out: qwen4_metal.BufferRef, beta_out: qwen4_metal.BufferRef, seq_len: u32, ba_stride: u32,
-) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    if seq_len == 0u32 { return }
-    let l_u64 = seq_len.to_u64()
-    gdn_check_buf_len(g_out, l_u64 * GDN_HV * 4u64, "compute_g_beta g_out")?
-    gdn_check_buf_len(beta_out, l_u64 * GDN_HV * 2u64, "compute_g_beta beta_out")?
-    cmd.set_pso(ctx, "qwen4_gdn_compute_g_beta")?
-    cmd.set_bufs(0u64, [b_in, a_in, lw.a_log, lw.dt_bias, g_out, beta_out])?
-    cmd.set_bytes(6u64, gdn_pack_verify(lw, 1u32, seq_len, ba_stride, 0u32))?
-    cmd.dispatch_tg(1u64, l_u64, 1u64, 32u64, 1u64, 1u64)?
-}
-
 pub fn encode_gdn_prefill_zba_only(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, lw: GdnLayerWeights,
     x: qwen4_metal.BufferRef, z_out: qwen4_metal.BufferRef, b_out: qwen4_metal.BufferRef,
@@ -820,11 +804,25 @@ priv fn gdn_prefill_wy_into_y(
     cmd.set_bytes(7u64, gdn_pack_wy(seq_len, n_blks_u32, scan_flags))?
     cmd.dispatch_tg(4u64, GDN_HV, 1u64, 128u64, 1u64, 1u64)?
 
-    cmd.set_pso(ctx, "qwen4_gdn_prefill_norm_gate")?
-    cmd.set_bufs(0u64, [y_raw, z_in, lw.norm_w, y_raw])?
-    cmd.set_bytes(4u64, gdn_pack_verify(lw, 1u32, seq_len, z_stride, 0u32))?
-    cmd.dispatch_tg(1u64, ceil_div_u64(l_u64, 16u64), GDN_HV, 32u64, 4u64, 1u64)?
-    cmd.blit_copy(conv_next, state.conv_state, GDN_CONV_STATE_BYTES)?
+    if (conv_next.offset & 15u64) == 0u64 && (state.conv_state.offset & 15u64) == 0u64 {
+        let dc_d: [qwen4_metal.BufferRef; 4] = [state.conv_state; 4]
+        cmd.begin_concurrent_group()?
+        let ng_res = try {
+            cmd.set_pso(ctx, "qwen4_gdn_prefill_norm_gate")?
+            cmd.set_bufs(0u64, [y_raw, z_in, lw.norm_w, y_raw])?
+            cmd.set_bytes(4u64, gdn_pack_verify(lw, 1u32, seq_len, z_stride, 0u32))?
+            cmd.dispatch_tg(1u64, ceil_div_u64(l_u64, 16u64), GDN_HV, 32u64, 4u64, 1u64)?
+            gdn_dispatch_copy_states(mut cmd, ctx, conv_next, conv_next, conv_next, dc_d, dc_d, dc_d, 1u32, 0u32, 1u32, 0u64)?
+        }
+        cmd.end_concurrent_group()
+        ng_res?
+    } else {
+        cmd.set_pso(ctx, "qwen4_gdn_prefill_norm_gate")?
+        cmd.set_bufs(0u64, [y_raw, z_in, lw.norm_w, y_raw])?
+        cmd.set_bytes(4u64, gdn_pack_verify(lw, 1u32, seq_len, z_stride, 0u32))?
+        cmd.dispatch_tg(1u64, ceil_div_u64(l_u64, 16u64), GDN_HV, 32u64, 4u64, 1u64)?
+        cmd.blit_copy(conv_next, state.conv_state, GDN_CONV_STATE_BYTES)?
+    }
 }
 
 pub fn encode_gdn_prefill_body(
@@ -1365,19 +1363,6 @@ test "live metal GPU: GDN prefill short (<16), OXIL WY Block-16 (>=16), chunked 
         gdn_assert_u16_eq(sts[2u64].conv_state, sts[3u64].conv_state, 3u64 * 8192u64)?
 
         gdn_check_wy_chunk32(ctx, mut env.scratch, lw, GDN_SSM_MODE_FP32, "gdn-fp32")?
-
-        let gb = gdn_alloc_rows(ctx, [1u64, 1u64, 1u64, 1u64])?
-        defer gdn_free_bufs(move gb)
-        gb[0u64].zero_cpu()
-        gb[1u64].zero_cpu()
-        let cmd_gb = ctx.begin_batch()?
-        encode_gdn_compute_g_beta(mut cmd_gb, ctx, lw, gb[0u64].as_ref(), gb[1u64].as_ref(), gb[2u64].as_ref(), gb[3u64].as_ref(), 4u32, 32u32)?
-        let _ = cmd_gb.commit_and_wait()?
-        let g_host = gdn_read_f32(gb[2u64], 128u64)?
-        let beta_host = gdn_read_u16(gb[3u64], 128u64)?
-        for i in 0u64..128u64 {
-            assert abs_f32(bf16_to_f32_bits(beta_host[i]) - 0.5f32) <= 1e-4f32 && g_host[i] > 0.0f32 && g_host[i] < 1.0f32
-        }
         assert should_use_ane_gdn_qkv(256u32, true) && !should_use_ane_gdn_qkv(255u32, true) && !should_use_ane_gdn_qkv(512u32, false)
     }
 }

@@ -4,7 +4,7 @@ namespace qwen4_model
 // Embed, PLE, MTP Input Fusion & 248k Argmax Dispatchers (`shaders/embed_ple_mtp.metal`)
 // ============================================================================
 
-/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (17 kernels).
+/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (18 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
     [
         "qwen4_ane_layout",
@@ -13,6 +13,7 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_ple_gate_and_gv",
         "qwen4_ple_depthwise_conv1d",
         "qwen4_mtp_fuse_add",
+        "qwen4_gather_last_rows",
         "qwen4_argmax_bf16_248k_stage1",
         "qwen4_argmax_bf16_248k_stage2",
         "qwen4_argmax_bf16_248k",
@@ -394,6 +395,36 @@ pub fn encode_mtp_fuse_inputs_ex(
         mut cmd, ctx, "qwen4_mtp_fuse_add", [proj_e, h_mtp_out, h_mtp_out],
         params_16([rows, d, hc, 0u32]), fuse_gx, rows_u64, 1u64,
     )?
+}
+
+/// Zero-blit 128-bit compute row gather: copies `src_rows.len()` rows of `row_elems` BF16 elements
+/// from `src[src_rows[i]]` into contiguous `dst[i]` inside the active compute encoder.
+pub fn encode_gather_last_rows(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    src: qwen4_metal.BufferRef, dst: qwen4_metal.BufferRef,
+    row_elems: u32, src_rows: [u32],
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let b_u64 = src_rows.len()
+    if b_u64 == 0u64 || row_elems == 0u32 { return }
+    let row_bytes = row_elems.to_u64() * 2u64
+    let gx = if (row_elems & 7u32) == 0u32 { (row_elems >> 3u32).to_u64() }
+        else if (row_elems & 3u32) == 0u32 { (row_elems >> 2u32).to_u64() }
+        else { row_elems.to_u64() }
+    let done = 0u64
+    while done < b_u64 {
+        let chunk = min_u64(4u64, b_u64 - done)
+        let s0 = src_rows[done]
+        let s1 = if chunk > 1u64 { src_rows[done + 1u64] } else { 0u32 }
+        let s2 = if chunk > 2u64 { src_rows[done + 2u64] } else { 0u32 }
+        let s3 = if chunk > 3u64 { src_rows[done + 3u64] } else { 0u32 }
+        epm_threads(
+            mut cmd, ctx, "qwen4_gather_last_rows",
+            [src, dst.slice(done * row_bytes, chunk * row_bytes)],
+            params_32([chunk.to_u32(), row_elems, s0, s1, s2, s3, 0u32, 0u32]),
+            gx, chunk, 1u64,
+        )?
+        done += chunk
+    }
 }
 
 // ============================================================================
@@ -1342,6 +1373,42 @@ test "live metal GPU: Wave-18 PLE fused key/value proj + zero-blit inplace batch
                         assert sci_v[i] == cg_v[tail_start + i]
                     }
                 } else { assert false }
+            }
+        }
+    }
+}
+
+test "live metal GPU: Wave-18b qwen4_gather_last_rows (uint4, ushort4, scalar, B=1..4 ragged)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [embed_ple_mtp_kernel_names()])?
+
+        let cases: [u32; 3] = [2048u32, 4u32, 10u32]
+        let src_rows: [u32; 4] = [3u32, 0u32, 7u32, 5u32]
+        for cols in cases {
+            let c_u64 = cols.to_u64()
+            let src = ctx.alloc_shared(8u64 * c_u64 * 2u64)?
+            let dst = ctx.alloc_shared(4u64 * c_u64 * 2u64)?
+            defer { src.free(); dst.free() }
+            let sh = Vec.with_capacity<u16>(8u64 * c_u64)
+            for r in 0u64..8u64 {
+                for c in 0u64..c_u64 { sh.push(((r * 1024u64 + c + 17u64) & 0xFFFFu64).to_u16()) }
+            }
+            src.write_u16_slice(0u64, sh.view_of())?
+            dst.zero_cpu()
+
+            let cmd = ctx.begin_batch_concurrent()?; cmd.auto_barrier = true
+            encode_gather_last_rows(mut cmd, ctx, src.as_ref(), dst.as_ref(), cols, src_rows)?
+            let _ = cmd.commit_and_wait()?
+
+            let got = Vec.filled<u16>(4u64 * c_u64, 0u16)
+            dst.read_u16_slice(0u64, mut got)?
+            for b in 0u64..4u64 {
+                let sr = src_rows[b].to_u64()
+                for c in 0u64..c_u64 {
+                    assert got[b * c_u64 + c] == sh[sr * c_u64 + c]
+                }
             }
         }
     }

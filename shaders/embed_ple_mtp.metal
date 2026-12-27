@@ -1,7 +1,7 @@
 // Standalone Metal 3.2 glue kernels for Qwen4-35B-A3B-oQ4e-mtp (zero MLX dependency):
 //   qwen4_ane_layout, qwen4_embed_q8_g64_tile4, qwen4_rmsnorm_bf16,
 //   qwen4_ple_gate_and_gv, qwen4_ple_depthwise_conv1d, qwen4_mtp_fuse_add,
-//   qwen4_argmax_bf16_248k{_stage1,_stage2}.
+//   qwen4_gather_last_rows, qwen4_argmax_bf16_248k{_stage1,_stage2}.
 
 #include "common.h"
 
@@ -709,6 +709,46 @@ kernel void qwen4_mtp_fuse_add(
             const size_t off = h_row + size_t(s) * size_t(D);
             for (uint k = 0u; k < rem; ++k) h_mtp[off + k] = bfloat(ev[k] + float(proj_h[off + k]));
         }
+    }
+}
+
+// ============================================================================
+// 5b. qwen4_gather_last_rows (zero-blit 128-bit compute row gather, B <= 4)
+// ============================================================================
+
+struct EpmGatherRowsParams {
+    uint32_t batch;
+    uint32_t row_elems;
+    uint32_t src_idx[4];
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+kernel void qwen4_gather_last_rows(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       dst [[buffer(1)]],
+    constant EpmGatherRowsParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint b = gid.y;
+    if (b >= p.batch || b >= 4u) return;
+    const size_t cols = size_t(p.row_elems);
+    const size_t src_base = size_t(p.src_idx[b]) * cols;
+    const size_t dst_base = size_t(b) * cols;
+    if ((p.row_elems & 7u) == 0u) {
+        const uint q = gid.x;
+        if (q >= (p.row_elems >> 3u)) return;
+        reinterpret_cast<device uint4*>(dst + dst_base)[q] =
+            reinterpret_cast<const device uint4*>(src + src_base)[q];
+    } else if ((p.row_elems & 3u) == 0u) {
+        const uint q = gid.x;
+        if (q >= (p.row_elems >> 2u)) return;
+        reinterpret_cast<device ushort4*>(dst + dst_base)[q] =
+            reinterpret_cast<const device ushort4*>(src + src_base)[q];
+    } else {
+        const uint c = gid.x;
+        if (c >= p.row_elems) return;
+        dst[dst_base + c] = src[src_base + c];
     }
 }
 

@@ -156,23 +156,6 @@ static inline float4 q4_dequant_q8_x4(uint32_t w, float sc, float bi) {
     return fma(float4(as_type<uchar4>(w)), sc, bi);
 }
 
-// Pre-scale 16 BF16 activations by exact powers of two (1, 1/16, 1/256, 1/4096) for
-// shift-free Q4 nibble masking; returns sum(x[0..15]) for the affine bias term.
-static inline float q4_q4_load16(const device bfloat* x, thread float* xt) {
-    #pragma clang fp reassociate(off)
-    float s = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const float4 v = q4_ld_bf16x4(x + 4u * i);
-        s += (v.x + v.y) + (v.z + v.w);
-        xt[4u * i + 0u] = v.x;
-        xt[4u * i + 1u] = v.y * 0.0625f;
-        xt[4u * i + 2u] = v.z * 0.00390625f;
-        xt[4u * i + 3u] = v.w * 0.000244140625f;
-    }
-    return s;
-}
-
 // Each routed projection can independently retain BF16 scales/biases or
 // use the lossless two-plane encoding from scripts/pack_affine24.py.
 constant constexpr uint Q4_GATE = 32u, Q4_UP = 64u, Q4_DOWN = 128u;

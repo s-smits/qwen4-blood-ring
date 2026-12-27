@@ -4,7 +4,7 @@
 //   qwen4_gdn_batch_decode_step{_multi}, qwen4_gdn_batch_verify_step{_multi,_multi_s2,_multi_s4,_multi_s6},
 //   qwen4_gdn_batch_verify_step_replay_prologue{_i16,_f16},
 //   qwen4_gdn_verify_replay_single{_i16,_f16}, qwen4_gdn_prefill_prework,
-//   qwen4_gdn_compute_g_beta, qwen4_gdn_wy_solve16, qwen4_gdn_wy_scan16,
+//   qwen4_gdn_prefill_prework, qwen4_gdn_wy_solve16, qwen4_gdn_wy_scan16,
 //   qwen4_gdn_prefill_norm_gate.
 //
 // Copyright (c) 2026 David Dalcu. The Qwen4 decode/verify/prefill prework and
@@ -1146,21 +1146,6 @@ kernel void qwen4_gdn_prefill_prework(
     }
 }
 
-kernel void qwen4_gdn_compute_g_beta(
-    const device bfloat* b_in [[buffer(0)]], const device bfloat* a_in [[buffer(1)]],
-    const device bfloat* A_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
-    device float* g_out [[buffer(4)]], device bfloat* beta_out [[buffer(5)]],
-    constant GdnVerifyParams& p [[buffer(6)]],
-    uint hv [[thread_index_in_simdgroup]], uint3 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint row = tgid.y;
-    if (row >= p.steps || hv >= kGdnHV) return;
-    const size_t ba_off = size_t(row) * size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnHV) + size_t(hv);
-    const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(hv);
-    beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]);
-    g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_bias[hv], gdn_load_a_log(A_log, hv, p.flags));
-}
-
 // ============================================================================
 // 5 & 6. OXIL WY Block-16 Solve & FP32 simdgroup_float8x8 Scan
 // ============================================================================
@@ -1444,7 +1429,7 @@ kernel void qwen4_gdn_wy_scan16(
             op_reg[j] = my_w0[w_idx] * d_t;
             my_w0[w_idx] = (t_l < B) ? fma(-d_t, my_w1[w_idx], vv[j]) : 0.0f;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 r0, r1, oa0, oa1, u0, u1;
         simdgroup_load(r0, my_w0, 16u);
@@ -1452,7 +1437,7 @@ kernel void qwen4_gdn_wy_scan16(
         gdn_wy_tri_mma(r0, r1, smem.cyw.y_s, oa0, oa1);
         gdn_wy_tri_mma(r0, r1, smem.cyw.c_s, u0, u1);
         gdn_wy_store_pair16(oa0, oa1, my_w1);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         if (t_l < B) {
             float4 yv;
