@@ -564,19 +564,26 @@ static inline void zn_route_gu_mma_impl(
     const uint n = min(TILE_M, params.num_tokens - t_base);
 
     if (group.x == 40u) {
-        if (sg == 0u)
-            zn_rtr_row_block<TILE_M, true>(reinterpret_cast<const device ushort4*>(x), nullptr, w0, s0, b0, logits, shgate, 0u, lane, t_base, n, true);
+        // Split shgate across all 4 simdgroups (max 4 tokens/SG -> acc[4] instead of acc[16]).
+        const uint sg_t0 = sg * 4u;
+        if (sg_t0 < n)
+            zn_rtr_row_block<4u, true>(reinterpret_cast<const device ushort4*>(x), nullptr, w0, s0, b0, logits, shgate, 0u, lane, t_base + sg_t0, min(4u, n - sg_t0), true);
         return;
     }
 
-    // BK=64 keeps smem <= 6.9 KiB (4-5 TGs/core, single wave for 41 TGs on Apple7),
-    // with lightweight uint4 prefetch overlapping MMA and 2x-rate FP16-pipe Q8 dequant (sc*64).
+    // BK=64 keeps smem <= 6.9 KiB (4-5 TGs/core on Apple7 -> minimal waves for 41 TGs),
+    // with branchless uint4 X loads, uint4 weight prefetch, and 2x-rate FP16-pipe Q8 dequant (sc*64).
     constexpr uint BK = 64u, BK_PAD = 72u;
     const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
     device bfloat* h_tile = h + ulong(t_base) * Q4_MOE_INTER;
     const uint tid = sg * 32u + lane;
-    const uint xr = tid >> 4u, xc = (tid & 15u) << 2u;
+    const uint xr = (TILE_M == 8u) ? (tid >> 4u) : (tid >> 3u);
+    const uint xc = (TILE_M == 8u) ? ((tid & 15u) << 2u) : ((tid & 7u) << 3u);
+    const uint xm32 = (xr < n) ? 0xFFFFFFFFu : 0u;
+    const device ushort* x_row = reinterpret_cast<const device ushort*>(
+        x_tile + ulong(min(xr, n - 1u)) * Q4_HIDDEN_SIZE + xc);
     threadgroup half* Xs = smem_h;
+    threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc);
 
     if (group.x < 8u) {
         const uint col0 = group.x * 32u;
@@ -590,11 +597,13 @@ static inline void zn_route_gu_mma_impl(
 
         uint4 pf_q0 = wr8_row[0], pf_q1 = wr8_row[1];
         for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
-            #pragma unroll
-            for (uint m = 0u; m < NM; ++m) {
-                const uint mr = xr + m * 8u;
-                *reinterpret_cast<threadgroup half4*>(Xs + mr * BK_PAD + xc) =
-                    (mr < n) ? half4(q4_ld_bf16x4(x_tile + ulong(mr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
+            if (TILE_M == 8u) {
+                const ushort4 raw = (*reinterpret_cast<const device ushort4*>(x_row + k)) & ushort(xm32);
+                xdst[0] = half4(q4_u16x4_to_f4(raw));
+            } else {
+                float4 f0, f1;
+                q4_uint4_to_f32x2((*reinterpret_cast<const device uint4*>(x_row + k)) & xm32, f0, f1);
+                xdst[0] = half4(f0); xdst[1] = half4(f1);
             }
             wdst[0] = half4(q4_u16x4_to_f4(as_type<ushort4>(pf_q0.xy)));
             wdst[1] = half4(q4_u16x4_to_f4(as_type<ushort4>(pf_q0.zw)));
@@ -642,11 +651,13 @@ static inline void zn_route_gu_mma_impl(
     half pf_sc_h = half(float(s_src[0]) * 64.0f), pf_bi_h = half(float(b_src[0]) * 64.0f);
 
     for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
-        #pragma unroll
-        for (uint m = 0u; m < NM; ++m) {
-            const uint mr = xr + m * 8u;
-            *reinterpret_cast<threadgroup half4*>(Xs + mr * BK_PAD + xc) =
-                (mr < n) ? half4(q4_ld_bf16x4(x_tile + ulong(mr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
+        if (TILE_M == 8u) {
+            const ushort4 raw = (*reinterpret_cast<const device ushort4*>(x_row + k)) & ushort(xm32);
+            xdst[0] = half4(q4_u16x4_to_f4(raw));
+        } else {
+            float4 f0, f1;
+            q4_uint4_to_f32x2((*reinterpret_cast<const device uint4*>(x_row + k)) & xm32, f0, f1);
+            xdst[0] = half4(f0); xdst[1] = half4(f1);
         }
         wdst[0] = fma(q4_q8_unpack4_h4(pf_wv.x), pf_sc_h, pf_bi_h);
         wdst[1] = fma(q4_q8_unpack4_h4(pf_wv.y), pf_sc_h, pf_bi_h);
@@ -692,7 +703,7 @@ kernel void qwen4_zinc_route_gu_mma(
     uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half smem_h[40u * 72u];
+    alignas(16) threadgroup half smem_h[40u * 72u]; // 5,760 B -> 5 TGs/core on Apple7
     zn_route_gu_mma_impl<8u>(smem_h, x, router, w0, s0, b0, logits, shgate, wg, gs, gb, wu, us, ub, h, params, group, sg, lane);
 }
 
@@ -706,7 +717,7 @@ kernel void qwen4_zinc_route_gu_mma16(
     uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half smem_h[48u * 72u];
+    alignas(16) threadgroup half smem_h[48u * 72u]; // 6,912 B -> 4 TGs/core on Apple7
     zn_route_gu_mma_impl<16u>(smem_h, x, router, w0, s0, b0, logits, shgate, wg, gs, gb, wu, us, ub, h, params, group, sg, lane);
 }
 
