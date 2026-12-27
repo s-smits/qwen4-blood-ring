@@ -253,10 +253,10 @@ struct alignas(16) EpmArgmaxParams {
 };
 static_assert(sizeof(EpmArgmaxParams) == 16u, "EpmArgmaxParams must be 16 bytes");
 
-struct alignas(16) EpmShortlistGreedyParams {
-    uint32_t M, N, K, shortlist_len, w_stride, g_stride, num_blocks, _pad0;
+struct alignas(16) EpmVocabGreedyParams {
+    uint32_t M, N, K, w_stride, g_stride, num_blocks, _pad0, _pad1;
 };
-static_assert(sizeof(EpmShortlistGreedyParams) == 32u, "EpmShortlistGreedyParams must be 32 bytes");
+static_assert(sizeof(EpmVocabGreedyParams) == 32u, "EpmVocabGreedyParams must be 32 bytes");
 
 // ============================================================================
 // 1. qwen4_embed_q8_g64_tile4
@@ -912,33 +912,122 @@ kernel void qwen4_argmax_bf16_248k(
 }
 
 // ============================================================================
-// 7. Shortlist Fused Greedy (Q6_g64 & MSB-4 Midpoint, M = 1..4)
+// 7. Full-Vocabulary Fused Greedy + Exact Online-Softmax Prob (Q6_g64 & MSB-4, M = 1..4)
 // ============================================================================
 
-static inline void epm_shortlist_update(float v, int idx, thread float& best_v, thread int& best_i) {
-    if (!epm_isnan(v) && (best_i < 0 || v > best_v || (v == best_v && idx < best_i))) {
+static inline void epm_online_softmax_add(
+    float v, int idx, thread float& best_v, thread int& best_i, thread float& sum_exp
+) {
+    if (epm_isnan(v)) return;
+    if (best_i < 0) {
         best_v = v;
         best_i = idx;
+        sum_exp = 1.0f;
+    } else if (v > best_v) {
+        const float scale = (best_v > -1e30f) ? fast::exp(best_v - v) : 0.0f;
+        sum_exp = fma(sum_exp, scale, 1.0f);
+        best_v = v;
+        best_i = idx;
+    } else {
+        const float term = (v == best_v) ? 1.0f : ((v > -1e30f) ? fast::exp(v - best_v) : 0.0f);
+        sum_exp += term;
+        if (v == best_v && idx < best_i) best_i = idx;
     }
 }
 
-// Reads Q6_g64 (BITS=6) or MSB-4 Q4_g64 midpoint (BITS=4: 4*s, b+1.5*s) lm_head weights
-// over shortlist_ids[shortlist_len] and emits partial_vals / partial_idxs with original
-// vocab IDs for qwen4_argmax_bf16_248k_stage2.
+static inline void epm_online_softmax_merge(
+    float pv, int pi, float ps, thread float& best_v, thread int& best_i, thread float& sum_exp
+) {
+    if (pi < 0 || epm_isnan(pv)) return;
+    if (best_i < 0) {
+        best_v = pv;
+        best_i = pi;
+        sum_exp = ps;
+    } else if (pv > best_v) {
+        const float scale = (best_v > -1e30f) ? fast::exp(best_v - pv) : 0.0f;
+        sum_exp = fma(sum_exp, scale, ps);
+        best_v = pv;
+        best_i = pi;
+    } else {
+        const float scale = (pv == best_v) ? 1.0f : ((pv > -1e30f) ? fast::exp(pv - best_v) : 0.0f);
+        sum_exp = fma(ps, scale, sum_exp);
+        if (pv == best_v && pi < best_i) best_i = pi;
+    }
+}
+
+// Stage-2 online-softmax reduction: emits exact argmax token ID (`out_idxs[b]`) and, when
+// `p.write_vals != 0`, exact full-vocabulary softmax probability `P(top1) = 1 / sum(exp(z - z_max))`.
+kernel void qwen4_argmax_prob_stage2(
+    const device float*     partial_vals [[buffer(0)]],
+    const device int32_t*   partial_idxs [[buffer(1)]],
+    const device float*     partial_sums [[buffer(2)]],
+    device int32_t*         out_idxs     [[buffer(3)]],
+    device float*           out_probs    [[buffer(4)]],
+    constant EpmArgmaxParams& p          [[buffer(5)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
+) {
+    const uint b = tg_pos.y;
+    if (b >= p.batch) return;
+
+    const size_t base = size_t(b) * size_t(p.num_blocks);
+    float best_v = epm_neg_inf();
+    int   best_i = -1;
+    float sum_exp = 0.0f;
+    for (uint i = tid; i < p.num_blocks; i += tg_dim.x) {
+        epm_online_softmax_merge(partial_vals[base + i], partial_idxs[base + i], partial_sums[base + i], best_v, best_i, sum_exp);
+    }
+
+    const float sg_max = simd_max(best_v);
+    const float lane_s = (best_i >= 0) ? (sum_exp * ((best_v == sg_max) ? 1.0f : ((best_v > -1e30f) ? fast::exp(best_v - sg_max) : 0.0f))) : 0.0f;
+    const float sg_sum = simd_sum(lane_s);
+    epm_simd_argmax_t(best_v, best_i);
+
+    threadgroup float tg_v[32];
+    threadgroup int   tg_i[32];
+    threadgroup float tg_s[32];
+    const uint active_sg = min(num_sg, (p.num_blocks + 31u) >> 5u);
+    if (active_sg > 1u) {
+        if (lane == 0u) {
+            tg_v[sg] = best_v;
+            tg_i[sg] = best_i;
+            tg_s[sg] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return;
+        best_v  = (lane < active_sg) ? tg_v[lane] : epm_neg_inf();
+        best_i  = (lane < active_sg) ? tg_i[lane] : -1;
+        sum_exp = (lane < active_sg) ? tg_s[lane] : 0.0f;
+        const float fin_max = simd_max(best_v);
+        const float fin_s   = (best_i >= 0) ? (sum_exp * ((best_v == fin_max) ? 1.0f : ((best_v > -1e30f) ? fast::exp(best_v - fin_max) : 0.0f))) : 0.0f;
+        const float fin_sum = simd_sum(fin_s);
+        epm_simd_argmax_t(best_v, best_i);
+        if (lane == 0u) {
+            out_idxs[b] = (best_i >= 0) ? best_i : 0;
+            if (p.write_vals != 0u) out_probs[b] = (best_i >= 0 && fin_sum > 0.0f) ? (1.0f / fin_sum) : 0.0f;
+        }
+    } else if (sg == 0u && lane == 0u) {
+        out_idxs[b] = (best_i >= 0) ? best_i : 0;
+        if (p.write_vals != 0u) out_probs[b] = (best_i >= 0 && sg_sum > 0.0f) ? (1.0f / sg_sum) : 0.0f;
+    }
+}
+
+// Scans the complete contiguous vocabulary [0..N) with Q6_g64 (BITS=6) or MSB-4 Q4_g64 midpoint
+// (BITS=4: 4*s, b+1.5*s) and emits per-block (max_val, argmax_idx, sum_exp) for qwen4_argmax_prob_stage2.
 // All M=1..4 use NSG=4 (TG=(32,4,1), 128 threads/TG) with 64-bit uint2 loads (16 w/lane):
-//   - MSB-4 (BITS=4): 1 pair/SG (8 rows/TG, zero register spill on Apple7; 128-bit uint4
-//     regressed +0.26..+0.59 ms on real M1 B=2 K=3..4).
+//   - MSB-4 (BITS=4): 1 pair/SG (8 rows/TG, zero register spill on Apple7).
 //   - Q6    (BITS=6): 2 pairs/SG (16 rows/TG, half grid & stage2 partials).
 template <uint BITS, uint M>
-kernel void qwen4_shortlist_greedy(
-    const device bfloat*   x             [[buffer(0)]],
-    const device uint32_t* w             [[buffer(1)]],
-    const device bfloat*   scales        [[buffer(2)]],
-    const device bfloat*   biases        [[buffer(3)]],
-    const device uint32_t* shortlist_ids [[buffer(4)]],
-    device float*          partial_vals  [[buffer(5)]],
-    device int32_t*        partial_idxs  [[buffer(6)]],
-    constant EpmShortlistGreedyParams& p [[buffer(7)]],
+kernel void qwen4_vocab_greedy_prob(
+    const device bfloat*   x            [[buffer(0)]],
+    const device uint32_t* w            [[buffer(1)]],
+    const device bfloat*   scales       [[buffer(2)]],
+    const device bfloat*   biases       [[buffer(3)]],
+    device float*          partial_vals [[buffer(4)]],
+    device int32_t*        partial_idxs [[buffer(5)]],
+    device float*          partial_sums [[buffer(6)]],
+    constant EpmVocabGreedyParams& p    [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint sg     [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
@@ -951,6 +1040,7 @@ kernel void qwen4_shortlist_greedy(
     constexpr ulong WORDS = (BITS == 4u) ? 2ul : 3ul;
     threadgroup float vs[M][NSG];
     threadgroup int   is[M][NSG];
+    threadgroup float ss[M][NSG];
 
     const uint first = group.x * (NSG * RPS) + sg * RPS;
     const ulong Kw   = ulong(p.w_stride);
@@ -958,27 +1048,23 @@ kernel void qwen4_shortlist_greedy(
 
     float best[M];
     int   id[M];
+    float sexp[M];
     if (PAIRS > 1u) {
         #pragma unroll
-        for (uint r = 0u; r < M; ++r) { best[r] = 0.0f; id[r] = -1; }
+        for (uint r = 0u; r < M; ++r) { best[r] = 0.0f; id[r] = -1; sexp[r] = 0.0f; }
     }
 
     for (uint pi = 0u; pi < PAIRS; ++pi) {
-        const uint s_idx = first + pi * 2u;
-        if (s_idx >= p.shortlist_len) {
+        const uint row_a = first + pi * 2u;
+        if (row_a >= p.N) {
             if (PAIRS == 1u && lane == 0u) {
                 #pragma unroll
-                for (uint r = 0u; r < M; ++r) { vs[r][sg] = 0.0f; is[r][sg] = -1; }
+                for (uint r = 0u; r < M; ++r) { vs[r][sg] = 0.0f; is[r][sg] = -1; ss[r][sg] = 0.0f; }
             }
             break;
         }
-        const uint raw_a   = shortlist_ids[s_idx];
-        const bool valid_a = (raw_a < p.N);
-        const uint row_a   = valid_a ? raw_a : 0u;
-        const bool has_c   = (s_idx + 1u) < p.shortlist_len;
-        const uint raw_c   = has_c ? shortlist_ids[s_idx + 1u] : 0u;
-        const bool valid_c = has_c && (raw_c < p.N);
-        const uint row_c   = valid_c ? raw_c : row_a;
+        const bool valid_c = (row_a + 1u) < p.N;
+        const uint row_c   = valid_c ? (row_a + 1u) : row_a;
 
         const device bfloat* sa_p = scales + ulong(row_a) * Kg;
         const device bfloat* ba_p = biases + ulong(row_a) * Kg;
@@ -1042,13 +1128,15 @@ kernel void qwen4_shortlist_greedy(
                 if (PAIRS == 1u) {
                     float bv = 0.0f;
                     int   bi = -1;
-                    if (valid_a) epm_shortlist_update(av, int(row_a), bv, bi);
-                    if (valid_c) epm_shortlist_update(cv, int(row_c), bv, bi);
+                    float bs = 0.0f;
+                    epm_online_softmax_add(av, int(row_a), bv, bi, bs);
+                    if (valid_c) epm_online_softmax_add(cv, int(row_c), bv, bi, bs);
                     vs[r][sg] = bv;
                     is[r][sg] = bi;
+                    ss[r][sg] = bs;
                 } else {
-                    if (valid_a) epm_shortlist_update(av, int(row_a), best[r], id[r]);
-                    if (valid_c) epm_shortlist_update(cv, int(row_c), best[r], id[r]);
+                    epm_online_softmax_add(av, int(row_a), best[r], id[r], sexp[r]);
+                    if (valid_c) epm_online_softmax_add(cv, int(row_c), best[r], id[r], sexp[r]);
                 }
             }
         }
@@ -1056,36 +1144,35 @@ kernel void qwen4_shortlist_greedy(
 
     if (PAIRS > 1u && lane == 0u) {
         #pragma unroll
-        for (uint r = 0u; r < M; ++r) { vs[r][sg] = best[r]; is[r][sg] = id[r]; }
+        for (uint r = 0u; r < M; ++r) { vs[r][sg] = best[r]; is[r][sg] = id[r]; ss[r][sg] = sexp[r]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < M) {
         float bv = 0.0f;
         int   bi = -1;
+        float bs = 0.0f;
         #pragma unroll
         for (uint s = 0u; s < NSG; ++s) {
-            if (epm_better(vs[lane][s], is[lane][s], bv, bi)) {
-                bv = vs[lane][s];
-                bi = is[lane][s];
-            }
+            epm_online_softmax_merge(vs[lane][s], is[lane][s], ss[lane][s], bv, bi, bs);
         }
         const uint idx = lane * p.num_blocks + group.x;
         partial_vals[idx] = (bi >= 0) ? bv : epm_neg_inf();
         partial_idxs[idx] = bi;
+        partial_sums[idx] = bs;
     }
 }
 
-#define EPM_SHORTLIST_GREEDY(NAME, BITS, M) \
-    template [[host_name(#NAME)]] kernel void qwen4_shortlist_greedy<BITS, M>( \
+#define EPM_VOCAB_GREEDY_PROB(NAME, BITS, M) \
+    template [[host_name(#NAME)]] kernel void qwen4_vocab_greedy_prob<BITS, M>( \
         const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
-        const device uint32_t*, device float*, device int32_t*, constant EpmShortlistGreedyParams&, \
+        device float*, device int32_t*, device float*, constant EpmVocabGreedyParams&, \
         uint3, uint, uint);
-EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m1,   6u, 1u)
-EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m2,   6u, 2u)
-EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m3,   6u, 3u)
-EPM_SHORTLIST_GREEDY(qwen4_q6_shortlist_greedy_m4,   6u, 4u)
-EPM_SHORTLIST_GREEDY(qwen4_msb4_shortlist_greedy_m1, 4u, 1u)
-EPM_SHORTLIST_GREEDY(qwen4_msb4_shortlist_greedy_m2, 4u, 2u)
-EPM_SHORTLIST_GREEDY(qwen4_msb4_shortlist_greedy_m3, 4u, 3u)
-EPM_SHORTLIST_GREEDY(qwen4_msb4_shortlist_greedy_m4, 4u, 4u)
-#undef EPM_SHORTLIST_GREEDY
+EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m1,   6u, 1u)
+EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m2,   6u, 2u)
+EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m3,   6u, 3u)
+EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m4,   6u, 4u)
+EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m1, 4u, 1u)
+EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m2, 4u, 2u)
+EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m3, 4u, 3u)
+EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m4, 4u, 4u)
+#undef EPM_VOCAB_GREEDY_PROB

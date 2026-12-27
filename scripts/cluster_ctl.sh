@@ -86,6 +86,11 @@ load_profile_defaults() {
   QWEN4_ANE_DECODE="${QWEN4_ANE_DECODE:-$CFG_ANE_DECODE_MODE}"
   QWEN4_OS_RESERVE_MB="${QWEN4_OS_RESERVE_MB:-$CFG_OS_RESERVE_MB}"
   USB4_ENABLED="${USB4_ENABLED:-$CFG_USB4_ENABLED}"
+  DRAFTER_CFG="${CFG_DRAFTER:-}"
+  DFLASH_DIR_CFG="${CFG_DFLASH_DIR:-}"
+  DFLASH_BLOCK_SIZE_CFG="${CFG_DFLASH_BLOCK_SIZE:-}"
+  DFLASH_HEAD_CFG="${CFG_DFLASH_HEAD:-}"
+  DFLASH_TAPS_CFG="${CFG_DFLASH_TAPS:-}"
 }
 
 stop_host() {
@@ -195,6 +200,14 @@ case "$cmd" in
     load_profile_defaults "$PROFILE" "$CONFIG_PATH"
 
     NO_MTP=0
+    DRAFTER="${DRAFTER_CFG:-}"
+    DFLASH_DIR="${DFLASH_DIR_CFG:-}"
+    DFLASH_BLOCK_SIZE="${DFLASH_BLOCK_SIZE_CFG:-}"
+    DFLASH_HEAD="${DFLASH_HEAD_CFG:-}"
+    DFLASH_TAPS="${DFLASH_TAPS_CFG:-}"
+    [ "$DRAFTER" = "mtp" ] && DRAFTER=""
+    EXPLICIT_DEFAULT_K=0
+    EXPLICIT_BATCH_K=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --profile|--config) shift 2 ;;
@@ -208,8 +221,15 @@ case "$cmd" in
         --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
         --max-ring-inflight) MAX_RING_INFLIGHT="$2"; shift 2 ;;
         --prefill-chunk) PREFILL_CHUNK="$2"; shift 2 ;;
-        --default-draft-k) DEFAULT_DRAFT_K="$2"; shift 2 ;;
+        --default-draft-k) DEFAULT_DRAFT_K="$2"; EXPLICIT_DEFAULT_K=1; shift 2 ;;
+        --batch-draft-k) BATCH_DRAFT_K="$2"; EXPLICIT_BATCH_K=1; shift 2 ;;
         --mtp-prime-tail-tokens) MTP_PRIME_TAIL_TOKENS="$2"; shift 2 ;;
+        --ane-decode) QWEN4_ANE_DECODE="$2"; shift 2 ;;
+        --drafter) DRAFTER="$2"; shift 2 ;;
+        --dflash-dir) DFLASH_DIR="$2"; shift 2 ;;
+        --dflash-block-size) DFLASH_BLOCK_SIZE="$2"; shift 2 ;;
+        --dflash-head) DFLASH_HEAD="$2"; shift 2 ;;
+        --dflash-taps) DFLASH_TAPS="$2"; shift 2 ;;
         --http-port) HTTP_PORT="$2"; shift 2 ;;
         --usb4) USB4_ENABLED=1; shift ;;
         --no-mtp) NO_MTP=1; shift ;;
@@ -218,9 +238,27 @@ case "$cmd" in
     done
 
     EXTRA_COORD=""
+    EXTRA_WORKER=""
     [ "$FAST_VERIFY" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --fast-verify" || EXTRA_COORD="$EXTRA_COORD --no-fast-verify"
     [ "$NO_MTP" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --no-mtp"
     [ "$USB4_ENABLED" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --usb4"
+    if [ -n "$DRAFTER" ]; then
+      EXTRA_COORD="$EXTRA_COORD --drafter $DRAFTER"
+      if [ "$DRAFTER" = "dflash2" ] && [ -z "$DFLASH_DIR" ]; then
+        DFLASH_DIR="${QWEN4_DFLASH_DIR:-\$HOME/.qwen4-cluster/dflash2-radixark-mixed}"
+      fi
+      [ -n "$DFLASH_DIR" ] && EXTRA_COORD="$EXTRA_COORD --dflash-dir $DFLASH_DIR"
+      [ -n "$DFLASH_BLOCK_SIZE" ] && EXTRA_COORD="$EXTRA_COORD --dflash-block-size $DFLASH_BLOCK_SIZE"
+      [ -n "$DFLASH_HEAD" ] && EXTRA_COORD="$EXTRA_COORD --dflash-head $DFLASH_HEAD"
+      if [ "$DRAFTER" = "dflash2" ] && [ -n "$DFLASH_BLOCK_SIZE" ] && [ "$DFLASH_BLOCK_SIZE" -gt 1 ]; then
+        [ "$EXPLICIT_DEFAULT_K" -eq 0 ] && DEFAULT_DRAFT_K=$((DFLASH_BLOCK_SIZE - 1))
+        [ "$EXPLICIT_BATCH_K" -eq 0 ] && BATCH_DRAFT_K=$((DFLASH_BLOCK_SIZE - 1))
+      fi
+      if [ "$DRAFTER" = "dflash2" ] && [ -z "$DFLASH_TAPS" ]; then
+        DFLASH_TAPS="20,24,28,32,36"
+      fi
+    fi
+    [ -n "$DFLASH_TAPS" ] && EXTRA_WORKER="$EXTRA_WORKER --dflash-taps $DFLASH_TAPS"
     EXTRA_COORD="$EXTRA_COORD --micro-batch-max $MICRO_BATCH_MAX --pipeline-slots $PIPELINE_SLOTS --adaptive-k0-at $ADAPTIVE_K0_AT --batch-draft-k $BATCH_DRAFT_K --prefill-chunk $PREFILL_CHUNK --default-draft-k $DEFAULT_DRAFT_K --mtp-prime-tail-tokens $MTP_PRIME_TAIL_TOKENS --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE"
 
     PLE_FLAGS="--no-ple-interleaved"
@@ -237,7 +275,7 @@ case "$cmd" in
     echo "  R0=$R0_SSH ($R0_RING) -> R1=$R1_SSH ($R1_RING) -> R2=$R2_SSH ($R1_TO_R2) -> R3=$R3_SSH ($R3_RING) -> R0 ($R3_TO_R0)"
 
     STAGE_DIR="${STAGE_DIR:-\$HOME/.qwen4-cluster/weights$CFG_STAGE_SUFFIX}"
-    WORKER_COMMON="bin/qwen4-blood worker --profile $PROFILE --stage-dir $STAGE_DIR --shaders-dir shaders --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS"
+    WORKER_COMMON="bin/qwen4-blood worker --profile $PROFILE --stage-dir $STAGE_DIR --shaders-dir shaders --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS$EXTRA_WORKER"
     HOSTS=("$R0_SSH" "$R3_SSH" "$R2_SSH" "$R1_SSH")
     RANKS=(rank0 rank3 rank2 rank1)
     CMDS=(

@@ -43,12 +43,14 @@ pub const GDN_SSM_FP16_BYTES: u64 = 32u64 * 128u64 * 128u64 * 2u64
 
 /// Canonical GDN kernel names in `shaders/gdn_kernels.metal`.
 pub fn gdn_kernel_names() -> Vec<str> {
-    let out = Vec.with_capacity<str>(32u64)
+    let out = Vec.with_capacity<str>(38u64)
     for base in [
         "qwen4_gdn_batch_decode_step", "qwen4_gdn_batch_decode_step_multi",
         "qwen4_gdn_batch_verify_step", "qwen4_gdn_batch_verify_step_multi_s2",
         "qwen4_gdn_batch_verify_step_multi_s4", "qwen4_gdn_batch_verify_step_multi_s6",
-        "qwen4_gdn_batch_verify_step_multi", "qwen4_gdn_batch_verify_step_replay_prologue",
+        "qwen4_gdn_batch_verify_step_multi",
+        "qwen4_gdn_batch_verify_step_replay_prologue_s2", "qwen4_gdn_batch_verify_step_replay_prologue_s4",
+        "qwen4_gdn_batch_verify_step_replay_prologue",
         "qwen4_gdn_verify_replay_single",
     ] {
         for sfx in ["", "_i16", "_f16"] { out.push("$base$sfx") }
@@ -177,8 +179,7 @@ priv fn gdn_require_rollback_view(
     st: GdnStateView, steps: u32,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef) fails { qwen4_metal.MetalError } {
     let (sc, ss, lp) = gdn_require_snap_and_proj(st, if steps > 1u32 { (steps - 1u32).to_u64() } else { 0u64 }, "GDN spec_tx")?
-    let lw = gdn_req_buf(st.last_window, "GDN spec_tx requires GdnState.last_window")?
-    gdn_check_buf_len(lw, (GDN_CONV_KEEP.to_u64() + steps.to_u64()) * GDN_QKV_DIM * 2u64, "last_window")?
+    let lw = st.last_window ?? st.conv_state
     (sc, ss, lw, lp)
 }
 
@@ -564,7 +565,11 @@ priv fn gdn_verify_lanes_with_replay(
     if b_u64 == 0u64 { return }
     let (m_u64, m_u32, ssm_mode) = gdn_validate_step_batch(states, x, out, steps, "verify_replay_batch")?
     let ssm_bytes = gdn_ssm_bytes(ssm_mode)
-    for k in replay_keeps { if k > GDN_MAX_VERIFY_STEPS { fail qwen4_metal.MetalError.InvalidArgument { detail: "replay_keep <= $GDN_MAX_VERIFY_STEPS required, got $k" } } }
+    let max_k_rep = 0u32
+    for k in replay_keeps {
+        if k > GDN_MAX_VERIFY_STEPS { fail qwen4_metal.MetalError.InvalidArgument { detail: "replay_keep <= $GDN_MAX_VERIFY_STEPS required, got $k" } }
+        if k > max_k_rep { max_k_rep = k }
+    }
 
     let s_u64 = steps.to_u64()
     let proj_seq_bytes = s_u64 * GDN_TOTAL_PROJ * 2u64
@@ -591,7 +596,10 @@ priv fn gdn_verify_lanes_with_replay(
 
     encode_qlinear_fused4(mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32)?
 
-    let pso = "qwen4_gdn_batch_verify_step_replay_prologue${gdn_ssm_suffix(ssm_mode)}"
+    let pso_base = if steps <= 2u32 && max_k_rep <= 1u32 { "qwen4_gdn_batch_verify_step_replay_prologue_s2" }
+        else if steps <= 4u32 && max_k_rep <= 3u32 { "qwen4_gdn_batch_verify_step_replay_prologue_s4" }
+        else { "qwen4_gdn_batch_verify_step_replay_prologue" }
+    let pso = "$pso_base${gdn_ssm_suffix(ssm_mode)}"
     let flags: u32 = (if save_proj_bytes == 0u64 { GDN_FLAG_SKIP_SAVED_PROJ } else { 0u32 }) | (if spec_tx_active { GDN_FLAG_WRITE_COMMIT_STATE } else { 0u32 })
 
     let multi_ok = false
@@ -1489,24 +1497,24 @@ test "live metal GPU: GDN verify_s4 (S=3,4) & 16-case fused rollback-prologue sw
                 }
             }
         }
-        // Direct 0-ULP bit-exact kernel parity for s6 (B=2, S=5 & S=6, FP32) on shared proj vs S=1 decode_step
+        // Direct 0-ULP bit-exact same-mode kernel parity (B=2, S=2..6, FP32/INT16/FP16) on shared proj vs S=1 decode_step
         let proj_s6 = ctx.alloc_shared(2u64 * 6u64 * GDN_TOTAL_PROJ * 2u64)?
         let y_ref = ctx.alloc_shared(2u64 * 6u64 * GDN_Z_DIM * 2u64)?
         let y_s6 = ctx.alloc_shared(2u64 * 6u64 * GDN_Z_DIM * 2u64)?
         defer gdn_free_bufs(move [move proj_s6, move y_ref, move y_s6])
         let p_ptr = std.ffi.MutPtr.from_raw<u16>(proj_s6.ptr.raw())
         for i in 0u64..(2u64 * 6u64 * GDN_TOTAL_PROJ) { p_ptr.write_at(i, f32_to_bf16_rne((((i.to_u32() * 19u32 + 5u32) % 29u32).to_i32() - 14i32).to_f32() * 0.04f32)) }
-        for steps in [5u32, 6u32] {
+        for mode in [GDN_SSM_MODE_FP32, GDN_SSM_MODE_FP16, GDN_SSM_MODE_INT16] { for steps in [2u32, 3u32, 4u32, 5u32, 6u32] {
             let s_u64 = steps.to_u64()
-            let st_r = gdn_new_test_batch(ctx, 2u64, GDN_SSM_MODE_FP32, true)?
-            let st_t = gdn_new_test_batch(ctx, 2u64, GDN_SSM_MODE_FP32, true)?
+            let st_r = gdn_new_test_batch(ctx, 2u64, mode, true)?
+            let st_t = gdn_new_test_batch(ctx, 2u64, mode, true)?
             defer gdn_free_states(move st_r); defer gdn_free_states(move st_t)
             let cb = ctx.begin_batch()?
             for b in 0u64..2u64 {
                 for t in 0u64..s_u64 {
                     let row = b * s_u64 + t
                     let sc = gdn_req_buf(gdn_opt_ref(st_r[b].snap_conv), "snap_conv")?
-                    gdn_dispatch_batch_decode_step(mut cb, ctx, lw, proj_s6.slice(row * GDN_TOTAL_PROJ * 2u64, GDN_TOTAL_PROJ * 2u64), st_r[b].conv_state.as_ref(), st_r[b].ssm_state.as_ref(), sc, st_r[b].ssm_state.as_ref(), y_ref.slice(row * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64), 1u32, GDN_SSM_MODE_FP32)?
+                    gdn_dispatch_batch_decode_step(mut cb, ctx, lw, proj_s6.slice(row * GDN_TOTAL_PROJ * 2u64, GDN_TOTAL_PROJ * 2u64), st_r[b].conv_state.as_ref(), st_r[b].ssm_state.as_ref(), sc, st_r[b].ssm_state.as_ref(), y_ref.slice(row * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64), 1u32, mode)?
                     cb.blit_copy(sc, st_r[b].conv_state.as_ref(), GDN_CONV_STATE_BYTES)?
                 }
             }
@@ -1514,15 +1522,15 @@ test "live metal GPU: GDN verify_s4 (S=3,4) & 16-case fused rollback-prologue sw
             let (sc1, ss1, w1, sv1) = gdn_require_rollback_view(GdnStateView.from_state(st_t[1u64]), steps)?
             let cin: [qwen4_metal.BufferRef; 4] = [st_t[0u64].conv_state.as_ref(), st_t[1u64].conv_state.as_ref(), st_t[0u64].conv_state.as_ref(), st_t[0u64].conv_state.as_ref()]
             let sin: [qwen4_metal.BufferRef; 4] = [st_t[0u64].ssm_state.as_ref(), st_t[1u64].ssm_state.as_ref(), st_t[0u64].ssm_state.as_ref(), st_t[0u64].ssm_state.as_ref()]
-            gdn_dispatch_verify_multi(mut cb, ctx, lw, gdn_verify_multi_pso(steps, GDN_SSM_MODE_FP32), proj_s6.as_ref(), y_s6.as_ref(), cin, sin, [sc0, sc1, sc0, sc0], [w0, w1, w0, w0], [ss0, ss1, ss0, ss0], [sv0, sv1, sv0, sv0], 2u32, steps, 0u32)?
+            gdn_dispatch_verify_multi(mut cb, ctx, lw, gdn_verify_multi_pso(steps, mode), proj_s6.as_ref(), y_s6.as_ref(), cin, sin, [sc0, sc1, sc0, sc0], [w0, w1, w0, w0], [ss0, ss1, ss0, ss0], [sv0, sv1, sv0, sv0], 2u32, steps, 0u32)?
             let _ = cb.commit_and_wait()?
             st_t[0u64].exchange_candidate(); st_t[1u64].exchange_candidate()
             gdn_assert_u16_eq(y_ref, y_s6, 2u64 * s_u64 * GDN_Z_DIM)?
             for b in 0u64..2u64 {
                 gdn_assert_u16_eq(st_r[b].conv_state, st_t[b].conv_state, conv_elems)?
-                gdn_assert_f32_bits_eq(st_r[b].ssm_state, st_t[b].ssm_state, ssm_elems)?
+                gdn_assert_u16_eq(st_r[b].ssm_state, st_t[b].ssm_state, gdn_ssm_bytes(mode) / 2u64)?
             }
-        }
+        } }
 
         // 2) 16-case sweep (keep=0..3 x S=1..4, alternating exchange=true/false) across all 3 modes
         let min_cos: [f64; 3] = [1.0f64; 3]
@@ -1632,7 +1640,6 @@ test "live metal GPU: GDN B=4 forced-rejection fused-rollback-prologue + decode 
         let ctx = env.ctx
         let lw = env.lw
         let conv_elems = 3u64 * 8192u64
-        let ssm_elems = 32u64 * 128u64 * 128u64
         let keeps1: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
         let keeps2: [u32; 4] = [3u32, 0u32, 2u32, 1u32]
 
@@ -1669,10 +1676,6 @@ test "live metal GPU: GDN B=4 forced-rejection fused-rollback-prologue + decode 
             let _ = cb.commit_and_wait()?
         }
 
-        // Non-fused B=4 eager rollback control in FP32 (0-ULP bit-exact check against fused FP32)
-        let eager_st = gdn_run_b4_forced_rejection(ctx, mut env.scratch, lw, GDN_SSM_MODE_FP32, false, keeps1, keeps2, xs, eager_o)?
-        defer gdn_free_states(move eager_st)
-
         // Fused rollback-prologue + decode across ALL THREE storage modes (FP32, Scaled-INT16, Native-FP16)
         let names: [str; 3] = ["FP32", "INT16", "FP16"]
         for m_idx in 0u64..3u64 {
@@ -1680,14 +1683,14 @@ test "live metal GPU: GDN B=4 forced-rejection fused-rollback-prologue + decode 
             let st_m = gdn_run_b4_forced_rejection(ctx, mut env.scratch, lw, mode, true, keeps1, keeps2, xs, mode_o)?
             defer gdn_free_states(move st_m)
 
-            if mode == GDN_SSM_MODE_FP32 {
-                gdn_assert_u16_eq(eager_o[0u64], mode_o[0u64], 16u64 * 2048u64)?
-                gdn_assert_u16_eq(eager_o[1u64], mode_o[1u64], 4u64 * 2048u64)?
-                gdn_assert_u16_eq(eager_o[2u64], mode_o[2u64], 4u64 * 2048u64)?
-                for b in 0u64..4u64 {
-                    gdn_assert_u16_eq(eager_st[b].conv_state, st_m[b].conv_state, conv_elems)?
-                    gdn_assert_f32_bits_eq(eager_st[b].ssm_state, st_m[b].ssm_state, ssm_elems)?
-                }
+            let eager_st = gdn_run_b4_forced_rejection(ctx, mut env.scratch, lw, mode, false, keeps1, keeps2, xs, eager_o)?
+            defer gdn_free_states(move eager_st)
+            gdn_assert_u16_eq(eager_o[0u64], mode_o[0u64], 16u64 * 2048u64)?
+            gdn_assert_u16_eq(eager_o[1u64], mode_o[1u64], 4u64 * 2048u64)?
+            gdn_assert_u16_eq(eager_o[2u64], mode_o[2u64], 4u64 * 2048u64)?
+            for b in 0u64..4u64 {
+                gdn_assert_u16_eq(eager_st[b].conv_state, st_m[b].conv_state, conv_elems)?
+                gdn_assert_u16_eq(eager_st[b].ssm_state, st_m[b].ssm_state, gdn_ssm_bytes(mode) / 2u64)?
             }
             let (r2_cos, _) = gdn_bf16_cos_and_max(ref_o[0u64], mode_o[0u64], 16u64 * 2048u64)?
             let (r3_cos, _) = gdn_bf16_cos_and_max(ref_o[1u64], mode_o[1u64], 4u64 * 2048u64)?

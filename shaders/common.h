@@ -11,7 +11,6 @@ using namespace metal;
 
 // Bit 8 of QLinear, QLinearFused4, Zinc and HC flags.
 constant constexpr uint Q4_INDEPENDENT_ROWS = 256u;
-constant constexpr uint Q4_VOCAB_SIZE       = 248320u;
 constant constexpr uint Q4_HIDDEN_SIZE      = 2048u;
 constant constexpr uint Q4_HC_COUNT         = 4u;
 constant constexpr uint Q4_STREAM_WIDTH     = 8192u;
@@ -33,31 +32,20 @@ constant constexpr uint Q4_QSA_D            = 256u;
 constant constexpr uint Q4_QSA_GQA          = 8u;
 constant constexpr uint Q4_QSA_ROT          = 64u;
 constant constexpr uint Q4_QSA_IDX_HQ       = 4u;
-constant constexpr uint Q4_QSA_IDX_HKV      = 1u;
 constant constexpr uint Q4_QSA_IDX_D        = 128u;
 constant constexpr uint Q4_QSA_IDX_RATIO    = 4u;
-constant constexpr uint Q4_QSA_IDX_BUDGET   = 2048u;
 constant constexpr uint Q4_QSA_IDX_TOPK     = 512u;
 
 constant constexpr uint Q4_MOE_EXPERTS      = 256u;
 constant constexpr uint Q4_MOE_TOPK         = 8u;
 constant constexpr uint Q4_MOE_INTER        = 512u;
-constant constexpr uint Q4_MOE_SHARED_INTER = 512u;
 
 constant constexpr float Q4_RMS_EPS         = 1e-6f;
 constant constexpr float Q4_LOG2E           = 1.4426950408889634f;
 
 // KV cache quantization modes
 constant constexpr uint Q4_KV_MODE_BF16     = 0u;
-constant constexpr uint Q4_KV_MODE_Q4       = 4u;
-constant constexpr uint Q4_KV_MODE_Q8       = 8u;
 constant constexpr uint Q4_KV_MODE_Q84      = 84u;
-
-// GPU checkpoint affine quantization format IDs
-constant constexpr uint Q4_FMT_Q4_G64       = 0u;
-constant constexpr uint Q4_FMT_Q6_G64       = 1u;
-constant constexpr uint Q4_FMT_Q8_G64       = 2u;
-constant constexpr uint Q4_FMT_Q8_G128      = 3u;
 
 // ============================================================================
 // 2. BF16 Load/Store/Rounding & Activations
@@ -126,6 +114,7 @@ static inline bfloat q4_silu_bf16(bfloat x) {
 
 static inline bfloat q4_bf16_swiglu(float g, float u) {
     #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
     const float gr = float(bfloat(g));
     const float ur = float(bfloat(u));
     return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);

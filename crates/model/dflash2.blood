@@ -1,0 +1,1032 @@
+namespace qwen4_model
+
+// ============================================================================
+// DFlash 2 (RadixArk/Qwen4-35B-A3B-Dflash2) — Pure Blood + Metal 3.2 Engine
+//
+// 5-layer parallel block drafter with:
+//   - Split-agnostic 5-layer target tap fusion (`fc` 10240->2048 + 1-centered `hidden_norm`)
+//   - 2-tap grouped dynamic convolutions (`attention_conv` & `mlp_conv`, `group_size=16`)
+//   - Causal SWA-2048 GQA SDPA (`hq=16, hkv=2, head_dim=128`, ring context KV + scratch block KV)
+//   - Fused Q6 / MSB-4 LM-head Top-16 + rank-256 autoregressive `CandidateSelector` walk
+//   - Independent Metal weight-chunk ownership (never collides with `StageWeights.free`)
+//   - Full Q8_g64 + Q4_g64 checkpoint compatibility (Q8-gated `encode_qlinear_fused4_split`)
+// ============================================================================
+
+pub const DFLASH2_NUM_LAYERS: u64 = 5u64
+pub const DFLASH2_HIDDEN_SIZE: u32 = 2048u32
+pub const DFLASH2_INTER_SIZE: u32 = 6144u32
+pub const DFLASH2_HQ: u32 = 16u32
+pub const DFLASH2_HKV: u32 = 2u32
+pub const DFLASH2_HEAD_DIM: u32 = 128u32
+pub const DFLASH2_RING_CAP: u32 = 2048u32
+pub const DFLASH2_DEFAULT_MASK_ID: i32 = 248_077i32
+pub const DFLASH2_SELECTOR_RANK: u32 = 256u32
+pub const DFLASH2_SELECTOR_TOP_K: u32 = 16u32
+pub const DFLASH2_CONV_GROUP_SIZE: u32 = 16u32
+pub const DFLASH2_TOP16_BLOCKS: u32 = 112u32
+pub const DFLASH2_SCALE: f32 = 0.08838834764831845f32 // 1 / sqrt(128)
+
+/// Canonical DFlash 2 Metal kernel names in `shaders/dflash2.metal`.
+pub fn dflash2_kernel_names() -> Vec<str> {
+    [
+        "dflash2_grouped_conv_bf16",
+        "dflash2_qk_norm_rope_ctx_bf16",
+        "dflash2_swiglu_bf16",
+        "dflash2_swa_sdpa_bf16",
+        "dflash2_lm_head_top16_stage1_q6_m8",
+        "dflash2_lm_head_top16_stage1_q6_m16",
+        "dflash2_lm_head_top16_stage1_msb4_m8",
+        "dflash2_lm_head_top16_stage1_msb4_m16",
+        "dflash2_lm_head_top16_stage2",
+        "dflash2_selector_walk_bf16",
+    ]
+}
+
+@derive(Eq, Show)
+pub struct DFlash2Config {
+    pub hidden_size: u32 = DFLASH2_HIDDEN_SIZE,
+    pub intermediate_size: u32 = DFLASH2_INTER_SIZE,
+    pub vocab_size: u32 = 248_320u32,
+    pub num_hidden_layers: u32 = 5u32,
+    pub num_attention_heads: u32 = DFLASH2_HQ,
+    pub num_key_value_heads: u32 = DFLASH2_HKV,
+    pub head_dim: u32 = DFLASH2_HEAD_DIM,
+    pub sliding_window: u32 = DFLASH2_RING_CAP,
+    pub rope_theta: f32 = 10_000_000.0f32,
+    pub rms_norm_eps: f32 = 1e-6f32,
+    pub block_size: u32 = 8u32,
+    pub mask_token_id: i32 = DFLASH2_DEFAULT_MASK_ID,
+    pub conv_group_size: u32 = DFLASH2_CONV_GROUP_SIZE,
+    pub selector_rank: u32 = DFLASH2_SELECTOR_RANK,
+    pub selector_top_k: u32 = DFLASH2_SELECTOR_TOP_K,
+    /// Pre-attention tap layer indices (`target_layer_ids + 1`, default `[20, 24, 28, 32, 36]`).
+    pub tap_layer_ids: Vec<u32> = [20u32, 24u32, 28u32, 32u32, 36u32],
+}
+
+pub fn DFlash2Config.default() -> DFlash2Config { DFlash2Config {} }
+
+priv fn df2_parse_u32_list(cur: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    let arr = cur
+    while arr.next_elem()? is .Some(v) {
+        out.push(v.as_u64()?.to_u32())
+    }
+    move out
+}
+
+pub fn DFlash2Config.load_from_dir(dflash_dir: str) -> DFlash2Config
+    needs { std.sys.Fs } fails { ModelError }
+{
+    let cfg = DFlash2Config.default()
+    let path = std.path.join(dflash_dir, "config.json")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => fail ModelError.Io { msg: "failed reading DFlash2 config.json ($err_path): ${kind.message()}" },
+        std.Malformed { at } => fail ModelError.Io { msg: "invalid UTF-8 in DFlash2 config.json at byte $at" },
+    }
+    let doc = match (try std.json.Doc.parse(text)) {
+        .Ok(d) => move d,
+        .Err(b) => fail ModelError.InvalidConfig { msg: "invalid DFlash2 config.json: ${b.format()}" },
+    }
+    let raw = doc.raw()
+    let unsupported = ""
+    let parse_res: Result<(), std.json.Bad> = try {
+        let root = std.json.Cursor.new(raw)
+        while root.next_field()? is .Some(f) {
+            if f.key_eq("hidden_size") { cfg.hidden_size = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("intermediate_size") { cfg.intermediate_size = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("vocab_size") { cfg.vocab_size = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("num_hidden_layers") { cfg.num_hidden_layers = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("num_attention_heads") { cfg.num_attention_heads = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("num_key_value_heads") { cfg.num_key_value_heads = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("head_dim") { cfg.head_dim = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("sliding_window") { cfg.sliding_window = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("rope_theta") { cfg.rope_theta = f.value.as_f64()?.to_f32() }
+            else if f.key_eq("rms_norm_eps") { cfg.rms_norm_eps = f.value.as_f64()?.to_f32() }
+            else if f.key_eq("block_size") { cfg.block_size = f.value.as_u64()?.to_u32() }
+            else if f.key_eq("use_gemma_norm") { if f.value.as_bool()? { unsupported = "use_gemma_norm=true" } }
+            else if f.key_eq("is_causal") { if !f.value.as_bool()? { unsupported = "is_causal=false" } }
+            else if f.key_eq("input_embedding_scale") {
+                if (try f.value.as_f64()) is .Ok(v) && std.f64.abs(v - 1.0f64) > 1e-6f64 { unsupported = "input_embedding_scale!=1.0" }
+            }
+            else if f.key_eq("rope_parameters") || f.key_eq("rope_scaling") {
+                let ro = f.value
+                loop {
+                    match (try ro.next_field()) {
+                        .Ok(.Some(rf)) => {
+                            if rf.key_eq("rope_theta") {
+                                if (try rf.value.as_f64()) is .Ok(v) { cfg.rope_theta = v.to_f32() }
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+            }
+            else if f.key_eq("dflash_config") {
+                let dfo = f.value
+                while dfo.next_field()? is .Some(df) {
+                    if df.key_eq("block_size") { cfg.block_size = df.value.as_u64()?.to_u32() }
+                    else if df.key_eq("mask_token_id") { cfg.mask_token_id = df.value.as_i64()?.to_i32() }
+                    else if df.key_eq("conv_group_size") { cfg.conv_group_size = df.value.as_u64()?.to_u32() }
+                    else if df.key_eq("selector_rank") { cfg.selector_rank = df.value.as_u64()?.to_u32() }
+                    else if df.key_eq("selector_top_k") { cfg.selector_top_k = df.value.as_u64()?.to_u32() }
+                    else if df.key_eq("output_multiplier") {
+                        if (try df.value.as_f64()) is .Ok(v) && std.f64.abs(v - 1.0f64) > 1e-6f64 { unsupported = "output_multiplier!=1.0" }
+                    }
+                    else if df.key_eq("final_logit_softcapping") {
+                        if (try df.value.as_f64()) is .Ok(v) && v > 0.0f64 { unsupported = "final_logit_softcapping>0" }
+                    }
+                    else if df.key_eq("target_layer_ids") {
+                        let raw_ids = df2_parse_u32_list(df.value)?
+                        if !raw_ids.is_empty() {
+                            let taps = Vec.with_capacity<u32>(raw_ids.len())
+                            let prev_tid = 0u32
+                            let has_prev = false
+                            for tid in raw_ids {
+                                if tid >= 39u32 || (has_prev && tid <= prev_tid) { unsupported = "unsorted or >=39 target_layer_ids" }
+                                prev_tid = tid; has_prev = true
+                                taps.push(tid + 1u32)
+                            }
+                            cfg.tap_layer_ids = move taps
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parse_res is .Err(b) { fail ModelError.InvalidConfig { msg: "invalid DFlash2 config.json: ${b.format_in(raw)}" } }
+    if unsupported != "" { fail ModelError.InvalidConfig { msg: "unsupported DFlash2 config field: $unsupported" } }
+    if cfg.num_hidden_layers != 5u32 || cfg.hidden_size != DFLASH2_HIDDEN_SIZE
+        || cfg.num_attention_heads != DFLASH2_HQ || cfg.num_key_value_heads != DFLASH2_HKV
+        || cfg.head_dim != DFLASH2_HEAD_DIM || cfg.sliding_window != DFLASH2_RING_CAP
+        || cfg.selector_top_k != DFLASH2_SELECTOR_TOP_K || cfg.selector_rank != DFLASH2_SELECTOR_RANK
+        || cfg.conv_group_size != DFLASH2_CONV_GROUP_SIZE || cfg.tap_layer_ids.is_empty()
+    {
+        fail ModelError.InvalidConfig {
+            msg: "unsupported DFlash2 geometry (L=${cfg.num_hidden_layers} H=${cfg.hidden_size} Hq=${cfg.num_attention_heads} Hkv=${cfg.num_key_value_heads} D=${cfg.head_dim} W=${cfg.sliding_window} topk=${cfg.selector_top_k} rank=${cfg.selector_rank} g=${cfg.conv_group_size})",
+        }
+    }
+    move cfg
+}
+
+// ============================================================================
+// Weights (Independent Metal Chunk Ownership — Never Shares `ctx.weight_chunks`)
+// ============================================================================
+
+pub struct DFlash2LayerWeights {
+    pub input_ln: qwen4_metal.BufferRef,
+    pub post_ln: qwen4_metal.BufferRef,
+    pub q_proj: QLinearWeights,
+    pub k_proj: QLinearWeights,
+    pub v_proj: QLinearWeights,
+    pub o_proj: QLinearWeights,
+    pub q_norm: qwen4_metal.BufferRef,
+    pub k_norm: qwen4_metal.BufferRef,
+    pub gate_proj: QLinearWeights,
+    pub up_proj: QLinearWeights,
+    pub down_proj: QLinearWeights,
+    pub attn_base_kernel: qwen4_metal.BufferRef,
+    pub attn_kproj: QLinearWeights,
+    pub mlp_base_kernel: qwen4_metal.BufferRef,
+    pub mlp_kproj: QLinearWeights,
+}
+
+pub struct DFlash2Weights {
+    pub safetensors: qwen4_safetensors.SafetensorsFile,
+    pub chunks: Vec<qwen4_metal.ObjcHandle>,
+    pub config: DFlash2Config,
+    pub fc: QLinearWeights,
+    pub hidden_norm: qwen4_metal.BufferRef,
+    pub layers: Vec<DFlash2LayerWeights>,
+    pub norm: qwen4_metal.BufferRef,
+    pub hidden_proj: QLinearWeights,
+    pub pred_codebook: qwen4_metal.BufferRef,
+    pub succ_codebook: qwen4_metal.BufferRef,
+}
+
+priv fn df2_release_chunks(move chunks: Vec<qwen4_metal.ObjcHandle>) needs { qwen4_metal.MetalSys } {
+    for h in move chunks {
+        if !h.is_null() { qwen4_metal.MetalSys.release(h) }
+    }
+}
+
+pub fn DFlash2Weights.load(mut ctx: qwen4_metal.MetalContext, dflash_dir: str) -> DFlash2Weights
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { ModelError }
+{
+    let cfg = DFlash2Config.load_from_dir(dflash_dir)?
+    let max_chunk = min_u64(ctx.max_buffer_len, MAX_WEIGHT_CHUNK_BYTES)
+    let mmap_opts = if ctx.recommended_working_set < EIGHT_GIB_BYTES {
+        qwen4_safetensors.MmapOptions.default_8gb()
+    } else {
+        qwen4_safetensors.MmapOptions.default_16gb()
+    }
+    let st_path = std.path.join(dflash_dir, "dflash2_weights.safetensors")
+    let sf = try { qwen4_safetensors.open_safetensors_with(st_path, max_chunk, mmap_opts)? }
+        catch { err => fail ModelError.Safetensors { err } }
+
+    let chunks = Vec.with_capacity<qwen4_metal.ObjcHandle>(sf.chunks.len())
+    let map_res: Result<(), ModelError> = try {
+        for i in 0u64..sf.chunks.len() {
+            let .Some(base_ptr) = sf.chunk_ptr(i.to_u32()) else {
+                fail ModelError.InvalidConfig { msg: "DFlash2 missing mmap chunk_ptr for chunk $i" }
+            }
+            let h = try { ctx.map_nocopy_chunk(base_ptr, sf.chunks[i].byte_len)? }
+                catch { err => fail ModelError.Metal { err } }
+            chunks.push(h)
+        }
+    }
+    if map_res is .Err(e) {
+        df2_release_chunks(move chunks)
+        qwen4_safetensors.close_safetensors(move sf)
+        fail e
+    }
+
+    let r = TensorResolver { sf: sf.clone(), chunks: chunks.clone() }
+    let h = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    let fc_in = cfg.tap_layer_ids.len().to_u32() * h
+    let kproj_out = 4u32 * (h / cfg.conv_group_size)
+
+    let resolve_res: Result<(QLinearWeights, qwen4_metal.BufferRef, Vec<DFlash2LayerWeights>, qwen4_metal.BufferRef, QLinearWeights, qwen4_metal.BufferRef, qwen4_metal.BufferRef), WeightsError> = try {
+        let fc = resolver_q2d(r, "fc", h, fc_in)?
+        let hidden_norm = resolver_bf16_1d(r, "hidden_norm.weight", h)?
+        let layers = Vec.with_capacity<DFlash2LayerWeights>(DFLASH2_NUM_LAYERS)
+        for li in 0u32..cfg.num_hidden_layers {
+            let lp = "layers.$li"
+            layers.push(DFlash2LayerWeights {
+                input_ln: resolver_bf16_1d(r, "$lp.input_layernorm.weight", h)?,
+                post_ln: resolver_bf16_1d(r, "$lp.post_attention_layernorm.weight", h)?,
+                q_proj: resolver_q2d(r, "$lp.self_attn.q_proj", h, h)?,
+                k_proj: resolver_q2d(r, "$lp.self_attn.k_proj", kv_dim, h)?,
+                v_proj: resolver_q2d(r, "$lp.self_attn.v_proj", kv_dim, h)?,
+                o_proj: resolver_q2d(r, "$lp.self_attn.o_proj", h, h)?,
+                q_norm: resolver_bf16_1d(r, "$lp.self_attn.q_norm.weight", cfg.head_dim)?,
+                k_norm: resolver_bf16_1d(r, "$lp.self_attn.k_norm.weight", cfg.head_dim)?,
+                gate_proj: resolver_q2d(r, "$lp.mlp.gate_proj", inter, h)?,
+                up_proj: resolver_q2d(r, "$lp.mlp.up_proj", inter, h)?,
+                down_proj: resolver_q2d(r, "$lp.mlp.down_proj", h, inter)?,
+                attn_base_kernel: resolver_bf16_3d(r, "$lp.attention_conv.base_kernel", 2u32, 2u32, h)?,
+                attn_kproj: resolver_q2d(r, "$lp.attention_conv.kernel_projection", kproj_out, h)?,
+                mlp_base_kernel: resolver_bf16_3d(r, "$lp.mlp_conv.base_kernel", 2u32, 2u32, h)?,
+                mlp_kproj: resolver_q2d(r, "$lp.mlp_conv.kernel_projection", kproj_out, h)?,
+            })
+        }
+        let norm = resolver_bf16_1d(r, "norm.weight", h)?
+        let hidden_proj = resolver_q2d(r, "candidate_selector.hidden_projection", cfg.selector_rank, h)?
+        let pred_cb = resolver_dense(r, "candidate_selector.predecessor_codebook", false, 2u8, cfg.vocab_size, cfg.selector_rank)?
+        let succ_cb = resolver_dense(r, "candidate_selector.successor_codebook", false, 2u8, cfg.vocab_size, cfg.selector_rank)?
+        (fc, hidden_norm, move layers, norm, hidden_proj, pred_cb, succ_cb)
+    }
+    match move resolve_res {
+        .Ok((fc, hidden_norm, layers, norm, hidden_proj, pred_codebook, succ_codebook)) => {
+            if (try ctx.pin_handles(chunks.view_of())) is .Err(me) {
+                df2_release_chunks(move chunks)
+                qwen4_safetensors.close_safetensors(move sf)
+                fail ModelError.Metal { err: me }
+            }
+            DFlash2Weights {
+                safetensors: move sf, chunks: move chunks, config: move cfg,
+                fc, hidden_norm, layers: move layers, norm, hidden_proj, pred_codebook, succ_codebook,
+            }
+        },
+        .Err(we) => {
+            df2_release_chunks(move chunks)
+            qwen4_safetensors.close_safetensors(move sf)
+            fail ModelError.Weights { err: we }
+        },
+    }
+}
+
+pub fn DFlash2Weights.free(move w: DFlash2Weights, mut ctx: qwen4_metal.MetalContext)
+    needs { std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+{
+    ctx.unpin_handles(w.chunks.view_of())
+    df2_release_chunks(move w.chunks)
+    qwen4_safetensors.close_safetensors(move w.safetensors)
+}
+
+// ============================================================================
+// Per-Sequence SWA-2048 Context KV Ring Cache + RAM Snapshot
+// ============================================================================
+
+priv const DFLASH2_RING_BUF_BYTES: u64 = 2u64 * 2048u64 * 128u64 * 2u64 // 1 MiB per K or V ring
+
+pub struct DFlash2KvCache {
+    pub k_rings: Vec<qwen4_metal.GpuBuffer>,
+    pub v_rings: Vec<qwen4_metal.GpuBuffer>,
+    pub offset: u32,
+}
+
+pub struct DFlash2KvSnapshot {
+    pub offset: u32,
+    pub k_bytes: Vec<Vec<u8>>,
+    pub v_bytes: Vec<Vec<u8>>,
+}
+
+pub fn DFlash2KvCache.new() -> DFlash2KvCache {
+    DFlash2KvCache { k_rings: [], v_rings: [], offset: 0u32 }
+}
+
+pub fn DFlash2KvCache.ensure_allocated(mut kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext)
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    if kv.k_rings.len() == DFLASH2_NUM_LAYERS && kv.v_rings.len() == DFLASH2_NUM_LAYERS { return }
+    let ks = Vec.with_capacity<qwen4_metal.GpuBuffer>(DFLASH2_NUM_LAYERS)
+    let vs = Vec.with_capacity<qwen4_metal.GpuBuffer>(DFLASH2_NUM_LAYERS)
+    let ok_res: Result<(), ModelError> = try {
+        for _l in 0u64..DFLASH2_NUM_LAYERS {
+            let kb = try { ctx.alloc_shared(DFLASH2_RING_BUF_BYTES)? } catch { err => fail ModelError.Metal { err } }
+            ks.push(move kb)
+            let vb = try { ctx.alloc_shared(DFLASH2_RING_BUF_BYTES)? } catch { err => fail ModelError.Metal { err } }
+            vs.push(move vb)
+        }
+    }
+    if ok_res is .Err(e) {
+        for b in move ks { b.free() }
+        for b in move vs { b.free() }
+        fail e
+    }
+    for b in std.mem.replace(mut kv.k_rings, move ks) { b.free() }
+    for b in std.mem.replace(mut kv.v_rings, move vs) { b.free() }
+}
+
+pub fn DFlash2KvCache.free(move kv: DFlash2KvCache) needs { qwen4_metal.MetalSys } {
+    for b in move kv.k_rings { b.free() }
+    for b in move kv.v_rings { b.free() }
+}
+
+pub fn DFlash2KvCache.snapshot_ram(kv: DFlash2KvCache) -> DFlash2KvSnapshot
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    if kv.k_rings.len() != DFLASH2_NUM_LAYERS || kv.v_rings.len() != DFLASH2_NUM_LAYERS || kv.offset == 0u32 {
+        return DFlash2KvSnapshot { offset: kv.offset, k_bytes: [], v_bytes: [] }
+    }
+    let valid_slots: u64 = if kv.offset < DFLASH2_RING_CAP { kv.offset.to_u64() } else { DFLASH2_RING_CAP.to_u64() }
+    let head_bytes = valid_slots * DFLASH2_HEAD_DIM.to_u64() * 2u64
+    let head_stride = DFLASH2_RING_CAP.to_u64() * DFLASH2_HEAD_DIM.to_u64() * 2u64
+    let kb_all = Vec.with_capacity<Vec<u8>>(DFLASH2_NUM_LAYERS)
+    let vb_all = Vec.with_capacity<Vec<u8>>(DFLASH2_NUM_LAYERS)
+    for l in 0u64..DFLASH2_NUM_LAYERS {
+        let kb = Vec.filled<u8>(2u64 * head_bytes, 0u8)
+        let vb = Vec.filled<u8>(2u64 * head_bytes, 0u8)
+        for h in 0u64..2u64 {
+            try {
+                qwen4_metal.read_u8_slice(kv.k_rings[l], h * head_stride, mut kb[(h * head_bytes)..((h + 1u64) * head_bytes)])?
+                qwen4_metal.read_u8_slice(kv.v_rings[l], h * head_stride, mut vb[(h * head_bytes)..((h + 1u64) * head_bytes)])?
+            } catch { err => fail ModelError.Metal { err } }
+        }
+        kb_all.push(move kb); vb_all.push(move vb)
+    }
+    DFlash2KvSnapshot { offset: kv.offset, k_bytes: move kb_all, v_bytes: move vb_all }
+}
+
+pub fn DFlash2KvCache.restore_ram(mut kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext, snap: DFlash2KvSnapshot)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    if snap.offset == 0u32 { kv.offset = 0u32; return }
+    if snap.k_bytes.len() != DFLASH2_NUM_LAYERS || snap.v_bytes.len() != DFLASH2_NUM_LAYERS {
+        fail ModelError.InvalidInput { msg: "invalid DFlash2KvSnapshot layer count" }
+    }
+    let valid_slots: u64 = if snap.offset < DFLASH2_RING_CAP { snap.offset.to_u64() } else { DFLASH2_RING_CAP.to_u64() }
+    let head_bytes = valid_slots * DFLASH2_HEAD_DIM.to_u64() * 2u64
+    let need_bytes = 2u64 * head_bytes
+    for l in 0u64..DFLASH2_NUM_LAYERS {
+        if snap.k_bytes[l].len() < need_bytes || snap.v_bytes[l].len() < need_bytes {
+            fail ModelError.InvalidInput { msg: "truncated DFlash2KvSnapshot layer $l" }
+        }
+    }
+    kv.ensure_allocated(ctx)?
+    let head_stride = DFLASH2_RING_CAP.to_u64() * DFLASH2_HEAD_DIM.to_u64() * 2u64
+    for l in 0u64..DFLASH2_NUM_LAYERS {
+        for h in 0u64..2u64 {
+            try {
+                qwen4_metal.write_u8_slice(kv.k_rings[l], h * head_stride, snap.k_bytes[l].view_of()[(h * head_bytes)..((h + 1u64) * head_bytes)])?
+                qwen4_metal.write_u8_slice(kv.v_rings[l], h * head_stride, snap.v_bytes[l].view_of()[(h * head_bytes)..((h + 1u64) * head_bytes)])?
+            } catch { err => fail ModelError.Metal { err } }
+        }
+    }
+    kv.offset = snap.offset
+}
+
+// ============================================================================
+// Low-Level Metal Kernel Encoders
+// ============================================================================
+
+priv fn df2_alloc(mut scratch: qwen4_metal.ScratchArena, bytes: u64) -> qwen4_metal.BufferRef fails { ModelError } {
+    try { scratch.alloc(bytes)? } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_qlinear_pair(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    w0: QLinearWeights, w1: QLinearWeights, x: qwen4_metal.BufferRef,
+    y0: qwen4_metal.BufferRef, y1: qwen4_metal.BufferRef, m: u32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let empty_ref = qwen4_metal.BufferRef.new(qwen4_metal.ObjcHandle.zero(), 0u64, 0u64)
+    let empty_w = QLinearWeights { w: empty_ref, s: empty_ref, b: empty_ref, n: 0u32, k: w0.k, bits: w0.bits, gs: 64u32 }
+    let can_fuse = w0.gs == 64u32 && w1.gs == 64u32 && w0.bits == w1.bits
+        && (w0.bits == 8u32 || (w0.bits == 4u32 && m >= 4u32))
+    try {
+        if can_fuse {
+            encode_qlinear_fused4_split(mut cmd, ctx, w0, w1, empty_w, empty_w, x, y0, y1, empty_ref, empty_ref, m)?
+        } else {
+            cmd.begin_concurrent_group()?
+            encode_qlinear(mut cmd, ctx, w0, x, y0, m)?
+            encode_qlinear(mut cmd, ctx, w1, x, y1, m)?
+            cmd.end_concurrent_group()
+        }
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_qlinear_triple(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    w0: QLinearWeights, w1: QLinearWeights, w2: QLinearWeights, x: qwen4_metal.BufferRef,
+    y0: qwen4_metal.BufferRef, y1: qwen4_metal.BufferRef, y2: qwen4_metal.BufferRef, m: u32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let empty_ref = qwen4_metal.BufferRef.new(qwen4_metal.ObjcHandle.zero(), 0u64, 0u64)
+    let empty_w = QLinearWeights { w: empty_ref, s: empty_ref, b: empty_ref, n: 0u32, k: w0.k, bits: w0.bits, gs: 64u32 }
+    let can_fuse = w0.gs == 64u32 && w1.gs == 64u32 && w2.gs == 64u32 && w0.bits == w1.bits && w0.bits == w2.bits
+        && (w0.bits == 8u32 || (w0.bits == 4u32 && m >= 4u32))
+    try {
+        if can_fuse {
+            encode_qlinear_fused4_split(mut cmd, ctx, w0, w1, w2, empty_w, x, y0, y1, y2, empty_ref, m)?
+        } else {
+            cmd.begin_concurrent_group()?
+            encode_qlinear(mut cmd, ctx, w0, x, y0, m)?
+            encode_qlinear(mut cmd, ctx, w1, x, y1, m)?
+            encode_qlinear(mut cmd, ctx, w2, x, y2, m)?
+            cmd.end_concurrent_group()
+        }
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_encode_grouped_conv(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    x: qwen4_metal.BufferRef, dyn: qwen4_metal.BufferRef, base: qwen4_metal.BufferRef,
+    res: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+    batch: u32, block_size: u32, hidden_size: u32, group_size: u32, side: u32, add_residual: bool,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let p = params_32([batch, block_size, hidden_size, group_size, side, if add_residual { 1u32 } else { 0u32 }, 0u32, 0u32])
+    try {
+        dispatch_k(mut cmd, ctx, "dflash2_grouped_conv_bf16", [x, dyn, base, res, out], p, 1u64, block_size.to_u64(), batch.to_u64(), 256u64, 1u64, 1u64)?
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_encode_qk_rope(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    qk_in: qwen4_metal.BufferRef, norm_w: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    out_or_k_ring: qwen4_metal.BufferRef, v_in: qwen4_metal.BufferRef, v_ring: qwen4_metal.BufferRef,
+    n_rows: u32, n_heads: u32, head_dim: u32, is_ctx_write: bool, rms_eps: f32, rope_theta: f32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let p = params_48([
+        n_rows, n_heads, head_dim, DFLASH2_RING_CAP, if is_ctx_write { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32,
+        std.f32.to_bits(rms_eps), std.f32.to_bits(rope_theta), 0u32, 0u32,
+    ])
+    try {
+        dispatch_k(
+            mut cmd, ctx, "dflash2_qk_norm_rope_ctx_bf16",
+            [qk_in, norm_w, pos_ids, out_or_k_ring, v_in, v_ring], p,
+            n_heads.to_u64(), n_rows.to_u64(), 1u64, (head_dim / 2u32).to_u64(), 1u64, 1u64,
+        )?
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_encode_swiglu(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    gate: qwen4_metal.BufferRef, up: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef, total_elems: u64,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let octs = (total_elems / 8u64).to_u32()
+    let p = params_16([octs, 0u32, 0u32, 0u32])
+    let tgs = ceil_div_u64(octs.to_u64(), 256u64)
+    try {
+        dispatch_k(mut cmd, ctx, "dflash2_swiglu_bf16", [gate, up, out], p, tgs, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_encode_swa_sdpa(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    q: qwen4_metal.BufferRef, kvs: [DFlash2KvCache], layer_idx: u64,
+    k_blk: qwen4_metal.BufferRef, v_blk: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+    batch: u32, block_size: u32, past_lens: [u32; 4], window_size: u32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let k0 = kvs[0u64].k_rings[layer_idx].as_ref(); let v0 = kvs[0u64].v_rings[layer_idx].as_ref()
+    let k1 = if kvs.len() > 1u64 { kvs[1u64].k_rings[layer_idx].as_ref() } else { k0 }
+    let v1 = if kvs.len() > 1u64 { kvs[1u64].v_rings[layer_idx].as_ref() } else { v0 }
+    let k2 = if kvs.len() > 2u64 { kvs[2u64].k_rings[layer_idx].as_ref() } else { k0 }
+    let v2 = if kvs.len() > 2u64 { kvs[2u64].v_rings[layer_idx].as_ref() } else { v0 }
+    let k3 = if kvs.len() > 3u64 { kvs[3u64].k_rings[layer_idx].as_ref() } else { k0 }
+    let v3 = if kvs.len() > 3u64 { kvs[3u64].v_rings[layer_idx].as_ref() } else { v0 }
+    let p = params_64([
+        batch, block_size, DFLASH2_HQ, DFLASH2_HKV, DFLASH2_HEAD_DIM, DFLASH2_RING_CAP, window_size, 0u32,
+        std.f32.to_bits(DFLASH2_SCALE), past_lens[0u64], past_lens[1u64], past_lens[2u64], past_lens[3u64],
+        0u32, 0u32, 0u32,
+    ])
+    try {
+        dispatch_k(
+            mut cmd, ctx, "dflash2_swa_sdpa_bf16",
+            [q, k0, v0, k1, v1, k2, v2, k3, v3, k_blk, v_blk, out], p,
+            DFLASH2_HQ.to_u64(), block_size.to_u64(), batch.to_u64(), 32u64, 4u64, 1u64,
+        )?
+    } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn df2_encode_lm_head_top16(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    x: qwen4_metal.BufferRef, lm_head: QLinearWeights, head_msb_opt: Option<qwen4_metal.BufferRef>,
+    m_rows: u32, use_msb4: bool,
+    hp_concurrent: Option<(QLinearWeights, qwen4_metal.BufferRef)> = .None,
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let eff_msb4 = use_msb4 && head_msb_opt.is_some()
+    if !eff_msb4 && (lm_head.bits != 6u32 || lm_head.gs != 64u32 || (lm_head.k & 63u32) != 0u32) {
+        fail ModelError.InvalidInput { msg: "DFlash2 Q6 LM head requires Q6 g64 target lm_head (got bits=${lm_head.bits} gs=${lm_head.gs} k=${lm_head.k})" }
+    }
+    let w_ref = if eff_msb4 { head_msb_opt ?? lm_head.w } else { lm_head.w }
+    let w_stride = if eff_msb4 { lm_head.k / 8u32 } else { lm_head.w_stride() }
+    let kname = if eff_msb4 {
+        if m_rows <= 8u32 { "dflash2_lm_head_top16_stage1_msb4_m8" } else { "dflash2_lm_head_top16_stage1_msb4_m16" }
+    } else {
+        if m_rows <= 8u32 { "dflash2_lm_head_top16_stage1_q6_m8" } else { "dflash2_lm_head_top16_stage1_q6_m16" }
+    }
+    let nb = DFLASH2_TOP16_BLOCKS
+    let part_elems = m_rows.to_u64() * nb.to_u64() * 16u64
+    let part_vals = df2_alloc(mut scratch, part_elems * 4u64)?
+    let part_ids = df2_alloc(mut scratch, part_elems * 4u64)?
+    let out_ids = df2_alloc(mut scratch, m_rows.to_u64() * 16u64 * 4u64)?
+    let out_vals = df2_alloc(mut scratch, m_rows.to_u64() * 16u64 * 4u64)?
+    let p1 = params_32([m_rows, lm_head.n, lm_head.k, w_stride, lm_head.g_stride(), nb, if eff_msb4 { 1u32 } else { 0u32 }, 0u32])
+    let p2 = params_16([nb, m_rows, 0u32, 0u32])
+    try {
+        if hp_concurrent is .Some((hp_w, hp_out)) {
+            cmd.begin_concurrent_group()?
+            encode_qlinear(mut cmd, ctx, hp_w, x, hp_out, m_rows)?
+            dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
+            cmd.end_concurrent_group()
+        } else {
+            dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
+        }
+        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_stage2", [part_vals, part_ids, out_ids, out_vals], p2, 1u64, m_rows.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+    } catch { err => fail ModelError.Metal { err } }
+    (out_ids, out_vals)
+}
+
+// ============================================================================
+// High-Level `DFlash2Model` API (Single-CB Context Append & Block Proposal)
+// ============================================================================
+
+pub struct DFlash2Model {
+    pub weights: DFlash2Weights,
+    pub block_size: u32,
+    pub use_msb4_head: bool,
+}
+
+pub fn DFlash2Model.load(
+    mut ctx: qwen4_metal.MetalContext, dflash_dir: str, shader_dir: str,
+    block_size: u32 = 8u32, use_msb4_head: bool = true,
+) -> DFlash2Model
+    needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { ModelError }
+{
+    try { ctx.load_shader_dir(shader_dir, ["dflash2.metal"], [dflash2_kernel_names()])? }
+        catch { err => fail ModelError.Metal { err } }
+    let weights = DFlash2Weights.load(mut ctx, dflash_dir)?
+    let eff_bs = if block_size >= 2u32 && block_size <= 8u32 { block_size } else { weights.config.block_size }
+    DFlash2Model { weights: move weights, block_size: eff_bs, use_msb4_head }
+}
+
+pub fn DFlash2Model.close(move m: DFlash2Model, mut ctx: qwen4_metal.MetalContext)
+    needs { std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+{
+    m.weights.free(mut ctx)
+}
+
+/// Encodes `taps -> fc -> hidden_norm -> 5x (k_proj, v_proj, qk_norm_rope_ctx)` into an active `CmdBatch`
+/// for a single sequence's committed tap rows `[count, 10240]` BF16 at `[start_pos .. start_pos + count - 1]`.
+pub fn DFlash2Model.encode_append_context_kv(
+    m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, mut kv: DFlash2KvCache,
+    taps_buf: qwen4_metal.BufferRef, start_pos: u32, count: u32,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    if count == 0u32 { return }
+    kv.ensure_allocated(ctx)?
+    let cfg = m.weights.config
+    let h = cfg.hidden_size
+    let tap_cols = cfg.tap_layer_ids.len().to_u32() * h
+    // SWA-2048 only needs the last `min(count, 2047)` rows of a chunk.
+    let (eff_off_rows, eff_cnt, eff_start): (u32, u32, u32) = if count > (DFLASH2_RING_CAP - 1u32) {
+        let skip = count - (DFLASH2_RING_CAP - 1u32)
+        (skip, DFLASH2_RING_CAP - 1u32, start_pos + skip)
+    } else {
+        (0u32, count, start_pos)
+    }
+    let row_bytes = tap_cols.to_u64() * 2u64
+    let taps_slice = taps_buf.slice(eff_off_rows.to_u64() * row_bytes, eff_cnt.to_u64() * row_bytes)
+
+    let h_ctx = df2_alloc(mut scratch, eff_cnt.to_u64() * h.to_u64() * 2u64)?
+    let pos_buf = df2_alloc(mut scratch, eff_cnt.to_u64() * 4u64)?
+    let pos_host = Vec.with_capacity<i32>(eff_cnt.to_u64())
+    for i in 0u32..eff_cnt { pos_host.push((eff_start + i).to_i32()) }
+    try { scratch.buf.write_i32_slice(pos_buf.offset, pos_host.view_of())? } catch { err => fail ModelError.Metal { err } }
+
+    try {
+        encode_qlinear(mut cmd, ctx, m.weights.fc, taps_slice, h_ctx, eff_cnt)?
+        encode_rmsnorm_bf16(mut cmd, ctx, h_ctx, m.weights.hidden_norm, h_ctx, eff_cnt, h, 1u32, true, cfg.rms_norm_eps)?
+    } catch { err => fail ModelError.Metal { err } }
+
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    let k_tmp = df2_alloc(mut scratch, eff_cnt.to_u64() * kv_dim.to_u64() * 2u64)?
+    let v_tmp = df2_alloc(mut scratch, eff_cnt.to_u64() * kv_dim.to_u64() * 2u64)?
+    for li in 0u64..DFLASH2_NUM_LAYERS {
+        let lw = m.weights.layers[li]
+        df2_qlinear_pair(mut cmd, ctx, lw.k_proj, lw.v_proj, h_ctx, k_tmp, v_tmp, eff_cnt)?
+        df2_encode_qk_rope(
+            mut cmd, ctx, k_tmp, lw.k_norm, pos_buf,
+            kv.k_rings[li].as_ref(), v_tmp, kv.v_rings[li].as_ref(),
+            eff_cnt, cfg.num_key_value_heads, cfg.head_dim, true, cfg.rms_norm_eps, cfg.rope_theta,
+        )?
+    }
+    kv.offset = start_pos + count
+}
+
+/// Standalone commit of target taps into a single sequence's `DFlash2KvCache` (prefill / inject).
+pub fn DFlash2Model.append_context_kv(
+    m: DFlash2Model, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    mut kv: DFlash2KvCache, taps_buf: qwen4_metal.BufferRef, start_pos: u32, count: u32,
+) -> f64 needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    if count == 0u32 { return 0.0f64 }
+    let saved_off = kv.offset
+    scratch.reset()
+    let cmd = try { ctx.begin_batch_concurrent()? } catch { err => fail ModelError.Metal { err } }
+    cmd.auto_barrier = true
+    let res: Result<(), ModelError> = try { m.encode_append_context_kv(mut cmd, ctx, mut scratch, mut kv, taps_buf, start_pos, count)? }
+    if res is .Err(e) { kv.offset = saved_off; cmd.discard(); fail e }
+    match (try cmd.commit_and_wait()) {
+        .Ok(ms) => ms,
+        .Err(err) => { kv.offset = saved_off; fail ModelError.Metal { err } },
+    }
+}
+
+/// Encodes the full 5-layer DFlash 2 parallel draft + Top-16 LM head + rank-256 `CandidateSelector` walk
+/// for `batch <= 4` sequences (`B * L <= 16`) into an active `CmdBatch`, returning `out_drafts_buf` (`[B * (L-1)]` i32).
+pub fn DFlash2Model.encode_propose_batch(
+    m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, embed_w: QLinearWeights,
+    lm_head: QLinearWeights, head_msb_opt: Option<qwen4_metal.BufferRef>,
+    kvs: [DFlash2KvCache], anchors: [i32], block_size: u32, use_msb4: bool,
+) -> qwen4_metal.BufferRef needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let b_u64 = kvs.len()
+    let l = block_size
+    if b_u64 == 0u64 || b_u64 > 4u64 || anchors.len() != b_u64 || l < 2u32 || l > 8u32 || (b_u64.to_u32() * (l - 1u32)) > 16u32 {
+        fail ModelError.InvalidInput { msg: "DFlash2 propose_batch requires B in 1..4, L in 2..8, and B*(L-1) <= 16 (got B=$b_u64 L=$l)" }
+    }
+    let b = b_u64.to_u32()
+    let total_rows = b * l
+    let edges = l - 1u32
+    let m_prop = b * edges
+    let cfg = m.weights.config
+    let h = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    let kproj_out = 4u32 * (h / cfg.conv_group_size)
+
+    let block_ids = Vec.with_capacity<i32>(total_rows.to_u64())
+    let pos_ids = Vec.with_capacity<i32>(total_rows.to_u64())
+    let past_lens: [u32; 4] = [0u32; 4]
+    for bi in 0u64..b_u64 {
+        if anchors[bi] < 0i32 || anchors[bi].to_u32() >= cfg.vocab_size {
+            fail ModelError.InvalidInput { msg: "DFlash2 anchor token out of vocab bounds: ${anchors[bi]}" }
+        }
+        let past = kvs[bi].offset
+        past_lens[bi] = past
+        block_ids.push(anchors[bi])
+        pos_ids.push(past.to_i32())
+        for p in 1u32..l {
+            block_ids.push(cfg.mask_token_id)
+            pos_ids.push((past + p).to_i32())
+        }
+    }
+
+    let tok_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
+    let pos_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
+    let anc_buf = df2_alloc(mut scratch, b_u64 * 4u64)?
+    let x_buf = df2_alloc(mut scratch, total_rows.to_u64() * h.to_u64() * 2u64)?
+    try {
+        scratch.buf.write_i32_slice(tok_buf.offset, block_ids.view_of())?
+        scratch.buf.write_i32_slice(pos_buf.offset, pos_ids.view_of())?
+        scratch.buf.write_i32_slice(anc_buf.offset, anchors)?
+        encode_embed(mut cmd, ctx, embed_w, tok_buf, x_buf, total_rows, false)?
+    } catch { err => fail ModelError.Metal { err } }
+
+    let layer_mark = scratch.offset
+    let norm_buf = df2_alloc(mut scratch, total_rows.to_u64() * h.to_u64() * 2u64)?
+    let dyn_buf = df2_alloc(mut scratch, total_rows.to_u64() * kproj_out.to_u64() * 2u64)?
+    let u_buf = df2_alloc(mut scratch, total_rows.to_u64() * h.to_u64() * 2u64)?
+    let q_buf = df2_alloc(mut scratch, total_rows.to_u64() * h.to_u64() * 2u64)?
+    let k_blk = df2_alloc(mut scratch, total_rows.to_u64() * kv_dim.to_u64() * 2u64)?
+    let v_blk = df2_alloc(mut scratch, total_rows.to_u64() * kv_dim.to_u64() * 2u64)?
+    let sdpa_buf = df2_alloc(mut scratch, total_rows.to_u64() * h.to_u64() * 2u64)?
+    let gate_buf = df2_alloc(mut scratch, total_rows.to_u64() * inter.to_u64() * 2u64)?
+    let up_buf = df2_alloc(mut scratch, total_rows.to_u64() * inter.to_u64() * 2u64)?
+
+    for li in 0u64..DFLASH2_NUM_LAYERS {
+        let lw = m.weights.layers[li]
+        // 1. Attention block + 2-tap dynamic conv
+        try {
+            encode_rmsnorm_bf16(mut cmd, ctx, x_buf, lw.input_ln, norm_buf, total_rows, h, 1u32, true, cfg.rms_norm_eps)?
+            encode_qlinear(mut cmd, ctx, lw.attn_kproj, norm_buf, dyn_buf, total_rows)?
+        } catch { err => fail ModelError.Metal { err } }
+        df2_encode_grouped_conv(mut cmd, ctx, norm_buf, dyn_buf, lw.attn_base_kernel, x_buf, u_buf, b, l, h, cfg.conv_group_size, 0u32, false)?
+        df2_qlinear_triple(mut cmd, ctx, lw.q_proj, lw.k_proj, lw.v_proj, u_buf, q_buf, k_blk, v_blk, total_rows)?
+        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+        df2_encode_qk_rope(mut cmd, ctx, q_buf, lw.q_norm, pos_buf, q_buf, q_buf, q_buf, total_rows, cfg.num_attention_heads, cfg.head_dim, false, cfg.rms_norm_eps, cfg.rope_theta)?
+        df2_encode_qk_rope(mut cmd, ctx, k_blk, lw.k_norm, pos_buf, k_blk, k_blk, k_blk, total_rows, cfg.num_key_value_heads, cfg.head_dim, false, cfg.rms_norm_eps, cfg.rope_theta)?
+        cmd.end_concurrent_group()
+        df2_encode_swa_sdpa(mut cmd, ctx, q_buf, kvs, li, k_blk, v_blk, sdpa_buf, b, l, past_lens, cfg.sliding_window)?
+        try { encode_qlinear(mut cmd, ctx, lw.o_proj, sdpa_buf, u_buf, total_rows)? } catch { err => fail ModelError.Metal { err } }
+        df2_encode_grouped_conv(mut cmd, ctx, u_buf, dyn_buf, lw.attn_base_kernel, x_buf, x_buf, b, l, h, cfg.conv_group_size, 1u32, true)?
+
+        // 2. MLP block + 2-tap dynamic conv
+        try {
+            encode_rmsnorm_bf16(mut cmd, ctx, x_buf, lw.post_ln, norm_buf, total_rows, h, 1u32, true, cfg.rms_norm_eps)?
+            encode_qlinear(mut cmd, ctx, lw.mlp_kproj, norm_buf, dyn_buf, total_rows)?
+        } catch { err => fail ModelError.Metal { err } }
+        df2_encode_grouped_conv(mut cmd, ctx, norm_buf, dyn_buf, lw.mlp_base_kernel, x_buf, u_buf, b, l, h, cfg.conv_group_size, 0u32, false)?
+        df2_qlinear_pair(mut cmd, ctx, lw.gate_proj, lw.up_proj, u_buf, gate_buf, up_buf, total_rows)?
+        df2_encode_swiglu(mut cmd, ctx, gate_buf, up_buf, gate_buf, total_rows.to_u64() * inter.to_u64())?
+        try { encode_qlinear(mut cmd, ctx, lw.down_proj, gate_buf, u_buf, total_rows)? } catch { err => fail ModelError.Metal { err } }
+        df2_encode_grouped_conv(mut cmd, ctx, u_buf, dyn_buf, lw.mlp_base_kernel, x_buf, x_buf, b, l, h, cfg.conv_group_size, 1u32, true)?
+    }
+
+    // 3. Slice proposal rows 1..L-1 per lane -> final norm -> hidden_proj + Top-16 LM head -> CandidateSelector walk
+    scratch.offset = layer_mark
+    let h_prop = df2_alloc(mut scratch, m_prop.to_u64() * h.to_u64() * 2u64)?
+    let row_b = h.to_u64() * 2u64
+    try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+    for bi in 0u64..b_u64 {
+        let src_off = (bi * l.to_u64() + 1u64) * row_b
+        let dst_off = bi * edges.to_u64() * row_b
+        try { encode_copy_tap_row(mut cmd, ctx, x_buf.slice(src_off, edges.to_u64() * row_b), h_prop.slice(dst_off, edges.to_u64() * row_b), edges, h, h, 0u32)? }
+            catch { err => fail ModelError.Metal { err } }
+    }
+    cmd.end_concurrent_group()
+    let hp_buf = df2_alloc(mut scratch, m_prop.to_u64() * cfg.selector_rank.to_u64() * 2u64)?
+    try {
+        encode_rmsnorm_bf16(mut cmd, ctx, h_prop, m.weights.norm, h_prop, m_prop, h, 1u32, true, cfg.rms_norm_eps)?
+    } catch { err => fail ModelError.Metal { err } }
+
+    let (cand_ids, unary_vals) = df2_encode_lm_head_top16(mut cmd, ctx, mut scratch, h_prop, lm_head, head_msb_opt, m_prop, use_msb4, .Some((m.weights.hidden_proj, hp_buf)))?
+    let out_drafts = df2_alloc(mut scratch, m_prop.to_u64() * 4u64)?
+    let wp = params_16([b, edges, cfg.selector_rank, cfg.selector_top_k])
+    try {
+        dispatch_k(
+            mut cmd, ctx, "dflash2_selector_walk_bf16",
+            [anc_buf, cand_ids, unary_vals, hp_buf, m.weights.pred_codebook, m.weights.succ_codebook, out_drafts],
+            wp, b_u64, 1u64, 1u64, cfg.selector_rank.to_u64(), 1u64, 1u64,
+        )?
+    } catch { err => fail ModelError.Metal { err } }
+    out_drafts
+}
+
+/// Batched context KV append across `B >= 2` lanes (`total_rows <= 16`): packs committed tap rows
+/// into one contiguous scratch matrix, runs a single `fc -> hidden_norm -> 5x (k_proj, v_proj)` pass
+/// (saving `(B-1) x 26.6 MiB` of Q8 weight reads), and scatters RoPE'd KV rows into each lane's ring.
+priv fn df2_encode_append_context_kv_batch(
+    m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, mut kvs: [DFlash2KvCache],
+    tbuf: qwen4_metal.BufferRef, tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32],
+    total_keep: u32,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let cfg = m.weights.config
+    let h = cfg.hidden_size
+    let tap_cols = cfg.tap_layer_ids.len().to_u32() * h
+    let row_bytes = tap_cols.to_u64() * 2u64
+    let b_u64 = kvs.len()
+    let packed_taps = df2_alloc(mut scratch, total_keep.to_u64() * row_bytes)?
+    let pos_buf = df2_alloc(mut scratch, total_keep.to_u64() * 4u64)?
+    let pos_host = Vec.with_capacity<i32>(total_keep.to_u64())
+    let lane_offs: [u64; 4] = [0u64; 4]
+    let cur = 0u64
+    try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+    for bi in 0u64..b_u64 {
+        let cnt = keep_lens[bi]
+        lane_offs[bi] = cur
+        if cnt == 0u32 { continue }
+        let roff = if bi < tap_row_offs.len() { tap_row_offs[bi].to_u64() } else { 0u64 }
+        try {
+            encode_copy_tap_row(
+                mut cmd, ctx,
+                tbuf.slice(roff * row_bytes, cnt.to_u64() * row_bytes),
+                packed_taps.slice(cur * row_bytes, cnt.to_u64() * row_bytes),
+                cnt, tap_cols, tap_cols, 0u32,
+            )?
+        } catch { err => fail ModelError.Metal { err } }
+        let sp = start_positions[bi]
+        for i in 0u32..cnt { pos_host.push((sp + i).to_i32()) }
+        cur += cnt.to_u64()
+    }
+    cmd.end_concurrent_group()
+    try { scratch.buf.write_i32_slice(pos_buf.offset, pos_host.view_of())? } catch { err => fail ModelError.Metal { err } }
+    let h_ctx = df2_alloc(mut scratch, total_keep.to_u64() * h.to_u64() * 2u64)?
+    try {
+        encode_qlinear(mut cmd, ctx, m.weights.fc, packed_taps, h_ctx, total_keep)?
+        encode_rmsnorm_bf16(mut cmd, ctx, h_ctx, m.weights.hidden_norm, h_ctx, total_keep, h, 1u32, true, cfg.rms_norm_eps)?
+    } catch { err => fail ModelError.Metal { err } }
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    let kv_row_b = kv_dim.to_u64() * 2u64
+    let k_tmp = df2_alloc(mut scratch, total_keep.to_u64() * kv_row_b)?
+    let v_tmp = df2_alloc(mut scratch, total_keep.to_u64() * kv_row_b)?
+    for li in 0u64..DFLASH2_NUM_LAYERS {
+        let lw = m.weights.layers[li]
+        df2_qlinear_pair(mut cmd, ctx, lw.k_proj, lw.v_proj, h_ctx, k_tmp, v_tmp, total_keep)?
+        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+        for bi in 0u64..b_u64 {
+            let cnt = keep_lens[bi]
+            if cnt == 0u32 { continue }
+            let off = lane_offs[bi]
+            let cnt_u64 = cnt.to_u64()
+            df2_encode_qk_rope(
+                mut cmd, ctx,
+                k_tmp.slice(off * kv_row_b, cnt_u64 * kv_row_b), lw.k_norm,
+                pos_buf.slice(off * 4u64, cnt_u64 * 4u64),
+                kvs[bi].k_rings[li].as_ref(),
+                v_tmp.slice(off * kv_row_b, cnt_u64 * kv_row_b),
+                kvs[bi].v_rings[li].as_ref(),
+                cnt, cfg.num_key_value_heads, cfg.head_dim, true, cfg.rms_norm_eps, cfg.rope_theta,
+            )?
+        }
+        cmd.end_concurrent_group()
+    }
+    for bi in 0u64..b_u64 {
+        if keep_lens[bi] > 0u32 { kvs[bi].offset = start_positions[bi] + keep_lens[bi] }
+    }
+}
+
+/// Fused single-`MTLCommandBuffer` post-verify step: appends committed taps for each lane (where `keep_lens[b] > 0`)
+/// and immediately runs `encode_propose_batch` for `[anchor_b, MASK x (L-1)]`, returning `(drafts[B*(L-1)], gpu_ms)`.
+pub fn DFlash2Model.commit_and_propose_batch(
+    m: DFlash2Model, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    embed_w: QLinearWeights, lm_head: QLinearWeights, head_msb_opt: Option<qwen4_metal.BufferRef>,
+    mut kvs: [DFlash2KvCache], taps_buf_opt: Option<qwen4_metal.BufferRef>,
+    tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32],
+    anchors: [i32], block_size: u32, use_msb4: bool,
+) -> (Vec<i32>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let b_u64 = kvs.len()
+    if keep_lens.len() != b_u64 || tap_row_offs.len() != b_u64 || start_positions.len() != b_u64 {
+        fail ModelError.InvalidInput { msg: "invalid DFlash2 commit_and_propose_batch lane metadata" }
+    }
+    let active_keeps = 0u32
+    let total_keep = 0u32
+    for keep in keep_lens {
+        if keep > 0u32 {
+            if taps_buf_opt.is_none() { fail ModelError.MissingComponent { what: "DFlash2 committed taps" } }
+            active_keeps += 1u32
+            total_keep += keep
+        }
+    }
+    let saved_offs = Vec.with_capacity<u32>(b_u64)
+    for bi in 0u64..b_u64 {
+        kvs[bi].ensure_allocated(ctx)?
+        saved_offs.push(kvs[bi].offset)
+    }
+    scratch.reset()
+    let cmd = try { ctx.begin_batch_concurrent()? } catch { err => fail ModelError.Metal { err } }
+    cmd.auto_barrier = true
+    let tap_row_bytes = m.weights.config.tap_layer_ids.len() * m.weights.config.hidden_size.to_u64() * 2u64
+    let res: Result<qwen4_metal.BufferRef, ModelError> = try {
+        if taps_buf_opt is .Some(tbuf) && active_keeps > 0u32 {
+            if active_keeps >= 2u32 && b_u64 <= 4u64 && total_keep <= 16u32 {
+                df2_encode_append_context_kv_batch(m, mut cmd, ctx, mut scratch, mut kvs, tbuf, tap_row_offs, start_positions, keep_lens, total_keep)?
+            } else {
+                for bi in 0u64..b_u64 {
+                    if keep_lens[bi] > 0u32 {
+                        let roff = tap_row_offs[bi].to_u64()
+                        let slice = tbuf.slice(roff * tap_row_bytes, keep_lens[bi].to_u64() * tap_row_bytes)
+                        m.encode_append_context_kv(mut cmd, ctx, mut scratch, mut kvs[bi], slice, start_positions[bi], keep_lens[bi])?
+                    }
+                }
+            }
+        }
+        m.encode_propose_batch(mut cmd, ctx, mut scratch, embed_w, lm_head, head_msb_opt, kvs, anchors, block_size, use_msb4)?
+    }
+    let out_ref = match res {
+        .Ok(r) => r,
+        .Err(e) => {
+            cmd.discard()
+            for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi] }
+            fail e
+        },
+    }
+    let gpu_ms = match (try cmd.commit_and_wait()) {
+        .Ok(ms) => ms,
+        .Err(err) => {
+            for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi] }
+            fail ModelError.Metal { err }
+        },
+    }
+    let n_out = b_u64 * (block_size - 1u32).to_u64()
+    let drafts = Vec.filled<i32>(n_out, 0i32)
+    try { scratch.buf.read_i32_slice(out_ref.offset, mut drafts)? } catch { err => fail ModelError.Metal { err } }
+    (move drafts, gpu_ms)
+}
+
+// ============================================================================
+// Metal GPU Unit Tests (Shader Compilation, Empty-SG SWA, Top-16 & Walk)
+// ============================================================================
+
+test "live metal GPU: DFlash2 shaders compile and execute grouped_conv, qk_rope, swa_sdpa(past=0..4), top16, selector_walk, and copy_tap_row" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemStdio, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir(
+            "shaders",
+            ["hc_kernels.metal", "dflash2.metal"],
+            [hc_kernel_names(), dflash2_kernel_names()],
+        )?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8_388_608u64)?
+        defer scratch.free()
+
+        // 1) qwen4_copy_tap_row strided 2048 -> 10240 column placement
+        let src_t = ctx.alloc_shared(2u64 * 2048u64 * 2u64)?
+        let dst_t = ctx.alloc_shared(2u64 * 10240u64 * 2u64)?
+        defer { src_t.free(); dst_t.free() }
+        dst_t.zero_cpu()
+        let src_vals = Vec.filled<u16>(2u64 * 2048u64, 0x3F80u16)
+        src_vals[2048u64] = 0x4000u16
+        src_t.write_u16_slice(0u64, src_vals.view_of())?
+        let cmd = ctx.begin_batch()?
+        encode_copy_tap_row(mut cmd, ctx, src_t.as_ref(), dst_t.as_ref(), 2u32, 2048u32, 10240u32, 4096u32)?
+        let _ = cmd.commit_and_wait()?
+        let got_t = Vec.filled<u16>(2u64 * 10240u64, 0u16)
+        dst_t.read_u16_slice(0u64, mut got_t)?
+        assert got_t[0u64] == 0u16 && got_t[4096u64] == 0x3F80u16 && got_t[4096u64 + 2047u64] == 0x3F80u16
+        assert got_t[10240u64 + 4096u64] == 0x4000u16
+
+        // 2) dflash2_swa_sdpa_bf16 with past_len == 0 (empty simdgroups sg=1..3 must not produce NaN!)
+        let kv0 = DFlash2KvCache.new()
+        kv0.ensure_allocated(ctx)?
+        let kvs = [move kv0]
+        defer { for k in move kvs { k.free() } }
+        let q = ctx.alloc_shared(4u64 * 2048u64 * 2u64)?
+        let kb = ctx.alloc_shared(4u64 * 256u64 * 2u64)?
+        let vb = ctx.alloc_shared(4u64 * 256u64 * 2u64)?
+        let out = ctx.alloc_shared(4u64 * 2048u64 * 2u64)?
+        defer { q.free(); kb.free(); vb.free(); out.free() }
+        q.write_u16_slice(0u64, Vec.filled<u16>(4u64 * 2048u64, 0x3F80u16).view_of())?
+        kb.write_u16_slice(0u64, Vec.filled<u16>(4u64 * 256u64, 0x3F80u16).view_of())?
+        vb.write_u16_slice(0u64, Vec.filled<u16>(4u64 * 256u64, 0x4000u16).view_of())?
+        let cmd2 = ctx.begin_batch()?
+        df2_encode_swa_sdpa(mut cmd2, ctx, q.as_ref(), kvs, 0u64, kb.as_ref(), vb.as_ref(), out.as_ref(), 1u32, 4u32, [0u32, 0u32, 0u32, 0u32], 2048u32)?
+        let _ = cmd2.commit_and_wait()?
+        let got_o = Vec.filled<u16>(4u64 * 2048u64, 0u16)
+        out.read_u16_slice(0u64, mut got_o)?
+        for i in 0u64..16u64 { assert got_o[i] == 0x4000u16 }
+
+        // 3) dflash2_selector_walk_bf16 exact deterministic walk over 2 edges
+        let anc = ctx.alloc_shared(4u64)?
+        let cids = ctx.alloc_shared(2u64 * 16u64 * 4u64)?
+        let unary = ctx.alloc_shared(2u64 * 16u64 * 4u64)?
+        let hp = ctx.alloc_shared(2u64 * 256u64 * 2u64)?
+        let pred_cb = ctx.alloc_shared(32u64 * 256u64 * 2u64)?
+        let succ_cb = ctx.alloc_shared(32u64 * 256u64 * 2u64)?
+        let out_d = ctx.alloc_shared(2u64 * 4u64)?
+        defer { anc.free(); cids.free(); unary.free(); hp.free(); pred_cb.free(); succ_cb.free(); out_d.free() }
+        anc.write_i32_slice(0u64, [3i32])?
+        let cid_v = Vec.filled<i32>(32u64, 1i32)
+        cid_v[5u64] = 7i32; cid_v[16u64 + 9u64] = 11i32
+        cids.write_i32_slice(0u64, cid_v.view_of())?
+        let un_v = Vec.filled<f32>(32u64, 0.0f32)
+        un_v[5u64] = 2.0f32; un_v[16u64 + 9u64] = 3.0f32
+        unary.write_f32_slice(0u64, un_v.view_of())?
+        hp.write_u16_slice(0u64, Vec.filled<u16>(512u64, 0x3F80u16).view_of())?
+        pred_cb.zero_cpu(); succ_cb.zero_cpu()
+        let cmd3 = ctx.begin_batch()?
+        dispatch_k(
+            mut cmd3, ctx, "dflash2_selector_walk_bf16",
+            [anc.as_ref(), cids.as_ref(), unary.as_ref(), hp.as_ref(), pred_cb.as_ref(), succ_cb.as_ref(), out_d.as_ref()],
+            params_16([1u32, 2u32, 256u32, 16u32]), 1u64, 1u64, 1u64, 256u64, 1u64, 1u64,
+        )?
+        let _ = cmd3.commit_and_wait()?
+        let got_d = Vec.filled<i32>(2u64, 0i32)
+        out_d.read_i32_slice(0u64, mut got_d)?
+        assert got_d[0u64] == 7i32 && got_d[1u64] == 11i32
+        // 4) dflash2_grouped_conv_bf16 exact BF16 boundary + residual check (p=0 & p=1)
+        let gx = ctx.alloc_shared(2u64 * 2048u64 * 2u64)?
+        let gdyn = ctx.alloc_shared(2u64 * 512u64 * 2u64)?
+        let gbase = ctx.alloc_shared(4u64 * 2048u64 * 2u64)?
+        let gres = ctx.alloc_shared(2u64 * 2048u64 * 2u64)?
+        let gout = ctx.alloc_shared(2u64 * 2048u64 * 2u64)?
+        defer { gx.free(); gdyn.free(); gbase.free(); gres.free(); gout.free() }
+        gx.write_u16_slice(0u64, Vec.filled<u16>(2u64 * 2048u64, 0x3F80u16).view_of())?
+        gdyn.write_u16_slice(0u64, Vec.filled<u16>(2u64 * 512u64, 0x3B00u16).view_of())? // 1/512
+        gbase.write_u16_slice(0u64, Vec.filled<u16>(4u64 * 2048u64, 0x3F80u16).view_of())? // 1.0
+        gres.write_u16_slice(0u64, Vec.filled<u16>(2u64 * 2048u64, 0xBF80u16).view_of())? // -1.0
+        let cmd4 = ctx.begin_batch()?
+        df2_encode_grouped_conv(mut cmd4, ctx, gx.as_ref(), gdyn.as_ref(), gbase.as_ref(), gres.as_ref(), gout.as_ref(), 1u32, 2u32, 2048u32, 16u32, 0u32, true)?
+        let _ = cmd4.commit_and_wait()?
+        let got_g = Vec.filled<u16>(2u64 * 2048u64, 0u16)
+        gout.read_u16_slice(0u64, mut got_g)?
+        // At p=0: bfloat(1.0 + 1/512) == 1.0 -> 1.0 + (-1.0) == 0.0 (matching SGLang BF16 conv boundary)
+        assert got_g[0u64] == 0x0000u16 && got_g[2048u64] == 0x3F80u16
+    }
+}

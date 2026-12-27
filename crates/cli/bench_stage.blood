@@ -256,7 +256,7 @@ priv fn bench_run_case(
     let wall_ms = Vec.with_capacity<f64>(iters.to_u64()); let gpu_ms = Vec.with_capacity<f64>(iters.to_u64()); let warm_u64 = warmup.to_u64()
 
     let persistent: Vec<qwen4_model.SequenceCache> = match kind {
-        .Prefill { .. } => [],
+        .Prefill => [],
         .Decode { batch: db, ctx_offset, .. } => {
             let cs = alloc_cache_vec(mut model, db, "make_cache")?; let trace = model.trace_ops; model.trace_ops = false
             let fill_res = try prefill_caches_to_ctx(mut model, mut cs, ctx_offset, 256u32, stream_w); model.trace_ops = trace
@@ -314,24 +314,106 @@ priv fn profile_stage_ops(mut model: qwen4_model.StageModel, kind: StageBenchKin
 priv fn run_mtp_bench_suite(mut model: qwen4_model.StageModel, opts: BenchStageOpts, stream_w: u64, chain_only: bool)
     needs { std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
 {
-    out_line("--- Rank-0 Lossless MTP Latency (shortlist=${model.shortlist_static_len} vs full + GPU-chained K=3..4) ---")
+    out_line("--- Rank-0 Full-248k MTP Latency (MSB-4 vs exact Q6 + GPU-chained K=3..4) ---")
     let fv = model.use_full_mtp_vocab
-    print_bench_row("MTP B=1 L=1 shortlist", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
-    print_bench_row("MTP B=1 L=1 full 248k", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+    print_bench_row("MTP B=1 L=1 full MSB-4", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+    print_bench_row("MTP B=1 L=1 full Q6", bench_run_case(mut model, .Mtp { batch: 1u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
     if chain_only {
-        print_bench_row("MTP B=2 L=1 shortlist", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
-        print_bench_row("MTP B=2 L=1 full 248k", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 L=1 full MSB-4", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row("MTP B=2 L=1 full Q6", bench_run_case(mut model, .Mtp { batch: 2u32, seq_len: 1u32, use_ane_vocab: false, full_vocab: true }, opts.warmup, opts.iters, stream_w)?)
     } else {
         for (mb, ml) in [(1u32, 2u32), (2u32, 2u32), (4u32, 2u32)] {
             print_bench_row("MTP B=$mb L=$ml", bench_run_case(mut model, .Mtp { batch: mb, seq_len: ml, use_ane_vocab: false, full_vocab: fv }, opts.warmup, opts.iters, stream_w)?)
         }
     }
-    let chain_fv = !chain_only && fv
     for (lbl, cb, ck) in [("MTP B=1 K=3 chain", 1u32, 3u32), ("MTP B=2 K=3 chain", 2u32, 3u32), ("MTP B=2 K=4 chain", 2u32, 4u32)] {
-        print_bench_row(lbl, bench_run_case(mut model, .MtpChain { batch: cb, seq_len: 1u32, steps: ck, full_vocab: chain_fv }, opts.warmup, opts.iters, stream_w)?)
+        print_bench_row(lbl, bench_run_case(mut model, .MtpChain { batch: cb, seq_len: 1u32, steps: ck, full_vocab: fv }, opts.warmup, opts.iters, stream_w)?)
     }
     if !chain_only && model.ane is .Some(a) && a.has_vocab_lut4() {
         print_bench_row("MTP B=4 L=2 (ANE vocab)", bench_run_case(mut model, .Mtp { batch: 4u32, seq_len: 2u32, use_ane_vocab: true, full_vocab: false }, opts.warmup, opts.iters, stream_w)?)
+    }
+}
+
+priv fn run_dflash2_bench_suite(mut model: qwen4_model.StageModel, opts: BenchStageOpts, shaders_dir: str)
+    needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } fails { CliError }
+{
+    let .Some(embed_w) = model.weights.embed_tokens else { fail CliError.RuntimeFailed { detail: "DFlash2 bench requires rank-0 embed weights" } }
+    let .Some(lm_head) = model.weights.lm_head else { fail CliError.RuntimeFailed { detail: "DFlash2 bench requires rank-0 lm_head weights" } }
+    let df2 = try { qwen4_model.DFlash2Model.load(mut model.ctx, opts.dflash_dir, shaders_dir, 8u32, true)? }
+        catch { e => fail CliError.RuntimeFailed { detail: "DFlash2Model.load failed: $e" } }
+    defer df2.close(mut model.ctx)
+    let tap_cols = df2.weights.config.tap_layer_ids.len() * df2.weights.config.hidden_size.to_u64()
+    let tap_row_b = tap_cols * 2u64
+    let tap_buf = try { model.ctx.alloc_shared(16u64 * tap_row_b)? } catch { e => fail CliError.RuntimeFailed { detail: "tap_buf alloc failed: $e" } }
+    defer tap_buf.free()
+    let synth_taps = synth_det_bf16(16u64 * tap_cols, 7777u64, 0.25f32)
+    try { qwen4_metal.write_u16_slice(tap_buf, 0u64, synth_taps.view_of())? } catch { e => fail CliError.RuntimeFailed { detail: "tap write failed: $e" } }
+    let head_msb_ref: Option<qwen4_metal.BufferRef> = match model.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
+    out_line("--- Rank-0 DFlash 2 Draft Latency (${opts.dflash_dir}, ctx=256, keep=3/lane) ---")
+    let cases: [(str, u32, u32, bool); 8] = [
+        ("DF2 B=1 L=5 MSB-4", 1u32, 5u32, true),
+        ("DF2 B=1 L=5 Q6",    1u32, 5u32, false),
+        ("DF2 B=2 L=4 MSB-4", 2u32, 4u32, true),
+        ("DF2 B=2 L=4 Q6",    2u32, 4u32, false),
+        ("DF2 B=4 L=4 MSB-4", 4u32, 4u32, true),
+        ("DF2 B=4 L=4 Q6",    4u32, 4u32, false),
+        ("DF2 B=2 L=8 MSB-4", 2u32, 8u32, true),
+        ("DF2 B=2 L=8 Q6",    2u32, 8u32, false),
+    ]
+    for (lbl, cb, cl, use_msb) in cases {
+        let b_u64 = cb.to_u64()
+        let kvs = Vec.new_linear<qwen4_model.DFlash2KvCache>()
+        for _ in 0u64..b_u64 {
+            let kv = qwen4_model.DFlash2KvCache.new()
+            let _ = try { df2.append_context_kv(model.ctx, mut model.scratch, mut kv, tap_buf.as_ref(), 0u32, 16u32)? }
+                catch { e => { kv.free(); fail CliError.RuntimeFailed { detail: "df2 ctx init failed: $e" } } }
+            kv.offset = 256u32
+            kvs.push_linear(move kv)
+        }
+        let offs = Vec.with_capacity<u32>(b_u64); let starts = Vec.with_capacity<u32>(b_u64)
+        let keeps = Vec.with_capacity<u32>(b_u64); let anchors = Vec.with_capacity<i32>(b_u64)
+        for bi in 0u64..b_u64 { offs.push((bi * 4u64).to_u32()); starts.push(256u32); keeps.push(3u32); anchors.push((1000u64 + bi).to_i32()) }
+        let wall_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+        let gpu_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+        let warm_u64 = opts.warmup.to_u64()
+        let run_res: Result<(), CliError> = try {
+            for it in 0u64..(opts.warmup + opts.iters).to_u64() {
+                for bi in 0u64..b_u64 { kvs[bi].offset = 256u32 }
+                let t0 = std.perf.now_ns()
+                let (_, gms) = try {
+                    df2.commit_and_propose_batch(
+                        model.ctx, mut model.scratch, embed_w, lm_head, head_msb_ref,
+                        mut kvs.view_of_mut(), .Some(tap_buf.as_ref()),
+                        offs.view_of(), starts.view_of(), keeps.view_of(), anchors.view_of(), cl, use_msb,
+                    )?
+                } catch { e => fail CliError.RuntimeFailed { detail: "df2 bench $lbl failed: $e" } }
+                let t1 = std.perf.now_ns()
+                if it >= warm_u64 { wall_ms.push((t1 - t0).to_f64() / 1_000_000.0); gpu_ms.push(gms) }
+            }
+        }
+        for kv in move kvs { kv.free() }
+        run_res?
+        print_bench_row(lbl, summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), b_u64 * (cl - 1u32).to_u64()))
+        if opts.profile_ops && ((cb == 2u32 && cl == 4u32 && use_msb) || (cb == 4u32 && cl == 4u32 && use_msb)) {
+            let pkvs = Vec.new_linear<qwen4_model.DFlash2KvCache>()
+            for _ in 0u64..b_u64 {
+                let kv = qwen4_model.DFlash2KvCache.new()
+                let _ = try { df2.append_context_kv(model.ctx, mut model.scratch, mut kv, tap_buf.as_ref(), 0u32, 16u32)? }
+                    catch { e => { kv.free(); fail CliError.RuntimeFailed { detail: "df2 trace init failed: $e" } } }
+                kv.offset = 256u32; pkvs.push_linear(move kv)
+            }
+            model.scratch.reset()
+            let tcmd = try { model.ctx.begin_batch()? } catch { e => { for kv in move pkvs { kv.free() }; fail CliError.RuntimeFailed { detail: "trace begin failed: $e" } } }
+            tcmd.start_trace(model.ctx)
+            let tres: Result<(), qwen4_model.ModelError> = try {
+                let _ = df2.encode_propose_batch(mut tcmd, model.ctx, mut model.scratch, embed_w, lm_head, head_msb_ref, pkvs.view_of(), anchors.view_of(), cl, use_msb)?
+            }
+            let ops: Vec<qwen4_metal.OpTiming> = []
+            let _: f64 = match tres { .Ok(()) => (try tcmd.finish_trace(mut ops)).ok() ?? 0.0f64, .Err(_) => { tcmd.discard(); 0.0f64 } }
+            for kv in move pkvs { kv.free() }
+            out_line("--- Op profile: $lbl ---")
+            print_op_timings(ops.view_of())
+        }
     }
 }
 
@@ -382,20 +464,21 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
         e => fail CliError.RuntimeFailed { detail: "StageModel.load failed: $e" }
     }
     defer model.close(); model.use_full_mtp_vocab = qwen4_model.mtp_full_vocab_from_env()
-    if !model.use_full_mtp_vocab && qwen4_model.mtp_shortlist_static_from_env() is .Some(n) { model.set_mtp_shortlist_static(n) }
     let cold_load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
     let snap1 = qwen4_runtime.read_sys_snapshot_fast(); let wt_gib = model.weights.total_weight_bytes().to_f64() / 1073741824.0
     let stream_w = model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64()
     out_line("  manifest    : rank=${model.weights.manifest.rank} topo=${model.topology} prelude=${model.weights.manifest.prelude.len()}L coda=${model.weights.manifest.coda.len()}L embed=${model.weights.manifest.has_embed} head=${model.weights.manifest.has_head} mtp=${model.weights.manifest.has_mtp} ple=${model.weights.manifest.has_ple}")
     out_line("  metal_dev   : ${model.ctx.device_name()} | weights=${fmt_f64(wt_gib, 2u32)} GiB | scratch=${model.scratch.buf.len / 1_048_576u64} MiB | 8gb_host=${model.is_8gb_host}")
     if model.weights.manifest.has_mtp {
-        out_line("  mtp_short   : static=${model.shortlist_static_len} (fast=${model.shortlist_fast_len}, full=${model.shortlist_full_len}, pinned=${model.shortlist_pinned}, full_vocab=${model.use_full_mtp_vocab})")
+        out_line("  mtp_head    : full_vocab=248320 (msb4=${!model.use_full_mtp_vocab && !model.disable_head_msb && model.head_msb.is_some()}, exact_q6=${model.use_full_mtp_vocab})")
     }
     out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(snap1.swap.used_mb - snap0.swap.used_mb, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
 
     out_line("--- Stage latency (GPU ms vs Wall ms) ---")
     let only_mtp_chain = env_bool("QWEN4_BENCH_MTP_CHAIN") ?? false
-    if only_mtp_chain && model.weights.manifest.has_mtp && !opts.no_mtp {
+    if !opts.dflash_dir.is_empty() {
+        run_dflash2_bench_suite(mut model, opts, shaders_dir)?
+    } else if only_mtp_chain && model.weights.manifest.has_mtp && !opts.no_mtp {
         run_mtp_bench_suite(mut model, opts, stream_w, true)?
     } else if opts.only_single && opts.seq_len > qwen4_model.GDN_MAX_VERIFY_STEPS {
         let kind: StageBenchKind = .Prefill { batch: opts.batch, seq_len: opts.seq_len }
@@ -409,9 +492,10 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
             if opts.live_decode && opts.batch == 1u32 { profile_bandwidth(mut model, st.gpu_median_ms)? }
             profile_stage_ops(mut model, kind, 0u32, stream_w)?
             if model.weights.manifest.has_mtp && !opts.no_mtp {
-                out_line("--- Isolated draft step (shortlist) ---")
+                let mtp_lbl = if model.use_full_mtp_vocab { "exact Q6" } else { "full-248k MSB-4" }
+                out_line("--- Isolated draft step ($mtp_lbl) ---")
                 profile_stage_ops(mut model, .Mtp { batch: opts.batch, seq_len: opts.seq_len, use_ane_vocab: false, full_vocab: model.use_full_mtp_vocab }, 1u32, stream_w)?
-                out_line("--- Isolated chained MTP B=${opts.batch} K=3 (shortlist) ---")
+                out_line("--- Isolated chained MTP B=${opts.batch} K=3 ($mtp_lbl) ---")
                 profile_stage_ops(mut model, .MtpChain { batch: opts.batch, seq_len: 1u32, steps: 3u32, full_vocab: model.use_full_mtp_vocab }, 1u32, stream_w)?
             }
         }
@@ -523,7 +607,7 @@ priv fn parse_sse_json_payload(
             } else if fld.key_eq("error") { seen_error = true; err_msg = std.text.from_utf8_lossy(payload) }
         }
         true
-    } catch { std.json.Bad { .. } => false }
+    } catch { std.json.Bad { .. } => { seen_error = true; err_msg = "invalid SSE JSON"; false } }
     any_text
 }
 
@@ -608,8 +692,9 @@ priv fn http_bench_wave_prompts(host: str, port: u16, base_path: str, prompts: [
 }
 
 priv fn http_full_sample(sp: HttpStreamSample, limit: u32) -> bool { sp.ok && sp.has_usage && sp.completion_tokens == limit.to_u64() }
-priv fn http_valid_eight_sample(sp: HttpStreamSample, limit: u32, ignore_eos: bool) -> bool {
-    sp.ok && sp.has_usage && sp.completion_tokens > 0u64 && sp.completion_tokens <= limit.to_u64() && (!ignore_eos || sp.completion_tokens == limit.to_u64())
+priv fn http_valid_eight_sample(sp: HttpStreamSample, limit: u32, require_full: bool) -> bool {
+    if require_full { return http_full_sample(sp, limit) }
+    sp.ok && sp.has_usage && sp.completion_tokens > 0u64 && sp.completion_tokens <= limit.to_u64()
 }
 
 priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Threads, qwen4_wire.WireSys } fails { CliError } {
@@ -633,7 +718,7 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, s
         let wall_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0; let wave_toks = 0u64
         for j in 0u64..8u64 {
             let sp = samples[j]
-            if !http_valid_eight_sample(sp, opts.max_tokens, opts.ignore_eos) { fail CliError.RuntimeFailed { detail: "invalid stream on group=${grp + 1u64} req=$j: ${sp.error}" } }
+            if !http_valid_eight_sample(sp, opts.max_tokens, opts.require_full) { fail CliError.RuntimeFailed { detail: "invalid stream on group=${grp + 1u64} req=$j tokens=${sp.completion_tokens} usage=${sp.has_usage}: ${sp.error}" } }
             wave_toks += sp.completion_tokens; let pr = wave_prompts[j]; let key_tuple = (sp.completion_tokens, sp.reasoning.clone(), sp.content.clone())
             if first_reply.get_view(pr) is .Some(prev) {
                 if (!sp.reasoning.is_empty() || !sp.content.is_empty()) && prev.0 == key_tuple.0 && prev.1 == key_tuple.1 && prev.2 == key_tuple.2 { matches += 1u64 }
@@ -645,7 +730,9 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, s
     let pooled = if elapsed_s > 0.0 { total_tokens.to_f64() / elapsed_s } else { 0.0 }
     let median = median_of_sorted(sort_f64_copy(rates.view_of()).view_of())
     out_line("requests=80 tokens=$total_tokens wall=${fmt_f64(elapsed_s, 4u32)}s median=${fmt_f64(median, 3u32)} pooled=${fmt_f64(pooled, 3u32)} tok/s")
-    out_line("identical_replies=$matches/${80u64 - first_reply.len()}")
+    let repeats = 80u64 - first_reply.len()
+    out_line("identical_replies=$matches/$repeats")
+    if matches != repeats { return 1u8 }
     if opts.min_tps > 0.0 {
         let hits = 0u64; for r in rates { if r >= opts.min_tps { hits += 1u64 } }; let pass = pooled >= opts.min_tps
         out_line("target=${fmt_f64(opts.min_tps, 1u32)} tok/s waves=$hits/10 pooled_pass=$pass")

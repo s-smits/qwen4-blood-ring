@@ -128,13 +128,16 @@ pub struct DecodedPayload { pub batch_items: Vec<BatchItem>, pub tensors: Vec<Wi
 /// Owned framing buffers for zero-copy scatter-gather `writev` of raw tensor payloads.
 pub struct RawFrameEnvelope { pub header: [u8; 18], pub header_prefix: Vec<u8>, pub suffix: Vec<u8> }
 
-/// Zero-copy parsed view of a single raw BF16 3D `"h"` tensor payload.
+/// Zero-copy parsed view of a raw BF16 3D `"h"` tensor payload, with optional 2nd `"taps"` tensor.
 pub struct RawBf16View {
     pub batch_items: Vec<BatchItem>,
     pub batch: u32,
     pub seq_len: u32,
     pub data_off: u64,
     pub data_len: u64,
+    pub taps_off: u64 = 0u64,
+    pub taps_len: u64 = 0u64,
+    pub taps_dim: u32 = 0u32,
     pub meta: Vec<WireMeta>,
 }
 
@@ -503,25 +506,34 @@ pub fn pack_frame_parts(
     RawFrameEnvelope { header: hdr_arr, header_prefix: hp.into_vec(), suffix: suffix.into_vec() }
 }
 
-/// Stack-only (0 heap alloc) header+prefix & metadata suffix packer for raw BF16 `"h"` frames
-/// (`MSG_STEP` and `MSG_STEP_BATCH`). Returns `.Some((hdr_len, suf_len))` if both fit in `hdr_dst`/`suf_dst`,
-/// or `.None` if caller should fall back to heap-allocated `pack_frame_parts`.
+/// Stack-only (0 heap alloc) header + optional mid-header + meta-suffix packer for raw BF16 `"h"`
+/// (and optional 2nd `"taps"` `[B, L, taps_dim]`) frames (`MSG_STEP` and `MSG_STEP_BATCH`).
 @overflow(wrap)
-pub fn pack_raw_bf16_frame_stack(
-    hdr: FrameHeader, batch_items: [BatchItem], shape: [u32], raw_byte_len: u64, meta: [WireMeta],
-    mut hdr_dst: [u8], mut suf_dst: [u8],
-) -> Option<(u64, u64)> fails { WireError } {
-    let n_elems: u64 = checked_num_elems(shape)?
-    if raw_byte_len != n_elems * 2u64 { fail .LengthMismatch { expected: n_elems * 2u64, actual: raw_byte_len } }
+pub fn pack_raw_bf16_with_taps_stack(
+    hdr: FrameHeader, batch_items: [BatchItem], h_shape: [u32], h_byte_len: u64,
+    taps_dim: u32, taps_byte_len: u64, meta: [WireMeta],
+    mut hdr_dst: [u8], mut mid_dst: [u8], mut suf_dst: [u8],
+) -> Option<(u64, u64, u64)> fails { WireError } {
+    let n_elems: u64 = checked_num_elems(h_shape)?
+    if h_byte_len != n_elems * 2u64 { fail .LengthMismatch { expected: n_elems * 2u64, actual: h_byte_len } }
+    let has_taps: bool = taps_dim > 0u32 || taps_byte_len > 0u64
+    if has_taps {
+        if h_shape.len() != 3u64 { fail .InvalidShape { reason: "raw BF16 taps frame requires 3D h shape" } }
+        let taps_expected: u64 = h_shape[0u64].to_u64() * h_shape[1u64].to_u64() * taps_dim.to_u64() * 2u64
+        if taps_dim == 0u32 || taps_byte_len != taps_expected {
+            fail .LengthMismatch { expected: taps_expected, actual: taps_byte_len }
+        }
+    }
     let is_batch: bool = hdr.msg_type == MSG_STEP_BATCH
     let b_hdr_len: u64 = if is_batch { 4u64 + 12u64 * batch_items.len() } else { 0u64 }
-    let ndim: u64 = shape.len()
+    let ndim: u64 = h_shape.len()
     let prefix_len: u64 = b_hdr_len + 13u64 + 4u64 * ndim
     let total_hdr: u64 = FRAME_HEADER_LEN + prefix_len
+    let mid_len: u64 = if has_taps { 24u64 } else { 0u64 }
     let suf_len: u64 = meta_byte_len(meta)
-    let total_payload: u64 = prefix_len + raw_byte_len + suf_len
+    let total_payload: u64 = prefix_len + h_byte_len + mid_len + (if has_taps { taps_byte_len } else { 0u64 }) + suf_len
     if total_payload > MAX_FRAME_BYTES { fail .FrameTooLarge { len: total_payload, max: MAX_FRAME_BYTES } }
-    if hdr_dst.len() < total_hdr || suf_dst.len() < suf_len { return .None }
+    if hdr_dst.len() < total_hdr || mid_dst.len() < mid_len || suf_dst.len() < suf_len { return .None }
 
     let hdr_arr = pack_header(FrameHeader { payload_len: total_payload.to_u32(), ..hdr })
     let _ = std.slice.copy_from(mut hdr_dst[0u64..18u64], hdr_arr)
@@ -535,15 +547,25 @@ pub fn pack_raw_bf16_frame_stack(
             off += 12u64
         }
     }
-    std.bytes.store_u16_be_slice(mut hdr_dst, off, 1u16)
+    std.bytes.store_u16_be_slice(mut hdr_dst, off, if has_taps { 2u16 } else { 1u16 })
     std.bytes.store_u16_be_slice(mut hdr_dst, off + 2u64, meta.len().to_u16())
     std.bytes.store_u16_be_slice(mut hdr_dst, off + 4u64, 1u16)
     hdr_dst[off + 6u64] = 104u8
     hdr_dst[off + 7u64] = DTYPE_BF16
     hdr_dst[off + 8u64] = ndim.to_u8()
     off += 9u64
-    for d in shape { std.bytes.store_u32_be_slice(mut hdr_dst, off, d); off += 4u64 }
-    std.bytes.store_u32_be_slice(mut hdr_dst, off, raw_byte_len.to_u32())
+    for d in h_shape { std.bytes.store_u32_be_slice(mut hdr_dst, off, d); off += 4u64 }
+    std.bytes.store_u32_be_slice(mut hdr_dst, off, h_byte_len.to_u32())
+
+    if has_taps {
+        std.bytes.store_u16_be_slice(mut mid_dst, 0u64, 4u16)
+        mid_dst[2u64] = 116u8; mid_dst[3u64] = 97u8; mid_dst[4u64] = 112u8; mid_dst[5u64] = 115u8
+        mid_dst[6u64] = DTYPE_BF16; mid_dst[7u64] = 3u8
+        std.bytes.store_u32_be_slice(mut mid_dst, 8u64, h_shape[0u64])
+        std.bytes.store_u32_be_slice(mut mid_dst, 12u64, h_shape[1u64])
+        std.bytes.store_u32_be_slice(mut mid_dst, 16u64, taps_dim)
+        std.bytes.store_u32_be_slice(mut mid_dst, 20u64, taps_byte_len.to_u32())
+    }
 
     let soff: u64 = 0u64
     for m in meta {
@@ -552,19 +574,18 @@ pub fn pack_raw_bf16_frame_stack(
         if !kb.is_empty() { let _ = std.slice.copy_from(mut suf_dst[soff..soff + kb.len()], kb); soff += kb.len() }
         std.bytes.store_u64_be_slice(mut suf_dst, soff, std.f64.to_bits(m.value)); soff += 8u64
     }
-    .Some((total_hdr, suf_len))
+    .Some((total_hdr, mid_len, suf_len))
 }
 
-/// Stack-only (0 heap alloc) header+prefix builder for raw BF16 `MSG_STEP` (`h`, no meta/batch).
 @overflow(wrap)
-pub fn pack_raw_bf16_step_header_stack(
-    flags: u8, req_id: u32, step_id: u32, aux: u32, shape: [u32], raw_byte_len: u64, mut dst: [u8],
-) -> u64 fails { WireError } {
-    let empty_suf: [u8; 0] = []
-    let hdr = FrameHeader { msg_type: MSG_STEP, flags, req_id, step_id, aux, payload_len: 0u32 }
-    match pack_raw_bf16_frame_stack(hdr, [], shape, raw_byte_len, [], mut dst, mut empty_suf)? {
-        .Some((hlen, _)) => hlen,
-        .None => fail .Truncated { expected: FRAME_HEADER_LEN + 13u64 + 4u64 * shape.len(), actual: dst.len() },
+pub fn pack_raw_bf16_frame_stack(
+    hdr: FrameHeader, batch_items: [BatchItem], shape: [u32], raw_byte_len: u64, meta: [WireMeta],
+    mut hdr_dst: [u8], mut suf_dst: [u8],
+) -> Option<(u64, u64)> fails { WireError } {
+    let empty_mid: [u8; 0] = []
+    match pack_raw_bf16_with_taps_stack(hdr, batch_items, shape, raw_byte_len, 0u32, 0u64, meta, mut hdr_dst, mut empty_mid, mut suf_dst)? {
+        .Some((hlen, _, slen)) => .Some((hlen, slen)),
+        .None => .None,
     }
 }
 
@@ -712,13 +733,13 @@ priv fn parse_payload_meta(payload: [u8], mut off: u64, n_m: u64) -> Vec<WireMet
     move meta
 }
 
-/// Zero-copy fast parser for single raw BF16 3D `"h"` payloads (Ethernet / USB4 hot path).
+/// Zero-copy fast parser for raw BF16 3D `"h"` payloads (and optional 2nd `"taps"` tensor).
 pub fn try_parse_raw_bf16_view(msg_type: u8, payload: [u8]) -> Option<RawBf16View> {
     let buf_len: u64 = payload.len()
     if buf_len < 16u64 { return .None }
     let off: u64 = 0u64
     let .Ok((batch_items, n_t, n_m)) = (try parse_payload_prefix(msg_type, payload, mut off)) else { return .None }
-    if n_t != 1u64 || off + 21u64 > buf_len
+    if (n_t != 1u64 && n_t != 2u64) || off + 21u64 > buf_len
         || std.bytes.load_u16_be(payload, off) != 1u16
         || payload[off + 2u64] != 104u8
         || payload[off + 3u64] != DTYPE_BF16
@@ -732,8 +753,35 @@ pub fn try_parse_raw_bf16_view(msg_type: u8, payload: [u8]) -> Option<RawBf16Vie
     if dlen != d0.to_u64() * d1.to_u64() * d2.to_u64() * 2u64 || off + dlen > buf_len { return .None }
     let data_off: u64 = off
     off += dlen
+    let taps_off: u64 = 0u64
+    let taps_len: u64 = 0u64
+    let taps_dim: u32 = 0u32
+    if n_t == 2u64 {
+        if off + 24u64 > buf_len
+            || std.bytes.load_u16_be(payload, off) != 4u16
+            || payload[off + 2u64] != 116u8 || payload[off + 3u64] != 97u8
+            || payload[off + 4u64] != 112u8 || payload[off + 5u64] != 115u8
+            || payload[off + 6u64] != DTYPE_BF16 || payload[off + 7u64] != 3u8
+        { return .None }
+        let td0: u32 = std.bytes.load_u32_be(payload, off + 8u64)
+        let td1: u32 = std.bytes.load_u32_be(payload, off + 12u64)
+        let td2: u32 = std.bytes.load_u32_be(payload, off + 16u64)
+        let tdlen: u64 = std.bytes.load_u32_be(payload, off + 20u64).to_u64()
+        off += 24u64
+        if td0 != d0 || td1 != d1 || td2 == 0u32
+            || tdlen != td0.to_u64() * td1.to_u64() * td2.to_u64() * 2u64
+            || off + tdlen > buf_len
+        { return .None }
+        taps_off = off
+        taps_len = tdlen
+        taps_dim = td2
+        off += tdlen
+    }
     let .Ok(meta) = (try parse_payload_meta(payload, mut off, n_m)) else { return .None }
-    .Some(RawBf16View { batch_items: move batch_items, batch: d0, seq_len: d1, data_off, data_len: dlen, meta: move meta })
+    .Some(RawBf16View {
+        batch_items: move batch_items, batch: d0, seq_len: d1, data_off, data_len: dlen,
+        taps_off, taps_len, taps_dim, meta: move meta,
+    })
 }
 
 priv fn unpack_payload_with(

@@ -345,7 +345,24 @@ static inline void gdn_step_f32(
     if (lane == 0u) *tvy_slot = bfloat(out_v);
 }
 
-template <uint N, typename V>
+// Match decode storage round-trip only when another token consumes the state row.
+template <uint MODE>
+static inline float4 gdn_carry(float4 s) {
+    if (MODE == GDN_SSM_MODE_FP16) return float4(q4_clamp_h4(s));
+    if (MODE == GDN_SSM_MODE_INT16) {
+        float scale;
+        const short4 q = gdn_quantize_row_i16(s, scale);
+        return float4(q) * scale;
+    }
+    return s;
+}
+
+template <uint MODE>
+static inline void gdn_carry4(thread float4& a, thread float4& b, thread float4& c, thread float4& d) {
+    a = gdn_carry<MODE>(a); b = gdn_carry<MODE>(b); c = gdn_carry<MODE>(c); d = gdn_carry<MODE>(d);
+}
+
+template <uint MODE, uint N, typename V>
 struct GdnHoist {
     float g[N], b[N];
     V k[N], q[N];
@@ -366,6 +383,7 @@ struct GdnHoist {
         #pragma unroll
         for (uint t = 0u; t < N; ++t) {
             if (t == 0u || t < S) {
+                if (t != 0u) s = gdn_carry<MODE>(s);
                 gdn_step_f32(s, g[t], b[t], gdn_as_f4(k[t]), gdn_as_f4(q[t]), &tvy[t * kGdnDV + dv], lane);
             }
         }
@@ -446,6 +464,7 @@ static inline void gdn_stage1_save_compact_proj(
 }
 
 // 4-row interleaved FP32 SSM replay/verify helpers (0-ULP bit-exact, 4x simd_sum ILP, 4x fewer TG loads).
+template <uint MODE>
 static inline void gdn_replay4_f32(
     thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
     uint k_rep, uint dv0, uint lane,
@@ -453,6 +472,7 @@ static inline void gdn_replay4_f32(
     const threadgroup float* tg_g, const threadgroup bfloat* tg_beta
 ) {
     for (uint tr = 0u; tr < k_rep; ++tr) {
+        if (tr != 0u) gdn_carry4<MODE>(s0, s1, s2, s3);
         const float gt = tg_g[tr], bt = float(tg_beta[tr]);
         const float4 kv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tk + tr * kGdnDK + lane * 4u));
         const float4 vv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tv + tr * kGdnDV + dv0));
@@ -465,13 +485,16 @@ static inline void gdn_replay4_f32(
     }
 }
 
+template <uint MODE>
 static inline void gdn_verify4_f32(
     thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
     uint S, uint dv0, uint lane,
     const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy
+    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
+    bool replayed = false
 ) {
     for (uint t = 0u; t < S; ++t) {
+        if (t != 0u || replayed) gdn_carry4<MODE>(s0, s1, s2, s3);
         const float gt = tg_g[t], bt = float(tg_beta[t]);
         const float4 kv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tk + t * kGdnDK + lane * 4u));
         const float4 qv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tq + t * kGdnDK + lane * 4u));
@@ -491,38 +514,51 @@ static inline void gdn_verify4_f32(
     }
 }
 
-// 4-row interleaved FP32-register SSM recurrence for FP16 storage (S=1..8):
-// preloads all 8 half4 rows upfront, converts FP16->FP32 ONCE before the S-loop and
-// clamps/converts FP32->FP16 ONCE at store (eliminates Sx per-step FP16 round-trips).
-static inline void gdn_stage2_stream4_f16(
-    thread GdnSsmReader<GDN_SSM_MODE_FP16>& rdr, uint S, uint sg, uint lane,
-    const device float* state_in, device float* state_out, size_t sg_state_base,
-    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy
+template <uint SSM_MODE>
+static inline void gdn_ssm_store4(
+    device float* dst, size_t off, uint r, uint lane,
+    float4 s0, float4 s1, float4 s2, float4 s3, thread float& sc_lane
 ) {
-    const device half* src_h = reinterpret_cast<const device half*>(state_in) + sg_state_base;
-    device half* dst_h = reinterpret_cast<device half*>(state_out) + sg_state_base;
-    const half4 h0 = rdr.cur, h1 = rdr.nxt;
-    const half4 h2 = *reinterpret_cast<const device half4*>(src_h + 2ul * size_t(kGdnDK));
-    const half4 h3 = *reinterpret_cast<const device half4*>(src_h + 3ul * size_t(kGdnDK));
-    const half4 h4 = *reinterpret_cast<const device half4*>(src_h + 4ul * size_t(kGdnDK));
-    const half4 h5 = *reinterpret_cast<const device half4*>(src_h + 5ul * size_t(kGdnDK));
-    const half4 h6 = *reinterpret_cast<const device half4*>(src_h + 6ul * size_t(kGdnDK));
-    const half4 h7 = *reinterpret_cast<const device half4*>(src_h + 7ul * size_t(kGdnDK));
+    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 0u, lane, s0, sc_lane);
+    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 1u, lane, s1, sc_lane);
+    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 2u, lane, s2, sc_lane);
+    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 3u, lane, s3, sc_lane);
+}
 
-    float4 s0 = float4(h0), s1 = float4(h1), s2 = float4(h2), s3 = float4(h3);
-    gdn_verify4_f32(s0, s1, s2, s3, S, sg * 8u, lane, tg_g, tg_beta, tk, tq, tvy);
-    *reinterpret_cast<device half4*>(dst_h + 0ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-    *reinterpret_cast<device half4*>(dst_h + 1ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-    *reinterpret_cast<device half4*>(dst_h + 2ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-    *reinterpret_cast<device half4*>(dst_h + 3ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-
-    s0 = float4(h4); s1 = float4(h5); s2 = float4(h6); s3 = float4(h7);
-    gdn_verify4_f32(s0, s1, s2, s3, S, sg * 8u + 4u, lane, tg_g, tg_beta, tk, tq, tvy);
-    *reinterpret_cast<device half4*>(dst_h + 4ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-    *reinterpret_cast<device half4*>(dst_h + 5ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-    *reinterpret_cast<device half4*>(dst_h + 6ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-    *reinterpret_cast<device half4*>(dst_h + 7ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
+// Unified 8-row (2x4 interleaved) SSM recurrence for verify, fused replay+verify, and standalone replay.
+// Preserves 8-row half4 burst preload for FP16 while enforcing per-token storage carry boundaries.
+template <uint SSM_MODE, bool HAS_REPLAY, bool DO_VERIFY>
+static inline void gdn_stage2_stream8(
+    thread GdnSsmReader<SSM_MODE>& rdr, uint k_rep, uint S, uint sg, uint lane, bool write_commit,
+    const device float* state_in, device float* state_commit, device float* state_out, size_t sg_state_base,
+    const threadgroup bfloat* tk_rep, const threadgroup bfloat* tv_rep,
+    const threadgroup float* tg_g_rep, const threadgroup bfloat* tg_b_rep,
+    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
+    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
+    thread float& sc_commit_lane, thread float& sc_out_lane
+) {
+    half4 h[8];
+    if (SSM_MODE == GDN_SSM_MODE_FP16) {
+        const device half* src_h = reinterpret_cast<const device half*>(state_in) + sg_state_base;
+        h[0] = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).cur;
+        h[1] = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).nxt;
+        #pragma unroll
+        for (uint i = 2u; i < 8u; ++i) h[i] = *reinterpret_cast<const device half4*>(src_h + size_t(i) * size_t(kGdnDK));
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 8u; r += 4u) {
+        float4 s0 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 0u]) : rdr.next(state_in, sg_state_base, r + 0u);
+        float4 s1 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 1u]) : rdr.next(state_in, sg_state_base, r + 1u);
+        float4 s2 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 2u]) : rdr.next(state_in, sg_state_base, r + 2u);
+        float4 s3 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 3u]) : rdr.next(state_in, sg_state_base, r + 3u);
+        const uint dv0 = sg * 8u + r;
+        if (HAS_REPLAY && k_rep > 0u) {
+            gdn_replay4_f32<SSM_MODE>(s0, s1, s2, s3, k_rep, dv0, lane, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
+            if (DO_VERIFY && write_commit) gdn_ssm_store4<SSM_MODE>(state_commit, sg_state_base, r, lane, s0, s1, s2, s3, sc_commit_lane);
+        }
+        if (DO_VERIFY) gdn_verify4_f32<SSM_MODE>(s0, s1, s2, s3, S, dv0, lane, tg_g, tg_beta, tk, tq, tvy, HAS_REPLAY && k_rep != 0u);
+        gdn_ssm_store4<SSM_MODE>(state_out, sg_state_base, r, lane, s0, s1, s2, s3, sc_out_lane);
+    }
 }
 
 template <uint SSM_MODE, uint N, typename V>
@@ -532,13 +568,8 @@ static inline void gdn_stage2_hoist(
     const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
     const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy, thread float& sc_out_lane
 ) {
-    if (SSM_MODE == GDN_SSM_MODE_FP16) {
-        gdn_stage2_stream4_f16(reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr),
-                               S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy);
-        return;
-    }
-    if (N <= 4u) {
-        GdnHoist<N, V> h;
+    if (N <= 4u && SSM_MODE != GDN_SSM_MODE_FP16) {
+        GdnHoist<SSM_MODE, N, V> h;
         h.load(S, lane, tg_g, tg_beta, tk, tq);
         #pragma unroll
         for (uint r = 0u; r < 8u; ++r) {
@@ -547,18 +578,10 @@ static inline void gdn_stage2_hoist(
             gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r, lane, s, sc_out_lane);
         }
     } else {
-        // 4-row streaming for S=5..8 in FP32/INT16: 0-ULP bit-exact, 4x ILP, 4x fewer TG loads.
-        for (uint r = 0u; r < 8u; r += 4u) {
-            float4 s0 = rdr.next(state_in, sg_state_base, r + 0u);
-            float4 s1 = rdr.next(state_in, sg_state_base, r + 1u);
-            float4 s2 = rdr.next(state_in, sg_state_base, r + 2u);
-            float4 s3 = rdr.next(state_in, sg_state_base, r + 3u);
-            gdn_verify4_f32(s0, s1, s2, s3, S, sg * 8u + r, lane, tg_g, tg_beta, tk, tq, tvy);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 0u, lane, s0, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 1u, lane, s1, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 2u, lane, s2, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 3u, lane, s3, sc_out_lane);
-        }
+        float sc_unused = 0.0f;
+        gdn_stage2_stream8<SSM_MODE, false, true>(rdr, 0u, S, sg, lane, false,
+            state_in, nullptr, state_out, sg_state_base,
+            nullptr, nullptr, nullptr, nullptr, tg_g, tg_beta, tk, tq, tvy, sc_unused, sc_out_lane);
     }
 }
 
@@ -618,72 +641,10 @@ static inline void gdn_recurrent_core(
     else if (!HAS_REPLAY && MAX_S_HINT == 2u) gdn_stage2_hoist<SSM_MODE, 2u, float4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
     else if (!HAS_REPLAY && MAX_S_HINT == 4u) gdn_stage2_hoist<SSM_MODE, 4u, ushort4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
     else if (!HAS_REPLAY)                     gdn_stage2_hoist<SSM_MODE, 8u, ushort4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
-    else if (SSM_MODE == GDN_SSM_MODE_FP16) {
-        const device half* src_h = reinterpret_cast<const device half*>(state_in) + sg_state_base;
-        device half* dst_h = reinterpret_cast<device half*>(state_out) + sg_state_base;
-        device half* com_h = write_commit ? (reinterpret_cast<device half*>(state_commit) + sg_state_base) : nullptr;
-        const half4 h0 = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).cur;
-        const half4 h1 = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).nxt;
-        const half4 h2 = *reinterpret_cast<const device half4*>(src_h + 2ul * size_t(kGdnDK));
-        const half4 h3 = *reinterpret_cast<const device half4*>(src_h + 3ul * size_t(kGdnDK));
-        const half4 h4 = *reinterpret_cast<const device half4*>(src_h + 4ul * size_t(kGdnDK));
-        const half4 h5 = *reinterpret_cast<const device half4*>(src_h + 5ul * size_t(kGdnDK));
-        const half4 h6 = *reinterpret_cast<const device half4*>(src_h + 6ul * size_t(kGdnDK));
-        const half4 h7 = *reinterpret_cast<const device half4*>(src_h + 7ul * size_t(kGdnDK));
-
-        float4 s0 = float4(h0), s1 = float4(h1), s2 = float4(h2), s3 = float4(h3);
-        if (k_rep > 0u) {
-            gdn_replay4_f32(s0, s1, s2, s3, k_rep, sg * 8u, lane, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
-            if (write_commit) {
-                *reinterpret_cast<device half4*>(com_h + 0ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-                *reinterpret_cast<device half4*>(com_h + 1ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-                *reinterpret_cast<device half4*>(com_h + 2ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-                *reinterpret_cast<device half4*>(com_h + 3ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-            }
-        }
-        gdn_verify4_f32(s0, s1, s2, s3, S, sg * 8u, lane, tg_g, tg_beta, tk, tq, tvy);
-        *reinterpret_cast<device half4*>(dst_h + 0ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-        *reinterpret_cast<device half4*>(dst_h + 1ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-        *reinterpret_cast<device half4*>(dst_h + 2ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-        *reinterpret_cast<device half4*>(dst_h + 3ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-
-        s0 = float4(h4); s1 = float4(h5); s2 = float4(h6); s3 = float4(h7);
-        if (k_rep > 0u) {
-            gdn_replay4_f32(s0, s1, s2, s3, k_rep, sg * 8u + 4u, lane, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
-            if (write_commit) {
-                *reinterpret_cast<device half4*>(com_h + 4ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-                *reinterpret_cast<device half4*>(com_h + 5ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-                *reinterpret_cast<device half4*>(com_h + 6ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-                *reinterpret_cast<device half4*>(com_h + 7ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-            }
-        }
-        gdn_verify4_f32(s0, s1, s2, s3, S, sg * 8u + 4u, lane, tg_g, tg_beta, tk, tq, tvy);
-        *reinterpret_cast<device half4*>(dst_h + 4ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-        *reinterpret_cast<device half4*>(dst_h + 5ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-        *reinterpret_cast<device half4*>(dst_h + 6ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-        *reinterpret_cast<device half4*>(dst_h + 7ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-    } else {
-        for (uint r = 0u; r < 8u; r += 4u) {
-            float4 s0 = rdr.next(state_in, sg_state_base, r + 0u);
-            float4 s1 = rdr.next(state_in, sg_state_base, r + 1u);
-            float4 s2 = rdr.next(state_in, sg_state_base, r + 2u);
-            float4 s3 = rdr.next(state_in, sg_state_base, r + 3u);
-            const uint dv0 = sg * 8u + r;
-            if (HAS_REPLAY && k_rep > 0u) {
-                gdn_replay4_f32(s0, s1, s2, s3, k_rep, dv0, lane, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
-                if (write_commit) {
-                    gdn_ssm_store_row<SSM_MODE>(state_commit, sg_state_base, r + 0u, lane, s0, sc_commit_lane);
-                    gdn_ssm_store_row<SSM_MODE>(state_commit, sg_state_base, r + 1u, lane, s1, sc_commit_lane);
-                    gdn_ssm_store_row<SSM_MODE>(state_commit, sg_state_base, r + 2u, lane, s2, sc_commit_lane);
-                    gdn_ssm_store_row<SSM_MODE>(state_commit, sg_state_base, r + 3u, lane, s3, sc_commit_lane);
-                }
-            }
-            gdn_verify4_f32(s0, s1, s2, s3, S, dv0, lane, tg_g, tg_beta, tk, tq, tvy);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 0u, lane, s0, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 1u, lane, s1, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 2u, lane, s2, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 3u, lane, s3, sc_out_lane);
-        }
+    else {
+        gdn_stage2_stream8<SSM_MODE, true, true>(rdr, k_rep, S, sg, lane, write_commit,
+            state_in, state_commit, state_out, sg_state_base,
+            tk_rep, tv_rep, tg_g_rep, tg_b_rep, tg_g, tg_beta, tk, tq, tvy, sc_commit_lane, sc_out_lane);
     }
     if (write_commit) gdn_ssm_flush_scale<SSM_MODE>(state_commit, sg_sc_base, lane, sc_commit_lane);
     gdn_ssm_flush_scale<SSM_MODE>(state_out, sg_sc_base, lane, sc_out_lane);
@@ -869,7 +830,7 @@ GDN_INST3(GDN_VM8, qwen4_gdn_batch_verify_step_multi)
 // 2b. Fused Rollback-Replay-Prologue + Verify/Decode (`B=1..4`, `k_rep=0..8`, `S=1..8`)
 // ============================================================================
 
-template <uint SSM_MODE>
+template <uint MAX_S, uint MAX_REP, uint SSM_MODE>
 kernel void gdn_batch_verify_step_replay_prologue_t(
     const device bfloat* proj [[buffer(0)]], const device bfloat* conv_w [[buffer(1)]],
     const device bfloat* A_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
@@ -891,20 +852,20 @@ kernel void gdn_batch_verify_step_replay_prologue_t(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV, S = p.steps;
-    if (batch_row >= B || batch_row >= 4u || S == 0u || S > kGdnMaxVerifySteps) return;
+    if (batch_row >= B || batch_row >= 4u || S == 0u || S > MAX_S) return;
     const uint k_rep = replay_keeps[batch_row];
-    if (k_rep > kGdnMaxVerifySteps) return;
+    if (k_rep > MAX_REP) return;
 
     const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    alignas(16) threadgroup bfloat tk_rep[kGdnMaxVerifySteps * kGdnDK];
-    alignas(16) threadgroup bfloat tv_rep[kGdnMaxVerifySteps * kGdnDV];
-    threadgroup bfloat tg_b_rep[kGdnMaxVerifySteps];
-    threadgroup float tg_g_rep[kGdnMaxVerifySteps];
-    alignas(16) threadgroup bfloat tq[kGdnMaxVerifySteps * kGdnDK], tk[kGdnMaxVerifySteps * kGdnDK], tvy[kGdnMaxVerifySteps * kGdnDV];
-    threadgroup bfloat tg_beta[kGdnMaxVerifySteps];
-    threadgroup float tg_g[kGdnMaxVerifySteps];
+    alignas(16) threadgroup bfloat tk_rep[MAX_REP * kGdnDK];
+    alignas(16) threadgroup bfloat tv_rep[MAX_REP * kGdnDV];
+    threadgroup bfloat tg_b_rep[MAX_REP];
+    threadgroup float tg_g_rep[MAX_REP];
+    alignas(16) threadgroup bfloat tq[MAX_S * kGdnDK], tk[MAX_S * kGdnDK], tvy[MAX_S * kGdnDV];
+    threadgroup bfloat tg_beta[MAX_S];
+    threadgroup float tg_g[MAX_S];
 
-    gdn_recurrent_core<false, false, SSM_MODE, true, 8u, true>(
+    gdn_recurrent_core<false, false, SSM_MODE, true, MAX_S, true>(
         proj + size_t(batch_row) * size_t(S) * p_stride,
         gdn_pick4(batch_row, conv_in0, conv_in1, conv_in2, conv_in3), conv_w, A_log, dt_bias,
         gdn_pick4(batch_row, ssm_in0, ssm_in1, ssm_in2, ssm_in3), norm_w,
@@ -918,14 +879,22 @@ kernel void gdn_batch_verify_step_replay_prologue_t(
         p, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep, hv, lane, sg);
 }
 
-#define GDN_VERIFY_REPLAY_PROLOGUE(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_verify_step_replay_prologue_t<MODE>( \
+#define GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, MAX_S, MAX_REP, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_batch_verify_step_replay_prologue_t<MAX_S, MAX_REP, MODE>( \
         GDN_P4(const device bfloat*), const device bfloat*, device bfloat*, \
         GDN_P4(const device bfloat*), GDN_P4(const device float*), GDN_P4(device float*), \
         GDN_P4(device float*), GDN_P4(const device bfloat*), \
         device bfloat*, device bfloat*, device bfloat*, constant uint4&, constant GdnVerifyParams&, uint, uint, uint3);
-GDN_INST3(GDN_VERIFY_REPLAY_PROLOGUE, qwen4_gdn_batch_verify_step_replay_prologue)
-#undef GDN_VERIFY_REPLAY_PROLOGUE
+#define GDN_VRP2(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 2u, 1u, MODE)
+#define GDN_VRP4(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 4u, 3u, MODE)
+#define GDN_VRP8(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 8u, 8u, MODE)
+GDN_INST3(GDN_VRP2, qwen4_gdn_batch_verify_step_replay_prologue_s2)
+GDN_INST3(GDN_VRP4, qwen4_gdn_batch_verify_step_replay_prologue_s4)
+GDN_INST3(GDN_VRP8, qwen4_gdn_batch_verify_step_replay_prologue)
+#undef GDN_VRP2
+#undef GDN_VRP4
+#undef GDN_VRP8
+#undef GDN_VERIFY_REPLAY_PROLOGUE_S
 
 // ============================================================================
 // 3. qwen4_gdn_verify_replay_single{,_i16,_f16} (sg=16, 512 threads)
@@ -971,45 +940,10 @@ kernel void gdn_verify_replay_single_t(
         conv_snap, proj, conv_w, A_log, dt_bias, conv_out, tk, tv, tg_g, tg_beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float sc_out_lane = 0.0f;
-    if (SSM_MODE == GDN_SSM_MODE_FP16) {
-        const device half* src_h = reinterpret_cast<const device half*>(state_snap) + sg_state_base;
-        device half* dst_h = reinterpret_cast<device half*>(state_out) + sg_state_base;
-        const half4 h0 = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).cur;
-        const half4 h1 = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).nxt;
-        const half4 h2 = *reinterpret_cast<const device half4*>(src_h + 2ul * size_t(kGdnDK));
-        const half4 h3 = *reinterpret_cast<const device half4*>(src_h + 3ul * size_t(kGdnDK));
-        const half4 h4 = *reinterpret_cast<const device half4*>(src_h + 4ul * size_t(kGdnDK));
-        const half4 h5 = *reinterpret_cast<const device half4*>(src_h + 5ul * size_t(kGdnDK));
-        const half4 h6 = *reinterpret_cast<const device half4*>(src_h + 6ul * size_t(kGdnDK));
-        const half4 h7 = *reinterpret_cast<const device half4*>(src_h + 7ul * size_t(kGdnDK));
-
-        float4 s0 = float4(h0), s1 = float4(h1), s2 = float4(h2), s3 = float4(h3);
-        gdn_replay4_f32(s0, s1, s2, s3, keep, sg * 8u, lane, tk, tv, tg_g, tg_beta);
-        *reinterpret_cast<device half4*>(dst_h + 0ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-        *reinterpret_cast<device half4*>(dst_h + 1ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-        *reinterpret_cast<device half4*>(dst_h + 2ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-        *reinterpret_cast<device half4*>(dst_h + 3ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-
-        s0 = float4(h4); s1 = float4(h5); s2 = float4(h6); s3 = float4(h7);
-        gdn_replay4_f32(s0, s1, s2, s3, keep, sg * 8u + 4u, lane, tk, tv, tg_g, tg_beta);
-        *reinterpret_cast<device half4*>(dst_h + 4ul * size_t(kGdnDK)) = q4_clamp_h4(s0);
-        *reinterpret_cast<device half4*>(dst_h + 5ul * size_t(kGdnDK)) = q4_clamp_h4(s1);
-        *reinterpret_cast<device half4*>(dst_h + 6ul * size_t(kGdnDK)) = q4_clamp_h4(s2);
-        *reinterpret_cast<device half4*>(dst_h + 7ul * size_t(kGdnDK)) = q4_clamp_h4(s3);
-    } else {
-        for (uint r = 0u; r < 8u; r += 4u) {
-            float4 s0 = rdr.next(state_snap, sg_state_base, r + 0u);
-            float4 s1 = rdr.next(state_snap, sg_state_base, r + 1u);
-            float4 s2 = rdr.next(state_snap, sg_state_base, r + 2u);
-            float4 s3 = rdr.next(state_snap, sg_state_base, r + 3u);
-            gdn_replay4_f32(s0, s1, s2, s3, keep, sg * 8u + r, lane, tk, tv, tg_g, tg_beta);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 0u, lane, s0, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 1u, lane, s1, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 2u, lane, s2, sc_out_lane);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r + 3u, lane, s3, sc_out_lane);
-        }
-    }
+    float sc_unused = 0.0f, sc_out_lane = 0.0f;
+    gdn_stage2_stream8<SSM_MODE, true, false>(rdr, keep, 0u, sg, lane, false,
+        state_snap, nullptr, state_out, sg_state_base,
+        tk, tv, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, nullptr, sc_unused, sc_out_lane);
     gdn_ssm_flush_scale<SSM_MODE>(state_out, sg_sc_base, lane, sc_out_lane);
 }
 
@@ -1381,6 +1315,7 @@ kernel void qwen4_gdn_wy_scan16(
 
     for (uint blk = 0u; blk < n_blks; ++blk) {
         const uint t0 = blk * 16u, B = min(16u, L - t0);
+        const bool cold = blk == 0u && (p.flags & GDN_WY_FLAG_HAS_INIT_STATE) == 0u;
         const device float* sol = sol_b + (size_t(hv) * size_t(n_blks) + size_t(blk)) * sol_stride;
 
         #pragma unroll
@@ -1392,11 +1327,13 @@ kernel void qwen4_gdn_wy_scan16(
             if (r < B) {
                 const size_t qko = (size_t(t0 + r) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(l8) * 8u;
                 const uint4 kr = *reinterpret_cast<const device uint4*>(k_b + qko);
-                const uint4 qr = *reinterpret_cast<const device uint4*>(q_b + qko);
                 kd[0] = q4_u16x4_to_f4(as_type<ushort4>(kr.xy));
                 kd[1] = q4_u16x4_to_f4(as_type<ushort4>(kr.zw));
-                qd[0] = q4_u16x4_to_f4(as_type<ushort4>(qr.xy));
-                qd[1] = q4_u16x4_to_f4(as_type<ushort4>(qr.zw));
+                if (!cold) {
+                    const uint4 qr = *reinterpret_cast<const device uint4*>(q_b + qko);
+                    qd[0] = q4_u16x4_to_f4(as_type<ushort4>(qr.xy));
+                    qd[1] = q4_u16x4_to_f4(as_type<ushort4>(qr.zw));
+                }
             } else {
                 kd[0] = float4(0.0f); kd[1] = float4(0.0f);
                 qd[0] = float4(0.0f); qd[1] = float4(0.0f);
@@ -1405,7 +1342,12 @@ kernel void qwen4_gdn_wy_scan16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 o0, o1, m0, m1;
-        gdn_wy_smat_dot16_dual(s_mat, smem.q_s, k_s, o0, o1, m0, m1);
+        if (cold) {
+            const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            o0 = zero; o1 = zero; m0 = zero; m1 = zero;
+        } else {
+            gdn_wy_smat_dot16_dual(s_mat, smem.q_s, k_s, o0, o1, m0, m1);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint idx = tid; idx < 256u; idx += 128u) {

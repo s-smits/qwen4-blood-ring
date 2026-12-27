@@ -138,6 +138,7 @@ static inline void ox_gu_c1_gthenu(
     const ulong s0_base = base_r0 * GROUPS + (lane >> 2u);
 
     float g0 = 0.0f, g1 = 0.0f;
+    float sx_cache[4];
     {
         const device uint2* wg_p = Wg2 + base_r0 * 128ul + lane;
         #pragma unroll
@@ -156,6 +157,7 @@ static inline void ox_gu_c1_gthenu(
             q4_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
             sx += (x2.x + x2.y) + (x2.z + x2.w);
             sx += (x3.x + x3.y) + (x3.z + x3.w);
+            sx_cache[kb] = sx;
             ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
             g0 += fma(sb0.x, q0, sb0.y * sx);
             g1 += fma(sb1.x, q1, sb1.y * sx);
@@ -173,16 +175,14 @@ static inline void ox_gu_c1_gthenu(
             const uint k_off = kb * 512u;
             float4 x0, x1;
             q4_ld_bf16x8(X + (x_off + k_off), x0, x1);
-            float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
             float q0 = 0.0f, q1 = 0.0f;
             ox_dot8_2way(w0.x, w1.x, x0, x1, q0, q1);
             const ulong so0 = s0_base + kb * 8u;
             const float2 sb0 = up_meta.load(so0), sb1 = up_meta.load(so0 + GROUPS);
             float4 x2, x3;
             q4_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
-            sx += (x2.x + x2.y) + (x2.z + x2.w);
-            sx += (x3.x + x3.y) + (x3.z + x3.w);
             ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
+            const float sx = sx_cache[kb];
             u0 += fma(sb0.x, q0, sb0.y * sx);
             u1 += fma(sb1.x, q1, sb1.y * sx);
         }
@@ -971,7 +971,7 @@ static inline void ox_down_m5_mma_tile(
     float2 pf_sb0 = down_meta.load(w_sbase + 0ul);
     float2 pf_sb1 = down_meta.load(w_sbase + 1ul);
 
-    #pragma unroll
+    #pragma clang loop unroll(disable)
     for (uint g = 0u; g < 8u; g += 2u) {
         const uint k0 = g * 64u;
         if (TILE_M == 8u) {

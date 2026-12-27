@@ -357,6 +357,24 @@ kernel void qwen4_qsa_append_idx_k(
     if (d == 0u) QSA_P4(m, raw_p0, raw_p1, raw_p2, raw_p3)[dst_slot] = pos_ids[src_l];
 }
 
+static inline bfloat qsa_page_bounds(const device bfloat* kp0, uint b_cnt, uint lane,
+    thread float (&mn)[4], thread float (&mx)[4]) {
+    constexpr uint D_IDX = Q4_QSA_IDX_D;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) { mn[i] = mx[i] = float(kp0[lane + i * 32u]); }
+    float rmax2 = fma(mn[0], mn[0], mn[1] * mn[1]);
+    for (uint j = 1u; j < b_cnt; ++j) {
+        const device bfloat* kp = kp0 + size_t(j) * D_IDX;
+        float kv[4];
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) { kv[i] = float(kp[lane + i * 32u]); mn[i] = min(mn[i], kv[i]); mx[i] = max(mx[i], kv[i]); }
+        rmax2 = max(rmax2, fma(kv[0], kv[0], kv[1] * kv[1]));
+    }
+    const uint rbits = as_type<uint>(metal::sqrt(rmax2));
+    const ushort rmax_ceil = (rbits == 0u || (rbits & 0x7F800000u) == 0x7F800000u) ? ushort(rbits >> 16u) : ushort((rbits + 0xFFFFu) >> 16u);
+    return as_type<bfloat>(rmax_ceil);
+}
+
 kernel void qwen4_qsa_pool_idx_k(
     const device bfloat* raw_k0 [[buffer(0)]], const device int* raw_pos0 [[buffer(1)]],
     const device bfloat* k_norm_w [[buffer(2)]], device bfloat* pooled0 [[buffer(3)]], constant QsaPoolIdxKParams& p [[buffer(4)]],
@@ -381,22 +399,11 @@ kernel void qwen4_qsa_pool_idx_k(
         const uint b_cnt = min(page_blk, raw_start - b_begin);
         float mn[4], mx[4];
         const device bfloat* kp0 = raw_k + size_t(b_begin) * D_IDX;
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) { mn[i] = mx[i] = float(kp0[lane + i * 32u]); }
-        float rmax2 = fma(mn[0], mn[0], mn[1] * mn[1]);
-        for (uint j = 1u; j < b_cnt; ++j) {
-            const device bfloat* kp = raw_k + size_t(b_begin + j) * D_IDX;
-            float kv[4];
-            #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) { kv[i] = float(kp[lane + i * 32u]); mn[i] = min(mn[i], kv[i]); mx[i] = max(mx[i], kv[i]); }
-            rmax2 = max(rmax2, fma(kv[0], kv[0], kv[1] * kv[1]));
-        }
-        const uint rbits = as_type<uint>(metal::sqrt(rmax2));
-        const ushort rmax_ceil = (rbits == 0u || (rbits & 0x7F800000u) == 0x7F800000u) ? ushort(rbits >> 16u) : ushort((rbits + 0xFFFFu) >> 16u);
+        const bfloat rmax = qsa_page_bounds(kp0, b_cnt, lane, mn, mx);
         device bfloat* dst = pooled + size_t(pg) * QSA_QUEST_PAGE_ELEMS;
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i) { dst[lane + i * 32u] = bfloat(mn[i]); dst[128u + lane + i * 32u] = bfloat(mx[i]); }
-        dst[256u + lane] = as_type<bfloat>(rmax_ceil);
+        dst[256u + lane] = rmax;
         return;
     }
 
@@ -661,6 +668,8 @@ kernel void qwen4_qsa_tiled_score_matmul(
     const device bfloat* pk1 [[buffer(4)]], const device bfloat* pk2 [[buffer(5)]],
     const device bfloat* pk3 [[buffer(6)]], constant QsaBatchMeta& bm [[buffer(7)]],
     const device int* page_ids [[buffer(8)]],
+    const device bfloat* pool0 [[buffer(9)]], const device bfloat* pool1 [[buffer(10)]],
+    const device bfloat* pool2 [[buffer(11)]], const device bfloat* pool3 [[buffer(12)]],
     uint2 tid2 [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint2 tg_pos [[threadgroup_position_in_grid]]
 ) {
@@ -688,8 +697,8 @@ kernel void qwen4_qsa_tiled_score_matmul(
             for (uint i = 0u; i < 4u; ++i) { mn[i] = float(bp[lane + i * 32u]); mx[i] = float(bp[128u + lane + i * 32u]); }
             rmax = float(bp[256u + lane]);
         }
-        const float mid0 = 0.5f * (mn[0] + mx[0]), mid1 = 0.5f * (mn[1] + mx[1]), mid2 = 0.5f * (mn[2] + mx[2]), mid3 = 0.5f * (mn[3] + mx[3]);
-        const float rad0 = 0.5f * (mx[0] - mn[0]), rad1 = 0.5f * (mx[1] - mn[1]), rad2s = 0.075f * (mx[2] - mn[2]), rad3s = 0.075f * (mx[3] - mn[3]);
+        float mid0 = 0.5f * (mn[0] + mx[0]), mid1 = 0.5f * (mn[1] + mx[1]), mid2 = 0.5f * (mn[2] + mx[2]), mid3 = 0.5f * (mn[3] + mx[3]);
+        float rad0 = 0.5f * (mx[0] - mn[0]), rad1 = 0.5f * (mx[1] - mn[1]), rad2s = 0.075f * (mx[2] - mn[2]), rad3s = 0.075f * (mx[3] - mn[3]);
         threadgroup half4* q_s = reinterpret_cast<threadgroup half4*>(tg_mem);
         threadgroup float* qr_s = reinterpret_cast<threadgroup float*>(tg_mem + 1024u);
         for (uint idx = tid; idx < tile_rows * H * 32u; idx += 128u) {
@@ -701,7 +710,23 @@ kernel void qwen4_qsa_tiled_score_matmul(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (!valid_p) return;
-        for (uint ql = 0u; ql < tile_rows; ++ql) {
+        const uint first = page * QSA_QUEST_PAGE_BLOCKS;
+        const uint ratio = p.compress_ratio ? p.compress_ratio : Q4_QSA_IDX_RATIO;
+        const uint past_b = (m ? bm.past_lens[b] : p.past_len) + row_base;
+        uint cur_cnt = QSA_QUEST_PAGE_BLOCKS;
+        // Walk backwards so a partial tail page recomputes bounds only when its causal block count shrinks.
+        for (uint end = tile_rows; end > 0u; --end) {
+            const uint ql = end - 1u;
+            const uint visible = (past_b + end) / ratio;
+            if (first >= visible) break;
+            const uint b_cnt = visible - first;
+            if (b_cnt < cur_cnt) {
+                const device bfloat* pool = QSA_P4(m, pool0, pool1, pool2, pool3);
+                rmax = float(qsa_page_bounds(pool + size_t(first) * D_IDX, b_cnt, lane, mn, mx));
+                mid0 = 0.5f * (mn[0] + mx[0]); mid1 = 0.5f * (mn[1] + mx[1]); mid2 = 0.5f * (mn[2] + mx[2]); mid3 = 0.5f * (mn[3] + mx[3]);
+                rad0 = 0.5f * (mx[0] - mn[0]); rad1 = 0.5f * (mx[1] - mn[1]); rad2s = 0.075f * (mx[2] - mn[2]); rad3s = 0.075f * (mx[3] - mn[3]);
+                cur_cnt = b_cnt;
+            }
             float total = 0.0f;
             #pragma unroll
             for (uint h = 0u; h < H; ++h) {
@@ -1355,7 +1380,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                 } else {
                     qsa_load_tile8x16_f<K_BITS, IS_TQ4>(kv.kw, kv.k_bf, h_off_tok, pos + k_off, k_cnt, dk, lane, sc, bi, sg_f[sg]);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
                 for (uint j = 0u; j < 2u; ++j) {
                     simdgroup_float8x8 kf; simdgroup_load(kf, &sg_f[sg][0][j * 8u], 16ul, ulong2(0ul, 0ul), true);
@@ -1368,7 +1393,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                         }
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
@@ -1424,7 +1449,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                 } else {
                     qsa_load_tile8x16_f<V_BITS, IS_TQ4>(kv.vw, kv.v_bf, h_off_tok, pos + t, t_cnt, d0 + h * 16u, lane, vsc, vbi, sg_f[sg]);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_float8x8 vf0, vf1;
                 simdgroup_load(vf0, &sg_f[sg][0][0], 16ul); simdgroup_load(vf1, &sg_f[sg][0][8], 16ul);
                 #pragma unroll
@@ -1434,7 +1459,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                         simdgroup_multiply_accumulate(o_frag[r][h * 2u + 1u], pf[r], vf1, o_frag[r][h * 2u + 1u]);
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

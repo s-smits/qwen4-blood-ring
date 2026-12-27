@@ -794,3 +794,27 @@ kernel void qwen4_hc_prefill_tail_inject(
         inj[(size_t)row * HC_S + t] = bfloat(2.0f * gate);
     }
 }
+
+struct alignas(16) CopyTapRowParams {
+    uint32_t rows;
+    uint32_t src_cols;
+    uint32_t dst_cols;
+    uint32_t dst_col_off;
+};
+
+// 128-bit strided compute copy of BF16 rows (zero Compute<->Blit encoder break).
+// Grid = (ceil(src_cols / 2048), rows, 1), TG = (256, 1, 1); 8 BF16 (16 B) per thread.
+kernel void qwen4_copy_tap_row(
+    const device bfloat* src [[buffer(0)]],
+    device bfloat*       dst [[buffer(1)]],
+    constant CopyTapRowParams& p [[buffer(2)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]]
+) {
+    const uint row = gid.y;
+    const uint c0  = (gid.x * 256u + tid) * 8u;
+    if (row >= p.rows || c0 + 8u > p.src_cols) return;
+    const ulong s_off = ulong(row) * ulong(p.src_cols) + ulong(c0);
+    const ulong d_off = ulong(row) * ulong(p.dst_cols) + ulong(p.dst_col_off + c0);
+    *reinterpret_cast<device uint4*>(dst + d_off) = *reinterpret_cast<const device uint4*>(src + s_off);
+}

@@ -4,7 +4,7 @@ namespace qwen4_model
 // Embed, PLE, MTP Input Fusion & 248k Argmax Dispatchers (`shaders/embed_ple_mtp.metal`)
 // ============================================================================
 
-/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (18 kernels).
+/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (19 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
     [
         "qwen4_ane_layout",
@@ -16,26 +16,18 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_gather_last_rows",
         "qwen4_argmax_bf16_248k_stage1",
         "qwen4_argmax_bf16_248k_stage2",
+        "qwen4_argmax_prob_stage2",
         "qwen4_argmax_bf16_248k",
-        "qwen4_q6_shortlist_greedy_m1",
-        "qwen4_q6_shortlist_greedy_m2",
-        "qwen4_q6_shortlist_greedy_m3",
-        "qwen4_q6_shortlist_greedy_m4",
-        "qwen4_msb4_shortlist_greedy_m1",
-        "qwen4_msb4_shortlist_greedy_m2",
-        "qwen4_msb4_shortlist_greedy_m3",
-        "qwen4_msb4_shortlist_greedy_m4",
+        "qwen4_q6_vocab_greedy_prob_m1",
+        "qwen4_q6_vocab_greedy_prob_m2",
+        "qwen4_q6_vocab_greedy_prob_m3",
+        "qwen4_q6_vocab_greedy_prob_m4",
+        "qwen4_msb4_vocab_greedy_prob_m1",
+        "qwen4_msb4_vocab_greedy_prob_m2",
+        "qwen4_msb4_vocab_greedy_prob_m3",
+        "qwen4_msb4_vocab_greedy_prob_m4",
     ]
 }
-
-// Dynamic MTP shortlist layout over existing Q6_g64 lm_head weights (208 KiB u32 table):
-// static bilingual hot core [0..36864) + [95000..107288) = 49,152 rows + up to 4,096 dynamic IDs.
-pub const MTP_SHORTLIST_CORE0_END: u32 = 36_864u32
-pub const MTP_SHORTLIST_CORE1_START: u32 = 95_000u32
-pub const MTP_SHORTLIST_CORE1_END: u32 = 107_288u32
-pub const MTP_SHORTLIST_STATIC_LEN: u32 = 49_152u32
-pub const MTP_SHORTLIST_DYN_MAX: u32 = 4_096u32
-pub const MTP_SHORTLIST_MAX_LEN: u32 = 53_248u32
 
 priv fn epm_tg(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, pso: str,
@@ -119,12 +111,20 @@ pub fn encode_embed(
     tokens_buf: qwen4_metal.BufferRef, out_buf: qwen4_metal.BufferRef, num_tokens: u32, tile4: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if num_tokens == 0u32 { return }
-    if embed_w.bits != 8u32 || embed_w.gs == 0u32 || (embed_w.k & 3u32) != 0u32 || (embed_w.gs & 3u32) != 0u32 {
+    if embed_w.bits != 8u32 || embed_w.gs == 0u32 || embed_w.k == 0u32
+        || (embed_w.gs & 3u32) != 0u32 || (embed_w.k % embed_w.gs) != 0u32 {
         fail qwen4_metal.MetalError.InvalidArgument {
-            detail: "encode_embed requires Q8 embedding with K and group_size divisible by 4 (got bits=${embed_w.bits}, gs=${embed_w.gs}, k=${embed_w.k})",
+            detail: "encode_embed requires Q8 embedding with complete groups (got bits=${embed_w.bits}, gs=${embed_w.gs}, k=${embed_w.k})",
         }
     }
+    let need_tok = num_tokens.to_u64() * 4u64
+    let need_w = embed_w.n.to_u64() * embed_w.k.to_u64()
+    let need_sb = embed_w.n.to_u64() * (embed_w.k / embed_w.gs).to_u64() * 2u64
     let need_out = num_tokens.to_u64() * (if tile4 { 4u64 } else { 1u64 }) * embed_w.k.to_u64() * 2u64
+    if tokens_buf.len < need_tok { fail qwen4_metal.MetalError.OutOfBounds { offset: tokens_buf.offset, len: need_tok, capacity: tokens_buf.len } }
+    if embed_w.w.len < need_w { fail qwen4_metal.MetalError.OutOfBounds { offset: embed_w.w.offset, len: need_w, capacity: embed_w.w.len } }
+    if embed_w.s.len < need_sb { fail qwen4_metal.MetalError.OutOfBounds { offset: embed_w.s.offset, len: need_sb, capacity: embed_w.s.len } }
+    if embed_w.b.len < need_sb { fail qwen4_metal.MetalError.OutOfBounds { offset: embed_w.b.offset, len: need_sb, capacity: embed_w.b.len } }
     if out_buf.len < need_out {
         fail qwen4_metal.MetalError.OutOfBounds { offset: out_buf.offset, len: need_out, capacity: out_buf.len }
     }
@@ -326,9 +326,9 @@ pub fn encode_ple_layer_batched(
                     scis[b] = sci.as_ref()
                     mask = mask | (1u32 << (8u32 + b.to_u32()))
                 }
-                ple_caches[b].has_conv_state = true
             }
             ple_dispatch_conv_inplace_bufs(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, cs, scis, batch, seq_len, mask)?
+            for b in 0u64..b_u64 { ple_caches[b].has_conv_state = true }
             return
         }
     }
@@ -528,32 +528,43 @@ priv fn encode_greedy_head(
     epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [partial_vals, partial_idxs, out_idxs_buf, out_vals_ref], params, 1u64, b_u64, 256u64, 1u64)?
 }
 
-/// Fused shortlist greedy head over `shortlist_ids[0..shortlist_len]`: uses `qwen4_msb4_shortlist_greedy_m{1..4}`
-/// (-31% DRAM, 4-bit midpoint) when `msb` is `.Some`, otherwise `qwen4_q6_shortlist_greedy_m{1..4}` (0-ULP Q6).
-pub fn encode_shortlist_greedy_head(
+/// Full-vocabulary fused greedy head + exact online-softmax top-1 probability over `[0..head.n)`:
+/// uses `qwen4_msb4_vocab_greedy_prob_m{1..4}` (-31% DRAM, 4-bit midpoint) when `msb` is `.Some`,
+/// otherwise `qwen4_q6_vocab_greedy_prob_m{1..4}` (0-ULP exact Q6).
+pub fn encode_vocab_greedy_head_prob(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     head: QLinearWeights, x_buf: qwen4_metal.BufferRef,
-    shortlist_buf: qwen4_metal.BufferRef, shortlist_len: u32,
-    out_idxs_buf: qwen4_metal.BufferRef, out_vals_opt: Option<qwen4_metal.BufferRef>, batch: u32,
+    out_idxs_buf: qwen4_metal.BufferRef, out_probs_opt: Option<qwen4_metal.BufferRef>, batch: u32,
     msb: Option<qwen4_metal.BufferRef> = .None,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    if batch == 0u32 || shortlist_len == 0u32 { return }
-    if head.bits != 6u32 || head.gs != 64u32 || (head.k & 63u32) != 0u32 {
+    if batch == 0u32 || head.n == 0u32 { return }
+    if head.bits != 6u32 || head.gs != 64u32 || head.k == 0u32 || (head.k & 63u32) != 0u32 {
         fail qwen4_metal.MetalError.InvalidArgument {
-            detail: "encode_shortlist_greedy_head requires Q6_g64 head with K%64==0 (got bits=${head.bits}, gs=${head.gs}, k=${head.k})",
+            detail: "encode_vocab_greedy_head_prob requires Q6_g64 head with K%64==0 (got bits=${head.bits}, gs=${head.gs}, k=${head.k})",
         }
     }
-    if shortlist_buf.len < shortlist_len.to_u64() * 4u64 {
-        fail qwen4_metal.MetalError.OutOfBounds {
-            offset: shortlist_buf.offset, len: shortlist_len.to_u64() * 4u64, capacity: shortlist_buf.len,
-        }
-    }
-    let write_vals: u32 = if out_vals_opt is .Some(_) { 1u32 } else { 0u32 }
-    let out_vals_ref = match out_vals_opt { .Some(v) => v, .None => out_idxs_buf }
+    let write_probs: u32 = if out_probs_opt is .Some(_) { 1u32 } else { 0u32 }
+    let out_probs_ref = match out_probs_opt { .Some(p) => p, .None => out_idxs_buf }
     let b_u64 = batch.to_u64()
     let use_msb4 = match msb { .Some(b) => b.len >= head.n.to_u64() * (head.k.to_u64() / 2u64), .None => false }
+
+    // Fast zero-exp Apple7 MMA path for multi-row MSB-4 greedy drafting when probabilities are not requested.
+    if out_probs_opt.is_none() && use_msb4 && batch >= 2u32 && batch <= 8u32 && msb is .Some(msb_buf) {
+        let num_blocks = (head.n + 31u32) / 32u32
+        let nb_u64 = num_blocks.to_u64()
+        let saved_off = scratch.offset
+        defer { scratch.offset = saved_off }
+        let partial_bytes = b_u64 * nb_u64 * 4u64
+        let partial_vals = scratch.alloc(partial_bytes)?
+        let partial_idxs = scratch.alloc(partial_bytes)?
+        let q = pack_qlinear_params(batch, head.n, head.k, 4u32, head.gs, head.k / 8u32, head.g_stride(), 0u32)
+        epm_tg(mut cmd, ctx, "qwen4_qmm_skinny8_msb4_greedy", [x_buf, msb_buf, head.s, head.b, partial_vals, partial_idxs], q, nb_u64, 1u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [partial_vals, partial_idxs, out_idxs_buf, out_idxs_buf], params_16([batch, head.n, num_blocks, 0u32]), 1u64, b_u64, 256u64, 1u64)?
+        return
+    }
+
     let rows_per_block = if use_msb4 { 8u32 } else { 16u32 }
-    let num_blocks = (shortlist_len + rows_per_block - 1u32) / rows_per_block
+    let num_blocks = (head.n + rows_per_block - 1u32) / rows_per_block
     let nb_u64 = num_blocks.to_u64()
 
     let w_buf = if use_msb4 { match msb { .Some(b) => b, .None => head.w } } else { head.w }
@@ -565,6 +576,7 @@ pub fn encode_shortlist_greedy_head(
     let partial_bytes = b_u64 * nb_u64 * 4u64
     let partial_vals = scratch.alloc(partial_bytes)?
     let partial_idxs = scratch.alloc(partial_bytes)?
+    let partial_sums = scratch.alloc(partial_bytes)?
 
     let x_rb = head.k.to_u64() * 2u64
     let p_rb = nb_u64 * 4u64
@@ -574,34 +586,35 @@ pub fn encode_shortlist_greedy_head(
         let chunk = if rem >= 4u32 { 4u32 } else { rem }
         let pso = if use_msb4 {
             match chunk {
-                1u32 => "qwen4_msb4_shortlist_greedy_m1",
-                2u32 => "qwen4_msb4_shortlist_greedy_m2",
-                3u32 => "qwen4_msb4_shortlist_greedy_m3",
-                _ => "qwen4_msb4_shortlist_greedy_m4",
+                1u32 => "qwen4_msb4_vocab_greedy_prob_m1",
+                2u32 => "qwen4_msb4_vocab_greedy_prob_m2",
+                3u32 => "qwen4_msb4_vocab_greedy_prob_m3",
+                _ => "qwen4_msb4_vocab_greedy_prob_m4",
             }
         } else {
             match chunk {
-                1u32 => "qwen4_q6_shortlist_greedy_m1",
-                2u32 => "qwen4_q6_shortlist_greedy_m2",
-                3u32 => "qwen4_q6_shortlist_greedy_m3",
-                _ => "qwen4_q6_shortlist_greedy_m4",
+                1u32 => "qwen4_q6_vocab_greedy_prob_m1",
+                2u32 => "qwen4_q6_vocab_greedy_prob_m2",
+                3u32 => "qwen4_q6_vocab_greedy_prob_m3",
+                _ => "qwen4_q6_vocab_greedy_prob_m4",
             }
         }
         let d_u64 = done.to_u64()
         let c_u64 = chunk.to_u64()
-        let sp = params_32([chunk, head.n, head.k, shortlist_len, w_stride, g_stride, num_blocks, 0u32])
+        let sp = params_32([chunk, head.n, head.k, w_stride, g_stride, num_blocks, 0u32, 0u32])
         epm_tg(
             mut cmd, ctx, pso,
             [
-                x_buf.slice(d_u64 * x_rb, c_u64 * x_rb), w_buf, head.s, head.b, shortlist_buf,
+                x_buf.slice(d_u64 * x_rb, c_u64 * x_rb), w_buf, head.s, head.b,
                 partial_vals.slice(d_u64 * p_rb, c_u64 * p_rb), partial_idxs.slice(d_u64 * p_rb, c_u64 * p_rb),
+                partial_sums.slice(d_u64 * p_rb, c_u64 * p_rb),
             ],
             sp, nb_u64, 1u64, 32u64, 4u64,
         )?
         done += chunk
     }
-    let stage2_p = params_16([batch, shortlist_len, num_blocks, write_vals])
-    epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [partial_vals, partial_idxs, out_idxs_buf, out_vals_ref], stage2_p, 1u64, b_u64, 256u64, 1u64)?
+    let stage2_p = params_16([batch, head.n, num_blocks, write_probs])
+    epm_tg(mut cmd, ctx, "qwen4_argmax_prob_stage2", [partial_vals, partial_idxs, partial_sums, out_idxs_buf, out_probs_ref], stage2_p, 1u64, b_u64, 256u64, 1u64)?
 }
 
 // ============================================================================
@@ -862,260 +875,14 @@ test "live metal GPU: qwen4_qmm_skinny8_q6_greedy matches qmm_skinny8_q6 + argma
     }
 }
 
-test "live metal GPU: qwen4_q6_shortlist_greedy matches full q6_greedy to 0-ULP (M=1,2,3,4 + tie-break)" {
-    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let ctx = qwen4_metal.MetalContext.init()?
-        defer ctx.destroy()
-        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
-
-        let k_dim = 128u32
-        let vocab = 512u32
-        let gs = 64u32
-        let kw = ((k_dim / 16u32) * 3u32).to_u64()
-        let kg = (k_dim / gs).to_u64()
-        let w_buf = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
-        let s_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let b_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let x_buf = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
-        let full_ids = ctx.alloc_shared(16u64)?
-        let full_vals = ctx.alloc_shared(16u64)?
-        let sl_ids = ctx.alloc_shared(16u64)?
-        let sl_vals = ctx.alloc_shared(16u64)?
-        let sl_table = ctx.alloc_shared(vocab.to_u64() * 4u64)?
-        defer {
-            w_buf.free()
-            s_buf.free()
-            b_buf.free()
-            x_buf.free()
-            full_ids.free()
-            full_vals.free()
-            sl_ids.free()
-            sl_vals.free()
-            sl_table.free()
-        }
-
-        let st = 0xCAFE_BABE_1357_2468u64
-        for r in 0u64..vocab.to_u64() {
-            let rw = Vec.with_capacity<i32>(kw)
-            for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
-            let rs = Vec.with_capacity<u16>(kg)
-            let rb = Vec.with_capacity<u16>(kg)
-            for _ in 0u64..kg {
-                let v = epm_test_lcg(mut st)
-                rs.push(f32_to_bf16_rne((((v >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.001f32))
-                rb.push(f32_to_bf16_rne((((v >> 32u64) & 255u64).to_f32() - 128.0f32) * 0.005f32))
-            }
-            w_buf.write_i32_slice(r * kw * 4u64, rw.view_of())?
-            s_buf.write_u16_slice(r * kg * 2u64, rs.view_of())?
-            b_buf.write_u16_slice(r * kg * 2u64, rb.view_of())?
-        }
-
-        let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
-        let x_host = Vec.with_capacity<u16>(4u64 * k_dim.to_u64())
-        for _ in 0u64..(4u64 * k_dim.to_u64()) {
-            x_host.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.02f32))
-        }
-        x_buf.write_u16_slice(0u64, x_host.view_of())?
-
-        let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?
-        defer scratch.free()
-
-        // Run full greedy for M=4 first to learn true argmax rows, then construct a non-multiple-of-8
-        // unsorted shortlist (S=137) containing all 4 true argmaxes plus a reverse-order exact tie!
-        let cmd_ref = ctx.begin_batch()?
-        encode_greedy_head(mut cmd_ref, ctx, mut scratch, x_buf.as_ref(), full_ids.as_ref(), .Some(full_vals.as_ref()), 4u32, vocab, .Some(ql))?
-        let _ = cmd_ref.commit_and_wait()?
-        scratch.reset()
-        let want_ids: [i32; 4] = [-1i32; 4]
-        let want_vals: [f32; 4] = [0.0f32; 4]
-        full_ids.read_i32_slice(0u64, mut want_ids)?
-        full_vals.read_f32_slice(0u64, mut want_vals)?
-
-        let sl_host = Vec.with_capacity<i32>(137u64)
-        for i in 0u32..128u32 { sl_host.push((127u32 - i).to_i32()) }
-        for r in 0u64..4u64 { sl_host.push(want_ids[r]) }
-        for extra in [200i32, 311i32, 419i32, 505i32, 511i32] { sl_host.push(extra) }
-        assert sl_host.len() == 137u64
-        sl_table.write_i32_slice(0u64, sl_host.view_of())?
-
-        for m_u32 in [1u32, 2u32, 3u32, 4u32] {
-            let m_u64 = m_u32.to_u64()
-            let cmd = ctx.begin_batch()?
-            encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), full_ids.as_ref(), .Some(full_vals.as_ref()), m_u32, vocab, .Some(ql))?
-            encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, ql, x_buf.as_ref(), sl_table.as_ref(), 137u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32)?
-            let _ = cmd.commit_and_wait()?
-            assert scratch.offset == 0u64
-
-            let f_ids = Vec.filled<i32>(m_u64, -1i32)
-            let s_ids = Vec.filled<i32>(m_u64, -2i32)
-            let f_vals = Vec.filled<f32>(m_u64, 0.0f32)
-            let s_vals = Vec.filled<f32>(m_u64, 0.0f32)
-            full_ids.read_i32_slice(0u64, mut f_ids)?
-            sl_ids.read_i32_slice(0u64, mut s_ids)?
-            full_vals.read_f32_slice(0u64, mut f_vals)?
-            sl_vals.read_f32_slice(0u64, mut s_vals)?
-            assert f_ids == s_ids
-            for r in 0u64..m_u64 {
-                assert std.f32.to_bits(f_vals[r]) == std.f32.to_bits(s_vals[r])
-            }
-        }
-
-        // Exact tie-breaking test: duplicate row 10 into row 400 and place 400 BEFORE 10 in shortlist;
-        // smaller original vocab ID (10) must still win identically to full vocab scan.
-        let r10_w = Vec.filled<i32>(kw, 0i32)
-        let r10_s = Vec.filled<u16>(kg, 0u16)
-        let r10_b = Vec.filled<u16>(kg, 0u16)
-        w_buf.read_i32_slice(10u64 * kw * 4u64, mut r10_w)?
-        s_buf.read_u16_slice(10u64 * kg * 2u64, mut r10_s)?
-        b_buf.read_u16_slice(10u64 * kg * 2u64, mut r10_b)?
-        w_buf.write_i32_slice(400u64 * kw * 4u64, r10_w.view_of())?
-        s_buf.write_u16_slice(400u64 * kg * 2u64, r10_s.view_of())?
-        b_buf.write_u16_slice(400u64 * kg * 2u64, r10_b.view_of())?
-        let tie_list: [i32; 2] = [400i32, 10i32]
-        sl_table.write_i32_slice(0u64, tie_list)?
-        let cmd_tie = ctx.begin_batch()?
-        encode_shortlist_greedy_head(mut cmd_tie, ctx, mut scratch, ql, x_buf.as_ref(), sl_table.as_ref(), 2u32, sl_ids.as_ref(), .None, 1u32)?
-        let _ = cmd_tie.commit_and_wait()?
-        let tie_out: [i32; 1] = [-1i32]
-        sl_ids.read_i32_slice(0u64, mut tie_out)?
-        assert tie_out[0u64] == 10i32
-    }
-}
-
-test "live metal GPU: qwen4_msb4_shortlist_greedy matches brute-force Q4-midpoint shortlist to 0-ULP (M=1..4 + tie-break)" {
-    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let ctx = qwen4_metal.MetalContext.init()?
-        defer ctx.destroy()
-        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
-
-        let k_dim = 128u32
-        let vocab = 512u32
-        let gs = 64u32
-        let kw = ((k_dim / 16u32) * 3u32).to_u64()
-        let kg = (k_dim / gs).to_u64()
-        let w_buf = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
-        let s_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let b_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let s4_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let b4_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        let msb_buf = ctx.alloc_shared(vocab.to_u64() * (k_dim / 2u32).to_u64())?
-        let x_buf = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
-        let ref_logits = ctx.alloc_shared(4u64 * vocab.to_u64() * 2u64)?
-        let sl_ids = ctx.alloc_shared(16u64)?
-        let sl_vals = ctx.alloc_shared(16u64)?
-        let sl_table = ctx.alloc_shared(vocab.to_u64() * 4u64)?
-        defer {
-            w_buf.free(); s_buf.free(); b_buf.free(); s4_buf.free(); b4_buf.free()
-            msb_buf.free(); x_buf.free(); ref_logits.free()
-            sl_ids.free(); sl_vals.free(); sl_table.free()
-        }
-
-        let st = 0x9E37_79B9_7F4A_7C15u64
-        for r in 0u64..vocab.to_u64() {
-            let rw = Vec.with_capacity<i32>(kw)
-            for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
-            let rs = Vec.with_capacity<u16>(kg); let rb = Vec.with_capacity<u16>(kg)
-            let rs4 = Vec.with_capacity<u16>(kg); let rb4 = Vec.with_capacity<u16>(kg)
-            for _ in 0u64..kg {
-                let v = epm_test_lcg(mut st)
-                // Use power-of-2-friendly scales so f32(4*s) and f32(b+1.5*s) are exact in BF16 for 0-ULP Q4 comparison.
-                let sf = ((((v >> 40u64) & 31u64).to_i32() - 16i32).to_f32()) * 0.00390625f32
-                let bf = ((((v >> 32u64) & 31u64).to_i32() - 16i32).to_f32()) * 0.0078125f32
-                rs.push(f32_to_bf16_rne(sf)); rb.push(f32_to_bf16_rne(bf))
-                let s_ex = bf16_to_f32_bits(f32_to_bf16_rne(sf))
-                let b_ex = bf16_to_f32_bits(f32_to_bf16_rne(bf))
-                rs4.push(f32_to_bf16_rne(4.0f32 * s_ex)); rb4.push(f32_to_bf16_rne(b_ex + 1.5f32 * s_ex))
-            }
-            w_buf.write_i32_slice(r * kw * 4u64, rw.view_of())?
-            s_buf.write_u16_slice(r * kg * 2u64, rs.view_of())?
-            b_buf.write_u16_slice(r * kg * 2u64, rb.view_of())?
-            s4_buf.write_u16_slice(r * kg * 2u64, rs4.view_of())?
-            b4_buf.write_u16_slice(r * kg * 2u64, rb4.view_of())?
-        }
-
-        // Pack MSB-4 via qwen4_head_pack_msb4
-        let n_blks = vocab * (k_dim / 16u32)
-        let cmd_pk = ctx.begin_batch()?
-        epm_tg(mut cmd_pk, ctx, "qwen4_head_pack_msb4", [w_buf.as_ref(), msb_buf.as_ref()], params_16([n_blks, 0u32, 0u32, 0u32]), ceil_div_u64(n_blks.to_u64(), 256u64), 1u64, 256u64, 1u64)?
-        let _ = cmd_pk.commit_and_wait()?
-
-        let x_host = Vec.with_capacity<u16>(4u64 * k_dim.to_u64())
-        for _ in 0u64..(4u64 * k_dim.to_u64()) {
-            x_host.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.02f32))
-        }
-        x_buf.write_u16_slice(0u64, x_host.view_of())?
-
-        let ql_q6 = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
-        let ql_q4_ref = QLinearWeights { w: msb_buf.as_ref(), s: s4_buf.as_ref(), b: b4_buf.as_ref(), n: vocab, k: k_dim, bits: 4u32, gs }
-        let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?; defer scratch.free()
-
-        // Compute brute-force Q4-midpoint logits over all 512 vocab rows via encode_qlinear(Q4_g64)
-        let cmd_ref = ctx.begin_batch()?
-        encode_qlinear(mut cmd_ref, ctx, ql_q4_ref, x_buf.as_ref(), ref_logits.as_ref(), 4u32)?
-        let _ = cmd_ref.commit_and_wait()?
-        let logits_all = Vec.filled<u16>(4u64 * vocab.to_u64(), 0u16)
-        ref_logits.read_u16_slice(0u64, mut logits_all)?
-
-        // Unsorted non-multiple-of-8 shortlist (S=137)
-        let sl_host = Vec.with_capacity<i32>(137u64)
-        for i in 0u32..137u32 { sl_host.push(((i * 3u32 + 17u32) % vocab).to_i32()) }
-        sl_table.write_i32_slice(0u64, sl_host.view_of())?
-
-        // Compute CPU exact reference argmax over the 137 shortlist entries
-        let ref_best_i: [i32; 4] = [-1i32; 4]
-        let ref_best_v: [f32; 4] = [0.0f32; 4]
-        for r in 0u64..4u64 {
-            for s_idx in 0u64..137u64 {
-                let vid = sl_host[s_idx]
-                let v = bf16_to_f32_bits(logits_all[r * vocab.to_u64() + vid.to_u64()])
-                if ref_best_i[r] < 0i32 || v > ref_best_v[r] || (v == ref_best_v[r] && vid < ref_best_i[r]) {
-                    ref_best_v[r] = v; ref_best_i[r] = vid
-                }
-            }
-        }
-
-        for m_u32 in [1u32, 2u32, 3u32, 4u32] {
-            let m_u64 = m_u32.to_u64()
-            let cmd = ctx.begin_batch()?
-            encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 137u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32, .Some(msb_buf.as_ref()))?
-            let _ = cmd.commit_and_wait()?
-            assert scratch.offset == 0u64
-            let got_i = Vec.filled<i32>(m_u64, -1i32); let got_v = Vec.filled<f32>(m_u64, 0.0f32)
-            sl_ids.read_i32_slice(0u64, mut got_i)?; sl_vals.read_f32_slice(0u64, mut got_v)?
-            for r in 0u64..m_u64 {
-                assert got_i[r] == ref_best_i[r]
-                assert std.f32.to_bits(got_v[r]) == std.f32.to_bits(ref_best_v[r])
-            }
-        }
-
-        // Tie-breaking: duplicate row 10 into row 400 and place 400 BEFORE 10 -> 10 must win.
-        let r10_m = Vec.filled<i32>((k_dim / 8u32).to_u64(), 0i32)
-        let r10_s = Vec.filled<u16>(kg, 0u16); let r10_b = Vec.filled<u16>(kg, 0u16)
-        msb_buf.read_i32_slice(10u64 * (k_dim / 2u32).to_u64(), mut r10_m)?
-        s_buf.read_u16_slice(10u64 * kg * 2u64, mut r10_s)?
-        b_buf.read_u16_slice(10u64 * kg * 2u64, mut r10_b)?
-        msb_buf.write_i32_slice(400u64 * (k_dim / 2u32).to_u64(), r10_m.view_of())?
-        s_buf.write_u16_slice(400u64 * kg * 2u64, r10_s.view_of())?
-        b_buf.write_u16_slice(400u64 * kg * 2u64, r10_b.view_of())?
-        let tie_list: [i32; 2] = [400i32, 10i32]
-        sl_table.write_i32_slice(0u64, tie_list)?
-        let cmd_tie = ctx.begin_batch()?
-        encode_shortlist_greedy_head(mut cmd_tie, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 2u32, sl_ids.as_ref(), .None, 1u32, .Some(msb_buf.as_ref()))?
-        let _ = cmd_tie.commit_and_wait()?
-        let tie_out: [i32; 1] = [-1i32]
-        sl_ids.read_i32_slice(0u64, mut tie_out)?
-        assert tie_out[0u64] == 10i32
-    }
-}
-
-test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M=1..4, OOB ID, tie-break, NaN)" {
+test "live metal GPU: full-vocab MSB-4 & Q6 greedy + exact online-softmax prob parity (K=2048, M=1..4, NaN)" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
         let ctx = qwen4_metal.MetalContext.init()?
         defer ctx.destroy()
         ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
 
         let k_dim = 2048u32
-        let vocab = 512u32
+        let vocab = 509u32 // intentionally non-multiple of 16 to cover partial tail blocks
         let gs = 64u32
         let kw = ((k_dim / 16u32) * 3u32).to_u64()
         let kg = (k_dim / gs).to_u64()
@@ -1128,13 +895,12 @@ test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M
         let x_buf = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
         let ref_q4 = ctx.alloc_shared(4u64 * vocab.to_u64() * 2u64)?
         let ref_q6 = ctx.alloc_shared(4u64 * vocab.to_u64() * 2u64)?
-        let sl_ids = ctx.alloc_shared(16u64)?
-        let sl_vals = ctx.alloc_shared(16u64)?
-        let sl_table = ctx.alloc_shared(vocab.to_u64() * 4u64)?
+        let out_ids = ctx.alloc_shared(16u64)?
+        let out_probs = ctx.alloc_shared(16u64)?
         defer {
             w_buf.free(); s_buf.free(); b_buf.free(); s4_buf.free(); b4_buf.free()
             msb_buf.free(); x_buf.free(); ref_q4.free(); ref_q6.free()
-            sl_ids.free(); sl_vals.free(); sl_table.free()
+            out_ids.free(); out_probs.free()
         }
 
         let st = 0x51A7_CAFE_BEEF_1024u64
@@ -1159,7 +925,7 @@ test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M
             b4_buf.write_u16_slice(r * kg * 2u64, rb4.view_of())?
         }
 
-        // Plant a NaN scale in row 77 to verify NaN rows are safely ignored by both MSB-4 and Q6 paths.
+        // Plant a NaN scale in row 77 to verify NaN rows are safely ignored in both argmax and softmax sum.
         s_buf.write_u16_slice(77u64 * kg * 2u64, [0x7FC0u16])?
         s4_buf.write_u16_slice(77u64 * kg * 2u64, [0x7FC0u16])?
 
@@ -1185,67 +951,98 @@ test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M
         let l4 = Vec.filled<u16>(4u64 * vocab.to_u64(), 0u16); ref_q4.read_u16_slice(0u64, mut l4)?
         let l6 = Vec.filled<u16>(4u64 * vocab.to_u64(), 0u16); ref_q6.read_u16_slice(0u64, mut l6)?
 
-        // Unsorted non-multiple-of-16 shortlist (S=277) including NaN row 77 and OOB ID 999.
-        let sl_host = Vec.with_capacity<i32>(277u64)
-        sl_host.push(77i32)
-        sl_host.push(999i32)
-        for i in 0u32..275u32 { sl_host.push(((i * 5u32 + 13u32) % vocab).to_i32()) }
-        sl_table.write_i32_slice(0u64, sl_host.view_of())?
-
-        let ref4_i: [i32; 4] = [-1i32; 4]; let ref4_v: [f32; 4] = [0.0f32; 4]
-        let ref6_i: [i32; 4] = [-1i32; 4]; let ref6_v: [f32; 4] = [0.0f32; 4]
+        let ref4_i: [i32; 4] = [-1i32; 4]; let ref4_p: [f32; 4] = [0.0f32; 4]
+        let ref6_i: [i32; 4] = [-1i32; 4]; let ref6_p: [f32; 4] = [0.0f32; 4]
         for r in 0u64..4u64 {
-            for s_idx in 0u64..277u64 {
-                let vid = sl_host[s_idx]
-                if vid < 0i32 || vid.to_u32() >= vocab || vid == 77i32 { continue }
-                let v4 = bf16_to_f32_bits(l4[r * vocab.to_u64() + vid.to_u64()])
-                if ref4_i[r] < 0i32 || v4 > ref4_v[r] || (v4 == ref4_v[r] && vid < ref4_i[r]) { ref4_v[r] = v4; ref4_i[r] = vid }
-                let v6 = bf16_to_f32_bits(l6[r * vocab.to_u64() + vid.to_u64()])
-                if ref6_i[r] < 0i32 || v6 > ref6_v[r] || (v6 == ref6_v[r] && vid < ref6_i[r]) { ref6_v[r] = v6; ref6_i[r] = vid }
+            let (m4, m6) = (-1e30f32, -1e30f32)
+            for vid in 0u64..vocab.to_u64() {
+                if vid == 77u64 { continue }
+                let v4 = bf16_to_f32_bits(l4[r * vocab.to_u64() + vid])
+                if ref4_i[r] < 0i32 || v4 > m4 { m4 = v4; ref4_i[r] = vid.to_i32() }
+                let v6 = bf16_to_f32_bits(l6[r * vocab.to_u64() + vid])
+                if ref6_i[r] < 0i32 || v6 > m6 { m6 = v6; ref6_i[r] = vid.to_i32() }
             }
+            let (s4, s6) = (0.0f64, 0.0f64)
+            for vid in 0u64..vocab.to_u64() {
+                if vid == 77u64 { continue }
+                s4 += std.f64.exp((bf16_to_f32_bits(l4[r * vocab.to_u64() + vid]) - m4).to_f64())
+                s6 += std.f64.exp((bf16_to_f32_bits(l6[r * vocab.to_u64() + vid]) - m6).to_f64())
+            }
+            ref4_p[r] = (1.0f64 / s4).to_f32()
+            ref6_p[r] = (1.0f64 / s6).to_f32()
         }
 
         for m_u32 in [1u32, 2u32, 3u32, 4u32] {
             let m_u64 = m_u32.to_u64()
             let cmd = ctx.begin_batch()?
-            encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 277u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32, .Some(msb_buf.as_ref()))?
+            encode_vocab_greedy_head_prob(mut cmd, ctx, mut scratch, ql_q6, x_buf.as_ref(), out_ids.as_ref(), .Some(out_probs.as_ref()), m_u32, .Some(msb_buf.as_ref()))?
             let _ = cmd.commit_and_wait()?
             assert scratch.offset == 0u64
-            let gi = Vec.filled<i32>(m_u64, -1i32); let gv = Vec.filled<f32>(m_u64, 0.0f32)
-            sl_ids.read_i32_slice(0u64, mut gi)?; sl_vals.read_f32_slice(0u64, mut gv)?
+            let gi = Vec.filled<i32>(m_u64, -1i32); let gp = Vec.filled<f32>(m_u64, 0.0f32)
+            out_ids.read_i32_slice(0u64, mut gi)?; out_probs.read_f32_slice(0u64, mut gp)?
             for r in 0u64..m_u64 {
                 assert gi[r] == ref4_i[r]
-                assert std.f32.to_bits(gv[r]) == std.f32.to_bits(ref4_v[r])
+                let diff = if gp[r] > ref4_p[r] { gp[r] - ref4_p[r] } else { ref4_p[r] - gp[r] }
+                assert diff < 1e-4f32
             }
 
             let cmd6 = ctx.begin_batch()?
-            encode_shortlist_greedy_head(mut cmd6, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 277u32, sl_ids.as_ref(), .Some(sl_vals.as_ref()), m_u32)?
+            encode_vocab_greedy_head_prob(mut cmd6, ctx, mut scratch, ql_q6, x_buf.as_ref(), out_ids.as_ref(), .Some(out_probs.as_ref()), m_u32)?
             let _ = cmd6.commit_and_wait()?
             assert scratch.offset == 0u64
-            sl_ids.read_i32_slice(0u64, mut gi)?; sl_vals.read_f32_slice(0u64, mut gv)?
+            out_ids.read_i32_slice(0u64, mut gi)?; out_probs.read_f32_slice(0u64, mut gp)?
             for r in 0u64..m_u64 {
                 assert gi[r] == ref6_i[r]
-                assert std.f32.to_bits(gv[r]) == std.f32.to_bits(ref6_v[r])
+                let diff = if gp[r] > ref6_p[r] { gp[r] - ref6_p[r] } else { ref6_p[r] - gp[r] }
+                assert diff < 1e-4f32
             }
         }
+    }
+}
 
-        // Reverse-order tie-break on K=2048 MSB-4 M=2 (uint4 fast path): duplicate row 25 -> 480, place [480, 25] -> 25 wins.
-        let r25_m = Vec.filled<i32>((k_dim / 8u32).to_u64(), 0i32)
-        let r25_s = Vec.filled<u16>(kg, 0u16); let r25_b = Vec.filled<u16>(kg, 0u16)
-        msb_buf.read_i32_slice(25u64 * (k_dim / 2u32).to_u64(), mut r25_m)?
-        s_buf.read_u16_slice(25u64 * kg * 2u64, mut r25_s)?
-        b_buf.read_u16_slice(25u64 * kg * 2u64, mut r25_b)?
-        msb_buf.write_i32_slice(480u64 * (k_dim / 2u32).to_u64(), r25_m.view_of())?
-        s_buf.write_u16_slice(480u64 * kg * 2u64, r25_s.view_of())?
-        b_buf.write_u16_slice(480u64 * kg * 2u64, r25_b.view_of())?
-        let tie_list: [i32; 3] = [77i32, 480i32, 25i32]
-        sl_table.write_i32_slice(0u64, tie_list)?
-        let cmd_t = ctx.begin_batch()?
-        encode_shortlist_greedy_head(mut cmd_t, ctx, mut scratch, ql_q6, x_buf.as_ref(), sl_table.as_ref(), 3u32, sl_ids.as_ref(), .None, 2u32, .Some(msb_buf.as_ref()))?
-        let _ = cmd_t.commit_and_wait()?
-        let tout: [i32; 2] = [-1i32; 2]
-        sl_ids.read_i32_slice(0u64, mut tout)?
-        assert tout[0u64] == 25i32 && tout[1u64] == 25i32
+test "live metal GPU: 248320 rows, Q6 and midpoint winners differ, M=1..4" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [embed_ple_mtp_kernel_names()])?
+        let n = 248_320u64
+        let w = ctx.alloc_shared(n * 48u64)?
+        let high = ctx.alloc_shared(n * 32u64)?
+        let s = ctx.alloc_shared(n * 2u64)?
+        let b = ctx.alloc_shared(n * 2u64)?
+        let x = ctx.alloc_shared(4u64 * 64u64 * 2u64)?
+        let ids = ctx.alloc_shared(16u64)?
+        let probs = ctx.alloc_shared(16u64)?
+        defer { w.free(); high.free(); s.free(); b.free(); x.free(); ids.free(); probs.free() }
+        w.zero_cpu(); high.zero_cpu(); s.zero_cpu(); b.zero_cpu()
+        fill_buf_u16_const(x, f32_to_bf16_rne(0.015625f32))
+        s.write_u16_slice(0u64, [0x3F80u16])?
+        b.write_u16_slice((n - 1u64) * 2u64, [0x3F80u16])?
+        let q = QLinearWeights { w: w.as_ref(), s: s.as_ref(), b: b.as_ref(), n: n.to_u32(), k: 64u32, bits: 6u32, gs: 64u32 }
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 2_097_152u64)?
+        defer scratch.free()
+        let e = std.f64.exp(1.0f64)
+        let h = std.f64.exp(1.5f64)
+        let first: [u32; 2] = [0u32; 2]
+        for m in [1u32, 2u32, 3u32, 4u32] {
+            for midpoint in [false, true] {
+                let msb: Option<qwen4_metal.BufferRef> = if midpoint { .Some(high.as_ref()) } else { .None }
+                let cmd = ctx.begin_batch()?
+                encode_vocab_greedy_head_prob(mut cmd, ctx, mut scratch, q, x.as_ref(), ids.as_ref(), .Some(probs.as_ref()), m, msb)?
+                let _ = cmd.commit_and_wait()?
+                let got = Vec.filled<i32>(m.to_u64(), -1i32)
+                let p = Vec.filled<f32>(m.to_u64(), 0.0f32)
+                ids.read_i32_slice(0u64, mut got)?; probs.read_f32_slice(0u64, mut p)?
+                let winner = if midpoint { 0i32 } else { 248_319i32 }
+                let expected = if midpoint { h / (248318.0f64 + e + h) } else { e / (248319.0f64 + e) }
+                let i = if midpoint { 1u64 } else { 0u64 }
+                if m == 1u32 { first[i] = std.f32.to_bits(p[0u64]) }
+                for r in 0u64..m.to_u64() {
+                    assert got[r] == winner && abs_f32(p[r] - expected.to_f32()) < 1e-9f32
+                    assert std.f32.to_bits(p[r]) == first[i]
+                }
+            }
+        }
     }
 }
 
@@ -1410,6 +1207,62 @@ test "live metal GPU: Wave-18b qwen4_gather_last_rows (uint4, ushort4, scalar, B
                     assert got[b * c_u64 + c] == sh[sr * c_u64 + c]
                 }
             }
+        }
+    }
+}
+
+test "live metal GPU: qwen4_qmm_skinny8_msb4_greedy matches qwen4_msb4_vocab_greedy_prob (M=2 & M=4)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal", "qlinear.metal"], [embed_ple_mtp_kernel_names(), qlinear_kernel_names()])?
+
+        let (vocab, k_dim) = (256u32, 128u32)
+        let (v_u64, k_u64) = (vocab.to_u64(), k_dim.to_u64())
+        let w_msb = ctx.alloc_shared(v_u64 * (k_u64 / 2u64))?
+        let w_q6 = ctx.alloc_shared(v_u64 * (k_u64 / 16u64) * 12u64)?
+        let sc = ctx.alloc_shared(v_u64 * (k_u64 / 64u64) * 2u64)?
+        let bi = ctx.alloc_shared(v_u64 * (k_u64 / 64u64) * 2u64)?
+        let x_buf = ctx.alloc_shared(4u64 * k_u64 * 2u64)?
+        let out_fast = ctx.alloc_shared(16u64)?
+        let out_prob_ids = ctx.alloc_shared(16u64)?
+        let out_probs = ctx.alloc_shared(16u64)?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 256u64 * 1024u64)?
+        defer {
+            w_msb.free(); w_q6.free(); sc.free(); bi.free()
+            x_buf.free(); out_fast.free(); out_prob_ids.free(); out_probs.free(); scratch.free()
+        }
+
+        let st = 0x5EED123456789ABCu64
+        let wm_bytes = Vec.with_capacity<u8>(v_u64 * (k_u64 / 2u64))
+        for _ in 0u64..(v_u64 * (k_u64 / 2u64)) { wm_bytes.push(((epm_test_lcg(mut st) >> 48u64) & 0xFFu64).to_u8()) }
+        w_msb.write_u8_slice(0u64, wm_bytes.view_of())?
+        let sc_v = Vec.with_capacity<u16>(v_u64 * (k_u64 / 64u64))
+        let bi_v = Vec.with_capacity<u16>(v_u64 * (k_u64 / 64u64))
+        for _ in 0u64..(v_u64 * (k_u64 / 64u64)) {
+            sc_v.push(f32_to_bf16_rne(0.01f32 + (((epm_test_lcg(mut st) >> 48u64) & 15u64).to_f32() * 0.002f32)))
+            bi_v.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 48u64) & 31u64).to_f32() - 16.0f32) * 0.01f32))
+        }
+        sc.write_u16_slice(0u64, sc_v.view_of())?; bi.write_u16_slice(0u64, bi_v.view_of())?
+        let x_v = Vec.with_capacity<u16>(4u64 * k_u64)
+        for r in 0u64..4u64 {
+            for c in 0u64..k_u64 {
+                let v = ((((epm_test_lcg(mut st) >> 44u64) & 63u64).to_f32() - 32.0f32) * 0.05f32) + (if c == r * 7u64 { 2.0f32 } else { 0.0f32 })
+                x_v.push(f32_to_bf16_rne(v))
+            }
+        }
+        x_buf.write_u16_slice(0u64, x_v.view_of())?
+
+        let head = QLinearWeights { w: w_q6.as_ref(), s: sc.as_ref(), b: bi.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs: 64u32 }
+        for batch in [2u32, 4u32] {
+            let cmd = ctx.begin_batch()?
+            encode_vocab_greedy_head_prob(mut cmd, ctx, mut scratch, head, x_buf.as_ref(), out_fast.as_ref(), .None, batch, .Some(w_msb.as_ref()))?
+            encode_vocab_greedy_head_prob(mut cmd, ctx, mut scratch, head, x_buf.as_ref(), out_prob_ids.as_ref(), .Some(out_probs.as_ref()), batch, .Some(w_msb.as_ref()))?
+            let _ = cmd.commit_and_wait()?
+            let id_f = Vec.filled<i32>(batch.to_u64(), -1i32)
+            let id_p = Vec.filled<i32>(batch.to_u64(), -2i32)
+            out_fast.read_i32_slice(0u64, mut id_f)?; out_prob_ids.read_i32_slice(0u64, mut id_p)?
+            assert id_f == id_p
         }
     }
 }
