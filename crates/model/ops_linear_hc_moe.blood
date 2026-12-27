@@ -1024,3 +1024,118 @@ test "live metal GPU: M=10,12,16 skinny16 (Q8/fused4/Q6/Q6-greedy) & zinc_route_
         }
     }
 }
+
+test "live metal GPU: Wave-15 Q6 greedy (M=1,2,4,6,8,10,12,16), half4-FMA parity & extreme overflow rescue" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+
+        let st = 0x9E37_79B9_7F4A_7C15u64
+        let vocab = 1027u32; let k_dim = 2048u32
+        let x16 = ctx.alloc_shared(16u64 * k_dim.to_u64() * 2u64)?
+        st = ql_test_fill_rand_bf16(x16, 16u64 * k_dim.to_u64(), 1.1f32, mut st)?
+        let (wq6, st1) = ql_test_alloc_rand_q(ctx, vocab, k_dim, 6u32, 64u32, mut st)?
+        let (wq8, _) = ql_test_alloc_rand_q(ctx, 131u32, k_dim, 8u32, 64u32, mut st1)?
+        let y_ref = ctx.alloc_shared(16u64 * vocab.to_u64() * 2u64)?
+        let y_got = ctx.alloc_shared(16u64 * vocab.to_u64() * 2u64)?
+        let ref_ids = ctx.alloc_shared(64u64)?; let grd_ids = ctx.alloc_shared(64u64)?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8u64 * 1024u64 * 1024u64)?
+        defer { free_qws([wq6, wq8]); free_bufs([x16, y_ref, y_got, ref_ids, grd_ids]); scratch.free() }
+
+        // Plant distinct realistic winners across all 16 rows for unambiguous 100% top-1 check.
+        let x_ptr = std.ffi.MutPtr.from_raw<u16>(x16.ptr.raw())
+        let w_ptr = std.ffi.MutPtr.from_raw<i32>(wq6.w.ptr.raw())
+        let s_ptr = std.ffi.MutPtr.from_raw<u16>(wq6.s.ptr.raw())
+        let b_ptr = std.ffi.MutPtr.from_raw<u16>(wq6.b.ptr.raw())
+        for r in 0u64..16u64 {
+            let target = 13u64 + r * 61u64; let g = (r * 2u64) % 32u64
+            for j in 0u64..64u64 { x_ptr.write_at(r * 2048u64 + g * 64u64 + j, f32_to_bf16_rne(1.6f32)) }
+            for j in 0u64..12u64 { w_ptr.write_at(target * 384u64 + g * 12u64 + j, -1i32) }
+            s_ptr.write_at(target * 32u64 + g, f32_to_bf16_rne(0.004f32))
+            b_ptr.write_at(target * 32u64 + g, 0u16)
+        }
+
+        // Exact FP32 QMV reference for all 16 rows (both Q6 vocab and Q8 linear).
+        let c_ref = ctx.begin_batch()?
+        for r in 0u64..16u64 {
+            encode_qlinear(mut c_ref, ctx, wq6.ql, x16.slice(r * 4096u64, 4096u64), y_ref.slice(r * vocab.to_u64() * 2u64, vocab.to_u64() * 2u64), 1u32)?
+        }
+        encode_argmax_248k(mut c_ref, ctx, mut scratch, y_ref.as_ref(), ref_ids.as_ref(), .None, 16u32, vocab)?
+        let _ = c_ref.commit_and_wait()?
+        let ref_top = ql_test_read_i32(ref_ids, 0u64, 16u64)?
+        let ref_log = ql_test_read_u16(y_ref, 0u64, 16u64 * vocab.to_u64())?
+
+        // 1) 100% greedy token parity + tight logits parity across M = 1, 2, 4, 6, 8, 10, 12, 16.
+        for m in [1u32, 2u32, 4u32, 6u32, 8u32, 10u32, 12u32, 16u32] {
+            let mu = m.to_u64()
+            scratch.reset(); y_got.zero_cpu()
+            let cmd = ctx.begin_batch()?
+            encode_qlinear(mut cmd, ctx, wq6.ql, x16.as_ref(), y_got.as_ref(), m)?
+            encode_greedy_head(mut cmd, ctx, mut scratch, x16.as_ref(), grd_ids.as_ref(), .None, m, vocab, .Some(wq6.ql))?
+            let _ = cmd.commit_and_wait()?
+            let got_top = ql_test_read_i32(grd_ids, 0u64, mu)?
+            for r in 0u64..mu { assert got_top[r] == ref_top[r] }
+            ql_test_check_bf16_ulp(ql_test_read_u16(y_got, 0u64, mu * vocab.to_u64())?.view_of(), ref_log.view_of()[0u64..(mu * vocab.to_u64())], 1i32, 0.01f32, 0.15f32)
+        }
+
+        // 2) Q8 skinny8/skinny16 half4-FMA parity vs M=1 FP32 QMV across M=6,8,10,12,16.
+        let y8_ref = ctx.alloc_shared(16u64 * 131u64 * 2u64)?; let y8_got = ctx.alloc_shared(16u64 * 131u64 * 2u64)?
+        defer free_bufs([y8_ref, y8_got])
+        let c8r = ctx.begin_batch()?
+        for r in 0u64..16u64 {
+            encode_qlinear(mut c8r, ctx, wq8.ql, x16.slice(r * 4096u64, 4096u64), y8_ref.slice(r * 262u64, 262u64), 1u32)?
+        }
+        let _ = c8r.commit_and_wait()?
+        let y8_rv = ql_test_read_u16(y8_ref, 0u64, 16u64 * 131u64)?
+        for m in [6u32, 8u32, 10u32, 12u32, 16u32] {
+            let mu = m.to_u64(); y8_got.zero_cpu()
+            let c8 = ctx.begin_batch()?; encode_qlinear(mut c8, ctx, wq8.ql, x16.as_ref(), y8_got.as_ref(), m)?; let _ = c8.commit_and_wait()?
+            ql_test_check_bf16_ulp(ql_test_read_u16(y8_got, 0u64, mu * 131u64)?.view_of(), y8_rv.view_of()[0u64..(mu * 131u64)], 1i32, 0.01f32, 0.05f32)
+        }
+
+        // 3) Extreme FP16 overflow rescue (|w|*64 > 65504 with BOTH X=0 and X!=0 + |x| > 65504)
+        //    + exact lowest-index tie-breaking + non-256-aligned K=192 fallback in skinny8/16_q6_greedy.
+        let n_ovf = 67u32; let k_ovf = 256u32
+        let w_ovf = ql_test_alloc_uniform(ctx, 1u64, n_ovf, k_ovf, 6u32, 64u32, 63u32, 32.0f32, 0.0f32)?
+        let x_ovf = ctx.alloc_shared(12u64 * k_ovf.to_u64() * 2u64)?; let y_ovf = ctx.alloc_shared(12u64 * n_ovf.to_u64() * 2u64)?
+        defer { free_qws([w_ovf]); free_bufs([x_ovf, y_ovf]) }
+        // Row 0: X=0 (tests 0.0h * Inf = NaN -> FP32 fallback -> exact 0.0, tie wins at idx 0!)
+        // Row 1: X[0]=1.0 (tests w=2016 where w*64=129024>65504 -> FP32 fallback -> exact 2016.0!)
+        // Row 2: X[0]=131072.0 (tests |x|>65504 -> FP32 fallback!)
+        // Make row 19 of weights slightly larger scale (64.0) so non-zero rows unambiguously pick idx 19,
+        // while row 23 ties with row 19 (lowest index 19 must win!).
+        x_ovf.zero_cpu()
+        let xo_p = std.ffi.MutPtr.from_raw<u16>(x_ovf.ptr.raw())
+        xo_p.write_at(1u64 * 256u64, f32_to_bf16_rne(1.0f32))
+        xo_p.write_at(2u64 * 256u64, f32_to_bf16_rne(131072.0f32))
+        for r in 3u64..12u64 { xo_p.write_at(r * 256u64, f32_to_bf16_rne(2.0f32)) }
+        for tie_r in [19u64, 23u64] { w_ovf.s.write_u16_slice(tie_r * 8u64, [f32_to_bf16_rne(64.0f32)])? }
+
+        for m in [8u32, 12u32] {
+            scratch.reset(); y_ovf.zero_cpu()
+            let co = ctx.begin_batch()?
+            encode_qlinear(mut co, ctx, w_ovf.ql, x_ovf.as_ref(), y_ovf.as_ref(), m)?
+            encode_greedy_head(mut co, ctx, mut scratch, x_ovf.as_ref(), grd_ids.as_ref(), .None, m, n_ovf, .Some(w_ovf.ql))?
+            let _ = co.commit_and_wait()?
+            let yv = ql_test_read_u16(y_ovf, 0u64, m.to_u64() * n_ovf.to_u64())?
+            assert yv[0u64] == f32_to_bf16_rne(0.0f32)
+            assert yv[1u64 * n_ovf.to_u64() + 0u64] == f32_to_bf16_rne(2016.0f32)
+            assert yv[1u64 * n_ovf.to_u64() + 19u64] == f32_to_bf16_rne(4032.0f32)
+            assert yv[2u64 * n_ovf.to_u64() + 19u64] == f32_to_bf16_rne(131072.0f32 * 4032.0f32)
+            let ids_o = ql_test_read_i32(grd_ids, 0u64, m.to_u64())?
+            assert ids_o[0u64] == 0i32
+            for r in 1u64..m.to_u64() { assert ids_o[r] == 19i32 }
+        }
+
+        // Non-256-aligned K=192 fallback path for skinny8_q6_greedy
+        let w192 = ql_test_alloc_uniform(ctx, 1u64, 40u32, 192u32, 6u32, 64u32, 10u32, 0.125f32, 0.0f32)?
+        let x192 = ctx.alloc_shared(6u64 * 192u64 * 2u64)?; defer { free_qws([w192]); x192.free() }
+        fill_buf_u16_const(x192, f32_to_bf16_rne(1.0f32))
+        w192.b.write_u16_slice(17u64 * 6u64, [f32_to_bf16_rne(1.0f32)])?
+        scratch.reset()
+        let c192 = ctx.begin_batch()?
+        encode_greedy_head(mut c192, ctx, mut scratch, x192.as_ref(), grd_ids.as_ref(), .None, 6u32, 40u32, .Some(w192.ql))?
+        let _ = c192.commit_and_wait()?
+        for r in 0u64..6u64 { assert ql_test_read_i32(grd_ids, 0u64, 6u64)?[r] == 17i32 }
+    }
+}
