@@ -860,8 +860,9 @@ priv fn wk_decode_work_item(
 priv linear struct RxConnStart { label: str, fd: std.os.Fd, sh: RxShared }
 
 priv fn wk_rx_conn_loop(move start: RxConnStart)
-    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, SysmonSys }
 {
+    let _ = pin_thread_for_role(.NetHot)
     let RxConnStart { label, fd, sh } = move start
     let embed_rows = EmbedRows.new()
     let active = false
@@ -888,7 +889,7 @@ priv linear struct RxListenerStart {
 }
 
 priv fn wk_rx_listener_loop(move start: RxListenerStart)
-    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks }
+    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, SysmonSys }
 {
     let RxListenerStart { label, listen_host, listen_port, upstream_host, buf_kb, qos, listener_fd, sh } = move start
     let conn_threads = Vec.new_linear<std.sys.Thread<()>>()
@@ -903,6 +904,7 @@ priv fn wk_rx_listener_loop(move start: RxListenerStart)
             if !wk_stop_requested(sh.stop) { wk_sleep_ns(WORKER_RECONNECT_SLEEP_NS) }
         }
     } else if move listener_fd is .Some(lfd) {
+        let _ = pin_thread_for_role(.Utility)
         std.sys.Stdio.eprintln("[$label] Listening on $listen_host:$listen_port (buf=${buf_kb}KiB qos=$qos)")
         while !wk_stop_requested(sh.stop) {
             let rdy = rt_poll_readable(lfd.borrow().raw_fd(), WORKER_POLL_TIMEOUT_MS)
@@ -975,7 +977,6 @@ priv fn wk_spill_worker_loop(move start: SpillWorkerStart)
 pub linear struct PipelineWorker {
     pub cfg: WorkerConfig, pub transport: HopTransport, pub bound_port: u16,
     pub model: qwen4_model.StageModel, pub io_ring: WorkerIoRing,
-    pub pipeliner: qwen4_metal.MetalPipeliner,
     priv rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>,
     priv ple_store_shared: Option<Shared<qwen4_ple.PleStore>>,
     priv ple_shadow: Shared<Mutex<PleShadowState>>,
@@ -1055,8 +1056,6 @@ pub fn PipelineWorker.start(
     let out_slots = if in_slots > IO_RING_EGRESS_SLOTS { in_slots } else { IO_RING_EGRESS_SLOTS }
     let io_ring = WorkerIoRing.alloc(model.ctx, out_slots, IO_RING_SLOT_BYTES)?
     errdefer io_ring.free()
-    let pipeliner = model.ctx.pipeliner(2u64)
-    errdefer pipeliner.close()
 
     let has_ple = model.weights.manifest.has_ple
     let ple_hidden_size = model.weights.config.hidden_size.to_u64()
@@ -1133,7 +1132,7 @@ pub fn PipelineWorker.start(
     let pfx = "r${cfg.rank}"
     PipelineWorker {
         cfg: cfg.clone(), transport: move transport, bound_port, model: move model, io_ring: move io_ring,
-        pipeliner: move pipeliner, rx_pool: move rx_pool, ple_store_shared: move ple_store_shared, ple_shadow: move ple_shadow,
+        rx_pool: move rx_pool, ple_store_shared: move ple_store_shared, ple_shadow: move ple_shadow,
         caches_by_req: Map.new<u32, qwen4_model.SequenceCache>(),
         prefix_snaps: Map.new<u32, qwen4_model.SequencePrefixSnapshot>(),
         evicted_tombstones: EvictedTombstoneRing.new(),
@@ -1292,7 +1291,6 @@ priv fn wk_fail_step_rids(
     move caches: Vec<qwen4_model.SequenceCache>,
     msg: str,
 ) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    w.pipeliner.abort_all()
     for bad_c in move caches { bad_c.free_all() }
     for rid in rids { wk_evict_req(mut w, rid) }
     w.stats.errors += 1u64
@@ -1604,7 +1602,6 @@ priv fn wk_dispatch_control(
         }
         let _ = w.tx_sender.send_raw(out_hdr, move out_payload)
     } else if mtype == qwen4_wire.MSG_RESET {
-        let _ = try w.pipeliner.drain()
         w.stats.resets += 1u64
         if req_id == 0u32 {
             w.evicted_tombstones.clear(); wk_evict_all_reqs(mut w)
@@ -1927,7 +1924,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
                             let j_res = w.work_rx.try_recv()
                             if std.Result.ok(move j_res) is .Some(join_b) {
                                 let join_ok = wk_can_join_decode_batches(w, next_item, join_b)
-                                    && wk_rids_disjoint_item(pg.rids.view_of(), join_b)
+                                    && wk_can_overlap_with_pending(w, pg.rids.view_of(), join_b)
                                     && w.model.can_pipeline_worker(next_item.batch + join_b.batch, next_item.seq_len)
                                 if join_ok {
                                     w.submit_joined_pair(move next_item, move join_b, true)
@@ -1993,11 +1990,10 @@ pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
     Shared.with(w.stop) { flag => flag.store(true, std.sync.Ordering.Release) }
-    w.pipeliner.abort_all()
     let final_stats = w.stats()
     wk_evict_all_reqs(mut w)
     let PipelineWorker {
-        model, io_ring, pipeliner, rx_pool, ple_store_shared, ple_shadow,
+        model, io_ring, rx_pool, ple_store_shared, ple_shadow,
         prefix_disk, in_flight_spills, spill_tx, spill_thread,
         work_rx, rx_thread, tx_sender, stop, ..
     } = move w
@@ -2013,7 +2009,6 @@ pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats
     Shared.release_mutex(move ple_shadow)
     wk_release_opt_ple_share(move ple_store_shared)
     Shared.release_atomic(move stop)
-    pipeliner.close()
     io_ring.free()
     model.close()
     final_stats
@@ -2026,6 +2021,7 @@ pub fn run_worker(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> u8
         qwen4_metal.MetalSys, qwen4_ane.AneSys,
     }
 {
+    let _ = pin_thread_for_role(.GpuCritical)
     match (try PipelineWorker.start(cfg, stop)) {
         .Ok(worker) => {
             worker.run_loop()

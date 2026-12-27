@@ -260,6 +260,13 @@ priv struct SpillCounters {
     budget_window_bytes: u64 = 0u64, budget_last_write_ns: u64 = 0u64,
     queued: u64 = 0u64, written: u64 = 0u64, budget_skipped: u64 = 0u64,
     backpressure_drops: u64 = 0u64, failed: u64 = 0u64, closed: bool = false,
+    in_flight_rids: Map<u64, u64> = Map.new(),
+}
+
+priv fn dec_inflight_rid(mut c: SpillCounters, rid: u64) {
+    if c.in_flight_rids.get_cloned(rid) is .Some(cnt) {
+        if cnt <= 1u64 { let _ = c.in_flight_rids.remove(rid) } else { c.in_flight_rids.insert(rid, cnt - 1u64) }
+    }
 }
 
 priv linear enum SpillCmd {
@@ -277,7 +284,10 @@ priv linear struct SpillWorkerStart {
 
 priv fn drop_spill_cmd(move cmd: SpillCmd, counters: view Shared<Mutex<SpillCounters>>) {
     match move cmd {
-        .Write { reserved_bytes, .. } => Shared.with_mutex(counters) { mut c => c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes) },
+        .Write { job, reserved_bytes } => Shared.with_mutex(counters) { mut c =>
+            c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes)
+            dec_inflight_rid(mut c, job.rid)
+        },
         .Load { reply, .. } => std.sync.Sink.release(move reply),
         .Flush { reply } => std.sync.Sink.release(move reply),
         .Evict { .. } | .Clear | .Shutdown => (),
@@ -304,6 +314,7 @@ priv fn spill_worker_loop(move start: SpillWorkerStart) needs { std.sys.Fs, std.
                 let cur_win = store.stats(eff_now).write_window_bytes
                 Shared.with_mutex(counters) { mut c =>
                     c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes)
+                    dec_inflight_rid(mut c, job.rid)
                     c.budget_window_bytes = cur_win; c.budget_last_write_ns = eff_now
                     match res {
                         .Ok(.Written { .. }) => c.written += 1u64,
@@ -331,6 +342,9 @@ pub linear struct SpillSink {
     priv tx: std.sync.Sink<SpillCmd>,
     priv counters: Shared<Mutex<SpillCounters>>,
     priv worker: std.sys.Thread<()>,
+    priv cache_dir: str,
+    priv rank: u32,
+    priv kv_bits: u32,
 }
 
 /// Opaque background worker payload for callers that spawn the spill thread directly
@@ -352,15 +366,18 @@ pub fn SpillWorker.abort(move w: SpillWorker) {
 pub linear struct SpillSinkPending {
     priv tx: std.sync.Sink<SpillCmd>,
     priv counters: Shared<Mutex<SpillCounters>>,
+    priv cache_dir: str,
+    priv rank: u32,
+    priv kv_bits: u32,
 }
 
 pub fn SpillSinkPending.attach(move p: SpillSinkPending, move worker: std.sys.Thread<()>) -> SpillSink {
-    let SpillSinkPending { tx, counters } = move p
-    SpillSink { tx: move tx, counters: move counters, worker: move worker }
+    let SpillSinkPending { tx, counters, cache_dir, rank, kv_bits } = move p
+    SpillSink { tx: move tx, counters: move counters, worker: move worker, cache_dir: move cache_dir, rank, kv_bits }
 }
 
 pub fn SpillSinkPending.abort(move p: SpillSinkPending) {
-    let SpillSinkPending { tx, counters } = move p
+    let SpillSinkPending { tx, counters, .. } = move p
     std.sync.Sink.release(move tx); Shared.release_mutex(move counters)
 }
 
@@ -370,11 +387,12 @@ pub fn SpillSink.prepare(
 ) -> (SpillSinkPending, SpillWorker) needs { std.sys.Fs } fails { PrefixError } {
     let budget_max_hr = cfg.max_write_bytes_per_hour
     let budget_window_ns = if cfg.window_ns == 0u64 { 1u64 } else { cfg.window_ns }
+    let (cache_dir, rank, kv_bits) = (cfg.cache_dir.clone(), cfg.rank, cfg.kv_bits)
     let store = DiskPrefixStore.open(cfg)?
     let counters = Shared.new_mutex(SpillCounters { max_inflight_bytes, budget_max_hr, budget_window_ns })
     let ch = std.sync.Channel.unbounded<SpillCmd>(); let tx = ch.sink()
     let start = SpillWorkerStart { store: move store, rx: move ch, counters: Shared.share(counters) }
-    (SpillSinkPending { tx: move tx, counters: move counters }, SpillWorker { start: move start })
+    (SpillSinkPending { tx: move tx, counters: move counters, cache_dir: move cache_dir, rank, kv_bits }, SpillWorker { start: move start })
 }
 
 pub fn SpillSink.open(
@@ -407,11 +425,28 @@ pub fn SpillSink.try_enqueue(s: SpillSink, move job: SpillJob) -> SpillEnqueueOu
             return SpillEnqueueOutcome.BackpressureDropped { needed_bytes: need, inflight_bytes: c.inflight_bytes, limit_bytes: c.max_inflight_bytes }
         }
         c.inflight_bytes += need; c.queued += 1u64
+        let prev = c.in_flight_rids.get_cloned(job.rid) ?? 0u64
+        c.in_flight_rids.insert(job.rid, prev + 1u64)
         SpillEnqueueOutcome.Queued { reserved_bytes: need, inflight_bytes: c.inflight_bytes }
     }
     if !(outcome is .Queued { .. }) { return outcome }
     if !send_spill_cmd(s.tx, SpillCmd.Write { job: move job, reserved_bytes: need }, s.counters) { return .Closed }
     outcome
+}
+
+/// Non-blocking Law-C safe load for high-QoS callers (`GpuCritical`): reads the immutable atomic
+/// `.q4pfx` file directly on the caller thread without ever waiting on the `.BackgroundEcore` FIFO
+/// writer queue. Returns `.None` when a write for `rid` is still queued/in-flight on the writer thread.
+pub fn SpillSink.load_direct_if_ready(s: SpillSink, rid: u64) -> Option<LoadedPrefix> needs { std.sys.Fs, std.sys.Clock } fails { PrefixError } {
+    let busy = Shared.with_mutex(s.counters) { c => c.in_flight_rids.get_cloned(rid).is_some() }
+    if busy { return .None }
+    let t0 = std.sys.Clock.now()
+    let path = std.path.join(s.cache_dir, "r${s.rank}_${rid}$FILE_EXT")
+    let blob = read_file_bytes(path, rid)?
+    let decoded = decode_prefix(blob.view_of(), s.rank, s.kv_bits)?
+    let t1 = std.sys.Clock.now()
+    let dt_ms = (if t1 >= t0 { t1 - t0 } else { 0u64 }).to_f64() / 1_000_000.0f64
+    .Some(LoadedPrefix { header: decoded.header, meta: move decoded.meta, raw_payload: move decoded.raw_payload, load_ms: dt_ms })
 }
 
 pub fn SpillSink.load(s: SpillSink, rid: u64) -> LoadedPrefix fails { PrefixError } {
@@ -448,7 +483,7 @@ pub fn SpillSink.stats(s: SpillSink) -> SpillSinkStats {
 }
 
 pub fn SpillSink.close(move s: SpillSink) {
-    let SpillSink { tx, counters, worker } = move s
+    let SpillSink { tx, counters, worker, .. } = move s
     Shared.with_mutex(counters) { mut c => c.closed = true }
     let _ = send_spill_cmd(tx, SpillCmd.Shutdown, counters)
     std.sync.Sink.release(move tx); std.sys.Thread.join(move worker); Shared.release_mutex(move counters)

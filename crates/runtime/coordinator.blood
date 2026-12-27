@@ -1022,14 +1022,26 @@ priv fn coord_try_disk_restore(mut eng: CoordEngine, mut req: CoordActiveReq) ->
     }
     if best_len == 0u64 { return false }
     let .Ok(fresh_c) = (try coord_stage_make_cache(mut eng.stage)) else { return false }
-    let loaded_opt: Option<qwen4_prefix_disk.LoadedPrefix> = if eng.prefix_disk is .Some(pd) { match (try pd.load(best_rid)) { .Ok(lp) => .Some(move lp), .Err(_) => .None } } else { .None }
-    if move loaded_opt is .Some(loaded) && (try coord_stage_restore_prefix_disk(mut eng.stage, mut fresh_c, loaded.meta, loaded.raw_payload.view_of())) is .Ok(pend_h) {
-        if coord_send_restore_prefix(mut eng, best_rid, req.req_id) && coord_wait_restore_acks(eng, [(best_rid.to_u32(), req.req_id.to_u32())])[0u64] && (!req.use_mtp || !pend_h.is_empty()) {
-            let mtp_off = coord_cache_mtp_offset(fresh_c); req.cache = .Some(move fresh_c)
-            let (rid, new_toks) = coord_apply_prefix_hit(mut req, best_len, mtp_off, move pend_h, false)
-            if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .PrefixHit { req_id: rid, tier: "disk", cached_tokens: best_len, new_tokens: new_toks }) }
-            return true
-        }
+    let load_res: Result<Option<qwen4_prefix_disk.LoadedPrefix>, qwen4_prefix_disk.PrefixError> = if eng.prefix_disk is .Some(pd) {
+        try pd.load_direct_if_ready(best_rid)
+    } else { .Ok(.None) }
+    match move load_res {
+        .Ok(.None) => {
+            // Spill write is still in progress on the E-core writer: skip disk restore without blocking or evicting `best_rid`.
+            coord_cache_free(move fresh_c)
+            return false
+        },
+        .Ok(.Some(loaded)) => {
+            if (try coord_stage_restore_prefix_disk(mut eng.stage, mut fresh_c, loaded.meta, loaded.raw_payload.view_of())) is .Ok(pend_h) {
+                if coord_send_restore_prefix(mut eng, best_rid, req.req_id) && coord_wait_restore_acks(eng, [(best_rid.to_u32(), req.req_id.to_u32())])[0u64] && (!req.use_mtp || !pend_h.is_empty()) {
+                    let mtp_off = coord_cache_mtp_offset(fresh_c); req.cache = .Some(move fresh_c)
+                    let (rid, new_toks) = coord_apply_prefix_hit(mut req, best_len, mtp_off, move pend_h, false)
+                    if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .PrefixHit { req_id: rid, tier: "disk", cached_tokens: best_len, new_tokens: new_toks }) }
+                    return true
+                }
+            }
+        },
+        .Err(_) => (),
     }
     coord_cache_free(move fresh_c); coord_disk_evict(mut eng, best_rid); coord_reset_ring_req(mut eng, req.req_id)
     let fid = eng.next_fallback_rid; eng.next_fallback_rid += 1u64; coord_reset_req_fields(mut req, fid); false
@@ -1039,34 +1051,37 @@ priv fn coord_try_disk_restore(mut eng: CoordEngine, mut req: CoordActiveReq) ->
 @inline(always) priv fn coord_eff_micro_batch_max(eng: CoordEngine) -> u32 { eng.thermal_gov.policy().apply_micro_batch(eng.live_cfg.micro_batch_max) }
 @inline(always) priv fn coord_eff_draft_k(eng: CoordEngine, configured_k: u32) -> u32 { eng.thermal_gov.policy().apply_draft_k(configured_k) }
 
-/// Effective batch speculative draft ceiling: respects `batch_draft_k == 0`,
-/// thermal governor step-down, and unlocks `K` up to `5` on wired rings (`B <= 2` uses `M <= 12..16`; `B = 4` caps cleanly at `M <= 16`).
-priv fn coord_effective_batch_draft_k(eng: CoordEngine) -> u32 {
+/// Unthrottled batch speculative draft ceiling from config & topology (used for persistent per-request state so
+/// transient thermal spikes never permanently disable MTP or clamp `draft_k` after cooling back to Nominal).
+priv fn coord_base_batch_draft_k(eng: CoordEngine) -> u32 {
     if eng.live_cfg.batch_draft_k == 0u32 { return 0u32 }
-    let base = if eng.cfg.topology_mode.is_wired() {
+    if eng.cfg.topology_mode.is_wired() {
         let hi = if eng.live_cfg.draft_k > eng.live_cfg.batch_draft_k { eng.live_cfg.draft_k } else { eng.live_cfg.batch_draft_k }
         if hi > 5u32 { 5u32 } else { hi }
     } else { eng.live_cfg.batch_draft_k }
-    coord_eff_draft_k(eng, base)
 }
+
+/// Effective batch speculative draft ceiling: respects `batch_draft_k == 0`,
+/// thermal governor step-down, and unlocks `K` up to `5` on wired rings (`B <= 2` uses `M <= 12..16`; `B = 4` caps cleanly at `M <= 16`).
+priv fn coord_effective_batch_draft_k(eng: CoordEngine) -> u32 { coord_eff_draft_k(eng, coord_base_batch_draft_k(eng)) }
 
 priv fn coord_admit_request(
     mut eng: CoordEngine, mut req: CoordActiveReq, act_reserved: u64, need_toks: u64,
     total_pending: u64, mut pending_ram: Vec<CoordPendingRamRestore>,
 ) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys } fails { RuntimeError } {
     let model_has_mtp = eng.cfg.load_mtp && eng.info.has_mtp
-    let eff_bk = coord_effective_batch_draft_k(eng)
+    let base_bk = coord_base_batch_draft_k(eng)
     if req.force_tokens.is_some() { req.use_mtp = false }
     else if eng.live_cfg.adaptive_k0_at > 0u32 && total_pending >= eng.live_cfg.adaptive_k0_at.to_u64() {
-        req.use_mtp = eff_bk > 0u32 && model_has_mtp && req.draft_k > 0u32
-        if req.use_mtp && req.draft_k > eff_bk { req.draft_k = eff_bk }
+        req.use_mtp = base_bk > 0u32 && model_has_mtp && req.draft_k > 0u32
+        if req.use_mtp && req.draft_k > base_bk { req.draft_k = base_bk }
     } else { req.use_mtp = model_has_mtp && req.draft_k > 0u32 }
     req.adaptive_k = match eng.cfg.topology_mode {
         .FourAirUsb4Pairing1 => qwen4_sampler.AdaptiveKTracker.for_wired_usb4(),
         .FourAirEthernet | .FiveAirWired => qwen4_sampler.AdaptiveKTracker.for_wired_ring(1.2f64),
-        _ => qwen4_sampler.AdaptiveKTracker.with_batch_draft_k(eff_bk.to_i32()),
+        _ => qwen4_sampler.AdaptiveKTracker.with_batch_draft_k(base_bk.to_i32()),
     }
-    req.adaptive_k.set_batch_draft_k(eff_bk.to_i32())
+    req.adaptive_k.set_batch_draft_k(base_bk.to_i32())
     req.spec_lane = qwen4_sampler.LaneSpecState.new(req.req_id.to_u32(), req.max_tokens)
     req.effective_wire_mode = if req.wire_int8 { qwen4_wire.WireMode.from_str(eng.live_cfg.wire_mode) ?? .Raw } else { .Raw }
     if req.force_tokens.is_none() {
@@ -1445,7 +1460,7 @@ priv fn coord_maybe_intervene_or_continue(mut eng: CoordEngine, ai: u64, bonus_t
         }
     }
     if eng.active[ai].use_mtp && eng.live_cfg.adaptive_k0_at > 0u32 && eng.active.len() >= eng.live_cfg.adaptive_k0_at.to_u64() {
-        let eff_bk = coord_effective_batch_draft_k(eng); if eff_bk > 0u32 { if eng.active[ai].draft_k > eff_bk { eng.active[ai].draft_k = eff_bk } } else { eng.active[ai].use_mtp = false; eng.active[ai].mtp_pending_hidden.clear() }
+        let base_bk = coord_base_batch_draft_k(eng); if base_bk > 0u32 { if eng.active[ai].draft_k > base_bk { eng.active[ai].draft_k = base_bk } } else { eng.active[ai].use_mtp = false; eng.active[ai].mtp_pending_hidden.clear() }
     }
     eng.active[ai].pending_anchor = .Some(bonus_tok); if eng.active[ai].use_mtp { coord_mtp_draft_single(mut eng, ai, acc_h, acc_toks, has_other_q) } else { eng.active[ai].pending_drafts.clear() }
 }
