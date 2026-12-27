@@ -154,7 +154,8 @@ static inline void ox_gu_c1_gthenu(
             const float2 sb0 = gate_meta.load(so0), sb1 = gate_meta.load(so0 + GROUPS);
             float4 x2, x3;
             ox_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
-            sx += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            sx += (x2.x + x2.y) + (x2.z + x2.w);
+            sx += (x3.x + x3.y) + (x3.z + x3.w);
             ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
             g0 += fma(sb0.x, q0, sb0.y * sx);
             g1 += fma(sb1.x, q1, sb1.y * sx);
@@ -178,7 +179,8 @@ static inline void ox_gu_c1_gthenu(
             const float2 sb0 = up_meta.load(so0), sb1 = up_meta.load(so0 + GROUPS);
             float4 x2, x3;
             ox_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
-            sx += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            sx += (x2.x + x2.y) + (x2.z + x2.w);
+            sx += (x3.x + x3.y) + (x3.z + x3.w);
             ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
             u0 += fma(sb0.x, q0, sb0.y * sx);
             u1 += fma(sb1.x, q1, sb1.y * sx);
