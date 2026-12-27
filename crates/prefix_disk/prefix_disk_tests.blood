@@ -2,28 +2,30 @@ namespace qwen4_prefix_disk
 
 @overflow(wrap)
 priv fn gen_incompressible_bytes(len: u64, seed: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(len)
+    let chunk_len = if len < 131_072u64 { len } else { 131_072u64 }
+    let chunk = std.bytes.Bytes.with_capacity(chunk_len)
     let state = seed
     let i: u64 = 0u64
-    while i < len {
+    while i < chunk_len {
         state = state + 0x9E37_79B9_7F4A_7C15u64
         let z = state
         z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
         z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
         z = z ^ (z >> 31u64)
-        let take = if len - i < 8u64 { len - i } else { 8u64 }
-        for b in 0u64..take { out.push_byte(((z >> (b * 8u64)) & 0xFFu64).to_u8()) }
+        let take = if chunk_len - i < 8u64 { chunk_len - i } else { 8u64 }
+        for b in 0u64..take { chunk.push_byte(((z >> (b * 8u64)) & 0xFFu64).to_u8()) }
         i += take
     }
-    out.into_vec()
+    repeat_chunk(chunk.view_of(), len)
 }
 
 priv fn gen_compressible_bytes(len: u64, pattern_tag: u8) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(len)
-    for i in 0u64..len {
-        out.push_byte(if (i & 31u64) == 0u64 { pattern_tag } else { (i & 7u64).to_u8() })
+    let chunk_len = if len < 65_536u64 { len } else { 65_536u64 }
+    let chunk = std.bytes.Bytes.with_capacity(chunk_len)
+    for i in 0u64..chunk_len {
+        chunk.push_byte(if (i & 31u64) == 0u64 { pattern_tag } else { (i & 7u64).to_u8() })
     }
-    out.into_vec()
+    repeat_chunk(chunk.view_of(), len)
 }
 
 priv fn repeat_chunk(chunk: [u8], len: u64) -> Vec<u8> {
@@ -35,20 +37,6 @@ priv fn repeat_chunk(chunk: [u8], len: u64) -> Vec<u8> {
         rem -= take
     }
     out.into_vec()
-}
-
-priv fn gen_fast_incompressible(len: u64, seed: u64) -> Vec<u8> {
-    let chunk = gen_incompressible_bytes(if len < 131_072u64 { len } else { 131_072u64 }, seed)
-    repeat_chunk(chunk.view_of(), len)
-}
-
-priv fn gen_fast_compressible(len: u64, pattern_tag: u8) -> Vec<u8> {
-    let chunk = gen_compressible_bytes(if len < 65_536u64 { len } else { 65_536u64 }, pattern_tag)
-    repeat_chunk(chunk.view_of(), len)
-}
-
-priv fn raw_spill_job(rid: u64, move payload: Vec<u8>, now_ns: u64) -> SpillJob {
-    SpillJob { rid, meta: PrefixMeta.raw_blob(0u32, 4u32, payload.len()), raw_payload: move payload, now_ns }
 }
 
 priv fn sample_full_meta(rank: u32, kv_bits: u32) -> (PrefixMeta, Vec<u8>) fails { PrefixError } {
@@ -139,7 +127,7 @@ test "lz4 roundtrip with full PrefixMeta and zero-alloc scratch reuse" {
     assert info2 == info1 && std.perf.heap_allocs() == allocs_before
 }
 
-test "incompressible payload falls back to CODEC_RAW and roundtrips" {
+test "incompressible and empty payloads fall back to CODEC_RAW and roundtrip" {
     let raw = gen_incompressible_bytes(16384u64, 0x1234_5678_9ABC_DEF0u64)
     let meta = PrefixMeta.raw_blob(3u32, 4u32, raw.len())
     let enc = PrefixEncoder.new()
@@ -147,17 +135,15 @@ test "incompressible payload falls back to CODEC_RAW and roundtrips" {
     assert info.codec == CODEC_RAW && info.payload_len == raw.len()
     let decoded = decode_prefix(enc.bytes(), 3u32, 4u32)?
     assert decoded.header.codec == CODEC_RAW && decoded.meta == meta && std.bytes.eq(decoded.raw_payload.view_of(), raw.view_of())
-}
 
-test "empty payload roundtrips cleanly as CODEC_RAW with zero CRC" {
     let empty: Vec<u8> = []
     let scratch = lz4.CompressScratch.new()
     let blob = encode_prefix(PrefixMeta.raw_blob(1u32, 8u32, 0u64), empty.view_of(), mut scratch)?
-    let decoded = decode_prefix(blob.view_of(), 1u32, 8u32)?
-    assert decoded.header.codec == CODEC_RAW && decoded.header.raw_len == 0u64 && decoded.header.crc32 == 0u32 && decoded.raw_payload.is_empty()
+    let dec_empty = decode_prefix(blob.view_of(), 1u32, 8u32)?
+    assert dec_empty.header.codec == CODEC_RAW && dec_empty.header.raw_len == 0u64 && dec_empty.header.crc32 == 0u32 && dec_empty.raw_payload.is_empty()
 }
 
-test "CRC corruption and header tampering are rejected fail-closed" {
+test "CRC corruption, header tampering, and inflated raw_len are rejected fail-closed" {
     let raw = gen_incompressible_bytes(4096u64, 0xCAFE_BABEu64)
     let scratch = lz4.CompressScratch.new()
     let blob_raw = encode_prefix(PrefixMeta.raw_blob(2u32, 4u32, raw.len()), raw.view_of(), mut scratch)?
@@ -189,6 +175,10 @@ test "CRC corruption and header tampering are rejected fail-closed" {
     assert ((try decode_prefix(bad_ver.view_of(), 1u32, 8u32)) is .Err(.UnsupportedVersion { got: 2u8 }))
 
     assert ((try encode_prefix(PrefixMeta.raw_blob(1u32, 8u32, 9999u64), comp.view_of(), mut scratch)) is .Err(.LengthMismatch { expected: 9999u64, actual: 8192u64 }))
+
+    let inflated = encode_prefix(PrefixMeta.raw_blob(0u32, 8u32, 4096u64), gen_compressible_bytes(4096u64, 0x66u8).view_of(), mut scratch)?
+    for i in 26u64..34u64 { inflated.items.set(i, if i == 30u64 { 0x40u8 } else { 0u8 }) }
+    assert ((try decode_prefix(inflated.view_of(), 0u32, 8u32)) is .Err(.LengthMismatch { expected: 4096u64, actual: 1_073_741_824u64 }))
 }
 
 test "Python prefix_disk.py RingTail JSON without raw_base_offset decodes with pooled_blocks*4 default" {
@@ -228,10 +218,7 @@ test "WriteBudgetGuard enforces rolling 1-hour cap, ring growth, and window expi
     let grow_g = WriteBudgetGuard.new(100_000u64)
     for i in 0u64..150u64 { grow_g.record_write(100u64, t0 + i * 1_000_000u64) }
     assert grow_g.bytes_written_last_hour(t0 + 200_000_000u64) == 15_000u64
-    let r_id = grow_g.try_reserve(1000u64, t0 + 300_000_000u64) ?? 0u64
-    assert r_id != 0u64 && grow_g.bytes_written_last_hour(t0 + 300_000_000u64) == 16_000u64
-    grow_g.reconcile(r_id, 250u64, t0 + 300_000_000u64)
-    assert grow_g.bytes_written_last_hour(t0 + 300_000_000u64) == 15_250u64
+    assert grow_g.remaining_budget(t0 + 200_000_000u64) == 85_000u64
 }
 
 test "DiskPrefixStore atomic save, multi-hit load, and corruption rejection on TempDir" {
@@ -245,7 +232,7 @@ test "DiskPrefixStore atomic save, multi-hit load, and corruption rejection on T
             .Written { disk_bytes, codec, .. } => {
                 assert codec == CODEC_LZ4
                 disk_bytes
-            }
+            },
             .BudgetExceeded => 0u64,
         }
         assert wrote_bytes > HEADER_SIZE && store.contains(42u64) && store.total_disk_bytes() == wrote_bytes
@@ -317,7 +304,7 @@ test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc
     assert hinted.comp_capacity() == 0u64 && hinted.out_capacity() == 0u64
 
     let enc = PrefixEncoder.new()
-    let small_raw = gen_fast_compressible(262_144u64, 0x22u8)
+    let small_raw = gen_compressible_bytes(262_144u64, 0x22u8)
     let small_meta = PrefixMeta.raw_blob(0u32, 84u32, small_raw.len())
     let info_s1 = enc.encode_prefix(small_meta, small_raw.view_of())?
     assert info_s1.codec == CODEC_LZ4
@@ -328,7 +315,7 @@ test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc
     let a0 = std.perf.heap_allocs()
     assert enc.encode_prefix(small_meta, small_raw.view_of())? == info_s1 && std.perf.heap_allocs() == a0
 
-    let exact8_raw = gen_fast_compressible(MAX_RETAINED_ENCODER_BYTES, 0x33u8)
+    let exact8_raw = gen_compressible_bytes(MAX_RETAINED_ENCODER_BYTES, 0x33u8)
     let exact8_meta = PrefixMeta.raw_blob(0u32, 84u32, exact8_raw.len())
     let info_8a = enc.encode_prefix(exact8_meta, exact8_raw.view_of())?
     assert info_8a.codec == CODEC_LZ4
@@ -338,7 +325,7 @@ test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc
     let a1 = std.perf.heap_allocs()
     assert enc.encode_prefix(exact8_meta, exact8_raw.view_of())? == info_8a && std.perf.heap_allocs() == a1
 
-    let big_incomp = gen_fast_incompressible(9_437_184u64, 0x55AA_1234u64)
+    let big_incomp = gen_incompressible_bytes(9_437_184u64, 0x55AA_1234u64)
     let big_incomp_meta = PrefixMeta.raw_blob(1u32, 4u32, big_incomp.len())
     assert enc.encode_prefix(big_incomp_meta, big_incomp.view_of())?.codec == CODEC_RAW
     assert enc.comp_capacity() == 0u64 && enc.out_capacity() > MAX_RETAINED_ENCODER_BYTES
@@ -346,20 +333,12 @@ test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc
     enc.release_oversized()
     assert enc.comp_capacity() == 0u64 && enc.out_capacity() == 0u64 && enc.retained_bytes() <= MAX_RETAINED_ENCODER_BYTES
 
-    let big_comp = gen_fast_compressible(10_485_760u64, 0x44u8)
+    let big_comp = gen_compressible_bytes(10_485_760u64, 0x44u8)
     assert enc.encode_prefix(PrefixMeta.raw_blob(1u32, 8u32, big_comp.len()), big_comp.view_of())?.codec == CODEC_LZ4
     assert enc.comp_capacity() == 0u64
     assert std.bytes.eq(decode_prefix(enc.bytes(), 1u32, 8u32)?.raw_payload.view_of(), big_comp.view_of())
     enc.release_oversized()
     assert enc.comp_capacity() == 0u64 && enc.out_capacity() <= MAX_RETAINED_ENCODER_BYTES
-
-    let _ = enc.encode_prefix(big_incomp_meta, big_incomp.view_of())?
-    assert enc.out_capacity() > MAX_RETAINED_ENCODER_BYTES
-    let _ = enc.encode_prefix(small_meta, small_raw.view_of())?
-    assert enc.comp_capacity() <= MAX_RETAINED_ENCODER_BYTES && enc.out_capacity() <= MAX_RETAINED_ENCODER_BYTES
-    let a2 = std.perf.heap_allocs()
-    let _ = enc.encode_prefix(small_meta, small_raw.view_of())?
-    assert std.perf.heap_allocs() == a2
 
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_shrink")?
@@ -370,120 +349,5 @@ test "PrefixEncoder releases > 8 MiB buffers while <= 8 MiB encodes stay 0-alloc
         assert std.bytes.eq(store.load_at(10u64)?.raw_payload.view_of(), big_incomp.view_of())
         assert store.save_at(11u64, big_incomp_meta, big_incomp.view_of(), 2_000_000u64)? == .BudgetExceeded
         assert store.encoder_retained_bytes() <= 4096u64
-    }
-}
-
-test "SpillQueue bounds in-flight bytes under try_send, backpressure, oversized job, and close" {
-    assert DEFAULT_MAX_INFLIGHT_SPILL_BYTES == 268_435_456u64
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_spillq")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let cap_bytes = 262_144u64
-        let store1 = DiskPrefixStore.open(DiskPrefixConfig { cache_dir: tmp.path(), rank: 0u32, kv_bits: 4u32, max_disk_bytes: 16_777_216u64 })?
-        let shared_store = Shared.new_mutex(move store1)
-        defer Shared.release_mutex(move shared_store)
-
-        let p200a = gen_fast_incompressible(204_800u64, 0xA1u64)
-        let p200b = gen_fast_incompressible(204_800u64, 0xA2u64)
-        let p32 = gen_fast_compressible(32_768u64, 0xA3u8)
-
-        let (ch1, sink1) = open_spill_queue(cap_bytes, 8u64)
-        defer release_spill_channel(move ch1)
-        assert (sink1.try_send(raw_spill_job(1u64, p200a.clone(), 1_000_000u64)) is .Ok(_))
-        assert sink1.inflight_bytes() == 204_800u64 && ch1.len() == 1u64
-        match sink1.try_send(raw_spill_job(2u64, p200b.clone(), 1_000_001u64)) {
-            .Err(.Full { job }) => assert job.rid == 2u64 && job.raw_payload.len() == 204_800u64,
-            _ => assert false,
-        }
-        assert sink1.inflight_bytes() == 204_800u64
-        assert (sink1.try_send(raw_spill_job(3u64, p32.clone(), 1_000_002u64)) is .Ok(_))
-        assert sink1.inflight_bytes() == 237_568u64
-
-        let st1 = scope {
-            let worker = fork {
-                let s_ref = shared_store.share()
-                defer Shared.release_mutex(move s_ref)
-                run_spill_queue_worker_shared(ch1, s_ref)
-            }
-            SpillSink.release(move sink1)
-            std.tasks.Task.join_ok(move worker)
-        }
-        assert st1.written == 2u64 && st1.failed == 0u64 && st1.peak_inflight_bytes == 237_568u64
-        let (ok1, ok3) = Shared.with_mutex(shared_store) { mut s =>
-            (std.bytes.eq(s.load_at(1u64)?.raw_payload.view_of(), p200a.view_of()),
-             std.bytes.eq(s.load_at(3u64)?.raw_payload.view_of(), p32.view_of()))
-        }
-        assert ok1 && ok3
-
-        let (ch2, sink2) = open_spill_queue(cap_bytes, 8u64)
-        defer release_spill_channel(move ch2)
-        let st2 = scope {
-            let worker = fork {
-                let s_ref = shared_store.share()
-                defer Shared.release_mutex(move s_ref)
-                run_spill_queue_worker_shared(ch2, s_ref)
-            }
-            for i in 0u64..4u64 {
-                assert (sink2.send(raw_spill_job(10u64 + i, gen_fast_incompressible(204_800u64, 0xB0u64 + i), 2_000_000u64 + i)) is .Ok(_))
-            }
-            SpillSink.release(move sink2)
-            std.tasks.Task.join_ok(move worker)
-        }
-        assert st2.written == 4u64 && st2.failed == 0u64 && st2.peak_inflight_bytes <= cap_bytes
-
-        let (ch3, sink3) = open_spill_queue(cap_bytes, 8u64)
-        defer release_spill_channel(move ch3)
-        let p300 = gen_fast_incompressible(307_200u64, 0xC1u64)
-        let st3 = scope {
-            let worker = fork {
-                let s_ref = shared_store.share()
-                defer Shared.release_mutex(move s_ref)
-                run_spill_queue_worker_shared(ch3, s_ref)
-            }
-            assert (sink3.send(raw_spill_job(20u64, p200a.clone(), 3_000_000u64)) is .Ok(_))
-            assert (sink3.send(raw_spill_job(21u64, p300.clone(), 3_000_001u64)) is .Ok(_))
-            assert (sink3.send(raw_spill_job(22u64, p32.clone(), 3_000_002u64)) is .Ok(_))
-            SpillSink.release(move sink3)
-            std.tasks.Task.join_ok(move worker)
-        }
-        assert st3.written == 3u64 && st3.failed == 0u64 && st3.peak_inflight_bytes == 307_200u64
-        assert Shared.with_mutex(shared_store) { mut s => std.bytes.eq(s.load_at(21u64)?.raw_payload.view_of(), p300.view_of()) }
-
-        let (ch4, sink4) = open_spill_queue(cap_bytes, 4u64)
-        defer release_spill_channel(move ch4)
-        assert (sink4.try_send(raw_spill_job(30u64, p32.clone(), 4_000_000u64)) is .Ok(_))
-        assert sink4.inflight_bytes() == 32_768u64
-        close_spill_channel(ch4)
-        assert sink4.inflight_bytes() == 0u64
-        assert (sink4.try_send(raw_spill_job(31u64, p32.clone(), 4_000_001u64)) is .Err(.Closed { .. }))
-        assert (sink4.send(raw_spill_job(32u64, p32.clone(), 4_000_002u64)) is .Err(.Closed { .. }))
-        SpillSink.release(move sink4)
-    }
-}
-
-test "zero-copy decode_prefix rejects inflated raw_len header fail-closed" {
-    let payload = gen_compressible_bytes(4096u64, 0x66u8)
-    let scratch = lz4.CompressScratch.new()
-    let blob = encode_prefix(PrefixMeta.raw_blob(0u32, 8u32, payload.len()), payload.view_of(), mut scratch)?
-    assert blob[5u64] == CODEC_LZ4
-    for i in 26u64..34u64 { blob.items.set(i, if i == 30u64 { 0x40u8 } else { 0u8 }) }
-    assert ((try decode_prefix(blob.view_of(), 0u32, 8u32)) is .Err(.LengthMismatch { expected: 4096u64, actual: 1_073_741_824u64 }))
-}
-
-test "microbench prefix_disk 40-layer meta decode_json" {
-    provide { std.sys.Host } {
-        let (base_m, _) = sample_full_meta(0u32, 84u32)?
-        let layers: Vec<LayerMeta> = []
-        for _ in 0u64..13u64 { for l in base_m.layers { layers.push(l.clone()) } }
-        let meta = PrefixMeta {
-            rank: 0u32, kv_bits: 84u32, layers: move layers, mtp_layers: base_m.mtp_layers.clone(),
-            mtp_snap_offset: 4u64, mtp_pending_hidden: base_m.mtp_pending_hidden.clone(), ple_history: [1i64, 2i64, 3i64, 4i64],
-        }
-        let buf = std.bytes.Bytes.with_capacity(16384u64)
-        meta.encode_json_into(mut buf)?
-        let _ = PrefixMeta.decode_json(buf.view_of())?
-        let t0 = std.perf.now_ns()
-        for _ in 0u64..100u64 { assert PrefixMeta.decode_json(buf.view_of())?.layers.len() == 39u64 }
-        std.sys.Stdio.eprintln("[bench-pfx] decode_json_40L(x100)=${(std.perf.now_ns() - t0) / 1000u64}us (${(std.perf.now_ns() - t0) / 100_000u64}us/call) json_bytes=${buf.len()}")
     }
 }

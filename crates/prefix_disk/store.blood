@@ -1,9 +1,6 @@
 namespace qwen4_prefix_disk
 
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 4_294_967_296u64
-pub const DEFAULT_MAX_INFLIGHT_SPILL_BYTES: u64 = 268_435_456u64
-pub const DEFAULT_SPILL_QUEUE_SLOTS: u64 = 8u64
-
 priv const FILE_MODE_0644: u32 = 420u32
 
 pub struct DiskPrefixConfig {
@@ -70,47 +67,25 @@ pub struct SpillJob {
 }
 
 @derive(Copy, Eq, Show)
-pub struct AsyncWriterStats { pub written: u64, pub budget_skipped: u64, pub failed: u64 }
-
-@derive(Copy, Eq, Show)
-pub struct SpillQueueStats {
+pub struct AsyncWriterStats {
     pub written: u64
     pub budget_skipped: u64
     pub failed: u64
-    pub max_inflight_bytes: u64
-    pub peak_inflight_bytes: u64
 }
 
-pub enum SpillSendError {
-    Full { job: SpillJob }
-    Closed { job: SpillJob }
+priv struct DiskEntry {
+    pub rid: u64
+    pub path: str
+    pub disk_bytes: u64
+    pub last_used_seq: u64
 }
 
-pub linear struct BoundedSpillJob {
-    priv job: SpillJob
-    priv budget: Shared<SpillByteBudget>
-    priv reserved_permits: u64
-    priv raw_bytes: u64
+priv struct ScannedEntry {
+    pub rid: u64
+    pub path: str
+    pub disk_bytes: u64
+    pub mtime_ns: i64
 }
-
-priv struct SpillByteBudget {
-    pub max_inflight_bytes: u64
-    pub sem: std.sync.Semaphore
-    pub inflight_bytes: std.sync.Atomic<u64>
-    pub peak_inflight_bytes: std.sync.Atomic<u64>
-    pub closed: std.sync.Atomic<bool>
-}
-
-pub linear struct SpillSink {
-    priv sink: std.sync.Sink<BoundedSpillJob>
-    priv budget: Shared<SpillByteBudget>
-}
-
-@derive(Copy, Eq)
-priv enum SharedJobOutcome { Written, BudgetSkipped, Failed }
-
-priv struct DiskEntry { pub rid: u64, pub path: str, pub disk_bytes: u64, pub last_used_seq: u64 }
-priv struct ScannedEntry { pub rid: u64, pub path: str, pub disk_bytes: u64, pub mtime_ns: i64 }
 
 /// Per-rank NVMe warm prefix cache store with atomic writes, LRU quota, wear cap, and O(1) index.
 pub struct DiskPrefixStore {
@@ -191,7 +166,7 @@ pub fn DiskPrefixStore.save_at(
         .Err(e) => {
             s.encoder.release_oversized()
             fail e
-        }
+        },
     }
     let disk_bytes = info.total_len
     if !s.budget.allow_write(disk_bytes, now_ns) {
@@ -206,7 +181,11 @@ pub fn DiskPrefixStore.save_at(
     if write_res is .Err(e) { fail e }
 
     s.budget.record_write(disk_bytes, now_ns)
-    record_committed_save(mut s, rid, move dst_path, info)
+    upsert_entry(mut s, rid, move dst_path, info.total_len)
+    s.spills += 1u64
+    s.raw_bytes_total += info.raw_len
+    s.comp_bytes_total += info.payload_len
+    s.enforce_quota()
     .Written { disk_bytes, raw_bytes: info.raw_len, payload_bytes: info.payload_len, codec: info.codec }
 }
 
@@ -293,226 +272,6 @@ pub fn DiskPrefixStore.stats(mut s: DiskPrefixStore, now_ns: u64) -> StoreStats 
     }
 }
 
-pub fn open_spill_queue(
-    max_inflight_bytes: u64 = DEFAULT_MAX_INFLIGHT_SPILL_BYTES,
-    slot_cap: u64 = DEFAULT_SPILL_QUEUE_SLOTS,
-) -> (std.sync.Channel<BoundedSpillJob>, SpillSink) {
-    let ch = std.sync.Channel.new<BoundedSpillJob>(if slot_cap == 0u64 { 1u64 } else { slot_cap })
-    let sink = SpillSink.new(ch, max_inflight_bytes)
-    (move ch, move sink)
-}
-
-priv fn drain_bounded_item(move item: BoundedSpillJob) {
-    let BoundedSpillJob { budget, reserved_permits, raw_bytes, .. } = move item
-    Shared.with(budget) { b => b.closed.store(true, std.sync.Ordering.Release) }
-    release_spill_budget(budget, raw_bytes, reserved_permits)
-    Shared.release(move budget)
-}
-
-pub fn close_spill_channel(ch: std.sync.Channel<BoundedSpillJob>) {
-    ch.close()
-    while ch.try_recv() is .Ok(item) { drain_bounded_item(move item) }
-}
-
-pub fn release_spill_channel(move ch: std.sync.Channel<BoundedSpillJob>) {
-    std.sync.Channel.close_drain(move ch) { move item => drain_bounded_item(move item) }
-}
-
-pub fn SpillSink.new(
-    ch: std.sync.Channel<BoundedSpillJob>,
-    max_inflight_bytes: u64 = DEFAULT_MAX_INFLIGHT_SPILL_BYTES,
-) -> SpillSink {
-    let budget = Shared.new(SpillByteBudget {
-        max_inflight_bytes,
-        sem: std.sync.Semaphore.new(max_inflight_bytes),
-        inflight_bytes: std.sync.Atomic.new<u64>(0u64),
-        peak_inflight_bytes: std.sync.Atomic.new<u64>(0u64),
-        closed: std.sync.Atomic.new<bool>(false),
-    })
-    SpillSink { sink: ch.sink(), budget: move budget }
-}
-
-pub fn SpillSink.share(s: SpillSink) -> SpillSink { SpillSink { sink: s.sink.share(), budget: s.budget.share() } }
-pub fn SpillSink.max_inflight_bytes(s: SpillSink) -> u64 { Shared.with(s.budget) { b => b.max_inflight_bytes } }
-pub fn SpillSink.inflight_bytes(s: SpillSink) -> u64 { Shared.with(s.budget) { b => b.inflight_bytes.load(std.sync.Ordering.Acquire) } }
-pub fn SpillSink.peak_inflight_bytes(s: SpillSink) -> u64 { Shared.with(s.budget) { b => b.peak_inflight_bytes.load(std.sync.Ordering.Acquire) } }
-
-priv fn unwind_bounded_job(move back: BoundedSpillJob) -> SpillJob {
-    let BoundedSpillJob { job, budget, reserved_permits, raw_bytes } = move back
-    release_spill_budget(budget, raw_bytes, reserved_permits)
-    Shared.release(move budget)
-    move job
-}
-
-priv fn spill_send_inner(s: SpillSink, move job: SpillJob, blocking: bool) -> Result<(), SpillSendError> {
-    let (is_closed, max_bytes) = Shared.with(s.budget) { b =>
-        (b.closed.load(std.sync.Ordering.Acquire), b.max_inflight_bytes)
-    }
-    if is_closed { return .Err(.Closed { job: move job }) }
-    if max_bytes == 0u64 { return .Err(.Full { job: move job }) }
-    let raw_bytes = job.raw_payload.len()
-    let permits = spill_permits_for(raw_bytes, max_bytes)
-    let status: u8 = Shared.with(s.budget) { b =>
-        if blocking {
-            b.sem.acquire(permits)
-            if b.closed.load(std.sync.Ordering.Acquire) {
-                b.sem.release(permits)
-                2u8
-            } else {
-                record_inflight_add(b, raw_bytes)
-                0u8
-            }
-        } else if b.sem.try_acquire(permits) {
-            record_inflight_add(b, raw_bytes)
-            0u8
-        } else {
-            1u8
-        }
-    }
-    if status == 1u8 { return .Err(.Full { job: move job }) }
-    if status == 2u8 { return .Err(.Closed { job: move job }) }
-    let item = BoundedSpillJob { job: move job, budget: s.budget.share(), reserved_permits: permits, raw_bytes }
-    let res = if blocking { s.sink.send(move item) } else { s.sink.try_send(move item) }
-    match move res {
-        .Ok(_) => .Ok(()),
-        .Err(.Full { item: back }) => .Err(.Full { job: unwind_bounded_job(move back) }),
-        .Err(.Closed { item: back }) => .Err(.Closed { job: unwind_bounded_job(move back) }),
-    }
-}
-
-pub fn SpillSink.try_send(s: SpillSink, move job: SpillJob) -> Result<(), SpillSendError> {
-    spill_send_inner(s, move job, false)
-}
-
-pub fn SpillSink.send(s: SpillSink, move job: SpillJob) -> Result<(), SpillSendError> {
-    spill_send_inner(s, move job, true)
-}
-
-pub fn SpillSink.close(s: SpillSink) {
-    Shared.with(s.budget) { b => b.closed.store(true, std.sync.Ordering.Release) }
-    std.sync.Sink.close(s.sink)
-}
-
-pub fn SpillSink.release(move s: SpillSink) {
-    let SpillSink { sink, budget } = move s
-    std.sync.Sink.release(move sink)
-    Shared.release(move budget)
-}
-
-pub fn run_spill_queue_worker_shared(
-    ch: std.sync.Channel<BoundedSpillJob>,
-    store: Shared<Mutex<DiskPrefixStore>>,
-) -> SpillQueueStats needs { std.sys.Fs, std.sys.Clock } {
-    let encoder = PrefixEncoder.new()
-    let written = 0u64
-    let budget_skipped = 0u64
-    let failed = 0u64
-    let max_inflight_bytes = 0u64
-    let peak_inflight_bytes = 0u64
-    loop {
-        let next_item = try { Option<BoundedSpillJob>.Some(ch.recv()?) } catch {
-            std.sync.ChannelClosed {} => Option<BoundedSpillJob>.None
-        }
-        let .Some(item) = move next_item else { break }
-        let BoundedSpillJob { job, budget, reserved_permits, raw_bytes } = move item
-        let outcome = process_shared_spill_job(mut encoder, store, move job)
-        release_spill_budget(budget, raw_bytes, reserved_permits)
-        let (cfg_max, cur_peak) = Shared.with(budget) { b =>
-            (b.max_inflight_bytes, b.peak_inflight_bytes.load(std.sync.Ordering.Acquire))
-        }
-        max_inflight_bytes = cfg_max
-        if cur_peak > peak_inflight_bytes { peak_inflight_bytes = cur_peak }
-        Shared.release(move budget)
-        match outcome {
-            .Written => written += 1u64,
-            .BudgetSkipped => budget_skipped += 1u64,
-            .Failed => failed += 1u64,
-        }
-    }
-    SpillQueueStats { written, budget_skipped, failed, max_inflight_bytes, peak_inflight_bytes }
-}
-
-priv fn record_committed_save(mut s: DiskPrefixStore, rid: u64, move dst_path: str, info: EncodedFrameInfo) needs { std.sys.Fs } {
-    upsert_entry(mut s, rid, move dst_path, info.total_len)
-    s.spills += 1u64
-    s.raw_bytes_total += info.raw_len
-    s.comp_bytes_total += info.payload_len
-    s.enforce_quota()
-}
-
-priv fn process_shared_spill_job(
-    mut encoder: PrefixEncoder,
-    store: Shared<Mutex<DiskPrefixStore>>,
-    move job: SpillJob,
-) -> SharedJobOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let ts = if job.now_ns == 0u64 { std.sys.Clock.now() } else { job.now_ns }
-    let (ok, skipped, dst_path) = Shared.with_mutex(store) { mut s =>
-        if job.meta.rank != s.rank || job.meta.kv_bits != s.kv_bits {
-            (false, false, "")
-        } else if !s.budget.allow_write(1u64, ts) {
-            s.budget.record_skip()
-            s.budget_skips += 1u64
-            (false, true, "")
-        } else {
-            (true, false, s.path_for(job.rid))
-        }
-    }
-    if !ok { return if skipped { .BudgetSkipped } else { .Failed } }
-    let encode_res = {
-        let payload = move job.raw_payload
-        try encoder.encode_prefix(job.meta, payload.view_of())
-    }
-    let .Ok(info) = encode_res else {
-        encoder.release_oversized()
-        return .Failed
-    }
-    let res_id = Shared.with_mutex(store) { mut s =>
-        match s.budget.try_reserve(info.total_len, ts) {
-            .Some(id) => Option<u64>.Some(id),
-            .None => {
-                s.budget_skips += 1u64
-                Option<u64>.None
-            }
-        }
-    }
-    let .Some(ev_id) = res_id else {
-        encoder.release_oversized()
-        return .BudgetSkipped
-    }
-    let wrote_ok = (try write_atomic_bytes(dst_path, encoder.bytes())).is_ok()
-    encoder.release_oversized()
-    if wrote_ok {
-        Shared.with_mutex(store) { mut s => record_committed_save(mut s, job.rid, move dst_path, info) }
-        .Written
-    } else {
-        Shared.with_mutex(store) { mut s => s.budget.reconcile(ev_id, 0u64, ts) }
-        .Failed
-    }
-}
-
-priv fn spill_permits_for(raw_bytes: u64, max_inflight_bytes: u64) -> u64 {
-    if max_inflight_bytes == 0u64 { return 0u64 }
-    let eff = if raw_bytes == 0u64 { 1u64 } else { raw_bytes }
-    if eff > max_inflight_bytes { max_inflight_bytes } else { eff }
-}
-
-priv fn record_inflight_add(budget: SpillByteBudget, raw_bytes: u64) {
-    let cur = budget.inflight_bytes.fetch_add(raw_bytes, std.sync.Ordering.AcqRel).wrapping_add(raw_bytes)
-    loop (seen: u64 = budget.peak_inflight_bytes.load(std.sync.Ordering.Acquire)) {
-        if cur <= seen { break }
-        let (actual, won) = budget.peak_inflight_bytes.compare_exchange(seen, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-        if won { break }
-        continue(actual)
-    }
-}
-
-priv fn release_spill_budget(budget: Shared<SpillByteBudget>, raw_bytes: u64, permits: u64) {
-    Shared.with(budget) { b =>
-        let _ = b.inflight_bytes.fetch_sub(raw_bytes, std.sync.Ordering.AcqRel)
-        b.sem.release(permits)
-    }
-}
-
 priv fn write_atomic_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PrefixError } {
     let af = try { std.sys.AtomicFile.create(path, FILE_MODE_0644)? } catch {
         std.sys.IoError { kind, .. } => fail PrefixError.Io { detail: "atomic create: ${kind.message()}" }
@@ -541,7 +300,9 @@ priv fn read_file_bytes(path: str, rid: u64) -> Vec<u8> needs { std.sys.Fs } fai
     }
 }
 
-priv fn remove_file_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
 
 priv fn remove_entry_at(mut entries: Vec<DiskEntry>, mut entry_idx: Map<u64, u64>, idx: u64) {
     let n = entries.len()
