@@ -10,11 +10,10 @@
 kernel void qwen4_ane_layout(
     const device ushort *src [[buffer(0)]], device ushort *dst [[buffer(1)]],
     constant uint4 &p [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
-    uint2 l [[thread_position_in_threadgroup]])
-{
+    uint2 l [[thread_position_in_threadgroup]]
+) {
     threadgroup ushort tile[16][17];
-    const uint t = g.y * 16;
-    const uint c = g.x * 16;
+    const uint t = g.y * 16, c = g.x * 16;
     const uint base = ((t >> 8) * p.y + c) * 256 + (t & 255);
     if (p.z == 0) {
         const float v = t + l.y < p.x ? q4_bf16_to_f32(src[(t + l.y) * p.y + c + l.x]) : 0.0f;
@@ -39,9 +38,7 @@ static inline float epm_sigmoid(float x) {
     return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
 }
 
-static inline float epm_silu(float x) {
-    return x * epm_sigmoid(x);
-}
+static inline float epm_silu(float x) { return x * epm_sigmoid(x); }
 
 static inline float epm_ple_gate_sig(float tot_dot, uint H) {
     const float raw_gate = tot_dot / precise::sqrt(float(H));
@@ -58,13 +55,8 @@ static inline float4 epm_rmsnorm_scale_4(float4 wf, uint ones_centered) {
     return (ones_centered != 0u) ? wf : (1.0f + wf);
 }
 
-static inline float epm_ss4(float4 v) {
-    return fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
-}
-
-static inline float epm_dot4(float4 a, float4 b) {
-    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
-}
+static inline float epm_ss4(float4 v) { return fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w))); }
+static inline float epm_dot4(float4 a, float4 b) { return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w))); }
 
 static inline uint4 epm_ld_w8_safe(const device uint2* w4, uint idx) {
     return uint4(w4[idx * 2u], w4[idx * 2u + 1u]);
@@ -81,6 +73,13 @@ static inline void epm_rmsnorm_store8(
     );
 }
 
+static inline float epm_finish_tg_sum(threadgroup float* part, uint lane, uint num_sg, uint tg_size) {
+    if ((tg_size & 31u) == 0u) return simd_sum((lane < num_sg) ? part[lane] : 0.0f);
+    float tot = 0.0f;
+    for (uint i = 0u; i < num_sg; ++i) tot += part[i];
+    return tot;
+}
+
 static inline float epm_tg_sum(
     float val, threadgroup float* part, uint lane, uint sg, uint num_sg, uint tg_size
 ) {
@@ -88,10 +87,7 @@ static inline float epm_tg_sum(
     if (num_sg <= 1u) return val;
     if (lane == 0u) part[sg] = val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tg_size & 31u) == 0u) return simd_sum((lane < num_sg) ? part[lane] : 0.0f);
-    float tot = 0.0f;
-    for (uint i = 0u; i < num_sg; ++i) tot += part[i];
-    return tot;
+    return epm_finish_tg_sum(part, lane, num_sg, tg_size);
 }
 
 static inline float2 epm_tg_sum2(
@@ -103,36 +99,13 @@ static inline float2 epm_tg_sum2(
     if (num_sg <= 1u) return float2(v0, v1);
     if (lane == 0u) { part0[sg] = v0; part1[sg] = v1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tg_size & 31u) == 0u) {
-        return float2(
-            simd_sum((lane < num_sg) ? part0[lane] : 0.0f),
-            simd_sum((lane < num_sg) ? part1[lane] : 0.0f)
-        );
-    }
-    float t0 = 0.0f, t1 = 0.0f;
-    for (uint i = 0u; i < num_sg; ++i) { t0 += part0[i]; t1 += part1[i]; }
-    return float2(t0, t1);
+    return float2(epm_finish_tg_sum(part0, lane, num_sg, tg_size), epm_finish_tg_sum(part1, lane, num_sg, tg_size));
 }
 
 // Fast-math-safe NaN / -Inf / qNaN & order-preserving BF16 integer-key argmax helpers.
 static inline bool  epm_isnan(float v) { return (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u; }
 static inline float epm_neg_inf()      { return as_type<float>(0xFF800000u); }
 static inline float epm_qnan()         { return as_type<float>(0x7FC00000u); }
-
-static inline bool epm_argmax_better(float va, int ia, float vb, int ib) {
-    if (ia < 0 || epm_isnan(va)) return false;
-    if (ib < 0) return true;
-    return (va > vb) || (va == vb && ia < ib);
-}
-
-static inline void epm_simd_argmax(thread float& val, thread int& idx) {
-    #pragma unroll
-    for (uint offset = 16u; offset > 0u; offset >>= 1u) {
-        const float ov = simd_shuffle_down(val, offset);
-        const int   oi = simd_shuffle_down(idx, offset);
-        if (epm_argmax_better(ov, oi, val, idx)) { val = ov; idx = oi; }
-    }
-}
 
 // Order-preserving bijection from IEEE-754 BF16 bits to uint16:
 //   NaN -> 0x0000; -Inf -> 0x0080; -0.0 & +0.0 -> 0x8000 (exact tie); +Inf -> 0xFF80.
@@ -153,17 +126,44 @@ static inline float epm_ord_to_f32(uint ord, const device bfloat* row, int idx) 
     return q4_bf16_to_f32(h);
 }
 
-static inline bool epm_ord_better(uint oa, int ia, uint ob, int ib) {
+static inline bool epm_better(float va, int ia, float vb, int ib) {
+    if (ia < 0 || epm_isnan(va)) return false;
+    if (ib < 0) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+static inline bool epm_better(uint oa, int ia, uint ob, int ib) {
     return (oa > ob) || (oa == ob && oa != 0u && ia < ib);
 }
 
-static inline void epm_simd_argmax_ord(thread uint& ord, thread int& idx) {
+template <typename T>
+static inline void epm_simd_argmax_t(thread T& val, thread int& idx) {
     #pragma unroll
     for (uint offset = 16u; offset > 0u; offset >>= 1u) {
-        const uint oo = simd_shuffle_down(ord, offset);
-        const int  oi = simd_shuffle_down(idx, offset);
-        if (epm_ord_better(oo, oi, ord, idx)) { ord = oo; idx = oi; }
+        const T   ov = simd_shuffle_down(val, offset);
+        const int oi = simd_shuffle_down(idx, offset);
+        if (epm_better(ov, oi, val, idx)) { val = ov; idx = oi; }
     }
+}
+
+template <typename T>
+static inline bool epm_tg_argmax_t(
+    thread T& best_v, thread int& best_i, T empty_v,
+    threadgroup T* tg_v, threadgroup int* tg_i,
+    uint lane, uint sg, uint active_sg
+) {
+    epm_simd_argmax_t(best_v, best_i);
+    if (active_sg > 1u) {
+        if (lane == 0u && sg < active_sg) { tg_v[sg] = best_v; tg_i[sg] = best_i; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return false;
+        best_v = (lane < active_sg) ? tg_v[lane] : empty_v;
+        best_i = (lane < active_sg) ? tg_i[lane] : -1;
+        epm_simd_argmax_t(best_v, best_i);
+    } else if (sg != 0u) {
+        return false;
+    }
+    return lane == 0u;
 }
 
 static inline void epm_update_quad_ord(ushort4 o, int base, thread uint& best_ord, thread int& best_i) {
@@ -173,28 +173,16 @@ static inline void epm_update_quad_ord(ushort4 o, int base, thread uint& best_or
     if (uint(o.w) > best_ord) { best_ord = uint(o.w); best_i = base + 3; }
 }
 
-static inline void epm_update_oct_ord(ushort4 o0, ushort4 o1, int base, thread uint& best_ord, thread int& best_i) {
-    epm_update_quad_ord(o0, base + 0, best_ord, best_i);
-    epm_update_quad_ord(o1, base + 4, best_ord, best_i);
-}
-
 static inline void epm_update_oct(uint4 raw, int base, thread uint& best_ord, thread int& best_i) {
     const ushort4 o0 = epm_bf16_ord4(as_type<ushort4>(raw.xy));
     const ushort4 o1 = epm_bf16_ord4(as_type<ushort4>(raw.zw));
     const ushort4 m  = max(o0, o1);
     if (uint(max(max(m.x, m.y), max(m.z, m.w))) > best_ord) {
-        epm_update_oct_ord(o0, o1, base, best_ord, best_i);
+        epm_update_quad_ord(o0, base + 0, best_ord, best_i);
+        epm_update_quad_ord(o1, base + 4, best_ord, best_i);
     }
 }
 
-static inline void epm_update_quad(ushort4 h, int base, thread uint& best_ord, thread int& best_i) {
-    const ushort4 o = epm_bf16_ord4(h);
-    if (uint(max(max(o.x, o.y), max(o.z, o.w))) > best_ord) {
-        epm_update_quad_ord(o, base, best_ord, best_i);
-    }
-}
-
-// Shared strided scan for quad / scalar vocabularies (and oct fallback).
 static inline void epm_scan_ord_range(
     const device bfloat* row, uint V, uint start, uint stride,
     thread uint& best_ord, thread int& best_i
@@ -206,7 +194,10 @@ static inline void epm_scan_ord_range(
     } else if ((V & 3u) == 0u) {
         const uint n_quads = V >> 2u;
         const device ushort4* row4 = reinterpret_cast<const device ushort4*>(row);
-        for (uint q = start; q < n_quads; q += stride) epm_update_quad(row4[q], int(q << 2u), best_ord, best_i);
+        for (uint q = start; q < n_quads; q += stride) {
+            const ushort4 o = epm_bf16_ord4(row4[q]);
+            if (uint(max(max(o.x, o.y), max(o.z, o.w))) > best_ord) epm_update_quad_ord(o, int(q << 2u), best_ord, best_i);
+        }
     } else {
         const device ushort* row1 = reinterpret_cast<const device ushort*>(row);
         for (uint i = start; i < V; i += stride) {
@@ -216,21 +207,12 @@ static inline void epm_scan_ord_range(
     }
 }
 
-static inline bool epm_tg_argmax_ord(
-    thread uint& best_ord, thread int& best_i,
-    threadgroup uint* tg_o, threadgroup int* tg_i,
-    uint lane, uint sg, uint num_sg
+static inline void epm_store_argmax_final(
+    device int32_t* out_idxs, device float* out_vals, uint b,
+    int best_i, uint best_ord, const device bfloat* row, uint write_vals
 ) {
-    epm_simd_argmax_ord(best_ord, best_i);
-    if (num_sg > 1u) {
-        if (lane == 0u) { tg_o[sg] = best_ord; tg_i[sg] = best_i; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return false;
-        best_ord = (lane < num_sg) ? tg_o[lane] : 0u;
-        best_i   = (lane < num_sg) ? tg_i[lane] : -1;
-        epm_simd_argmax_ord(best_ord, best_i);
-    }
-    return lane == 0u;
+    out_idxs[b] = (best_i >= 0) ? best_i : 0;
+    if (write_vals != 0u) out_vals[b] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_qnan();
 }
 
 // ============================================================================
@@ -301,14 +283,10 @@ kernel void qwen4_embed_q8_g64_tile4(
         out_v = bfloat4(fma(float4(as_type<uchar4>(packed)), sc, bi));
     }
 
-    if (p.tile4 == 0u) {
-        reinterpret_cast<device bfloat4*>(out + size_t(n) * size_t(D))[col4] = out_v;
-    } else {
-        const size_t base = size_t(n) * 4ul * size_t(D);
-        #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) {
-            reinterpret_cast<device bfloat4*>(out + base + size_t(s) * size_t(D))[col4] = out_v;
-        }
+    const uint copies = (p.tile4 == 0u) ? 1u : 4u;
+    const size_t base = size_t(n) * size_t(copies) * size_t(D);
+    for (uint s = 0u; s < copies; ++s) {
+        reinterpret_cast<device bfloat4*>(out + base + size_t(s) * size_t(D))[col4] = out_v;
     }
 }
 
@@ -321,12 +299,9 @@ kernel void qwen4_rmsnorm_bf16(
     const device bfloat*      weight [[buffer(1)]],
     device bfloat*            out    [[buffer(2)]],
     constant EpmRmsNormParams& p     [[buffer(3)]],
-    uint2 tg_pos                     [[threadgroup_position_in_grid]],
-    uint  tid                        [[thread_index_in_threadgroup]],
-    uint  lane                       [[thread_index_in_simdgroup]],
-    uint  sg                         [[simdgroup_index_in_threadgroup]],
-    uint  num_sg                     [[simdgroups_per_threadgroup]],
-    uint2 tg_dim                     [[threads_per_threadgroup]]
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint g = tg_pos.x, row = tg_pos.y;
     if (row >= p.n_rows || g >= p.groups) return;
@@ -335,8 +310,7 @@ kernel void qwen4_rmsnorm_bf16(
     const uint group_dim = (p.groups == 1u) ? p.dim : (p.dim / p.groups);
     const size_t w_base  = size_t(g) * size_t(group_dim);
     const size_t x_base  = size_t(row) * size_t(p.dim) + w_base;
-    const device bfloat* xp = x + x_base;
-    const device bfloat* wp = weight + w_base;
+    const device bfloat *xp = x + x_base, *wp = weight + w_base;
     device bfloat*       op = out + x_base;
     threadgroup float part[32];
 
@@ -346,57 +320,40 @@ kernel void qwen4_rmsnorm_bf16(
         const device uint2* w4 = reinterpret_cast<const device uint2*>(wp);
         device uint4*       o8 = reinterpret_cast<device uint4*>(op);
 
-        if (n_octs <= 32u && tg_size >= 32u) {
-            if (sg != 0u) return;
+        const bool single_sg = (n_octs <= 32u && tg_size >= 32u);
+        if (single_sg || n_octs == tg_size) {
+            if (single_sg && sg != 0u) return;
+            const uint idx = single_sg ? lane : tid;
+            const bool active = !single_sg || (idx < n_octs);
             float4 x0 = 0.0f, x1 = 0.0f;
             float ss = 0.0f;
-            if (lane < n_octs) {
-                q4_uint4_to_f32x2(x8[lane], x0, x1);
+            uint4 w_raw = 0u;
+            if (active) {
+                q4_uint4_to_f32x2(x8[idx], x0, x1);
                 ss = epm_ss4(x0) + epm_ss4(x1);
+                w_raw = epm_ld_w8_safe(w4, idx);
             }
-            const float inv = precise::rsqrt(simd_sum(ss) / float(group_dim) + p.eps);
-            if (lane < n_octs) epm_rmsnorm_store8(o8, lane, x0, x1, epm_ld_w8_safe(w4, lane), inv, p.ones_centered);
-            return;
-        }
-        if (n_octs == tg_size) {
-            float4 x0, x1;
-            q4_uint4_to_f32x2(x8[tid], x0, x1);
-            const uint4 w_raw = epm_ld_w8_safe(w4, tid);
-            const float tot = epm_tg_sum(epm_ss4(x0) + epm_ss4(x1), part, lane, sg, num_sg, tg_size);
+            const float tot = single_sg ? simd_sum(ss) : epm_tg_sum(ss, part, lane, sg, num_sg, tg_size);
             const float inv = precise::rsqrt(tot / float(group_dim) + p.eps);
-            epm_rmsnorm_store8(o8, tid, x0, x1, w_raw, inv, p.ones_centered);
+            if (active) epm_rmsnorm_store8(o8, idx, x0, x1, w_raw, inv, p.ones_centered);
             return;
         }
-        if (n_octs <= tg_size * 4u) {
-            uint4 x_raw[4];
-            float4 ss4 = 0.0f;
-            uint cnt = 0u;
-            for (uint q = tid; q < n_octs; q += tg_size) {
-                const uint4 raw = x8[q];
-                x_raw[cnt++] = raw;
-                float4 lo, hi;
-                q4_uint4_to_f32x2(raw, lo, hi);
-                ss4 = fma(hi, hi, fma(lo, lo, ss4));
-            }
-            const float inv = precise::rsqrt(epm_tg_sum((ss4.x + ss4.y) + (ss4.z + ss4.w), part, lane, sg, num_sg, tg_size) / float(group_dim) + p.eps);
-            uint idx = 0u;
-            for (uint q = tid; q < n_octs; q += tg_size) {
-                float4 x0, x1;
-                q4_uint4_to_f32x2(x_raw[idx++], x0, x1);
-                epm_rmsnorm_store8(o8, q, x0, x1, epm_ld_w8_safe(w4, q), inv, p.ones_centered);
-            }
-            return;
-        }
+        const bool reg_cache = (n_octs <= tg_size * 4u);
+        uint4 x_raw[4];
         float4 ss4 = 0.0f;
+        uint cnt = 0u;
         for (uint q = tid; q < n_octs; q += tg_size) {
+            const uint4 raw = x8[q];
+            if (reg_cache) x_raw[cnt++] = raw;
             float4 lo, hi;
-            q4_uint4_to_f32x2(x8[q], lo, hi);
+            q4_uint4_to_f32x2(raw, lo, hi);
             ss4 = fma(hi, hi, fma(lo, lo, ss4));
         }
         const float inv = precise::rsqrt(epm_tg_sum((ss4.x + ss4.y) + (ss4.z + ss4.w), part, lane, sg, num_sg, tg_size) / float(group_dim) + p.eps);
+        uint idx = 0u;
         for (uint q = tid; q < n_octs; q += tg_size) {
             float4 x0, x1;
-            q4_uint4_to_f32x2(x8[q], x0, x1);
+            q4_uint4_to_f32x2(reg_cache ? x_raw[idx++] : x8[q], x0, x1);
             epm_rmsnorm_store8(o8, q, x0, x1, epm_ld_w8_safe(w4, q), inv, p.ones_centered);
         }
         return;
@@ -437,10 +394,7 @@ static inline void epm_ple_gate_oct(
         q4_uint4_to_f32x2(kr8[idx], k0, k1);
         ss_q = epm_ss4(h0) + epm_ss4(h1);
         ss_k = epm_ss4(k0) + epm_ss4(k1);
-        if (!SINGLE_SG) {
-            nqw_raw = epm_ld_w8_safe(nqw4, idx);
-            nkw_raw = epm_ld_w8_safe(nkw4, idx);
-        }
+        if (!SINGLE_SG) { nqw_raw = epm_ld_w8_safe(nqw4, idx); nkw_raw = epm_ld_w8_safe(nkw4, idx); }
     }
     const float2 tot_qk = SINGLE_SG
         ? float2(simd_sum(ss_q), simd_sum(ss_k))
@@ -492,47 +446,38 @@ kernel void qwen4_ple_gate_and_gv(
     device bfloat*           gv_out       [[buffer(6)]],
     device bfloat*           normed_out   [[buffer(7)]],
     constant EpmPleGateParams& p          [[buffer(8)]],
-    uint2 tg_pos                          [[threadgroup_position_in_grid]],
-    uint  tid                             [[thread_index_in_threadgroup]],
-    uint  lane                            [[thread_index_in_simdgroup]],
-    uint  sg                              [[simdgroup_index_in_threadgroup]],
-    uint  num_sg                          [[simdgroups_per_threadgroup]],
-    uint2 tg_dim                          [[threads_per_threadgroup]]
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint s = tg_pos.x, n = tg_pos.y;
     if (n >= p.n_tokens || s >= p.hc_count) return;
 
-    const uint H       = p.hidden_size;
-    const uint tg_size = tg_dim.x;
+    const uint H = p.hidden_size, tg_size = tg_dim.x;
     const size_t w_off = size_t(s) * size_t(H);
     const size_t s_off = (size_t(n) * size_t(p.hc_count) + size_t(s)) * size_t(H);
-    const size_t v_off = size_t(n) * size_t(H);
-
-    const device bfloat *hp = h + s_off, *krp = key_raw + s_off, *vp = values + v_off;
+    const device bfloat *hp = h + s_off, *krp = key_raw + s_off, *vp = values + size_t(n) * size_t(H);
     const device bfloat *nqw = norm_query_w + w_off, *nkw = norm_key_w + w_off, *ncw = norm_conv_w + w_off;
     device bfloat *gvp = gv_out + s_off, *nrmp = normed_out + s_off;
-
     threadgroup float part_q[32], part_k[32], part_dot[32], part_gv[32];
 
     if ((H & 7u) == 0u) {
         const uint n_octs = H >> 3u;
-        const device uint4 *h8 = reinterpret_cast<const device uint4*>(hp);
-        const device uint4 *kr8 = reinterpret_cast<const device uint4*>(krp);
-        const device uint4 *v8 = reinterpret_cast<const device uint4*>(vp);
-        const device uint2 *nqw4 = reinterpret_cast<const device uint2*>(nqw);
-        const device uint2 *nkw4 = reinterpret_cast<const device uint2*>(nkw);
-        const device uint2 *ncw4 = reinterpret_cast<const device uint2*>(ncw);
-        device uint4 *gv8 = reinterpret_cast<device uint4*>(gvp);
-        device uint4 *nrm8 = reinterpret_cast<device uint4*>(nrmp);
-
-        if (n_octs == tg_size) {
-            epm_ple_gate_oct<false>(h8, kr8, v8, nqw4, nkw4, ncw4, gv8, nrm8,
-                                    part_q, part_k, part_dot, part_gv, H, n_octs,
-                                    p.ones_centered, p.eps, tid, lane, sg, num_sg, tg_size);
-            return;
-        }
-        if (n_octs <= 32u && tg_size >= 32u) {
-            if (sg == 0u) {
+        const bool is_full = (n_octs == tg_size), is_single = (n_octs <= 32u && tg_size >= 32u);
+        if (is_full || is_single) {
+            const device uint4 *h8 = reinterpret_cast<const device uint4*>(hp);
+            const device uint4 *kr8 = reinterpret_cast<const device uint4*>(krp);
+            const device uint4 *v8 = reinterpret_cast<const device uint4*>(vp);
+            const device uint2 *nqw4 = reinterpret_cast<const device uint2*>(nqw);
+            const device uint2 *nkw4 = reinterpret_cast<const device uint2*>(nkw);
+            const device uint2 *ncw4 = reinterpret_cast<const device uint2*>(ncw);
+            device uint4 *gv8 = reinterpret_cast<device uint4*>(gvp);
+            device uint4 *nrm8 = reinterpret_cast<device uint4*>(nrmp);
+            if (is_full) {
+                epm_ple_gate_oct<false>(h8, kr8, v8, nqw4, nkw4, ncw4, gv8, nrm8,
+                                        part_q, part_k, part_dot, part_gv, H, n_octs,
+                                        p.ones_centered, p.eps, tid, lane, sg, num_sg, tg_size);
+            } else if (sg == 0u) {
                 epm_ple_gate_oct<true>(h8, kr8, v8, nqw4, nkw4, ncw4, gv8, nrm8,
                                        part_q, part_k, part_dot, part_gv, H, n_octs,
                                        p.ones_centered, p.eps, lane, lane, sg, num_sg, tg_size);
@@ -577,6 +522,14 @@ kernel void qwen4_ple_gate_and_gv(
 // 4. qwen4_ple_depthwise_conv1d
 // ============================================================================
 
+static inline ushort epm_ple_conv_tap(
+    const device ushort* cin1, const device ushort* norm1,
+    size_t cache_base, size_t norm_base, size_t Cs, uint S, uint src_t, uint has_cache
+) {
+    if (src_t < S) return (has_cache != 0u) ? cin1[cache_base + size_t(src_t) * Cs] : 0u;
+    return norm1[norm_base + size_t(src_t - S) * Cs];
+}
+
 static inline void epm_ple_conv_store(
     device bfloat* h, const device bfloat* gv, size_t idx, float acc, uint mode
 ) {
@@ -603,8 +556,7 @@ kernel void qwen4_ple_depthwise_conv1d(
     uint3 gid                               [[thread_position_in_grid]]
 ) {
     const uint c = gid.x, t = gid.y, b = gid.z;
-    const uint C = p.channels, L = p.seq_len, K = p.kernel_size, DIL = p.dilation;
-    const uint S = (K - 1u) * DIL;
+    const uint C = p.channels, L = p.seq_len, K = p.kernel_size, DIL = p.dilation, S = (K - 1u) * DIL;
     if (c >= C || t >= L || b >= p.batch) return;
 
     const size_t Cs = size_t(C);
@@ -622,11 +574,8 @@ kernel void qwen4_ple_depthwise_conv1d(
         #pragma unroll
         for (uint j = 0u; j < 9u; ++j) st[j] = (p.has_cache != 0u) ? cin1[cache_b_base + size_t(j) * Cs] : 0u;
 
-        float acc = 0.0f;
-        acc += q4_bf16_to_f32(st[0]) * w.x;
-        acc += q4_bf16_to_f32(st[3]) * w.y;
-        acc += q4_bf16_to_f32(st[6]) * w.z;
-        acc += q4_bf16_to_f32(n0)    * w.w;
+        float acc = q4_bf16_to_f32(st[0]) * w.x + q4_bf16_to_f32(st[3]) * w.y
+                  + q4_bf16_to_f32(st[6]) * w.z + q4_bf16_to_f32(n0)    * w.w;
         epm_ple_conv_store(h, gv, norm_b_base, acc, p.mode);
 
         #pragma unroll
@@ -641,20 +590,12 @@ kernel void qwen4_ple_depthwise_conv1d(
         const float ws[4] = { w.x, w.y, w.z, w.w };
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
-            const uint src_t = t + i * DIL;
-            const float x_val = (src_t < S)
-                ? ((p.has_cache != 0u) ? q4_bf16_to_f32(cin1[cache_b_base + size_t(src_t) * Cs]) : 0.0f)
-                : q4_bf16_to_f32(norm1[norm_b_base + size_t(src_t - S) * Cs]);
-            acc += x_val * ws[i];
+            acc += q4_bf16_to_f32(epm_ple_conv_tap(cin1, norm1, cache_b_base, norm_b_base, Cs, S, t + i * DIL, p.has_cache)) * ws[i];
         }
     } else {
         const size_t w_base = size_t(c) * size_t(K);
         for (uint i = 0u; i < K; ++i) {
-            const uint src_t = t + i * DIL;
-            const float x_val = (src_t < S)
-                ? ((p.has_cache != 0u) ? q4_bf16_to_f32(cin1[cache_b_base + size_t(src_t) * Cs]) : 0.0f)
-                : q4_bf16_to_f32(norm1[norm_b_base + size_t(src_t - S) * Cs]);
-            acc += x_val * float(conv_w[w_base + size_t(i)]);
+            acc += q4_bf16_to_f32(epm_ple_conv_tap(cin1, norm1, cache_b_base, norm_b_base, Cs, S, t + i * DIL, p.has_cache)) * float(conv_w[w_base + size_t(i)]);
         }
     }
     epm_ple_conv_store(h, gv, norm_b_base + size_t(t) * Cs, acc, p.mode);
@@ -663,10 +604,7 @@ kernel void qwen4_ple_depthwise_conv1d(
         ushort staged[16];
         const bool stage_inplace = (S <= 16u);
         for (uint j = 0u; j < S; ++j) {
-            const uint src_t = L + j;
-            const ushort v = (src_t < S)
-                ? ((p.has_cache != 0u) ? cin1[cache_b_base + size_t(src_t) * Cs] : 0u)
-                : norm1[norm_b_base + size_t(src_t - S) * Cs];
+            const ushort v = epm_ple_conv_tap(cin1, norm1, cache_b_base, norm_b_base, Cs, S, L + j, p.has_cache);
             if (stage_inplace) staged[j] = v;
             else cout1[cache_b_base + size_t(j) * Cs] = v;
         }
@@ -685,9 +623,8 @@ kernel void qwen4_mtp_fuse_add(
     const device bfloat*     proj_h [[buffer(1)]],
     device bfloat*           h_mtp  [[buffer(2)]],
     constant EpmMtpFuseParams& p    [[buffer(3)]],
-    uint2 gid                       [[thread_position_in_grid]],
-    uint2 lid                       [[thread_position_in_threadgroup]],
-    uint2 tg_dim                    [[threads_per_threadgroup]]
+    uint2 gid [[thread_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint n = gid.y, D = p.hidden_size, HC = p.hc_count;
     if (n >= p.n_tokens) return;
@@ -739,12 +676,9 @@ kernel void qwen4_argmax_bf16_248k_stage1(
     device float*           partial_vals [[buffer(1)]],
     device int32_t*         partial_idxs [[buffer(2)]],
     constant EpmArgmaxParams& p          [[buffer(3)]],
-    uint2 tg_pos                         [[threadgroup_position_in_grid]],
-    uint  tid                            [[thread_index_in_threadgroup]],
-    uint  lane                           [[thread_index_in_simdgroup]],
-    uint  sg                             [[simdgroup_index_in_threadgroup]],
-    uint  num_sg                         [[simdgroups_per_threadgroup]],
-    uint2 tg_dim                         [[threads_per_threadgroup]]
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint blk = tg_pos.x, b = tg_pos.y;
     if (b >= p.batch || blk >= p.num_blocks) return;
@@ -785,14 +719,9 @@ kernel void qwen4_argmax_bf16_248k_stage1(
             }
             if (lane == 0u) {
                 const uint ord = best_key >> 11u;
-                if (ord >= 0x80u) {
-                    const int best_i = int((q_blk << 3u) + (2047u - (best_key & 2047u)));
-                    partial_vals[out_off] = epm_ord_to_f32(ord, row, best_i);
-                    partial_idxs[out_off] = best_i;
-                } else {
-                    partial_vals[out_off] = epm_neg_inf();
-                    partial_idxs[out_off] = -1;
-                }
+                const int best_i = (ord >= 0x80u) ? int((q_blk << 3u) + (2047u - (best_key & 2047u))) : -1;
+                partial_vals[out_off] = (best_i >= 0) ? epm_ord_to_f32(ord, row, best_i) : epm_neg_inf();
+                partial_idxs[out_off] = best_i;
             }
             return;
         }
@@ -801,7 +730,7 @@ kernel void qwen4_argmax_bf16_248k_stage1(
     uint best_ord = 0u;
     int  best_i   = -1;
     epm_scan_ord_range(row, V, blk * tg_size + tid, p.num_blocks * tg_size, best_ord, best_i);
-    if (epm_tg_argmax_ord(best_ord, best_i, tg_o, tg_i, lane, sg, num_sg)) {
+    if (epm_tg_argmax_t(best_ord, best_i, 0u, tg_o, tg_i, lane, sg, num_sg)) {
         partial_vals[out_off] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_neg_inf();
         partial_idxs[out_off] = best_i;
     }
@@ -813,12 +742,9 @@ kernel void qwen4_argmax_bf16_248k_stage2(
     device int32_t*         out_idxs     [[buffer(2)]],
     device float*           out_vals     [[buffer(3)]],
     constant EpmArgmaxParams& p          [[buffer(4)]],
-    uint2 tg_pos                         [[threadgroup_position_in_grid]],
-    uint  tid                            [[thread_index_in_threadgroup]],
-    uint  lane                           [[thread_index_in_simdgroup]],
-    uint  sg                             [[simdgroup_index_in_threadgroup]],
-    uint  num_sg                         [[simdgroups_per_threadgroup]],
-    uint2 tg_dim                         [[threads_per_threadgroup]]
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint b = tg_pos.y;
     if (b >= p.batch) return;
@@ -829,28 +755,15 @@ kernel void qwen4_argmax_bf16_248k_stage2(
     for (uint i = tid; i < p.num_blocks; i += tg_dim.x) {
         const float pv = partial_vals[base + i];
         const int   pi = partial_idxs[base + i];
-        if (epm_argmax_better(pv, pi, best_v, best_i)) { best_v = pv; best_i = pi; }
+        if (epm_better(pv, pi, best_v, best_i)) { best_v = pv; best_i = pi; }
     }
-    epm_simd_argmax(best_v, best_i);
 
+    threadgroup float tg_v[32];
+    threadgroup int   tg_i[32];
     const uint active_sg = min(num_sg, (p.num_blocks + 31u) >> 5u);
-    if (active_sg > 1u) {
-        threadgroup float tg_v[32];
-        threadgroup int   tg_i[32];
-        if (lane == 0u && sg < active_sg) { tg_v[sg] = best_v; tg_i[sg] = best_i; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return;
-        best_v = (lane < active_sg) ? tg_v[lane] : epm_neg_inf();
-        best_i = (lane < active_sg) ? tg_i[lane] : -1;
-        epm_simd_argmax(best_v, best_i);
-    } else if (sg != 0u) {
-        return;
-    }
-
-    if (lane == 0u) {
-        if (best_i < 0) { best_i = 0; best_v = epm_qnan(); }
-        out_idxs[b] = best_i;
-        if (p.write_vals != 0u) out_vals[b] = best_v;
+    if (epm_tg_argmax_t(best_v, best_i, epm_neg_inf(), tg_v, tg_i, lane, sg, active_sg)) {
+        out_idxs[b] = (best_i >= 0) ? best_i : 0;
+        if (p.write_vals != 0u) out_vals[b] = (best_i >= 0) ? best_v : epm_qnan();
     }
 }
 
@@ -859,12 +772,9 @@ kernel void qwen4_argmax_bf16_248k(
     device int32_t*         out_idxs [[buffer(1)]],
     device float*           out_vals [[buffer(2)]],
     constant EpmArgmaxParams& p      [[buffer(3)]],
-    uint2 tg_pos                     [[threadgroup_position_in_grid]],
-    uint  tid                        [[thread_index_in_threadgroup]],
-    uint  lane                       [[thread_index_in_simdgroup]],
-    uint  sg                         [[simdgroup_index_in_threadgroup]],
-    uint  num_sg                     [[simdgroups_per_threadgroup]],
-    uint2 tg_dim                     [[threads_per_threadgroup]]
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint b = tg_pos.y;
     if (b >= p.batch) return;
@@ -880,11 +790,8 @@ kernel void qwen4_argmax_bf16_248k(
         if (n_octs <= 32u && tg_size >= 32u) {
             if (sg != 0u) return;
             if (lane < n_octs) epm_update_oct(row8[lane], int(lane << 3u), best_ord, best_i);
-            epm_simd_argmax_ord(best_ord, best_i);
-            if (lane == 0u) {
-                out_idxs[b] = (best_i >= 0) ? best_i : 0;
-                if (p.write_vals != 0u) out_vals[b] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_qnan();
-            }
+            epm_simd_argmax_t(best_ord, best_i);
+            if (lane == 0u) epm_store_argmax_final(out_idxs, out_vals, b, best_i, best_ord, row, p.write_vals);
             return;
         }
         uint q = tid;
@@ -901,7 +808,9 @@ kernel void qwen4_argmax_bf16_248k(
             if (uint(max(max(m.x, m.y), max(m.z, m.w))) > best_ord) {
                 #pragma unroll
                 for (uint u = 0u; u < 4u; ++u) {
-                    epm_update_oct_ord(oa[u], ob[u], int((q + u * tg_size) << 3u), best_ord, best_i);
+                    const int base = int((q + u * tg_size) << 3u);
+                    epm_update_quad_ord(oa[u], base + 0, best_ord, best_i);
+                    epm_update_quad_ord(ob[u], base + 4, best_ord, best_i);
                 }
             }
         }
@@ -912,8 +821,7 @@ kernel void qwen4_argmax_bf16_248k(
 
     threadgroup uint tg_o[32];
     threadgroup int  tg_i[32];
-    if (epm_tg_argmax_ord(best_ord, best_i, tg_o, tg_i, lane, sg, num_sg)) {
-        out_idxs[b] = (best_i >= 0) ? best_i : 0;
-        if (p.write_vals != 0u) out_vals[b] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_qnan();
+    if (epm_tg_argmax_t(best_ord, best_i, 0u, tg_o, tg_i, lane, sg, num_sg)) {
+        epm_store_argmax_final(out_idxs, out_vals, b, best_i, best_ord, row, p.write_vals);
     }
 }
