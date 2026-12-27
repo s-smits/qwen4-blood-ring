@@ -11,6 +11,9 @@ pub const KV_GROW_STEP: u32 = 2048u32
 pub const POOLED_BLOCK_GROW_STEP: u32 = 512u32
 pub const RING_TAIL_RAW_CAP: u32 = 64u32
 pub const QSA_INDEXER_HEAD_DIM: u32 = 128u32
+pub const QSA_QUEST_PAGE_BLOCKS: u32 = 16u32
+pub const QSA_QUEST_PAGE_ELEMS: u32 = 288u32
+pub const QSA_QUEST_MIN_BLOCKS: u32 = 4096u32
 pub const MAX_SPEC_VERIFY_STEPS: u32 = 8u32
 pub const PLE_CONV_STATE_LEN: u32 = 9u32
 
@@ -417,6 +420,9 @@ pub struct RingTailQsaCache {
     pub pooled_index_keys: qwen4_metal.GpuBuffer,
     pub pooled_capacity: u32,
     pub pooled_blocks: u32,
+    pub page_bounds: Option<qwen4_metal.GpuBuffer> = .None,
+    pub page_bounds_capacity: u32 = 0u32,
+    pub page_bounds_blocks: u32 = 0u32,
 }
 
 pub fn RingTailQsaCache.new(
@@ -511,20 +517,60 @@ pub fn RingTailQsaCache.reserve_kv_capacity(mut cache: RingTailQsaCache, ctx: qw
     cache.kv_capacity = new_cap
 }
 
+pub fn RingTailQsaCache.ensure_page_bounds_capacity(mut cache: RingTailQsaCache, ctx: qwen4_metal.MetalContext, needed_blocks: u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
+{
+    if needed_blocks < QSA_QUEST_MIN_BLOCKS && cache.page_bounds.is_none() { return }
+    let needed_pages = ceil_div_u64(needed_blocks.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32()
+    if needed_pages == 0u32 { return }
+    if cache.page_bounds.is_some() && needed_pages <= cache.page_bounds_capacity { return }
+    let pool_pages = ceil_div_u64(cache.pooled_capacity.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32()
+    let step_pages = POOLED_BLOCK_GROW_STEP / QSA_QUEST_PAGE_BLOCKS
+    let new_cap = if pool_pages >= needed_pages { pool_pages } else { round_up_step(needed_pages, step_pages) }
+    let row_bytes = QSA_QUEST_PAGE_ELEMS.to_u64() * 2u64
+    let total_bytes = new_cap.to_u64() * row_bytes
+    let new_buf = alloc_shared_buf(ctx, total_bytes)?
+    let valid_pages = ceil_div_u64(cache.page_bounds_blocks.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64())
+    let copy_bytes = if cache.page_bounds is .Some(old_buf) {
+        let copy_p = min_u64(min_u64(valid_pages, cache.page_bounds_capacity.to_u64()), new_cap.to_u64())
+        let cb = copy_p * row_bytes
+        if cb > 0u64 { qwen4_metal.copy_shared_bytes(old_buf, 0u64, new_buf, 0u64, cb) }
+        cb
+    } else {
+        0u64
+    }
+    if total_bytes > copy_bytes { qwen4_metal.zero_shared_bytes(new_buf, copy_bytes, total_bytes - copy_bytes) }
+    replace_opt_buf(mut cache.page_bounds, .Some(move new_buf))
+    cache.page_bounds_capacity = new_cap
+}
+
+priv fn invalidate_page_bounds_from(mut cache: RingTailQsaCache, new_pooled_blocks: u32) {
+    let full_pages_blocks = (new_pooled_blocks / QSA_QUEST_PAGE_BLOCKS) * QSA_QUEST_PAGE_BLOCKS
+    if cache.page_bounds_blocks > full_pages_blocks {
+        cache.page_bounds_blocks = full_pages_blocks
+    }
+}
+
+pub fn RingTailQsaCache.set_page_bounds_blocks(mut cache: RingTailQsaCache, blocks: u32) {
+    cache.page_bounds_blocks = if blocks < cache.pooled_blocks { blocks } else { cache.pooled_blocks }
+}
+
 pub fn RingTailQsaCache.ensure_pooled_capacity(mut cache: RingTailQsaCache, ctx: qwen4_metal.MetalContext, needed_blocks: u32)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
 {
-    if needed_blocks <= cache.pooled_capacity { return }
-    let kv_blocks = cache.kv_capacity / cache.compress_ratio
-    let new_cap = if kv_blocks >= needed_blocks && kv_blocks > cache.pooled_step { kv_blocks } else { round_up_step(needed_blocks, cache.pooled_step) }
-    let row_bytes = cache.idx_head_dim.to_u64() * 2u64
-    let total_bytes = new_cap.to_u64() * row_bytes
-    let new_buf = alloc_shared_buf(ctx, total_bytes)?
-    let copy_bytes = min_u64(cache.pooled_blocks.to_u64(), new_cap.to_u64()) * row_bytes
-    if copy_bytes > 0u64 { qwen4_metal.copy_shared_bytes(cache.pooled_index_keys, 0u64, new_buf, 0u64, copy_bytes) }
-    if total_bytes > copy_bytes { qwen4_metal.zero_shared_bytes(new_buf, copy_bytes, total_bytes - copy_bytes) }
-    qwen4_metal.free_buffer(std.mem.replace(mut cache.pooled_index_keys, move new_buf))
-    cache.pooled_capacity = new_cap
+    if needed_blocks > cache.pooled_capacity {
+        let kv_blocks = cache.kv_capacity / cache.compress_ratio
+        let new_cap = if kv_blocks >= needed_blocks && kv_blocks > cache.pooled_step { kv_blocks } else { round_up_step(needed_blocks, cache.pooled_step) }
+        let row_bytes = cache.idx_head_dim.to_u64() * 2u64
+        let total_bytes = new_cap.to_u64() * row_bytes
+        let new_buf = alloc_shared_buf(ctx, total_bytes)?
+        let copy_bytes = min_u64(cache.pooled_blocks.to_u64(), new_cap.to_u64()) * row_bytes
+        if copy_bytes > 0u64 { qwen4_metal.copy_shared_bytes(cache.pooled_index_keys, 0u64, new_buf, 0u64, copy_bytes) }
+        if total_bytes > copy_bytes { qwen4_metal.zero_shared_bytes(new_buf, copy_bytes, total_bytes - copy_bytes) }
+        qwen4_metal.free_buffer(std.mem.replace(mut cache.pooled_index_keys, move new_buf))
+        cache.pooled_capacity = new_cap
+    }
+    cache.ensure_page_bounds_capacity(ctx, needed_blocks)?
 }
 
 priv fn resize_raw_tail(mut cache: RingTailQsaCache, ctx: qwen4_metal.MetalContext, new_cap: u32, keep_start: u32)
@@ -622,6 +668,7 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
             cache.index_offset = idx_target
             cache.pooled_blocks = max_blocks
             cache.raw_base_offset = idx_target
+            invalidate_page_bounds_from(mut cache, max_blocks)
             return trim_n
         }
         fail .TrimBelowRawBase { target: idx_target, raw_base_offset: cache.raw_base_offset }
@@ -631,7 +678,10 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
     }
     cache.offset = target
     cache.index_offset = idx_target
-    if cache.pooled_blocks > max_blocks { cache.pooled_blocks = max_blocks }
+    if cache.pooled_blocks > max_blocks {
+        cache.pooled_blocks = max_blocks
+        invalidate_page_bounds_from(mut cache, max_blocks)
+    }
     trim_n
 }
 
@@ -753,6 +803,7 @@ priv fn write_ring_tail_snapshot(mut cache: RingTailQsaCache, snap: QsaMetaSnaps
     cache.index_offset = snap.index_offset
     cache.pooled_blocks = snap.pooled_blocks
     cache.raw_base_offset = if cache.is_ring_tail { tail_start } else { 0u32 }
+    invalidate_page_bounds_from(mut cache, snap.pooled_blocks)
 }
 
 pub fn RingTailQsaCache.restore_meta(mut cache: RingTailQsaCache, snap: QsaMetaSnapshot)
@@ -818,10 +869,12 @@ pub fn RingTailQsaCache.reset(mut cache: RingTailQsaCache) {
     cache.index_offset = 0u32
     cache.pooled_blocks = 0u32
     cache.raw_base_offset = 0u32
+    cache.page_bounds_blocks = 0u32
 }
 
 pub fn RingTailQsaCache.total_bytes(cache: RingTailQsaCache) -> u64 {
     cache.raw_tail_k.len + cache.raw_tail_pos.len + cache.pooled_index_keys.len
+        + opt_buf_len(cache.page_bounds)
         + opt_buf_len(cache.k_w) + opt_buf_len(cache.k_s) + opt_buf_len(cache.k_b)
         + opt_buf_len(cache.v_w) + opt_buf_len(cache.v_s) + opt_buf_len(cache.v_b)
 }
@@ -833,6 +886,7 @@ pub fn RingTailQsaCache.free(move cache: RingTailQsaCache) needs { qwen4_metal.M
     free_opt_buf(move cache.v_w)
     free_opt_buf(move cache.v_s)
     free_opt_buf(move cache.v_b)
+    free_opt_buf(move cache.page_bounds)
     qwen4_metal.free_buffer(move cache.raw_tail_k)
     qwen4_metal.free_buffer(move cache.raw_tail_pos)
     qwen4_metal.free_buffer(move cache.pooled_index_keys)
@@ -1558,5 +1612,68 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         assert !seq.gdn_states[0].ssm_int16 && seq.gdn_states[0].ssm_mode == GDN_SSM_MODE_FP32 && seq.gdn_states[0].ssm_state.len == fp32_ssm_len
 
         seq.free_all()
+    }
+}
+
+test "RingTailQsaCache Quest-RoPE page_bounds lazy alloc, growth, trim, snapshot, and restore consistency" {
+    provide { std.Unsafe, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+
+        let c = RingTailQsaCache.new(ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
+        defer c.free()
+
+        // Below QSA_QUEST_MIN_BLOCKS (4096): zero page_bounds allocation overhead.
+        c.prepare_append(ctx, 4092u32)?
+        assert c.page_bounds.is_none() && c.page_bounds_capacity == 0u32 && c.page_bounds_blocks == 0u32
+
+        // Crossing 4096 blocks (16,384 tokens) allocates page_bounds automatically.
+        let tok_4100 = 4100u32 * 4u32 + 2u32
+        c.prepare_append(ctx, tok_4100)?
+        assert c.page_bounds.is_some() && c.page_bounds_capacity >= 257u32
+        let base_bytes = c.total_bytes()
+        assert base_bytes >= c.page_bounds_capacity.to_u64() * QSA_QUEST_PAGE_ELEMS.to_u64() * 2u64
+        c.advance(tok_4100, 4100u32)
+        c.set_page_bounds_blocks(4100u32)
+        assert c.pooled_blocks == 4100u32 && c.page_bounds_blocks == 4100u32
+
+        // Write sentinel into page 0 and verify growth preserves existing pages.
+        let sentinel: [u16; 4] = [0x3F80u16, 0x4000u16, 0x4040u16, 0x4080u16]
+        if c.page_bounds is .Some(pb) { qwen4_metal.write_u16_slice(pb, 0u64, sentinel)? } else { assert false }
+        c.ensure_pooled_capacity(ctx, 8192u32)?
+        assert c.page_bounds_capacity >= 512u32
+        let got_s: [u16; 4] = [0u16; 4]
+        if c.page_bounds is .Some(pb2) { qwen4_metal.read_u16_slice(pb2, 0u64, mut got_s)? } else { assert false }
+        assert got_s == sentinel
+
+        // Partial-page trim (4100 -> 4098 blocks): invalidates ONLY page 256 (clamps to 4096).
+        let trimmed1 = c.trim(10u32)?
+        assert trimmed1 == 10u32 && c.pooled_blocks == 4098u32 && c.page_bounds_blocks == 4096u32
+
+        // Exact page-boundary trim (4098 -> 4096 blocks): keeps page_bounds_blocks == 4096.
+        c.set_page_bounds_blocks(4098u32)
+        let trimmed2 = c.trim(8u32)?
+        assert trimmed2 == 8u32 && c.pooled_blocks == 4096u32 && c.page_bounds_blocks == 4096u32
+
+        // Snapshot at 4096 blocks + 0 tail, advance to 4100, then cross-page trim to 4090 -> clamps to 4080.
+        let snap = c.snapshot_meta()?
+        c.advance(16u32, 4100u32)
+        c.set_page_bounds_blocks(4100u32)
+        let _ = c.trim(40u32)?
+        assert c.pooled_blocks == 4090u32 && c.page_bounds_blocks == 4080u32
+
+        // Advance past snapshot and restore_meta -> clamps to page boundary of snap.pooled_blocks (4096).
+        c.advance(40u32, 4100u32)
+        c.set_page_bounds_blocks(4100u32)
+        c.restore_meta(snap)?
+        assert c.pooled_blocks == 4096u32 && c.page_bounds_blocks == 4096u32
+
+        // Full prefix restore / reset clears page_bounds_blocks to 0 for clean rebuild.
+        let c2 = RingTailQsaCache.new(ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
+        defer c2.free()
+        c2.restore_from_prefix(ctx, snap)?
+        assert c2.pooled_blocks == 4096u32 && c2.page_bounds.is_some() && c2.page_bounds_blocks == 0u32
+        c.reset()
+        assert c.page_bounds_blocks == 0u32
     }
 }

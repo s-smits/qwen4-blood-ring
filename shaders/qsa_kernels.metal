@@ -31,6 +31,13 @@ constant constexpr uint QSA_FLAG_DECODE_GATE        = 0x80u;
 constant constexpr uint QSA_FLAG_FUSE_APPEND_IDX_K  = 0x100u;
 constant constexpr uint QSA_FLAG_FUSE_PREP_IDX_Q    = 0x200u;
 constant constexpr uint QSA_FLAG_FUSE_KV            = 0x400u;
+constant constexpr uint QSA_FLAG_QUEST_SCORE_PAGES  = 0x800u;
+constant constexpr uint QSA_FLAG_QUEST_SCORE_CAND   = 0x1000u;
+constant constexpr uint QSA_FLAG_QUEST_PAGE_TOPK    = 0x2000u;
+constant constexpr uint QSA_FLAG_QUEST_CAND_TOPK    = 0x4000u;
+constant constexpr uint QSA_POOL_FLAG_BUILD_PAGE_BOUNDS = 0x100u;
+constant constexpr uint QSA_QUEST_PAGE_BLOCKS       = 16u;
+constant constexpr uint QSA_QUEST_PAGE_ELEMS        = 288u;
 
 // 48-byte @repr(C) multi-sequence batch metadata (B = 1..4) for in-place batched QSA kernels.
 struct alignas(16) QsaBatchMeta {
@@ -511,6 +518,64 @@ kernel void qwen4_qsa_pool_idx_k(
     const uint b = multi ? tg_pos.y : 0u;
     const uint blk_rel = tg_pos.x;
     if (multi && b >= p._pad0) return;
+
+    // Optional Quest-RoPE super-page bounds builder (P = 16 blocks -> [mn(128), mx(128), rmax(32)]).
+    // 1 simdgroup (32 lanes) per super-page, zero TG memory, zero barriers, strict ceiling BF16 rmax.
+    if ((p.flags & QSA_POOL_FLAG_BUILD_PAGE_BOUNDS) != 0u) {
+        const uint num_pages = multi ? pbm.num_new[b] : p.num_new_blocks;
+        if (blk_rel >= num_pages) return;
+        const uint page_blk  = (p.compress_ratio > 0u) ? p.compress_ratio : QSA_QUEST_PAGE_BLOCKS;
+        const uint start_pg  = multi ? pbm.dst_start[b] : p.dst_block_start;
+        const uint total_blk = multi ? pbm.raw_start[b] : p.raw_start_idx;
+        const uint pg        = start_pg + blk_rel;
+        const uint b_begin   = pg * page_blk;
+        if (b_begin >= total_blk) return;
+        const uint b_cnt     = min(page_blk, total_blk - b_begin);
+
+        const device bfloat* pk = multi ? qsa_pick4(b, raw_k0, raw_k1, raw_k2, raw_k3) : raw_k0;
+        device bfloat*       pb = multi ? qsa_pick4(b, pooled_cache0, pooled_cache1, pooled_cache2, pooled_cache3) : pooled_cache0;
+
+        const device bfloat* kp0 = pk + size_t(b_begin) * D_IDX;
+        float k0 = float(kp0[lane]);
+        float k1 = float(kp0[lane + 32u]);
+        float k2 = float(kp0[lane + 64u]);
+        float k3 = float(kp0[lane + 96u]);
+        float mn0 = k0, mn1 = k1, mn2 = k2, mn3 = k3;
+        float mx0 = k0, mx1 = k1, mx2 = k2, mx3 = k3;
+        float rmax2 = fma(k0, k0, k1 * k1);
+
+        for (uint j = 1u; j < b_cnt; ++j) {
+            const device bfloat* kp = pk + size_t(b_begin + j) * D_IDX;
+            k0 = float(kp[lane]);
+            k1 = float(kp[lane + 32u]);
+            k2 = float(kp[lane + 64u]);
+            k3 = float(kp[lane + 96u]);
+            mn0 = min(mn0, k0); mx0 = max(mx0, k0);
+            mn1 = min(mn1, k1); mx1 = max(mx1, k1);
+            mn2 = min(mn2, k2); mx2 = max(mx2, k2);
+            mn3 = min(mn3, k3); mx3 = max(mx3, k3);
+            rmax2 = max(rmax2, fma(k0, k0, k1 * k1));
+        }
+
+        const float rmax = metal::sqrt(rmax2);
+        const uint rbits = as_type<uint>(rmax);
+        const ushort rmax_ceil_u16 = (rbits == 0u || (rbits & 0x7F800000u) == 0x7F800000u)
+            ? ushort(rbits >> 16u)
+            : ushort((rbits + 0xFFFFu) >> 16u);
+
+        device bfloat* dst = pb + size_t(pg) * QSA_QUEST_PAGE_ELEMS;
+        dst[lane]        = bfloat(mn0);
+        dst[lane + 32u]  = bfloat(mn1);
+        dst[lane + 64u]  = bfloat(mn2);
+        dst[lane + 96u]  = bfloat(mn3);
+        dst[lane + 128u] = bfloat(mx0);
+        dst[lane + 160u] = bfloat(mx1);
+        dst[lane + 192u] = bfloat(mx2);
+        dst[lane + 224u] = bfloat(mx3);
+        dst[lane + 256u] = as_type<bfloat>(rmax_ceil_u16);
+        return;
+    }
+
     const uint num_new = multi ? pbm.num_new[b] : p.num_new_blocks;
     if (blk_rel >= num_new) return;
 
@@ -918,14 +983,19 @@ kernel void qwen4_qsa_score_small_l(
 // ============================================================================
 
 kernel void qwen4_qsa_tiled_score_matmul(
-    const device bfloat* iq         [[buffer(0)]],
-    const device bfloat* pk         [[buffer(1)]],
-    device uint*         order_keys [[buffer(2)]],
-    constant QsaParams&  p          [[buffer(3)]],
-    uint2                tid2       [[thread_position_in_threadgroup]],
-    uint                 sg         [[simdgroup_index_in_threadgroup]],
-    uint                 lane       [[thread_index_in_simdgroup]],
-    uint2                tg_pos     [[threadgroup_position_in_grid]]
+    const device bfloat*   iq         [[buffer(0)]],
+    const device bfloat*   pk0        [[buffer(1)]],
+    device uint*           order_keys [[buffer(2)]],
+    constant QsaParams&    p          [[buffer(3)]],
+    const device bfloat*   pk1        [[buffer(4)]],
+    const device bfloat*   pk2        [[buffer(5)]],
+    const device bfloat*   pk3        [[buffer(6)]],
+    constant QsaBatchMeta& bm         [[buffer(7)]],
+    const device int*      page_ids   [[buffer(8)]],
+    uint2                  tid2       [[thread_position_in_threadgroup]],
+    uint                   sg         [[simdgroup_index_in_threadgroup]],
+    uint                   lane       [[thread_index_in_simdgroup]],
+    uint2                  tg_pos     [[threadgroup_position_in_grid]]
 ) {
     const uint tid = tid2.x;
     constexpr uint H      = Q4_QSA_IDX_HQ; // 4
@@ -935,6 +1005,154 @@ kernel void qwen4_qsa_tiled_score_matmul(
     constexpr uint TILE_B = 32u;
     constexpr uint TILE_K = 16u;
 
+    // 6 KiB unified TG workspace shared across Quest-RoPE Stage 1/2 and linear tiled matmul.
+    threadgroup uint tg_mem[1536];
+
+    const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+
+    // Quest-RoPE Stage 1: Score super-pages via exact RoPE-aware upper bound (box_r + qr*rmax).
+    // Dispatch: TG = (128, 1, 1), gx = ceil(max_pages / 4), gy = multi ? B : ceil(L / 4).
+    if ((p.flags & QSA_FLAG_QUEST_SCORE_PAGES) != 0u) {
+        const uint seq_b       = multi ? tg_pos.y : 0u;
+        if (multi && seq_b >= bm.batch) return;
+        const uint row_base    = multi ? 0u : (tg_pos.y * 4u);
+        const uint total_l     = multi ? bm.seq_len : p.seq_len;
+        if (!multi && row_base >= total_l) return;
+        const uint tile_rows   = multi ? min(4u, bm.seq_len) : min(4u, total_l - row_base);
+        const uint iq_base_row = multi ? (seq_b * bm.seq_len) : row_base;
+        const uint stride_p    = p.max_blocks;
+        const uint n_pages_seq = multi
+            ? ((bm.kv_caps[seq_b] + QSA_QUEST_PAGE_BLOCKS - 1u) / QSA_QUEST_PAGE_BLOCKS)
+            : stride_p;
+        const uint page        = tg_pos.x * 4u + sg;
+        const bool valid_p     = (page < n_pages_seq);
+        const device bfloat* pb = multi ? qsa_pick4(seq_b, pk0, pk1, pk2, pk3) : pk0;
+
+        float mn0 = 0.0f, mn1 = 0.0f, mn2 = 0.0f, mn3 = 0.0f;
+        float mx0 = 0.0f, mx1 = 0.0f, mx2 = 0.0f, mx3 = 0.0f;
+        float rmax = 0.0f;
+        if (valid_p) {
+            const device bfloat* bp = pb + size_t(page) * QSA_QUEST_PAGE_ELEMS;
+            mn0  = float(bp[lane]);        mn1  = float(bp[lane + 32u]);
+            mn2  = float(bp[lane + 64u]);  mn3  = float(bp[lane + 96u]);
+            mx0  = float(bp[128u + lane]); mx1  = float(bp[160u + lane]);
+            mx2  = float(bp[192u + lane]); mx3  = float(bp[224u + lane]);
+            rmax = float(bp[256u + lane]);
+        }
+
+        // Precompute box midpoint + half-span once per super-page:
+        //   rotary pair (d, d+32): c_r + 0.15 * (min(box_r, qr*rmax) - c_r)
+        //   pass-through (64..127): q*mid + |q|*(0.15*rad)
+        // Eliminates d=128 L_inf hypercube corner inflation while preserving 1-block needle sensitivity.
+        const float mid0  = 0.5f * (mn0 + mx0), mid1  = 0.5f * (mn1 + mx1);
+        const float mid2  = 0.5f * (mn2 + mx2), mid3  = 0.5f * (mn3 + mx3);
+        const float rad0  = 0.5f * (mx0 - mn0), rad1  = 0.5f * (mx1 - mn1);
+        const float rad2s = 0.075f * (mx2 - mn2), rad3s = 0.075f * (mx3 - mn3);
+
+        threadgroup half4* q_s  = reinterpret_cast<threadgroup half4*>(tg_mem);
+        threadgroup float* qr_s = reinterpret_cast<threadgroup float*>(tg_mem + 1024u);
+        const uint tot_q = tile_rows * H * 32u;
+        for (uint idx = tid; idx < tot_q; idx += 128u) {
+            const uint mh = idx >> 5u;
+            const uint dl = idx & 31u;
+            const device bfloat* qp = iq + size_t(iq_base_row * H + mh) * D_IDX;
+            const float f0 = float(qp[dl]), f1 = float(qp[dl + 32u]);
+            const float f2 = float(qp[dl + 64u]), f3 = float(qp[dl + 96u]);
+            q_s[idx] = half4(f0, f1, f2, f3);
+            qr_s[idx] = metal::sqrt(fma(f0, f0, f1 * f1));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (!valid_p) return;
+        const float div = (p.idx_divisor > 0.0f) ? p.idx_divisor : 11.313708498984761f;
+        for (uint ql = 0u; ql < tile_rows; ++ql) {
+            float total = 0.0f;
+            #pragma unroll
+            for (uint h = 0u; h < H; ++h) {
+                const uint si   = (ql * H + h) * 32u + lane;
+                const float4 qf = float4(q_s[si]);
+                const float qr  = qr_s[si];
+                const float c_r   = fma(qf.x, mid0, qf.y * mid1);
+                const float box_r = fma(metal::abs(qf.x), rad0, fma(metal::abs(qf.y), rad1, c_r));
+                const float u_r   = min(box_r, qr * rmax);
+                const float rot_s = fma(0.15f, u_r - c_r, c_r);
+                const float p2_s  = fma(qf.z, mid2, metal::abs(qf.z) * rad2s);
+                const float p3_s  = fma(qf.w, mid3, metal::abs(qf.w) * rad3s);
+                const float d     = simd_sum(rot_s + p2_s + p3_s);
+                total += qsa_relu_nan(d);
+            }
+            if (lane == 0u) {
+                order_keys[size_t(iq_base_row + ql) * stride_p + page] =
+                    qsa_order_key(metal::precise::divide(total, div));
+            }
+        }
+        return;
+    }
+
+    // Quest-RoPE Stage 2: Exact dot scoring over k_pages * 16 candidate blocks per query row.
+    // Dispatch: TG = (128, 1, 1), gx = ceil(n_cand / 16), gy = total_rows.
+    if ((p.flags & QSA_FLAG_QUEST_SCORE_CAND) != 0u) {
+        const uint row        = tg_pos.y;
+        const uint total_rows = multi ? (bm.batch * bm.seq_len) : p.seq_len;
+        if (row >= total_rows) return;
+        const uint seq_b      = multi ? (row / bm.seq_len) : 0u;
+        const uint local_r    = multi ? (row % bm.seq_len) : row;
+        const uint past       = multi ? bm.past_lens[seq_b] : p.past_len;
+        const uint R          = (p.compress_ratio > 0u) ? p.compress_ratio : Q4_QSA_IDX_RATIO;
+        const uint n_blk_row  = (past + local_r + 1u) / R;
+        const uint k_pages    = (p.block_topk > 0u) ? p.block_topk : 128u;
+        const uint n_cand     = p.max_blocks;
+        const device bfloat* pk = multi ? qsa_pick4(seq_b, pk0, pk1, pk2, pk3) : pk0;
+
+        threadgroup float4* q_s = reinterpret_cast<threadgroup float4*>(tg_mem);
+        const uint qh = tid >> 5u;
+        const uint ql = tid & 31u;
+        q_s[tid] = q4_ld_bf16x4(iq + (size_t(row) * H + qh) * D_IDX + ql * 4u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint c0 = tg_pos.x * 16u + sg * 4u;
+        if (c0 >= n_cand) return;
+        const uint pid        = uint(page_ids[size_t(row) * k_pages + (c0 >> 4u)]);
+        const uint in_pg_base = c0 & 15u;
+
+        float4 kv[4];
+        bool ok[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint ci  = c0 + j;
+            const uint blk = (pid << 4u) | (in_pg_base + j);
+            ok[j] = (ci < n_cand) && (blk < n_blk_row);
+            kv[j] = ok[j] ? q4_ld_bf16x4(pk + size_t(blk) * D_IDX + lane * 4u) : float4(0.0f);
+        }
+
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        #pragma unroll
+        for (uint h = 0u; h < H; ++h) {
+            const float4 qf = q_s[h * 32u + lane];
+            t0 += qsa_relu_nan(simd_sum(dot(qf, kv[0])));
+            t1 += qsa_relu_nan(simd_sum(dot(qf, kv[1])));
+            t2 += qsa_relu_nan(simd_sum(dot(qf, kv[2])));
+            t3 += qsa_relu_nan(simd_sum(dot(qf, kv[3])));
+        }
+        if (lane == 0u) {
+            const float div = (p.idx_divisor > 0.0f) ? p.idx_divisor : 11.313708498984761f;
+            const float ts[4] = { t0, t1, t2, t3 };
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint ci = c0 + j;
+                if (ci < n_cand) {
+                    uint key = 0u;
+                    if (ok[j]) {
+                        const uint raw_k = qsa_order_key(metal::precise::divide(ts[j], div));
+                        key = (raw_k == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (raw_k + 1u);
+                    }
+                    order_keys[size_t(row) * n_cand + ci] = key;
+                }
+            }
+        }
+        return;
+    }
+
     const uint rows     = p.seq_len;
     const uint max_b    = p.max_blocks;
     const uint blk_base = tg_pos.x * TILE_B;
@@ -943,9 +1161,9 @@ kernel void qwen4_qsa_tiled_score_matmul(
 
     const float div = (p.idx_divisor > 0.0f) ? p.idx_divisor : 11.313708498984761f;
 
-    threadgroup half  q_sh[TILE_M][TILE_K];
-    threadgroup half  k_sh[TILE_B][TILE_K];
-    threadgroup float c_sh[TILE_M][TILE_B];
+    threadgroup half  (*q_sh)[TILE_K] = reinterpret_cast<threadgroup half  (*)[TILE_K]>(tg_mem);
+    threadgroup half  (*k_sh)[TILE_K] = reinterpret_cast<threadgroup half  (*)[TILE_K]>(tg_mem + 256u);
+    threadgroup float (*c_sh)[TILE_B] = reinterpret_cast<threadgroup float (*)[TILE_B]>(tg_mem + 512u);
 
     simdgroup_float8x8 acc[4];
     #pragma unroll
@@ -968,7 +1186,7 @@ kernel void qwen4_qsa_tiled_score_matmul(
         *reinterpret_cast<threadgroup half4*>(&q_sh[load_row][load_col]) =
             m_valid ? qsa_ld_bf16x4_h(iq + size_t(m_abs) * D_IDX + k0 + load_col) : half4(0.0h);
         *reinterpret_cast<threadgroup half4*>(&k_sh[load_row][load_col]) =
-            b_valid ? qsa_ld_bf16x4_h(pk + size_t(b_abs_load) * D_IDX + k0 + load_col) : half4(0.0h);
+            b_valid ? qsa_ld_bf16x4_h(pk0 + size_t(b_abs_load) * D_IDX + k0 + load_col) : half4(0.0h);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -1034,6 +1252,7 @@ kernel void qwen4_qsa_radix_keys(
     device int*            row_lens   [[buffer(2)]],
     constant QsaParams&    p          [[buffer(3)]],
     constant QsaBatchMeta& bm         [[buffer(4)]],
+    const device int*      page_ids   [[buffer(5)]],
     uint2                  tid2       [[thread_position_in_threadgroup]],
     uint                   lane       [[thread_index_in_simdgroup]],
     uint                   sg         [[simdgroup_index_in_threadgroup]],
@@ -1043,6 +1262,8 @@ kernel void qwen4_qsa_radix_keys(
     constexpr uint TG = 1024u;
     const uint row   = tg_pos.y;
     const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+    const bool is_page_topk = (p.flags & QSA_FLAG_QUEST_PAGE_TOPK) != 0u;
+    const bool is_cand_topk = (p.flags & QSA_FLAG_QUEST_CAND_TOPK) != 0u;
     const uint total_rows = multi ? (bm.batch * bm.seq_len) : p.seq_len;
     if (row >= total_rows) return;
 
@@ -1056,21 +1277,33 @@ kernel void qwen4_qsa_radix_keys(
     const uint past    = multi ? bm.past_lens[seq_b] : p.past_len;
 
     const uint key_tokens = past + local_r + 1u;
-    const uint n          = key_tokens / R;
-    const uint tail       = key_tokens - n * R;
+    const uint n_blk_row  = key_tokens / R;
+    const uint tail       = is_page_topk ? 0u : (key_tokens - n_blk_row * R);
+    const uint n          = is_page_topk
+        ? ((n_blk_row + QSA_QUEST_PAGE_BLOCKS - 1u) / QSA_QUEST_PAGE_BLOCKS)
+        : (is_cand_topk ? max_b : n_blk_row);
 
     device int* out_row = tokens + size_t(row) * max_sel;
 
-    // Safe dense fallback if a mixed chunk row has <= K complete blocks.
+    // Safe dense fallback if a mixed chunk row has <= K complete blocks (or <= K super-pages).
     if (n <= K) {
-        const uint lim = min(key_tokens, max_sel);
-        for (uint t = tid; t < lim; t += TG) {
-            out_row[t] = int(t);
+        if (is_page_topk) {
+            const uint last_p = (n > 0u) ? (n - 1u) : 0u;
+            for (uint t = tid; t < K; t += TG) {
+                out_row[t] = int(min(t, last_p));
+            }
+            return;
         }
-        if (tid == 0u) {
-            row_lens[row] = int(lim);
+        if (!is_cand_topk) {
+            const uint lim = min(key_tokens, max_sel);
+            for (uint t = tid; t < lim; t += TG) {
+                out_row[t] = int(t);
+            }
+            if (tid == 0u) {
+                row_lens[row] = int(lim);
+            }
+            return;
         }
-        return;
     }
 
     const device uint* rkeys = order_keys + size_t(row) * max_b;
@@ -1230,12 +1463,23 @@ kernel void qwen4_qsa_radix_keys(
         out_carry += simd_sum(hv);
 
         while (hit_mask != 0u) {
-            const uint k      = ctz(hit_mask);
-            hit_mask         &= (hit_mask - 1u);
-            const uint base_t = (e_beg + k) * R;
-            const uint out_p  = h_rank * R;
-            for (uint r = 0u; r < R; ++r) {
-                out_row[out_p + r] = int(base_t + r);
+            const uint k     = ctz(hit_mask);
+            hit_mask        &= (hit_mask - 1u);
+            const uint idx_e = e_beg + k;
+            if (is_page_topk) {
+                out_row[h_rank] = int(idx_e);
+            } else {
+                uint blk_id = idx_e;
+                if (is_cand_topk) {
+                    const uint k_pages = (bm._pad0 > 0u) ? bm._pad0 : 128u;
+                    const uint pid     = uint(page_ids[size_t(row) * k_pages + (idx_e >> 4u)]);
+                    blk_id             = (pid << 4u) | (idx_e & 15u);
+                }
+                const uint base_t = blk_id * R;
+                const uint out_p  = h_rank * R;
+                for (uint r = 0u; r < R; ++r) {
+                    out_row[out_p + r] = int(base_t + r);
+                }
             }
             h_rank += 1u;
         }
@@ -1244,11 +1488,13 @@ kernel void qwen4_qsa_radix_keys(
         }
     }
 
-    if (tid < tail) {
-        out_row[K * R + tid] = int(n * R + tid);
-    }
-    if (tid == 0u) {
-        row_lens[row] = int(K * R + tail);
+    if (!is_page_topk) {
+        if (tid < tail) {
+            out_row[K * R + tid] = int(n_blk_row * R + tid);
+        }
+        if (tid == 0u) {
+            row_lens[row] = int(K * R + tail);
+        }
     }
 }
 
