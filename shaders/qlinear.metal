@@ -723,9 +723,9 @@ static inline void ql_qmm_compute_tile(
     uint M, uint K, uint N, uint w_stride_in, uint g_stride_in,
     uint y_row, uint y_col, uint simd_gid, uint simd_lid, threadgroup float* smem
 ) {
-    if (BITS == 6u || BITS == 8u) {
+    if (BM <= 16u && (BITS == 6u || BITS == 8u)) {
         constexpr uint BK = ql_half_bk<BITS, BM, BN>();
-        if (K == 0u || (K & (BK - 1u)) != 0u) {
+        if (BN == 32u && (K == 0u || (K & (BK - 1u)) != 0u)) {
             constexpr uint WORDS = ql_words_per_16<BITS>();
             constexpr uint GS_SH = ql_gs_shift<GS>();
             const ulong Kw = (w_stride_in != 0u) ? ulong(w_stride_in) : (ulong(K >> 4) * WORDS);
