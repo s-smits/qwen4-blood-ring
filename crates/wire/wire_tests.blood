@@ -354,3 +354,302 @@ test "wht4nf 0-ULP scalar reference parity and pack_payload_par_into reuse" {
         assert reuse.view_of() == pack_step_payload(input, sh1024, WireMode.Wht644, [])?.view_of()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_h4_roundtrip(
+    input: [u16], n_tokens: u64, stream_dim: u64, mut q: [u8], mut s16: [u8], mut out: [u16], is_h4_6444: bool,
+) {
+    if is_h4_6444 {
+        encode_h4_6444_g64(input, n_tokens, stream_dim, mut q, mut s16)
+        decode_h4_6444_g64(q, s16, n_tokens, stream_dim, mut out)
+    } else {
+        encode_h4_8444_g64(input, n_tokens, stream_dim, mut q, mut s16)
+        decode_h4_8444_g64(q, s16, n_tokens, stream_dim, mut out)
+    }
+}
+
+priv fn bf16_snr_and_cos(ref_vals: [u16], got_vals: [u16]) -> (f64, f64) {
+    let dot: f64 = 0.0; let sig: f64 = 0.0; let nb: f64 = 0.0; let err: f64 = 0.0
+    for i in 0u64..ref_vals.len() {
+        let a: f64 = bf16_to_f32(ref_vals[i]).to_f64()
+        let b: f64 = bf16_to_f32(got_vals[i]).to_f64()
+        let d: f64 = a - b
+        dot += a * b; sig += a * a; nb += b * b; err += d * d
+    }
+    let cos: f64 = dot / (std.f64.sqrt(sig) * std.f64.sqrt(nb))
+    let snr: f64 = 10.0 * std.f64.ln(sig / err) / std.f64.ln(10.0)
+    (snr, cos)
+}
+
+@overflow(wrap)
+priv fn gen_correlated_4stream_bf16(n_tokens: u64, stream_dim: u64, seed: u64) -> Vec<u16> {
+    // Correlated 4-stream mHC-like tensor (~80% energy in mean c0, ~20% in c1..c3)
+    let raw: Vec<u16> = gen_gaussian_bf16(n_tokens * stream_dim * 4u64, seed)
+    let out: Vec<u16> = Vec.filled<u16>(n_tokens * stream_dim * 4u64, 0u16)
+    let tok_elems: u64 = stream_dim * 4u64
+    for t in 0u64..n_tokens {
+        let base: u64 = t * tok_elems
+        for d in 0u64..stream_dim {
+            let m: f32 = bf16_to_f32(raw[base + d]) * 2.0f32
+            let r1: f32 = bf16_to_f32(raw[base + stream_dim + d]) * 0.45f32
+            let r2: f32 = bf16_to_f32(raw[base + stream_dim * 2u64 + d]) * 0.70f32
+            let r3: f32 = bf16_to_f32(raw[base + stream_dim * 3u64 + d]) * 0.45f32
+            out[base + d] = f32_to_bf16_rne(m + r1 + r2 + r3)
+            out[base + stream_dim + d] = f32_to_bf16_rne(m + r1 - r2 - r3)
+            out[base + stream_dim * 2u64 + d] = f32_to_bf16_rne(m - r1 + r2 - r3)
+            out[base + stream_dim * 3u64 + d] = f32_to_bf16_rne(m - r1 - r2 + r3)
+        }
+    }
+    move out
+}
+
+test "h4_stream_butterfly self-inverse and orthogonal energy conservation" {
+    let n_tokens: u64 = 2u64; let sdim: u64 = 2048u64; let n: u64 = n_tokens * 4u64 * sdim
+    let orig: Vec<f32> = Vec.with_capacity<f32>(n)
+    let work: Vec<f32> = Vec.with_capacity<f32>(n)
+    let corr_bf16: Vec<u16> = gen_correlated_4stream_bf16(n_tokens, sdim, 0x4444_8888_1234_5678u64)
+    for i in 0u64..n { let v: f32 = bf16_to_f32(corr_bf16[i]); orig.push(v); work.push(v) }
+
+    let e_before: f64 = 0.0
+    for i in 0u64..n { e_before += orig[i].to_f64() * orig[i].to_f64() }
+
+    h4_stream_butterfly_f32(mut work, n_tokens, sdim)
+    let e_after: f64 = 0.0; let e_c0: f64 = 0.0
+    for t in 0u64..n_tokens {
+        let b: u64 = t * 4u64 * sdim
+        for d in 0u64..sdim { e_c0 += work[b + d].to_f64() * work[b + d].to_f64() }
+        for d in 0u64..(4u64 * sdim) { e_after += work[b + d].to_f64() * work[b + d].to_f64() }
+    }
+    assert std.f64.abs(e_after - e_before) / e_before < 1e-5
+    assert e_c0 / e_after > 0.75
+
+    h4_stream_butterfly_f32(mut work, n_tokens, sdim)
+    for i in 0u64..n { assert std.f32.abs(work[i] - orig[i]) < 1e-5f32 }
+
+    let bf_mid: Vec<u16> = Vec.filled<u16>(n, 0u16)
+    let bf_rec: Vec<u16> = Vec.filled<u16>(n, 0u16)
+    h4_stream_butterfly(corr_bf16, n_tokens, sdim, mut bf_mid)
+    h4_stream_butterfly(bf_mid, n_tokens, sdim, mut bf_rec)
+    let (snr_bf, cos_bf) = bf16_snr_and_cos(corr_bf16, bf_rec)
+    assert snr_bf > 45.0 && cos_bf > 0.99998
+}
+
+test "h4_6444 and h4_8444 zero-alloc, exact wire sizes, SNR, parallel parity, flags, and framing" {
+    provide { std.tasks.PoolTasks } {
+        let n_tokens: u64 = 8u64; let sdim: u64 = 2048u64; let ng: u64 = n_tokens * 128u64
+        let input: Vec<u16> = gen_correlated_4stream_bf16(n_tokens, sdim, 0x9988_7766_5544_3322u64)
+
+        // WireMode string/code/flag roundtrip + non-collision with FLAG_RESTORE_OK and FLAG_RAGGED_BATCH
+        assert WireMode.from_str("h4_6444") == .Some(.H46444)
+        assert WireMode.from_str("h4_8444") == .Some(.H48444)
+        assert WireMode.from_code(WireMode.H46444.code()) == .Some(.H46444)
+        assert WireMode.from_code(WireMode.H48444.code()) == .Some(.H48444)
+        let f6444: u8 = FLAG_VERIFY | FLAG_SAVE_PREFIX | WireMode.H46444.to_flag_bits()
+        let f8444: u8 = FLAG_VERIFY | FLAG_FAST_VERIFY | WireMode.H48444.to_flag_bits()
+        assert (f6444 & FLAG_WIRE_ANY) != 0u8 && (f8444 & FLAG_WIRE_ANY) != 0u8
+        assert (f6444 & FLAG_RAGGED_BATCH) == 0u8 && (f8444 & FLAG_RAGGED_BATCH) == 0u8
+        assert wire_mode_from_flags(f6444) == .H46444 && wire_mode_from_flags(f8444) == .H48444
+        assert wire_mode_from_flags(FLAG_RESTORE_OK) == .Raw
+        assert hop_codec_for_rank(.H46444, 1u32) == .H46444 && hop_codec_for_rank(.H46444, 0u32) == .Raw
+        assert hop_codec_for_activations(.H48444, 0u32, true) == .H48444
+
+        // Zero-alloc steady state + SNR check vs wht5 and wht4nf
+        let q6444: Vec<u8> = Vec.filled<u8>(ng * H4_6444_BYTES_PER_GROUP, 0u8)
+        let q8444: Vec<u8> = Vec.filled<u8>(ng * H4_8444_BYTES_PER_GROUP, 0u8)
+        let s16: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+        let d6444: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        let d8444: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        zero_alloc_h4_roundtrip(input, n_tokens, sdim, mut q6444, mut s16, mut d6444, true)
+        let (snr_6444, cos_6444) = bf16_snr_and_cos(input, d6444)
+        zero_alloc_h4_roundtrip(input, n_tokens, sdim, mut q8444, mut s16, mut d8444, false)
+        let (snr_8444, cos_8444) = bf16_snr_and_cos(input, d8444)
+
+        let q5: Vec<u8> = Vec.filled<u8>(ng * WHT5_BYTES_PER_GROUP, 0u8); let d5: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        encode_wht5_g64(input, ng, mut q5, mut s16); decode_wht5_g64(q5, s16, ng, mut d5)
+        let (snr_wht5, _) = bf16_snr_and_cos(input, d5)
+
+        let q4: Vec<u8> = Vec.filled<u8>(ng * WHT4NF_BYTES_PER_GROUP, 0u8); let d4: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        encode_wht4nf_g64(input, ng, mut q4, mut s16); decode_wht4nf_g64(q4, s16, ng, mut d4)
+        let (snr_wht4nf, _) = bf16_snr_and_cos(input, d4)
+
+        assert snr_6444 > snr_wht4nf + 4.0 && cos_6444 > 0.998
+        assert snr_8444 > snr_wht5 && snr_8444 > snr_6444 && cos_8444 > 0.999
+
+        // Bit-exact serial vs parallel parity (both standalone and payload packers/unpackers)
+        let qp6: Vec<u8> = Vec.filled<u8>(ng * H4_6444_BYTES_PER_GROUP, 0u8)
+        let sp6: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+        let dp6: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        let qs6: Vec<u8> = Vec.filled<u8>(ng * H4_6444_BYTES_PER_GROUP, 0u8)
+        let ss6: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+        encode_h4_6444_g64(input, n_tokens, sdim, mut qs6, mut ss6)
+        encode_h4_6444_g64_par(input, n_tokens, sdim, mut qp6, mut sp6)
+        decode_h4_6444_g64_par(qp6, sp6, n_tokens, sdim, mut dp6)
+        assert qp6 == qs6 && sp6 == ss6 && dp6 == d6444
+
+        let qp8: Vec<u8> = Vec.filled<u8>(ng * H4_8444_BYTES_PER_GROUP, 0u8)
+        let sp8: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+        let dp8: Vec<u16> = Vec.filled<u16>(input.len(), 0u16)
+        let qs8: Vec<u8> = Vec.filled<u8>(ng * H4_8444_BYTES_PER_GROUP, 0u8)
+        let ss8: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+        encode_h4_8444_g64(input, n_tokens, sdim, mut qs8, mut ss8)
+        encode_h4_8444_g64_par(input, n_tokens, sdim, mut qp8, mut sp8)
+        decode_h4_8444_g64_par(qp8, sp8, n_tokens, sdim, mut dp8)
+        assert qp8 == qs8 && sp8 == ss8 && dp8 == d8444
+
+        // Exact wire payload sizes for T=1 (4,864 B body for h4_6444, 5,376 B body for h4_8444)
+        let pl1_6444: Vec<u8> = pack_step_payload(input[0u64..8192u64], [1u32, 1u32, 8192u32], .H46444, [])?
+        let pl1_8444: Vec<u8> = pack_step_payload(input[0u64..8192u64], [1u32, 1u32, 8192u32], .H48444, [])?
+        assert pl1_6444.len() == 29u64 + 4864u64
+        assert pl1_8444.len() == 29u64 + 5376u64
+
+        // Full frame pack/unpack serial & parallel parity for T=8 [1, 8, 8192] and 4D [1, 2, 4, 2048]
+        let sh8: [u32; 3] = [1u32, 8u32, 8192u32]
+        let par_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ser_6444: Vec<u8> = pack_step_payload(input, sh8, .H46444, [])?
+        pack_step_payload_par_into(input, sh8, .H46444, [], mut par_buf)?
+        assert par_buf.view_of() == ser_6444.view_of()
+        let dec_p6: DecodedPayload = unpack_payload_par(MSG_STEP, ser_6444)?
+        assert dec_p6.tensors.len() == 1u64 && dec_p6.tensors[0u64].wire_dtype == DTYPE_H4_6444G64
+        match dec_p6.tensors[0u64].data { .Bf16 { values } => assert values == d6444, _ => assert false }
+
+        let ser_8444: Vec<u8> = pack_step_payload(input, sh8, .H48444, [])?
+        pack_step_payload_par_into(input, sh8, .H48444, [], mut par_buf)?
+        assert par_buf.view_of() == ser_8444.view_of()
+        let dec_p8: DecodedPayload = unpack_payload_par(MSG_STEP, ser_8444)?
+        assert dec_p8.tensors.len() == 1u64 && dec_p8.tensors[0u64].wire_dtype == DTYPE_H4_8444G64
+        match dec_p8.tensors[0u64].data { .Bf16 { values } => assert values == d8444, _ => assert false }
+
+        // 4D explicit [1, 2, 4, 2048] shape and narrow fallback [1, 1, 128] -> Raw
+        let dec_4d: DecodedPayload = unpack_payload(MSG_STEP, pack_step_payload(input[0u64..16384u64], [1u32, 2u32, 4u32, 2048u32], .H46444, [])?)?
+        assert dec_4d.tensors[0u64].wire_dtype == DTYPE_H4_6444G64
+        match dec_4d.tensors[0u64].data { .Bf16 { values } => assert values.view_of() == d6444[0u64..16384u64], _ => assert false }
+
+        let narrow_dec: DecodedPayload = unpack_payload(MSG_STEP, pack_step_payload(input[0u64..128u64], [1u32, 1u32, 128u32], .H46444, [])?)?
+        assert narrow_dec.tensors[0u64].wire_dtype == DTYPE_BF16
+    }
+}
+
+test "loopback TCP h4_6444 and h4_8444 T=1 coalesced and T=2 vectored roundtrip" {
+    provide { std.os.Libc, WireSys, std.tasks.PoolTasks } {
+        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?
+        defer { let _ = try std.os.close(move listener) }
+        let client: std.os.Fd = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?
+        defer { let _ = try std.os.close(move client) }
+        let server: std.os.Fd = accept_tcp(listener, 256u32, "vo")?
+        defer { let _ = try std.os.close(move server) }
+
+        let h2: Vec<u16> = gen_correlated_4stream_bf16(2u64, 2048u64, 0x3141_5926_5358_9793u64)
+        let pl_t1_6444: Vec<u8> = pack_step_payload(h2[0u64..8192u64], [1u32, 1u32, 8192u32], .H46444, [])?
+        let pl_t1_8444: Vec<u8> = pack_step_payload(h2[0u64..8192u64], [1u32, 1u32, 8192u32], .H48444, [])?
+        let pl_t2_6444: Vec<u8> = pack_step_payload(h2, [1u32, 2u32, 8192u32], .H46444, [])?
+
+        send_frame(client.borrow(), FrameHeader { msg_type: MSG_STEP, flags: WireMode.H46444.to_flag_bits(), req_id: 1u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, pl_t1_6444)?
+        send_frame(client.borrow(), FrameHeader { msg_type: MSG_STEP, flags: WireMode.H48444.to_flag_bits(), req_id: 2u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, pl_t1_8444)?
+        send_frame(client.borrow(), FrameHeader { msg_type: MSG_STEP, flags: WireMode.H46444.to_flag_bits(), req_id: 3u32, step_id: 2u32, aux: 0u32, payload_len: 0u32 }, pl_t2_6444)?
+
+        let r1: DecodedFrame = recv_frame(server.borrow())?
+        let r2: DecodedFrame = recv_frame(server.borrow())?
+        let r3: DecodedFrame = recv_frame(server.borrow())?
+        assert wire_mode_from_flags(r1.header.flags) == .H46444 && r1.tensors[0u64].wire_dtype == DTYPE_H4_6444G64
+        assert wire_mode_from_flags(r2.header.flags) == .H48444 && r2.tensors[0u64].wire_dtype == DTYPE_H4_8444G64
+        assert wire_mode_from_flags(r3.header.flags) == .H46444 && r3.tensors[0u64].wire_dtype == DTYPE_H4_6444G64
+        match r1.tensors[0u64].data { .Bf16 { values } => { let (_, c) = bf16_snr_and_cos(h2[0u64..8192u64], values); assert c > 0.998 }, _ => assert false }
+        match r2.tensors[0u64].data { .Bf16 { values } => { let (_, c) = bf16_snr_and_cos(h2[0u64..8192u64], values); assert c > 0.999 }, _ => assert false }
+        match r3.tensors[0u64].data { .Bf16 { values } => { let (_, c) = bf16_snr_and_cos(h2, values); assert c > 0.998 }, _ => assert false }
+    }
+}
+
+priv fn bf16_metrics(ref_vals: [u16], got_vals: [u16]) -> (f64, f64, f64) {
+    let dot: f64 = 0.0; let sig: f64 = 0.0; let nb: f64 = 0.0; let err: f64 = 0.0
+    for i in 0u64..ref_vals.len() {
+        let a: f64 = bf16_to_f32(ref_vals[i]).to_f64()
+        let b: f64 = bf16_to_f32(got_vals[i]).to_f64()
+        let d: f64 = a - b
+        dot += a * b; sig += a * a; nb += b * b; err += d * d
+    }
+    let cos: f64 = dot / (std.f64.sqrt(sig) * std.f64.sqrt(nb))
+    let snr: f64 = 10.0 * std.f64.ln(sig / err) / std.f64.ln(10.0)
+    let rel_l2: f64 = std.f64.sqrt(err / sig)
+    (snr, cos, rel_l2)
+}
+
+priv fn bench_codec_us(
+    input: [u16], n_tokens: u64, cid: u8, iters: u64,
+) -> (f64, f64, Vec<u16>) needs { std.sys.Clock } {
+    let sdim: u64 = 2048u64
+    let ng: u64 = n_tokens * 128u64
+    let bpg: u64 = codec_bpg(cid)
+    let q: Vec<u8> = Vec.filled<u8>(ng * bpg, 0u8)
+    let s: Vec<u8> = Vec.filled<u8>(ng * 2u64, 0u8)
+    let out: Vec<u16> = Vec.filled<u16>(n_tokens * 8192u64, 0u16)
+    let is_h4: bool = cid == CODEC_H4_6444 || cid == CODEC_H4_8444
+    let is_6444: bool = cid == CODEC_H4_6444
+    // Warmup
+    for _w in 0u64..8u64 {
+        if is_h4 { encode_h4_tokens(input, n_tokens, sdim, mut q, mut s, is_6444); decode_h4_tokens(q, s, n_tokens, sdim, mut out, is_6444) }
+        else { encode_groups(input, ng, mut q, mut s, cid); decode_groups(q, s, ng, mut out, cid) }
+    }
+    let t0: u64 = std.sys.Clock.now()
+    for _i in 0u64..iters {
+        if is_h4 { encode_h4_tokens(input, n_tokens, sdim, mut q, mut s, is_6444) }
+        else { encode_groups(input, ng, mut q, mut s, cid) }
+    }
+    let t1: u64 = std.sys.Clock.now()
+    for _i in 0u64..iters {
+        if is_h4 { decode_h4_tokens(q, s, n_tokens, sdim, mut out, is_6444) }
+        else { decode_groups(q, s, ng, mut out, cid) }
+    }
+    let t2: u64 = std.sys.Clock.now()
+    let enc_us: f64 = ((t1 - t0).to_f64() / iters.to_f64()) / 1000.0
+    let dec_us: f64 = ((t2 - t1).to_f64() / iters.to_f64()) / 1000.0
+    (enc_us, dec_us, move out)
+}
+
+test "wire codec SNR and latency benchmark on correlated or real Layer-39 activations" {
+    provide { std.sys.Host } {
+        let real_opt: Option<str> = std.sys.Env.var_non_empty("QWEN4_WIRE_REAL_ACT_BIN")
+        let (acts, n_toks, is_real) = match real_opt {
+            .Some(path) => {
+                let raw: Vec<u8> = std.sys.Fs.read(path)?
+                let off: u64 = 64u64 * 8192u64 * 2u64
+                let n_elems: u64 = 64u64 * 8192u64
+                assert raw.len() >= off + n_elems * 2u64
+                let vals: Vec<u16> = Vec.filled<u16>(n_elems, 0u16)
+                unpack_bf16_le_into(raw, off, mut vals)
+                (move vals, 64u64, true)
+            },
+            .None => (gen_correlated_4stream_bf16(8u64, 2048u64, 0x2026_1227_0000_0039u64), 8u64, false),
+        }
+
+        let codecs: [u8; 6] = [CODEC_INT8, CODEC_WHT6, CODEC_WHT5, CODEC_WHT4NF, CODEC_H4_8444, CODEC_H4_6444]
+        let names: [str; 6] = ["int8", "wht6", "wht5", "wht4nf", "h4_8444", "h4_6444"]
+        let snrs: [f64; 6] = [0.0; 6]
+        let coss: [f64; 6] = [0.0; 6]
+        let iters_t1: u64 = if is_real { 2000u64 } else { 8u64 }
+        let iters_t2: u64 = if is_real { 1000u64 } else { 8u64 }
+        let iters_t8: u64 = if is_real { 400u64 } else { 4u64 }
+
+        if is_real {
+            std.sys.Stdio.eprintln("codec   | B/tok | SNR_dB | cosine   | relL2   | T1_enc_us | T1_dec_us | T1_tot_us | T2_tot_us | T8_tot_us | T8_us/tok")
+        }
+        for ci in 0u64..6u64 {
+            let cid: u8 = codecs[ci]
+            let bpt: u64 = 128u64 * (codec_bpg(cid) + 2u64)
+            let (_, _, dec_all) = bench_codec_us(acts, n_toks, cid, 1u64)
+            let (snr, cos, rl2) = bf16_metrics(acts, dec_all)
+            snrs[ci] = snr; coss[ci] = cos
+            let (e1, d1, _) = bench_codec_us(acts[0u64..8192u64], 1u64, cid, iters_t1)
+            let (e2, d2, _) = bench_codec_us(acts[0u64..16384u64], 2u64, cid, iters_t2)
+            let (e8, d8, _) = bench_codec_us(acts[0u64..65536u64], 8u64, cid, iters_t8)
+            if is_real {
+                std.sys.Stdio.eprintln(
+                    "${names[ci]} | $bpt | $snr | $cos | $rl2 | $e1 | $d1 | ${e1 + d1} | ${e2 + d2} | ${e8 + d8} | ${(e8 + d8) / 8.0}"
+                )
+            }
+        }
+        // Invariants on both synthetic correlated and real Layer-39 4-stream states:
+        // h4_8444 beats wht5 at identical 5,376 B/tok; h4_6444 beats wht5 at 4,864 B/tok (-9.5% bytes, -24% vs wht6)!
+        assert snrs[4u64] > snrs[2u64] && coss[4u64] > 0.999
+        assert snrs[5u64] > snrs[2u64] && snrs[5u64] > snrs[3u64] + 4.0 && coss[5u64] > 0.9985
+    }
+}
