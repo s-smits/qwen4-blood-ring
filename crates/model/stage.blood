@@ -93,6 +93,14 @@ pub linear struct StageModel {
     pub scratch_bytes: u64,
     pub head_msb: Option<qwen4_metal.GpuBuffer> = .None,
     pub gdn_ssm_int16: bool = false,
+    pub moe_exp: MoeExpConfig = MoeExpConfig {},
+    pub moe_stats_buf: Option<qwen4_metal.GpuBuffer> = .None,
+    pub moe_stats_pending: u64 = 0u64,
+    pub moe_stats_calls: u64 = 0u64,
+    pub moe_stats_sum_u: u64 = 0u64,
+    pub moe_stats_sum_c1: u64 = 0u64,
+    pub moe_stats_sum_c2: u64 = 0u64,
+    pub moe_stats_sum_m3: u64 = 0u64,
 }
 
 /// True when ANE prefill overlap is active for `(batch, seq_len)` (`B == 1, L >= 256, L % 8 == 0`).
@@ -1292,6 +1300,62 @@ pub fn StageModel.make_cache(m: StageModel) -> SequenceCache
     move c
 }
 
+/// Configures opt-in experimental MoE flags and optional `(U, c1, c2, m3)` stats collection.
+pub fn StageModel.set_moe_exp(mut m: StageModel, cfg: MoeExpConfig)
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    m.moe_exp = cfg
+    if cfg.stats && m.moe_stats_buf.is_none() {
+        let buf = try { m.ctx.alloc_shared(64u64 * 16u64)? } catch {
+            err => fail ModelError.Metal { err },
+        }
+        m.moe_stats_buf = .Some(move buf)
+    }
+}
+
+/// Resets accumulated OXIL MoE active-expert stats.
+pub fn StageModel.reset_moe_stats(mut m: StageModel) {
+    m.moe_stats_pending = 0u64
+    m.moe_stats_calls = 0u64
+    m.moe_stats_sum_u = 0u64
+    m.moe_stats_sum_c1 = 0u64
+    m.moe_stats_sum_c2 = 0u64
+    m.moe_stats_sum_m3 = 0u64
+}
+
+priv fn StageModel.collect_moe_stats(mut m: StageModel) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    let n: u64 = m.moe_stats_pending
+    m.moe_stats_pending = 0u64
+    if n == 0u64 { return }
+    let .Some(sb) = m.moe_stats_buf else { return }
+    let raw = Vec.filled<i32>(n * 4u64, 0i32)
+    if (try sb.read_i32_slice(0u64, mut raw)).is_err() { return }
+    for i in 0u64..n {
+        let u: u64 = raw[i * 4u64 + 0u64].to_u32().to_u64()
+        let b1: u64 = raw[i * 4u64 + 1u64].to_u32().to_u64()
+        let b2: u64 = raw[i * 4u64 + 2u64].to_u32().to_u64()
+        let m3: u64 = b1
+        let c2: u64 = if b2 >= b1 { b2 - b1 } else { 0u64 }
+        let c1: u64 = if u >= b2 { u - b2 } else { 0u64 }
+        m.moe_stats_calls += 1u64
+        m.moe_stats_sum_u += u
+        m.moe_stats_sum_c1 += c1
+        m.moe_stats_sum_c2 += c2
+        m.moe_stats_sum_m3 += m3
+    }
+}
+
+/// Formats accumulated OXIL MoE active-expert stats (`calls, avg_U, avg_c1, avg_c2, avg_m3`).
+pub fn StageModel.moe_stats_summary(m: StageModel) -> str {
+    if m.moe_stats_calls == 0u64 { return "calls=0" }
+    let d: f64 = m.moe_stats_calls.to_f64()
+    let avg_u = (m.moe_stats_sum_u.to_f64() * 100.0 / d).to_u64()
+    let avg_c1 = (m.moe_stats_sum_c1.to_f64() * 100.0 / d).to_u64()
+    let avg_c2 = (m.moe_stats_sum_c2.to_f64() * 100.0 / d).to_u64()
+    let avg_m3 = (m.moe_stats_sum_m3.to_f64() * 100.0 / d).to_u64()
+    "calls=${m.moe_stats_calls} avg_U=${avg_u / 100u64}.${(avg_u / 10u64) % 10u64}${avg_u % 10u64} avg_c1=${avg_c1 / 100u64}.${(avg_c1 / 10u64) % 10u64}${avg_c1 % 10u64} avg_c2=${avg_c2 / 100u64}.${(avg_c2 / 10u64) % 10u64}${avg_c2 % 10u64} avg_m3=${avg_m3 / 100u64}.${(avg_m3 / 10u64) % 10u64}${avg_m3 % 10u64}"
+}
+
 /// Cleanly closes ANE threads/models, PLE file descriptor, scratch arena, zero-copy weight
 /// chunks (strictly before `munmap`), and Metal context.
 pub fn StageModel.close(move m: StageModel)
@@ -1313,9 +1377,18 @@ pub fn StageModel.close(move m: StageModel)
         scratch_bytes: _,
         head_msb,
         gdn_ssm_int16: _,
+        moe_exp: _,
+        moe_stats_buf,
+        moe_stats_pending: _,
+        moe_stats_calls: _,
+        moe_stats_sum_u: _,
+        moe_stats_sum_c1: _,
+        moe_stats_sum_c2: _,
+        moe_stats_sum_m3: _,
     } = move m
 
     if head_msb is .Some(b) { b.free() }
+    if moe_stats_buf is .Some(b) { b.free() }
 
     stage_close_opt_ane(move ane)
     stage_close_opt_ple(move ple_store)
@@ -1708,6 +1781,7 @@ priv fn stage_run_layers(
     let acc_gpu_ms: f64 = 0.0f64
     let early_cb: Option<qwen4_metal.ObjcHandle> = .None
     defer stage_drain_early_cb_quiet(early_cb)
+    m.moe_stats_pending = 0u64
 
     if layer_start >= end_clamped {
         return (move cmd, .None, .None, 0.0f64, .None, [])
@@ -2025,6 +2099,23 @@ priv fn stage_run_layers(
         }
 
         cmd.phase("moe")
+        let moe_ef: u32 = m.moe_exp.flags_for_layer(lw.layer_idx)
+        let moe_stat_slot: Option<qwen4_metal.BufferRef> = if m.moe_exp.stats
+            && total_rows <= OXIL_MOE_MAX_TOKENS
+            && (moe_ef != 0u32 || total_rows >= 8u32)
+            && m.moe_stats_pending < 64u64
+        {
+            match m.moe_stats_buf {
+                .Some(sb) => {
+                    let slot_idx = m.moe_stats_pending
+                    m.moe_stats_pending += 1u64
+                    .Some(sb.slice(slot_idx * 16u64, 16u64))
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
         if has_ane_se {
             let direct_io = stage_direct_io_for_layer(m.ane, li, true)
             let (prior, packed_in, packed_out, direct) = stage_pack_linear(move cmd, m.ctx, mut m.scratch, mixed_m, seq_len, h_dim, direct_io)?
@@ -2087,7 +2178,7 @@ priv fn stage_run_layers(
             }
             ane_chain.push(step)
             if (try encode_moe_routed_only(
-                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, total_rows,
+                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, total_rows, moe_ef, moe_stat_slot,
             )) is .Err(err) {
                 cmd.discard(); fail ModelError.Metal { err }
             }
@@ -2099,7 +2190,7 @@ priv fn stage_run_layers(
             }
         } else {
             if (try encode_moe_forward(
-                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, total_rows, .None,
+                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, total_rows, .None, moe_ef, moe_stat_slot,
             )) is .Err(me) {
                 cmd.discard(); fail ModelError.Metal { err: me }
             }
@@ -2308,6 +2399,7 @@ pub fn StageModel.forward_worker(
     let tail_ms = stage_complete_with_ane_chain(
         move cmd_done, m.trace_ops, mut m.timings, mut m.ane, m.ctx.shared_event, move ane_chain,
     )?
+    m.collect_moe_stats()
     let ecb = early_cb
     early_cb = .None
     let early_ms = stage_wait_early_cb(ecb)?
@@ -2443,6 +2535,7 @@ pub fn StageModel.forward_coda_sampled(
         let tail_ms: f64 = stage_complete_with_ane_chain(
             move cmd, m.trace_ops, mut m.timings, mut m.ane, m.ctx.shared_event, move ane_chain,
         )?
+        m.collect_moe_stats()
         let ecb = early_cb
         early_cb = .None
         let early_ms: f64 = stage_wait_early_cb(ecb)?
@@ -2504,6 +2597,7 @@ pub fn StageModel.forward_coda_sampled(
         match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None },
         mut m.ane, move ane_chain,
     )?
+    m.collect_moe_stats()
     let ecb = early_cb
     early_cb = .None
     let early_ms: f64 = stage_wait_early_cb(ecb)?
@@ -2975,7 +3069,8 @@ pub fn StageModel.launch_mtp(
             .Some(branch_a), inj_a_active, out_rows, ones_centered,
         )?
         let branch_m = m.scratch.alloc(out_rows_u64 * h_dim * 2u64)?
-        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, out_rows, .None)?
+        let mtp_ef: u32 = if m.moe_exp.skip_l39 { 0u32 } else { m.moe_exp.flags }
+        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, out_rows, .None, mtp_ef)?
         let (mtp_out, _) = encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, mtp_w.final_mixer, h_active,
             .Some(branch_m), inj_m, out_rows, ones_centered,
@@ -3257,7 +3352,8 @@ pub fn StageModel.launch_mtp_ragged(
             .Some(branch_a_emit), inj_a_active, emit_batch, ones_centered,
         )?
         let branch_m = m.scratch.alloc(emit_b_u64 * h_dim * 2u64)?
-        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, emit_batch, .None)?
+        let mtp_ef: u32 = if m.moe_exp.skip_l39 { 0u32 } else { m.moe_exp.flags }
+        encode_moe_forward(mut cmd, m.ctx, mut m.scratch, mtp_w.moe, mixed_m, branch_m, emit_batch, .None, mtp_ef)?
         let (mtp_out, _) = encode_hc_forward_ex(
             mut cmd, m.ctx, mut m.scratch, mtp_w.final_mixer, h_active,
             .Some(branch_m), inj_m, emit_batch, ones_centered,
@@ -3485,6 +3581,7 @@ pub fn StageModel.run_single_layer_with_cache(
         let tail_ms = stage_complete_with_ane_chain(
             move cmd_done, false, mut m.timings, mut m.ane, m.ctx.shared_event, move ane_chain,
         )?
+        m.collect_moe_stats()
         let early_ms = stage_wait_early_cb(early_cb)?
         stage_finalize_layers(m.ctx, mut one.view_of_mut(), li, li + 1u64, seq_len, false)?
         prior_ms + early_ms + tail_ms
