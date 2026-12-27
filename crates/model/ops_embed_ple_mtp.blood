@@ -6,7 +6,7 @@ namespace qwen4_model
 
 /// Canonical kernel names in `shaders/embed_ple_mtp.metal` (9 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
-    let out: Vec<str> = [
+    [
         "qwen4_ane_layout",
         "qwen4_embed_q8_g64_tile4",
         "qwen4_rmsnorm_bf16",
@@ -17,23 +17,52 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_argmax_bf16_248k_stage2",
         "qwen4_argmax_bf16_248k",
     ]
-    out
+}
+
+priv fn epm_tg(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, pso: str,
+    bufs: [qwen4_metal.BufferRef], bytes: [u8], gx: u64, gy: u64, tx: u64, ty: u64,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    cmd.set_pso(ctx, pso)?
+    cmd.set_bufs(0u64, bufs)?
+    if !bytes.is_empty() { cmd.set_bytes(bufs.len(), bytes)? }
+    cmd.dispatch_tg(gx, gy, 1u64, tx, ty, 1u64)?
+}
+
+priv fn epm_threads(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, pso: str,
+    bufs: [qwen4_metal.BufferRef], bytes: [u8], gx: u64, gy: u64, gz: u64,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    cmd.set_pso(ctx, pso)?
+    cmd.set_bufs(0u64, bufs)?
+    cmd.set_bytes(bufs.len(), bytes)?
+    cmd.dispatch_threads(gx, gy, gz, min_u64(256u64, gx), 1u64, 1u64)?
 }
 
 // ============================================================================
 // 1. Embedding Lookup (`qwen4_embed_q8_g64_tile4`) & Host Gather
 // ============================================================================
 
-priv fn embed_span_ok(buf: qwen4_metal.BufferRef, needed: u64) -> bool needs { qwen4_metal.MetalSys } {
-    if buf.handle.is_null() || needed > buf.len { return false }
+priv fn embed_buf_raw(buf: qwen4_metal.BufferRef, needed: u64, align: u64, label: str) -> u64
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    if buf.handle.is_null() || needed > buf.len || (align > 1u64 && buf.offset % align != 0u64) {
+        fail ModelError.InvalidConfig { msg: "invalid embedding $label buffer extent or alignment" }
+    }
     let bytes = qwen4_metal.MetalSys.buffer_length(buf.handle)
-    buf.offset <= bytes && needed <= bytes - buf.offset
+    if buf.offset > bytes || needed > bytes - buf.offset {
+        fail ModelError.InvalidConfig { msg: "invalid embedding $label buffer extent or alignment" }
+    }
+    let .Some(ptr) = qwen4_metal.MetalSys.buffer_contents(buf.handle) else {
+        fail ModelError.InvalidConfig { msg: "inaccessible embedding $label" }
+    }
+    ptr.raw() + buf.offset
 }
 
 /// Host gather of BF16 embedding rows from immutable Q8 safetensors bytes (zero GPU round trip).
-pub fn gather_embed_rows(
-    q: QLinearWeights, tokens: [i32], tile: bool,
-) -> Vec<u16> needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+pub fn gather_embed_rows(q: QLinearWeights, tokens: [i32], tile: bool) -> Vec<u16>
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
     let dim = q.k.to_u64()
     let gs = q.gs.to_u64()
     let rows = q.n.to_u64()
@@ -42,23 +71,9 @@ pub fn gather_embed_rows(
     }
     let groups = dim / gs
     let params = rows * groups * 2u64
-    if !embed_span_ok(q.w, rows * dim) || !embed_span_ok(q.s, params) || !embed_span_ok(q.b, params)
-        || q.s.offset % 2u64 != 0u64 || q.b.offset % 2u64 != 0u64
-    {
-        fail ModelError.InvalidConfig { msg: "invalid embedding buffer extent or alignment" }
-    }
-    let .Some(w) = qwen4_metal.MetalSys.buffer_contents(q.w.handle) else {
-        fail ModelError.InvalidConfig { msg: "inaccessible embedding weights" }
-    }
-    let .Some(s) = qwen4_metal.MetalSys.buffer_contents(q.s.handle) else {
-        fail ModelError.InvalidConfig { msg: "inaccessible embedding scales" }
-    }
-    let .Some(b) = qwen4_metal.MetalSys.buffer_contents(q.b.handle) else {
-        fail ModelError.InvalidConfig { msg: "inaccessible embedding biases" }
-    }
-    let bytes = std.ffi.Ptr.from_raw<u8>(w.raw() + q.w.offset)
-    let scales = std.ffi.Ptr.from_raw<u16>(s.raw() + q.s.offset)
-    let biases = std.ffi.Ptr.from_raw<u16>(b.raw() + q.b.offset)
+    let bytes = std.ffi.Ptr.from_raw<u8>(embed_buf_raw(q.w, rows * dim, 1u64, "weights")?)
+    let scales = std.ffi.Ptr.from_raw<u16>(embed_buf_raw(q.s, params, 2u64, "scales")?)
+    let biases = std.ffi.Ptr.from_raw<u16>(embed_buf_raw(q.b, params, 2u64, "biases")?)
     let width = if tile { dim * 4u64 } else { dim }
     let out = Vec.filled<u16>(tokens.len() * width, 0u16)
     for i in 0u64..tokens.len() {
@@ -82,13 +97,8 @@ pub fn gather_embed_rows(
 }
 
 pub fn encode_embed(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    embed_w: QLinearWeights,
-    tokens_buf: qwen4_metal.BufferRef,
-    out_buf: qwen4_metal.BufferRef,
-    num_tokens: u32,
-    tile4: bool,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, embed_w: QLinearWeights,
+    tokens_buf: qwen4_metal.BufferRef, out_buf: qwen4_metal.BufferRef, num_tokens: u32, tile4: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if num_tokens == 0u32 { return }
     if embed_w.bits != 8u32 || embed_w.gs == 0u32 || (embed_w.k & 3u32) != 0u32 || (embed_w.gs & 3u32) != 0u32 {
@@ -96,15 +106,15 @@ pub fn encode_embed(
             detail: "encode_embed requires Q8 embedding with K and group_size divisible by 4 (got bits=${embed_w.bits}, gs=${embed_w.gs}, k=${embed_w.k})",
         }
     }
-    let need_out: u64 = num_tokens.to_u64() * (if tile4 { 4u64 } else { 1u64 }) * embed_w.k.to_u64() * 2u64
+    let need_out = num_tokens.to_u64() * (if tile4 { 4u64 } else { 1u64 }) * embed_w.k.to_u64() * 2u64
     if out_buf.len < need_out {
         fail qwen4_metal.MetalError.OutOfBounds { offset: out_buf.offset, len: need_out, capacity: out_buf.len }
     }
-    let gx: u64 = (embed_w.k / 4u32).to_u64()
-    cmd.set_pso(ctx, "qwen4_embed_q8_g64_tile4")?
-    cmd.set_bufs(0u64, [tokens_buf, embed_w.w, embed_w.s, embed_w.b, out_buf])?
-    cmd.set_bytes(5u64, pack_epm_embed_params(num_tokens, embed_w.n, embed_w.k, embed_w.gs, if tile4 { 1u32 } else { 0u32 }))?
-    cmd.dispatch_threads(gx, num_tokens.to_u64(), 1u64, min_u64(256u64, gx), 1u64, 1u64)?
+    epm_threads(
+        mut cmd, ctx, "qwen4_embed_q8_g64_tile4", [tokens_buf, embed_w.w, embed_w.s, embed_w.b, out_buf],
+        params_32([num_tokens, embed_w.n, embed_w.k, embed_w.gs, if tile4 { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32]),
+        (embed_w.k / 4u32).to_u64(), num_tokens.to_u64(), 1u64,
+    )?
 }
 
 // ============================================================================
@@ -112,16 +122,9 @@ pub fn encode_embed(
 // ============================================================================
 
 pub fn encode_rmsnorm_bf16(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    x_buf: qwen4_metal.BufferRef,
-    w_buf: qwen4_metal.BufferRef,
-    out_buf: qwen4_metal.BufferRef,
-    n_rows: u32,
-    dim: u32,
-    groups: u32,
-    ones_centered: bool,
-    eps: f32,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    x_buf: qwen4_metal.BufferRef, w_buf: qwen4_metal.BufferRef, out_buf: qwen4_metal.BufferRef,
+    n_rows: u32, dim: u32, groups: u32, ones_centered: bool, eps: f32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if n_rows == 0u32 { return }
     if groups == 0u32 || dim == 0u32 || (dim % groups) != 0u32 {
@@ -129,10 +132,11 @@ pub fn encode_rmsnorm_bf16(
     }
     let gdim = dim / groups
     let tg: u64 = if gdim <= 64u32 { 64u64 } else if gdim <= 128u32 { 128u64 } else { 256u64 }
-    cmd.set_pso(ctx, "qwen4_rmsnorm_bf16")?
-    cmd.set_bufs(0u64, [x_buf, w_buf, out_buf])?
-    cmd.set_bytes(3u64, pack_epm_rmsnorm_params(n_rows, dim, groups, if ones_centered { 1u32 } else { 0u32 }, eps))?
-    cmd.dispatch_tg(groups.to_u64(), n_rows.to_u64(), 1u64, tg, 1u64, 1u64)?
+    epm_tg(
+        mut cmd, ctx, "qwen4_rmsnorm_bf16", [x_buf, w_buf, out_buf],
+        params_32([n_rows, dim, groups, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(eps), 0u32, 0u32, 0u32]),
+        groups.to_u64(), n_rows.to_u64(), tg, 1u64,
+    )?
 }
 
 // ============================================================================
@@ -140,87 +144,70 @@ pub fn encode_rmsnorm_bf16(
 // ============================================================================
 
 priv fn ple_encode_proj_and_gate(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    ple_w: PleLayerWeights,
-    h_buf: qwen4_metal.BufferRef,
-    ple_emb_buf: qwen4_metal.BufferRef,
-    n_tokens: u32,
-    ones_centered: bool,
-    eps: f32,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    ple_w: PleLayerWeights, h_buf: qwen4_metal.BufferRef, ple_emb_buf: qwen4_metal.BufferRef,
+    n_tokens: u32, ones_centered: bool, eps: f32,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef)
     needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
 {
-    let hidden_size: u32 = ple_w.value_proj.n
-    let channels: u32 = ple_w.key_proj.n
+    let hidden_size = ple_w.value_proj.n
+    let channels = ple_w.key_proj.n
     if hidden_size == 0u32 || channels == 0u32 || (channels % hidden_size) != 0u32 {
         fail qwen4_metal.MetalError.InvalidArgument {
             detail: "encode_ple_layer invalid key_proj.n=$channels / value_proj.n=$hidden_size",
         }
     }
-    let hc_count: u32 = channels / hidden_size
-    let n_u64: u64 = n_tokens.to_u64()
-    let ch_u64: u64 = channels.to_u64()
-    let h_u64: u64 = hidden_size.to_u64()
+    let hc_count = channels / hidden_size
+    let n_u64 = n_tokens.to_u64()
+    let ch_bytes = n_u64 * channels.to_u64() * 2u64
 
-    let gv_buf = scratch.alloc(n_u64 * ch_u64 * 2u64)?
-    let normed_buf = scratch.alloc(n_u64 * ch_u64 * 2u64)?
-    let tmp_mark: u64 = scratch.offset
-    let key_raw = scratch.alloc(n_u64 * ch_u64 * 2u64)?
-    let values = scratch.alloc(n_u64 * h_u64 * 2u64)?
+    let gv_buf = scratch.alloc(ch_bytes)?
+    let normed_buf = scratch.alloc(ch_bytes)?
+    let tmp_mark = scratch.offset
+    let key_raw = scratch.alloc(ch_bytes)?
+    let values = scratch.alloc(n_u64 * hidden_size.to_u64() * 2u64)?
 
     encode_qlinear(mut cmd, ctx, ple_w.key_proj, ple_emb_buf, key_raw, n_tokens)?
     encode_qlinear(mut cmd, ctx, ple_w.value_proj, ple_emb_buf, values, n_tokens)?
 
-    let gate_params = pack_epm_ple_gate_params(n_tokens, hidden_size, hc_count, if ones_centered { 1u32 } else { 0u32 }, eps)
-    cmd.set_pso(ctx, "qwen4_ple_gate_and_gv")?
-    cmd.set_bufs(0u64, [h_buf, key_raw, values, ple_w.norm_query, ple_w.norm_key, ple_w.norm_conv, gv_buf, normed_buf])?
-    cmd.set_bytes(8u64, gate_params)?
-    cmd.dispatch_tg(hc_count.to_u64(), n_u64, 1u64, 256u64, 1u64, 1u64)?
-
+    epm_tg(
+        mut cmd, ctx, "qwen4_ple_gate_and_gv",
+        [h_buf, key_raw, values, ple_w.norm_query, ple_w.norm_key, ple_w.norm_conv, gv_buf, normed_buf],
+        params_32([n_tokens, hidden_size, hc_count, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(eps), 0u32, 0u32, 0u32]),
+        hc_count.to_u64(), n_u64, 256u64, 1u64,
+    )?
     scratch.offset = tmp_mark
     (gv_buf, normed_buf)
 }
 
 priv fn ple_dispatch_conv(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    ple_w: PleLayerWeights,
-    h_buf: qwen4_metal.BufferRef,
-    gv_buf: qwen4_metal.BufferRef,
-    normed_buf: qwen4_metal.BufferRef,
-    cache_in: qwen4_metal.BufferRef,
-    cache_out: qwen4_metal.BufferRef,
-    batch: u32,
-    seq_len: u32,
-    has_cache: bool,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, ple_w: PleLayerWeights,
+    h_buf: qwen4_metal.BufferRef, gv_buf: qwen4_metal.BufferRef, normed_buf: qwen4_metal.BufferRef,
+    cache_in: qwen4_metal.BufferRef, cache_out: qwen4_metal.BufferRef,
+    batch: u32, seq_len: u32, has_cache: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let channels: u32 = ple_w.key_proj.n
-    let ch_u64: u64 = channels.to_u64()
-    let conv_params = pack_epm_ple_conv_params(
-        batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(),
-        if has_cache { 1u32 } else { 0u32 }, 1u32, 0u32,
-    )
-    cmd.set_pso(ctx, "qwen4_ple_depthwise_conv1d")?
-    cmd.set_bufs(0u64, [h_buf, gv_buf, normed_buf, ple_w.conv1d_w, cache_in, cache_out])?
-    cmd.set_bytes(6u64, conv_params)?
-    cmd.dispatch_threads(ch_u64, seq_len.to_u64(), batch.to_u64(), min_u64(256u64, ch_u64), 1u64, 1u64)?
+    let channels = ple_w.key_proj.n
+    epm_threads(
+        mut cmd, ctx, "qwen4_ple_depthwise_conv1d",
+        [h_buf, gv_buf, normed_buf, ple_w.conv1d_w, cache_in, cache_out],
+        params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), if has_cache { 1u32 } else { 0u32 }, 1u32, 0u32]),
+        channels.to_u64(), seq_len.to_u64(), batch.to_u64(),
+    )?
+}
+
+priv fn ple_capture_spec_slice(
+    mut cmd: qwen4_metal.CmdBatch, ple_cache: PleConvCache, normed_slice: qwen4_metal.BufferRef, copy_bytes: u64,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    if ple_cache.spec_conv_inputs is .Some(sci) && copy_bytes <= sci.len {
+        cmd.blit_copy(normed_slice, sci.slice(0u64, copy_bytes), copy_bytes)?
+    }
 }
 
 pub fn encode_ple_layer_ex(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    ple_w: PleLayerWeights,
-    mut ple_cache: PleConvCache,
-    h_buf: qwen4_metal.BufferRef,
-    ple_emb_buf: qwen4_metal.BufferRef,
-    batch: u32,
-    seq_len: u32,
-    ones_centered: bool,
-    eps: f32,
-    capture_spec: bool,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    ple_w: PleLayerWeights, mut ple_cache: PleConvCache,
+    h_buf: qwen4_metal.BufferRef, ple_emb_buf: qwen4_metal.BufferRef,
+    batch: u32, seq_len: u32, ones_centered: bool, eps: f32, capture_spec: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if batch == 0u32 || seq_len == 0u32 { return }
     if batch > 1u32 {
@@ -228,85 +215,54 @@ pub fn encode_ple_layer_ex(
             detail: "encode_ple_layer_ex requires batch == 1 (got $batch); use encode_ple_layer_batched for batch > 1",
         }
     }
-    let saved_off: u64 = scratch.offset
+    let saved_off = scratch.offset
     defer { scratch.offset = saved_off }
     let (gv_buf, normed_buf) = ple_encode_proj_and_gate(
         mut cmd, ctx, mut scratch, ple_w, h_buf, ple_emb_buf, seq_len, ones_centered, eps,
     )?
     if capture_spec && seq_len > 1u32 {
-        if ple_cache.spec_conv_inputs is .Some(sci) {
-            let copy_bytes: u64 = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
-            if copy_bytes <= sci.len {
-                cmd.blit_copy(normed_buf, sci.slice(0u64, copy_bytes), copy_bytes)?
-            }
-        }
+        ple_capture_spec_slice(mut cmd, ple_cache, normed_buf, seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64)?
     }
     let cache_ref = ple_cache.conv_cache.as_ref()
-    let use_temp_cache: bool = seq_len > 1u32 || ple_cache.state_len > 16u32
+    let use_temp_cache = seq_len > 1u32 || ple_cache.state_len > 16u32
     let conv_out_ref = if use_temp_cache { scratch.alloc(cache_ref.len)? } else { cache_ref }
     ple_dispatch_conv(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, cache_ref, conv_out_ref, 1u32, seq_len, ple_cache.has_conv_state)?
     if use_temp_cache { cmd.blit_copy(conv_out_ref, cache_ref, cache_ref.len)? }
     ple_cache.has_conv_state = true
 }
 
-pub fn encode_ple_layer(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    ple_w: PleLayerWeights,
-    mut ple_cache: PleConvCache,
-    h_buf: qwen4_metal.BufferRef,
-    ple_emb_buf: qwen4_metal.BufferRef,
-    batch: u32,
-    seq_len: u32,
-) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    encode_ple_layer_ex(mut cmd, ctx, mut scratch, ple_w, mut ple_cache, h_buf, ple_emb_buf, batch, seq_len, false, RMS_NORM_EPS, false)?
-}
-
 pub fn encode_ple_layer_batched(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    ple_w: PleLayerWeights,
-    mut ple_caches: [PleConvCache],
-    h_buf: qwen4_metal.BufferRef,
-    ple_emb_buf: qwen4_metal.BufferRef,
-    seq_len: u32,
-    ones_centered: bool,
-    eps: f32,
-    capture_spec: bool,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    ple_w: PleLayerWeights, mut ple_caches: [PleConvCache],
+    h_buf: qwen4_metal.BufferRef, ple_emb_buf: qwen4_metal.BufferRef,
+    seq_len: u32, ones_centered: bool, eps: f32, capture_spec: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let b_u64: u64 = ple_caches.len()
+    let b_u64 = ple_caches.len()
     if b_u64 == 0u64 || seq_len == 0u32 { return }
     if b_u64 == 1u64 {
         encode_ple_layer_ex(mut cmd, ctx, mut scratch, ple_w, mut ple_caches[0u64], h_buf, ple_emb_buf, 1u32, seq_len, ones_centered, eps, capture_spec)?
         return
     }
-    let batch: u32 = b_u64.to_u32()
-    let per_cache_bytes: u64 = ple_caches[0u64].conv_cache.len
-    let saved_off: u64 = scratch.offset
+    let batch = b_u64.to_u32()
+    let per_cache_bytes = ple_caches[0u64].conv_cache.len
+    let saved_off = scratch.offset
     defer { scratch.offset = saved_off }
 
     let (gv_buf, normed_buf) = ple_encode_proj_and_gate(
         mut cmd, ctx, mut scratch, ple_w, h_buf, ple_emb_buf, batch * seq_len, ones_centered, eps,
     )?
     if capture_spec && seq_len > 1u32 {
-        let seq_bytes: u64 = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
+        let seq_bytes = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
         for b in 0u64..b_u64 {
-            if ple_caches[b].spec_conv_inputs is .Some(sci) && seq_bytes <= sci.len {
-                cmd.blit_copy(normed_buf.slice(b * seq_bytes, seq_bytes), sci.slice(0u64, seq_bytes), seq_bytes)?
-            }
+            ple_capture_spec_slice(mut cmd, ple_caches[b], normed_buf.slice(b * seq_bytes, seq_bytes), seq_bytes)?
         }
     }
     let conv_in_all = scratch.alloc(b_u64 * per_cache_bytes)?
     let conv_out_all = scratch.alloc(b_u64 * per_cache_bytes)?
     for b in 0u64..b_u64 {
         let dst = conv_in_all.slice(b * per_cache_bytes, per_cache_bytes)
-        if ple_caches[b].has_conv_state {
-            cmd.blit_copy(ple_caches[b].conv_cache.as_ref(), dst, per_cache_bytes)?
-        } else {
-            cmd.blit_zero(dst, per_cache_bytes)?
-        }
+        if ple_caches[b].has_conv_state { cmd.blit_copy(ple_caches[b].conv_cache.as_ref(), dst, per_cache_bytes)? }
+        else { cmd.blit_zero(dst, per_cache_bytes)? }
     }
     ple_dispatch_conv(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, conv_in_all, conv_out_all, batch, seq_len, true)?
     for b in 0u64..b_u64 {
@@ -320,25 +276,18 @@ pub fn encode_ple_layer_batched(
 // ============================================================================
 
 pub fn encode_mtp_fuse_inputs_ex(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    mtp_w: MtpWeights,
-    embed_buf: qwen4_metal.BufferRef,
-    hidden_buf: qwen4_metal.BufferRef,
-    h_mtp_out: qwen4_metal.BufferRef,
-    rows: u32,
-    ones_centered: bool,
-    eps: f32,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    mtp_w: MtpWeights, embed_buf: qwen4_metal.BufferRef, hidden_buf: qwen4_metal.BufferRef,
+    h_mtp_out: qwen4_metal.BufferRef, rows: u32, ones_centered: bool, eps: f32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if rows == 0u32 { return }
-    let d: u32 = mtp_w.fc_embed.k
-    let hc: u32 = HC_COUNT.to_u32()
-    let stream_w: u32 = hc * d
-    let rows_u64: u64 = rows.to_u64()
-    let d_u64: u64 = d.to_u64()
+    let d = mtp_w.fc_embed.k
+    let hc = HC_COUNT.to_u32()
+    let stream_w = hc * d
+    let rows_u64 = rows.to_u64()
+    let d_u64 = d.to_u64()
 
-    let saved_off: u64 = scratch.offset
+    let saved_off = scratch.offset
     defer { scratch.offset = saved_off }
     let norm_e = scratch.alloc(rows_u64 * d_u64 * 2u64)?
     let proj_e = scratch.alloc(rows_u64 * d_u64 * 2u64)?
@@ -349,24 +298,10 @@ pub fn encode_mtp_fuse_inputs_ex(
     encode_rmsnorm_bf16(mut cmd, ctx, hidden_buf, mtp_w.pre_fc_norm_hidden, norm_h, rows, stream_w, 1u32, ones_centered, eps)?
     encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp_out, rows * hc)?
 
-    let gx: u64 = ceil_div_u64(d_u64, 4u64)
-    cmd.set_pso(ctx, "qwen4_mtp_fuse_add")?
-    cmd.set_bufs(0u64, [proj_e, h_mtp_out, h_mtp_out])?
-    cmd.set_bytes(3u64, pack_epm_mtp_fuse_params(rows, d, hc))?
-    cmd.dispatch_threads(gx, rows_u64, 1u64, min_u64(256u64, gx), 1u64, 1u64)?
-}
-
-pub fn encode_mtp_fuse_inputs(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    mtp_w: MtpWeights,
-    embed_buf: qwen4_metal.BufferRef,
-    hidden_buf: qwen4_metal.BufferRef,
-    h_mtp_out: qwen4_metal.BufferRef,
-    rows: u32,
-) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    encode_mtp_fuse_inputs_ex(mut cmd, ctx, mut scratch, mtp_w, embed_buf, hidden_buf, h_mtp_out, rows, false, RMS_NORM_EPS)?
+    epm_threads(
+        mut cmd, ctx, "qwen4_mtp_fuse_add", [proj_e, h_mtp_out, h_mtp_out],
+        params_16([rows, d, hc, 0u32]), ceil_div_u64(d_u64, 4u64), rows_u64, 1u64,
+    )?
 }
 
 // ============================================================================
@@ -374,61 +309,53 @@ pub fn encode_mtp_fuse_inputs(
 // ============================================================================
 
 pub fn encode_argmax_248k(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    logits_buf: qwen4_metal.BufferRef,
-    out_idxs_buf: qwen4_metal.BufferRef,
-    out_vals_opt: Option<qwen4_metal.BufferRef>,
-    batch: u32,
-    vocab_size: u32,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    logits_buf: qwen4_metal.BufferRef, out_idxs_buf: qwen4_metal.BufferRef,
+    out_vals_opt: Option<qwen4_metal.BufferRef>, batch: u32, vocab_size: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     encode_greedy_head(mut cmd, ctx, mut scratch, logits_buf, out_idxs_buf, out_vals_opt, batch, vocab_size, .None)?
 }
 
 priv fn encode_greedy_head(
-    mut cmd: qwen4_metal.CmdBatch,
-    ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena,
-    logits_buf: qwen4_metal.BufferRef,
-    out_idxs_buf: qwen4_metal.BufferRef,
-    out_vals_opt: Option<qwen4_metal.BufferRef>,
-    batch: u32,
-    vocab_size: u32,
-    projection: Option<QLinearWeights>,
-    msb: Option<qwen4_metal.BufferRef> = .None,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    logits_buf: qwen4_metal.BufferRef, out_idxs_buf: qwen4_metal.BufferRef,
+    out_vals_opt: Option<qwen4_metal.BufferRef>, batch: u32, vocab_size: u32,
+    projection: Option<QLinearWeights>, msb: Option<qwen4_metal.BufferRef> = .None,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if batch == 0u32 || vocab_size == 0u32 { return }
     let write_vals: u32 = if out_vals_opt is .Some(_) { 1u32 } else { 0u32 }
     let out_vals_ref = match out_vals_opt { .Some(v) => v, .None => out_idxs_buf }
+    let b_u64 = batch.to_u64()
 
     if vocab_size < 8192u32 && projection.is_none() {
-        cmd.set_pso(ctx, "qwen4_argmax_bf16_248k")?
-        cmd.set_bufs(0u64, [logits_buf, out_idxs_buf, out_vals_ref])?
-        cmd.set_bytes(3u64, pack_epm_argmax_params(batch, vocab_size, 1u32, write_vals))?
-        cmd.dispatch_tg(1u64, batch.to_u64(), 1u64, 256u64, 1u64, 1u64)?
+        epm_tg(
+            mut cmd, ctx, "qwen4_argmax_bf16_248k", [logits_buf, out_idxs_buf, out_vals_ref],
+            params_16([batch, vocab_size, 1u32, write_vals]), 1u64, b_u64, 256u64, 1u64,
+        )?
         return
     }
 
-    let b_u64: u64 = batch.to_u64()
     let prune = batch == 1u32 && vocab_size == 248320u32
         && scratch.remaining() >= b_u64 * 2_050_000u64
-        && projection.is_some() && match msb { .Some(b) => b.len >= 248320u64 * 1152u64, .None => false }
-    let use_skinny8: bool = projection.is_some() && batch >= 4u32 && batch <= 8u32
-    let use_skinny16: bool = projection.is_some() && batch >= 9u32 && batch <= 16u32
+        && projection.is_some()
+        && match msb { .Some(b) => b.len >= 248320u64 * 1152u64, .None => false }
+    let use_skinny8 = projection.is_some() && batch >= 4u32 && batch <= 8u32
+    let use_skinny16 = projection.is_some() && batch >= 9u32 && batch <= 16u32
     let num_blocks: u32 = if prune { 1024u32 }
         else if use_skinny8 || use_skinny16 { (vocab_size + 31u32) / 32u32 }
-        else if projection.is_some() { (vocab_size + 7u32) / 8u32 } else { 128u32 }
+        else if projection.is_some() { (vocab_size + 7u32) / 8u32 }
+        else { 128u32 }
 
-    let saved_off: u64 = scratch.offset
+    let saved_off = scratch.offset
     defer { scratch.offset = saved_off }
-    let partial_bytes: u64 = b_u64 * num_blocks.to_u64() * 4u64
+    let partial_bytes = b_u64 * num_blocks.to_u64() * 4u64
     let partial_vals = scratch.alloc(partial_bytes)?
     let partial_idxs = scratch.alloc(partial_bytes)?
-    let params = pack_epm_argmax_params(batch, vocab_size, num_blocks, write_vals)
+    let params = params_16([batch, vocab_size, num_blocks, write_vals])
+    let empty_b: [u8; 0] = []
 
     if prune && projection is .Some(w) && msb is .Some(high) {
-        let v_bytes: u64 = 248320u64 * 4u64
+        let v_bytes = 248320u64 * 4u64
         let st_prep = scratch.alloc(b_u64 * 128u64 * 16u64)?
         let gd_prep = scratch.alloc(b_u64 * 128u64 * 4u64)?
         let ub = scratch.alloc(b_u64 * v_bytes)?
@@ -436,70 +363,52 @@ priv fn encode_greedy_head(
         let lb = scratch.alloc(b_u64 * 4u64)?
         let count = scratch.alloc(b_u64 * 4u64)?
 
-        cmd.set_pso(ctx, "qwen4_head_prep_x")?
-        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep])?
-        cmd.dispatch_tg(1u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_coarse")?
-        cmd.set_bufs(0u64, [logits_buf, st_prep, gd_prep, high, w.s, w.b, ub, ids, lb, count])?
-        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_seed")?
-        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, lb])?
-        cmd.dispatch_tg(256u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_filter")?
-        cmd.set_bufs(0u64, [ub, lb, ids, count])?
-        cmd.dispatch_tg(1940u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_refine")?
-        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs])?
-        cmd.dispatch_tg(256u64, b_u64, 1u64, 128u64, 1u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_prep_x", [logits_buf, st_prep, gd_prep], empty_b, 1u64, b_u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_coarse", [logits_buf, st_prep, gd_prep, high, w.s, w.b, ub, ids, lb, count], empty_b, 256u64, 1u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_seed", [logits_buf, w.w, w.s, w.b, ids, lb], empty_b, 256u64, b_u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_filter", [ub, lb, ids, count], empty_b, 1940u64, b_u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_refine", [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs], empty_b, 256u64, b_u64, 128u64, 1u64)?
     } else if projection is .Some(w) {
-        if use_skinny8 || use_skinny16 {
+        if use_skinny8 || use_skinny16 || batch <= 3u32 {
+            let pso = if use_skinny8 { "qwen4_qmm_skinny8_q6_greedy" }
+                else if use_skinny16 { "qwen4_qmm_skinny16_q6_greedy" }
+                else if batch == 1u32 { "qwen4_q6_greedy" }
+                else if batch == 2u32 { "qwen4_q6_greedy_pair" }
+                else { "qwen4_q6_greedy_3" }
+            let tx: u64 = if use_skinny8 || use_skinny16 { 128u64 } else { 32u64 }
+            let ty: u64 = if use_skinny8 || use_skinny16 { 1u64 } else if batch >= 3u32 { 4u64 } else { 2u64 }
             let q = pack_qlinear_params(batch, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
-            cmd.set_pso(ctx, if use_skinny8 { "qwen4_qmm_skinny8_q6_greedy" } else { "qwen4_qmm_skinny16_q6_greedy" })?
-            cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, partial_vals, partial_idxs])?
-            cmd.set_bytes(6u64, q)?
-            cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
-        } else if batch <= 3u32 {
-            let greedy_k: str = match batch {
-                1u32 => "qwen4_q6_greedy",
-                2u32 => "qwen4_q6_greedy_pair",
-                _ => "qwen4_q6_greedy_3",
-            }
-            let q = pack_qlinear_params(batch, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
-            cmd.set_pso(ctx, greedy_k)?
-            cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, partial_vals, partial_idxs])?
-            cmd.set_bytes(6u64, q)?
-            cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 32u64, if batch >= 3u32 { 4u64 } else { 2u64 }, 1u64)?
+            epm_tg(mut cmd, ctx, pso, [logits_buf, w.w, w.s, w.b, partial_vals, partial_idxs], q, num_blocks.to_u64(), 1u64, tx, ty)?
         } else {
             let q = pack_qlinear_params(1u32, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), 0u32)
-            let x_row_bytes: u64 = w.k.to_u64() * 2u64
-            let p_row_bytes: u64 = num_blocks.to_u64() * 4u64
+            let x_rb = w.k.to_u64() * 2u64
+            let p_rb = num_blocks.to_u64() * 4u64
             cmd.set_pso(ctx, "qwen4_q6_greedy")?
             cmd.set_bytes(6u64, q)?
             for r in 0u64..b_u64 {
                 cmd.set_bufs(0u64, [
-                    logits_buf.slice(r * x_row_bytes, x_row_bytes), w.w, w.s, w.b,
-                    partial_vals.slice(r * p_row_bytes, p_row_bytes),
-                    partial_idxs.slice(r * p_row_bytes, p_row_bytes),
+                    logits_buf.slice(r * x_rb, x_rb), w.w, w.s, w.b,
+                    partial_vals.slice(r * p_rb, p_rb), partial_idxs.slice(r * p_rb, p_rb),
                 ])?
                 cmd.dispatch_tg(num_blocks.to_u64(), 1u64, 1u64, 32u64, 2u64, 1u64)?
             }
         }
     } else {
-        cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage1")?
-        cmd.set_bufs(0u64, [logits_buf, partial_vals, partial_idxs])?
-        cmd.set_bytes(3u64, params)?
-        cmd.dispatch_tg(num_blocks.to_u64(), b_u64, 1u64, 256u64, 1u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage1", [logits_buf, partial_vals, partial_idxs], params, num_blocks.to_u64(), b_u64, 256u64, 1u64)?
     }
 
-    cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage2")?
-    cmd.set_bufs(0u64, [partial_vals, partial_idxs, out_idxs_buf, out_vals_ref])?
-    cmd.set_bytes(4u64, params)?
-    cmd.dispatch_tg(1u64, b_u64, 1u64, 256u64, 1u64, 1u64)?
+    epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [partial_vals, partial_idxs, out_idxs_buf, out_vals_ref], params, 1u64, b_u64, 256u64, 1u64)?
 }
 
 // ============================================================================
 // Live Metal GPU Integration Tests (Embed, PLE, MTP Fuse, Argmax, Skinny Greedy)
 // ============================================================================
+
+@overflow(wrap)
+priv fn epm_test_lcg(mut st: u64) -> u64 {
+    st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    st
+}
 
 test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
@@ -507,21 +416,23 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
         defer ctx.destroy()
         ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [embed_ple_mtp_kernel_names()])?
 
-        let vocab: u32 = 16u32
-        let dim: u32 = 128u32
-        let gs: u32 = 64u32
-        let kw: u64 = (dim / 4u32).to_u64()
-        let kg: u64 = (dim / gs).to_u64()
+        let vocab = 16u32
+        let dim = 128u32
+        let gs = 64u32
+        let kw = (dim / 4u32).to_u64()
+        let kg = (dim / gs).to_u64()
         let ew = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
         let es = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
         let eb = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        defer ew.free()
-        defer es.free()
-        defer eb.free()
+        defer {
+            ew.free()
+            es.free()
+            eb.free()
+        }
 
         for r in 0u64..vocab.to_u64() {
-            let q: u32 = (r + 1u64).to_u32()
-            let packed: i32 = (q | (q << 8u32) | (q << 16u32) | (q << 24u32)).to_i32()
+            let q = (r + 1u64).to_u32()
+            let packed = (q | (q << 8u32) | (q << 16u32) | (q << 24u32)).to_i32()
             ew.write_i32_slice(r * kw * 4u64, Vec.filled<i32>(kw, packed).view_of())?
             es.write_u16_slice(r * kg * 2u64, Vec.filled<u16>(kg, f32_to_bf16_rne(0.25f32)).view_of())?
             eb.write_u16_slice(r * kg * 2u64, Vec.filled<u16>(kg, f32_to_bf16_rne(0.0f32)).view_of())?
@@ -529,22 +440,23 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
         let emb_ql = QLinearWeights { w: ew.as_ref(), s: es.as_ref(), b: eb.as_ref(), n: vocab, k: dim, bits: 8u32, gs }
 
         let tok_buf = ctx.alloc_shared(12u64)?
-        defer tok_buf.free()
-        let toks: [i32; 3] = [2i32, 7i32, 15i32]
-        tok_buf.write_i32_slice(0u64, toks)?
-
         let out_plain = ctx.alloc_shared(3u64 * dim.to_u64() * 2u64)?
         let out_tile4 = ctx.alloc_shared(3u64 * 4u64 * dim.to_u64() * 2u64)?
-        defer out_plain.free()
-        defer out_tile4.free()
-
-        let big_v: u32 = 248_320u32
+        let big_v = 248_320u32
         let logits_buf = ctx.alloc_shared(2u64 * big_v.to_u64() * 2u64)?
         let am_idxs = ctx.alloc_shared(8u64)?
         let am_vals = ctx.alloc_shared(8u64)?
-        defer logits_buf.free()
-        defer am_idxs.free()
-        defer am_vals.free()
+        defer {
+            tok_buf.free()
+            out_plain.free()
+            out_tile4.free()
+            logits_buf.free()
+            am_idxs.free()
+            am_vals.free()
+        }
+
+        let toks: [i32; 3] = [2i32, 7i32, 15i32]
+        tok_buf.write_i32_slice(0u64, toks)?
         logits_buf.zero_cpu()
         let peak0: [u16; 1] = [f32_to_bf16_rne(12.5f32)]
         let peak1: [u16; 1] = [f32_to_bf16_rne(7.25f32)]
@@ -554,7 +466,6 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
 
         let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?
         defer scratch.free()
-
         let cmd = ctx.begin_batch()?
         encode_embed(mut cmd, ctx, emb_ql, tok_buf.as_ref(), out_plain.as_ref(), 3u32, false)?
         encode_embed(mut cmd, ctx, emb_ql, tok_buf.as_ref(), out_tile4.as_ref(), 3u32, true)?
@@ -569,9 +480,7 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
         let d = dim.to_u64()
         for i in 0u64..p_out.len() {
             assert host_rows[i] == p_out[i]
-            for stream in 0u64..4u64 {
-                assert host_tile[(i / d * 4u64 + stream) * d + i % d] == p_out[i]
-            }
+            for s in 0u64..4u64 { assert host_tile[(i / d * 4u64 + s) * d + i % d] == p_out[i] }
         }
         for z in gather_embed_rows(emb_ql, [-1i32, 16i32], false)? { assert z == 0u16 }
         let short = emb_ql
@@ -586,15 +495,13 @@ test "live metal GPU: encode_embed (tile4=false & tile4=true), argmax_248k" {
 
         let t_out = Vec.filled<u16>(4u64 * d, 0u16)
         out_tile4.read_u16_slice(d * 4u64 * 2u64, mut t_out)?
-        for s in 0u64..4u64 {
-            assert abs_f32(bf16_to_f32_bits(t_out[s * d]) - 2.0f32) < 1e-3f32
-        }
+        for s in 0u64..4u64 { assert abs_f32(bf16_to_f32_bits(t_out[s * d]) - 2.0f32) < 1e-3f32 }
 
         let got_idxs: [i32; 2] = [-1i32, -1i32]
         let got_vals: [f32; 2] = [0.0f32, 0.0f32]
         am_idxs.read_i32_slice(0u64, mut got_idxs)?
         am_vals.read_f32_slice(0u64, mut got_vals)?
-        assert got_idxs[0u64] == 123_456i32 && got_idxs[1u64] == 248_319i32
+        assert got_idxs == [123_456i32, 248_319i32]
         assert abs_f32(got_vals[0u64] - 12.5f32) < 1e-3f32 && abs_f32(got_vals[1u64] - 7.25f32) < 1e-3f32
     }
 }
@@ -605,43 +512,44 @@ test "live metal GPU: encode_ple_layer & encode_mtp_fuse_inputs" {
         defer ctx.destroy()
         ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
 
-        let d: u32 = 128u32
-        let sw: u32 = 512u32
+        let d = 128u32
+        let sw = 512u32
         let (kp_ql, kpw, kps, kpb) = pack_uniform_qweight(ctx, 1u64, sw, d, 8u32, 64u32, 1u32, 0.0f32, 0.0f32)?
-        defer kpw.free()
-        defer kps.free()
-        defer kpb.free()
         let (vp_ql, vpw, vps, vpb) = pack_uniform_qweight(ctx, 1u64, d, d, 8u32, 64u32, 1u32, 0.015625f32, 0.0f32)?
-        defer vpw.free()
-        defer vps.free()
-        defer vpb.free()
-
         let n_zero = ctx.alloc_shared(sw.to_u64() * 2u64)?
         let conv_w = ctx.alloc_shared(sw.to_u64() * 4u64 * 2u64)?
-        defer n_zero.free()
-        defer conv_w.free()
-        n_zero.zero_cpu()
-        conv_w.zero_cpu()
-
-        let ple_w = PleLayerWeights {
-            key_proj: kp_ql, value_proj: vp_ql,
-            norm_key: n_zero.as_ref(), norm_query: n_zero.as_ref(), norm_conv: n_zero.as_ref(), conv1d_w: conv_w.as_ref(),
-        }
-        let ple_cache = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
-        defer ple_cache.free()
-
         let h_buf = ctx.alloc_shared(2u64 * sw.to_u64() * 2u64)?
         let emb_buf = ctx.alloc_shared(2u64 * d.to_u64() * 2u64)?
-        defer h_buf.free()
-        defer emb_buf.free()
+        let mtp_out = ctx.alloc_shared(2u64 * sw.to_u64() * 2u64)?
+        defer {
+            kpw.free()
+            kps.free()
+            kpb.free()
+            vpw.free()
+            vps.free()
+            vpb.free()
+            n_zero.free()
+            conv_w.free()
+            h_buf.free()
+            emb_buf.free()
+            mtp_out.free()
+        }
+        n_zero.zero_cpu()
+        conv_w.zero_cpu()
         fill_buf_u16_const(h_buf, f32_to_bf16_rne(1.0f32))
         fill_buf_u16_const(emb_buf, f32_to_bf16_rne(1.0f32))
 
+        let nz = n_zero.as_ref()
+        let ple_w = PleLayerWeights {
+            key_proj: kp_ql, value_proj: vp_ql, norm_key: nz, norm_query: nz, norm_conv: nz, conv1d_w: conv_w.as_ref(),
+        }
+        let ple_cache = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
+        defer ple_cache.free()
         let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?
         defer scratch.free()
 
         let cmd = ctx.begin_batch()?
-        encode_ple_layer(mut cmd, ctx, mut scratch, ple_w, mut ple_cache, h_buf.as_ref(), emb_buf.as_ref(), 1u32, 2u32)?
+        encode_ple_layer_ex(mut cmd, ctx, mut scratch, ple_w, mut ple_cache, h_buf.as_ref(), emb_buf.as_ref(), 1u32, 2u32, false, RMS_NORM_EPS, false)?
         assert scratch.offset == 0u64 && ple_cache.has_conv_state
         let _ = cmd.commit_and_wait()?
 
@@ -649,25 +557,21 @@ test "live metal GPU: encode_ple_layer & encode_mtp_fuse_inputs" {
         h_buf.read_u16_slice(0u64, mut h_got)?
         assert abs_f32(bf16_to_f32_bits(h_got[0u64]) - 2.0f32) < 0.02f32
 
-        let dummy_hc = HcWeights { norm: n_zero.as_ref(), down: kp_ql, up: vp_ql, inject: .None }
-        let dummy_qsa = QsaLayerWeights {
-            q_proj: kp_ql, k_proj: vp_ql, v_proj: vp_ql, index_qk_proj: vp_ql, o_proj: vp_ql,
-            q_norm: n_zero.as_ref(), k_norm: n_zero.as_ref(), idx_q_norm: n_zero.as_ref(), idx_k_norm: n_zero.as_ref(),
-        }
-        let dummy_moe = MoeLayerWeights {
-            gate_bf16: n_zero.as_ref(), sw_gate: vp_ql, sw_up: vp_ql, sw_down: vp_ql,
-            se_gate: vp_ql, se_up: vp_ql, se_down: vp_ql, se_router_gate: vp_ql,
-        }
+        let dummy_hc = HcWeights { norm: nz, down: kp_ql, up: vp_ql, inject: .None }
         let mtp_w = MtpWeights {
-            pre_fc_norm_embed: n_zero.as_ref(), pre_fc_norm_hidden: n_zero.as_ref(),
-            fc_embed: vp_ql, fc_hidden: vp_ql,
+            pre_fc_norm_embed: nz, pre_fc_norm_hidden: nz, fc_embed: vp_ql, fc_hidden: vp_ql,
             attn_hc: dummy_hc.clone(), mlp_hc: dummy_hc.clone(), final_mixer: dummy_hc,
-            qsa: dummy_qsa, moe: dummy_moe,
+            qsa: QsaLayerWeights {
+                q_proj: kp_ql, k_proj: vp_ql, v_proj: vp_ql, index_qk_proj: vp_ql, o_proj: vp_ql,
+                q_norm: nz, k_norm: nz, idx_q_norm: nz, idx_k_norm: nz,
+            },
+            moe: MoeLayerWeights {
+                gate_bf16: nz, sw_gate: vp_ql, sw_up: vp_ql, sw_down: vp_ql,
+                se_gate: vp_ql, se_up: vp_ql, se_down: vp_ql, se_router_gate: vp_ql,
+            },
         }
-        let mtp_out = ctx.alloc_shared(2u64 * sw.to_u64() * 2u64)?
-        defer mtp_out.free()
         let cmd2 = ctx.begin_batch()?
-        encode_mtp_fuse_inputs(mut cmd2, ctx, mut scratch, mtp_w, emb_buf.as_ref(), h_buf.as_ref(), mtp_out.as_ref(), 2u32)?
+        encode_mtp_fuse_inputs_ex(mut cmd2, ctx, mut scratch, mtp_w, emb_buf.as_ref(), h_buf.as_ref(), mtp_out.as_ref(), 2u32, false, RMS_NORM_EPS)?
         assert scratch.offset == 0u64
         let _ = cmd2.commit_and_wait()?
 
@@ -683,31 +587,38 @@ test "live metal GPU: qwen4_qmm_skinny8_q6_greedy matches qmm_skinny8_q6 + argma
         defer ctx.destroy()
         ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
 
-        let k_dim: u32 = 128u32
-        let vocab: u32 = 512u32
-        let gs: u32 = 64u32
-        let kw: u64 = ((k_dim / 16u32) * 3u32).to_u64()
-        let kg: u64 = (k_dim / gs).to_u64()
+        let k_dim = 128u32
+        let vocab = 512u32
+        let gs = 64u32
+        let kw = ((k_dim / 16u32) * 3u32).to_u64()
+        let kg = (k_dim / gs).to_u64()
         let w_buf = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
         let s_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
         let b_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
-        defer w_buf.free()
-        defer s_buf.free()
-        defer b_buf.free()
+        let x_buf = ctx.alloc_shared(8u64 * k_dim.to_u64() * 2u64)?
+        let ref_logits = ctx.alloc_shared(8u64 * vocab.to_u64() * 2u64)?
+        let ref_ids = ctx.alloc_shared(32u64)?
+        let fused_ids = ctx.alloc_shared(32u64)?
+        defer {
+            w_buf.free()
+            s_buf.free()
+            b_buf.free()
+            x_buf.free()
+            ref_logits.free()
+            ref_ids.free()
+            fused_ids.free()
+        }
 
-        let st: u64 = 0x1234_5678_9ABC_DEF0u64
+        let st = 0x1234_5678_9ABC_DEF0u64
         for r in 0u64..vocab.to_u64() {
             let rw = Vec.with_capacity<i32>(kw)
-            for _ in 0u64..kw {
-                st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-                rw.push((st >> 32u64).to_u32().to_i32())
-            }
+            for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
             let rs = Vec.with_capacity<u16>(kg)
             let rb = Vec.with_capacity<u16>(kg)
             for _ in 0u64..kg {
-                st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-                rs.push(f32_to_bf16_rne((((st >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.001f32))
-                rb.push(f32_to_bf16_rne((((st >> 32u64) & 255u64).to_f32() - 128.0f32) * 0.005f32))
+                let v = epm_test_lcg(mut st)
+                rs.push(f32_to_bf16_rne((((v >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.001f32))
+                rb.push(f32_to_bf16_rne((((v >> 32u64) & 255u64).to_f32() - 128.0f32) * 0.005f32))
             }
             w_buf.write_i32_slice(r * kw * 4u64, rw.view_of())?
             s_buf.write_u16_slice(r * kg * 2u64, rs.view_of())?
@@ -715,19 +626,9 @@ test "live metal GPU: qwen4_qmm_skinny8_q6_greedy matches qmm_skinny8_q6 + argma
         }
 
         let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
-        let x_buf = ctx.alloc_shared(8u64 * k_dim.to_u64() * 2u64)?
-        let ref_logits = ctx.alloc_shared(8u64 * vocab.to_u64() * 2u64)?
-        let ref_ids = ctx.alloc_shared(32u64)?
-        let fused_ids = ctx.alloc_shared(32u64)?
-        defer x_buf.free()
-        defer ref_logits.free()
-        defer ref_ids.free()
-        defer fused_ids.free()
-
         let x_host = Vec.with_capacity<u16>(8u64 * k_dim.to_u64())
         for _ in 0u64..(8u64 * k_dim.to_u64()) {
-            st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-            x_host.push(f32_to_bf16_rne((((st >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.02f32))
+            x_host.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.02f32))
         }
         x_buf.write_u16_slice(0u64, x_host.view_of())?
 
@@ -735,27 +636,16 @@ test "live metal GPU: qwen4_qmm_skinny8_q6_greedy matches qmm_skinny8_q6 + argma
         defer scratch.free()
 
         for m_u32 in [4u32, 8u32] {
-            let m_u64: u64 = m_u32.to_u64()
+            let m_u64 = m_u32.to_u64()
             let cmd = ctx.begin_batch()?
             let q = pack_qlinear_params(m_u32, vocab, k_dim, 6u32, gs, ql.w_stride(), ql.g_stride(), 0u32)
-            cmd.set_pso(ctx, "qwen4_qmm_skinny8_q6_g64")?
-            cmd.set_bufs(0u64, [x_buf.as_ref(), ql.w, ql.s, ql.b, ref_logits.as_ref()])?
-            cmd.set_bytes(5u64, q)?
-            cmd.dispatch_tg((vocab.to_u64() + 31u64) / 32u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            epm_tg(
+                mut cmd, ctx, "qwen4_qmm_skinny8_q6_g64",
+                [x_buf.as_ref(), ql.w, ql.s, ql.b, ref_logits.as_ref()], q,
+                (vocab.to_u64() + 31u64) / 32u64, 1u64, 128u64, 1u64,
+            )?
             encode_argmax_248k(mut cmd, ctx, mut scratch, ref_logits.as_ref(), ref_ids.as_ref(), .None, m_u32, vocab)?
-
-            let nb32: u32 = (vocab + 31u32) / 32u32
-            let pv32 = scratch.alloc(m_u64 * nb32.to_u64() * 4u64)?
-            let pi32 = scratch.alloc(m_u64 * nb32.to_u64() * 4u64)?
-            cmd.set_pso(ctx, "qwen4_qmm_skinny8_q6_greedy")?
-            cmd.set_bufs(0u64, [x_buf.as_ref(), ql.w, ql.s, ql.b, pv32, pi32])?
-            cmd.set_bytes(6u64, q)?
-            cmd.dispatch_tg(nb32.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
-            cmd.set_pso(ctx, "qwen4_argmax_bf16_248k_stage2")?
-            cmd.set_bufs(0u64, [pv32, pi32, fused_ids.as_ref(), fused_ids.as_ref()])?
-            cmd.set_bytes(4u64, pack_epm_argmax_params(m_u32, vocab, nb32, 0u32))?
-            cmd.dispatch_tg(1u64, m_u64, 1u64, 256u64, 1u64, 1u64)?
-
+            encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), fused_ids.as_ref(), .None, m_u32, vocab, .Some(ql))?
             let _ = cmd.commit_and_wait()?
             scratch.reset()
 
