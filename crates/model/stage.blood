@@ -1415,14 +1415,16 @@ priv fn stage_run_layers(
     if layer_start >= end_clamped { return (move cmd, .None, .None, 0.0f64, [], []) }
 
     let persistent_branch = stage_alloc_scratch(mut m.scratch, rows_u64 * h_dim * 2u64)?
-    let persistent_inj = stage_alloc_scratch(mut m.scratch, rows_u64 * hc_cnt * 2u64)?
     let loop_mark = m.scratch.offset
-    let rewind_per_layer = total_rows > 16u32 || (m.scratch.buf.len <= 16u64 * 1_048_576u64 && total_rows > 4u32)
     let ane_prefill_active = !m.trace_ops && match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
     let ane_decode_active = !ane_prefill_active && !m.trace_ops && match m.ane { .Some(a) => a.active_for_decode(total_rows), .None => false }
     // Zero-copy DIRECT ANE decode operates on IOSurface-backed MTLBuffers and waits before layer li+1,
-    // so only CPU-fallback ANE decode (reading/writing m.scratch.buf) must suppress per-layer rewind.
+    // so only CPU-fallback ANE decode (reading/writing m.scratch.buf) must suppress scratch rewind.
     let ane_decode_uses_scratch = ane_decode_active && match m.ane { .Some(a) => !a.has_s32_layout_pso, .None => false }
+    // Prefill (total_rows > 16) flushes HC residual via pure-Compute encode_hc_write_only so scratch rewinds to loop_mark
+    // every layer with ZERO Compute<->Blit encoder breaks; decode (total_rows <= 16) keeps 100% fused HC across layers
+    // while rewinding GDN/QSA/MoE temp scratch to after_attn_hc / after_mlp_hc (fits in 8 MiB bank1 & 12 MiB 8 GB scratch).
+    let flush_hc_per_layer = total_rows > 16u32 && !ane_decode_uses_scratch
     let do_early_kickoff = !ane_prefill_active && !ane_decode_active && !m.trace_ops && (end_clamped - layer_start) >= 4u64 && total_rows <= 16u32
     let (kickoff_layer, pending_branch, pending_inj): (u64, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = (layer_start + 1u64, .None, .None)
     let (gdn_views, replay_keeps) = (Vec.with_capacity<GdnStateView>(batch.to_u64()), Vec.with_capacity<u32>(batch.to_u64()))
@@ -1433,7 +1435,7 @@ priv fn stage_run_layers(
                 stage_split_cmd_batch(mut cmd, m.ctx, mut early_cbs, stage_wants_concurrent(total_rows), indep_rows)?
             }
             let (lw, is_last) = (m.weights.layers[li], (li + 1u64) == end_clamped)
-            if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
+            if flush_hc_per_layer { m.scratch.offset = loop_mark }
 
             if run_ple && lw.ple is .Some(ple_w) {
                 let .Some(pe_buf) = ple_emb_opt else { fail ModelError.MissingComponent { what: "PLE embeddings required for PLE layer $li" } }
@@ -1508,12 +1510,13 @@ priv fn stage_run_layers(
                 match inj_a { .Some(ia) => .Some(ia.slice(last_row_idx * hc_cnt * 2u64, hc_cnt * 2u64)), .None => .None }
             } else { inj_a }
 
-            if ane_prefill_active && !mlp_last_only { m.scratch.offset = if lw.mlp_hc.inject.is_some() { loop_mark } else { after_attn_hc } }
+            if !ane_decode_uses_scratch { m.scratch.offset = after_attn_hc }
 
             // 3. MLP Hyper-Connection (fuses attention/GDN branch residual write into h_buf).
             cmd.phase("hc.moe")
             let (mixed_m, inj_m) = try { encode_hc_forward_ex(mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, mlp_h_buf, .Some(mlp_branch), mlp_inj_a, mlp_rows, ones_centered)? }
                 catch { err => fail ModelError.Metal { err } }
+            let after_mlp_hc = m.scratch.offset
 
             // 4. MoE + Shared Expert block (concurrent GPU || ANE SharedExpert on prefill & decode).
             let has_ane_se = ane_prefill_active && !mlp_last_only
@@ -1553,27 +1556,22 @@ priv fn stage_run_layers(
                 try { encode_moe_forward(mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, mlp_branch, mlp_rows, .None)? } catch { err => fail ModelError.Metal { err } }
             }
 
-            // 5. Defer MLP residual write into next layer (or flush if last layer and !leave_deferred).
-            if is_last && !leave_deferred {
+            if !ane_decode_uses_scratch { m.scratch.offset = after_mlp_hc }
+
+            // 5. Defer MLP residual write into next layer (or flush via pure Compute — zero Blit encoder break).
+            if (!is_last && flush_hc_per_layer) || (is_last && !leave_deferred) {
                 if inj_m is .Some(im) {
                     try { encode_hc_write_only(mut cmd, m.ctx, mlp_h_buf, mlp_branch, im, mlp_rows)? } catch { err => fail ModelError.Metal { err } }
                 }
                 pending_branch = .None; pending_inj = .None
             } else {
-                pending_branch = .Some(mlp_branch)
-                if rewind_per_layer && !ane_decode_uses_scratch {
-                    if inj_m is .Some(im) {
-                        let inj_bytes = mlp_rows.to_u64() * hc_cnt * 2u64
-                        try { cmd.blit_copy(im, persistent_inj, inj_bytes)? } catch { err => fail ModelError.Metal { err } }
-                        pending_inj = .Some(persistent_inj.slice(0u64, inj_bytes))
-                    } else { pending_inj = .None }
-                } else { pending_inj = inj_m }
+                pending_branch = .Some(mlp_branch); pending_inj = inj_m
             }
         }
     }
     if loop_res is .Err(e) { cmd.discard(); fail e }
 
-    if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
+    if flush_hc_per_layer && pending_inj.is_none() { m.scratch.offset = loop_mark }
     for b in 0u64..batch.to_u64() { caches[b].offset += seq_len }
 
     let early_out = std.mem.replace(mut early_cbs, [])
