@@ -1112,7 +1112,9 @@ kernel void qwen4_qsa_tiled_score_matmul(
 
         const uint c0 = tg_pos.x * 16u + sg * 4u;
         if (c0 >= n_cand) return;
-        const uint pid        = uint(page_ids[size_t(row) * k_pages + (c0 >> 4u)]);
+        const int  raw_pid    = page_ids[size_t(row) * k_pages + (c0 >> 4u)];
+        const bool page_ok    = (raw_pid >= 0);
+        const uint pid        = page_ok ? uint(raw_pid) : 0u;
         const uint in_pg_base = c0 & 15u;
 
         float4 kv[4];
@@ -1121,7 +1123,7 @@ kernel void qwen4_qsa_tiled_score_matmul(
         for (uint j = 0u; j < 4u; ++j) {
             const uint ci  = c0 + j;
             const uint blk = (pid << 4u) | (in_pg_base + j);
-            ok[j] = (ci < n_cand) && (blk < n_blk_row);
+            ok[j] = page_ok && (ci < n_cand) && (blk < n_blk_row);
             kv[j] = ok[j] ? q4_ld_bf16x4(pk + size_t(blk) * D_IDX + lane * 4u) : float4(0.0f);
         }
 
@@ -1288,9 +1290,8 @@ kernel void qwen4_qsa_radix_keys(
     // Safe dense fallback if a mixed chunk row has <= K complete blocks (or <= K super-pages).
     if (n <= K) {
         if (is_page_topk) {
-            const uint last_p = (n > 0u) ? (n - 1u) : 0u;
             for (uint t = tid; t < K; t += TG) {
-                out_row[t] = int(min(t, last_p));
+                out_row[t] = (t < n) ? int(t) : -1;
             }
             return;
         }
