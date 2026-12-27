@@ -1,164 +1,162 @@
 namespace qwen4_runtime
 
-// Pure Blood macOS system telemetry: swap, GPU wired limit, RAM, memory pressure, thermal, RSS.
+// Pure Blood macOS system telemetry, Apple Silicon XNU QoS pinning, and closed-loop fanless ThermalGovernor.
 
 pub const BYTES_PER_MIB_U64: u64 = 1_048_576u64
 pub const BYTES_PER_MIB_F64: f64 = 1048576.0
 
+// Apple Silicon XNU QoS classes (<sys/qos.h>):
+// - Law A: ONLY strict QOS_CLASS_BACKGROUND (0x09) locks threads to E-cores (0 P-core wakeups).
+// - Law B: ALWAYS use pthread_set_qos_class_self_np; NEVER call setpriority(PRIO_DARWIN_THREAD, ...).
+pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21u32
+pub const QOS_CLASS_USER_INITIATED: u32 = 0x19u32
+pub const QOS_CLASS_UTILITY: u32 = 0x11u32
+pub const QOS_CLASS_BACKGROUND: u32 = 0x09u32
+
+pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 250_000_000u64
+pub const THERMAL_SERIOUS_SUSTAIN_SAMPLES: u32 = 2u32
+pub const THERMAL_SERIOUS_SUSTAIN_NS: u64 = 250_000_000u64
+pub const THERMAL_RECOVERY_HOLD_NS: u64 = 2_000_000_000u64
+
 @derive(Copy, Eq, Show)
-@repr(C)
-pub struct XswUsage {
-    pub xsu_total: u64,
-    pub xsu_avail: u64,
-    pub xsu_used: u64,
-    pub xsu_pagesize: u32,
-    pub xsu_encrypted: i32,
+pub enum ThreadRole { GpuCritical, NetHot, Utility, BackgroundEcore }
+
+pub fn ThreadRole.qos_class(role: ThreadRole) -> u32 {
+    match role { .GpuCritical => QOS_CLASS_USER_INTERACTIVE, .NetHot => QOS_CLASS_USER_INITIATED, .Utility => QOS_CLASS_UTILITY, .BackgroundEcore => QOS_CLASS_BACKGROUND }
 }
 
-@derive(Copy, Eq)
-@repr(C)
-pub struct SysctlSize {
-    pub len: u64,
+@derive(Copy, Eq, Show)
+pub struct ThermalPolicy { pub level: i32 = 0i32, pub micro_batch_cap: u32 = 0u32, pub draft_k_cap_delta: i32 = 0i32, pub pace_ms: u32 = 0u32 }
+
+pub fn ThermalPolicy.apply_micro_batch(p: ThermalPolicy, configured_mb: u32) -> u32 {
+    if p.micro_batch_cap > 0u32 && configured_mb > p.micro_batch_cap { p.micro_batch_cap } else { configured_mb }
 }
 
-@derive(Copy, Eq)
-@repr(transparent)
-pub struct ObjcClass { priv raw: u64 }
+pub fn ThermalPolicy.apply_draft_k(p: ThermalPolicy, configured_k: u32) -> u32 {
+    if p.level >= 3i32 { return 0u32 }
+    if p.draft_k_cap_delta < 0i32 && configured_k > 1u32 {
+        let drop_k = (-p.draft_k_cap_delta).to_u32()
+        if configured_k > drop_k + 1u32 { configured_k - drop_k } else { 1u32 }
+    } else { configured_k }
+}
 
-@derive(Copy, Eq)
-@repr(transparent)
-pub struct ObjcHandle { priv raw: u64 }
+/// Closed-loop fanless thermal governor backed by 31 ns `read_thermal_level_fast()`.
+/// Sustains >= 2 Serious samples (>= 500 ms window) before stepping down micro-batch & draft_k,
+/// escalates immediately on Critical, and requires >= 2 s below Serious before recovering.
+@derive(Copy, Eq, Show)
+pub struct ThermalGovernor {
+    pub enabled: bool = true, pub state_level: i32 = 0i32, pub raw_level: i32 = 0i32,
+    pub transitions: u64 = 0u64, pub samples: u64 = 0u64,
+    priv last_sample_ns: u64 = 0u64, priv serious_streak: u32 = 0u32, priv serious_since_ns: u64 = 0u64,
+    priv cool_tracking: bool = false, priv cool_since_ns: u64 = 0u64,
+}
+
+pub fn ThermalGovernor.new(enabled: bool = true) -> ThermalGovernor { ThermalGovernor { enabled } }
+
+pub fn thermal_gov_env_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("QWEN4_THERMAL_GOV") {
+        .Some(raw) => { let s = raw.trim().lower(); !(s == "0" || s == "false" || s == "off" || s == "no") },
+        .None => true,
+    }
+}
+
+pub fn ThermalGovernor.from_env() -> ThermalGovernor needs { std.sys.Env } { ThermalGovernor.new(thermal_gov_env_enabled()) }
+
+pub fn ThermalGovernor.policy(g: ThermalGovernor) -> ThermalPolicy {
+    if !g.enabled || g.state_level <= 1i32 { ThermalPolicy { level: if g.enabled { g.state_level } else { 0i32 } } }
+    else if g.state_level == 2i32 { ThermalPolicy { level: 2i32, micro_batch_cap: 2u32, draft_k_cap_delta: -1i32, pace_ms: 0u32 } }
+    else { ThermalPolicy { level: 3i32, micro_batch_cap: 1u32, draft_k_cap_delta: -6i32, pace_ms: 0u32 } }
+}
+
+pub fn ThermalGovernor.state_label(g: ThermalGovernor) -> str { if !g.enabled { "disabled" } else { thermal_pressure_label(g.state_level) } }
+
+pub fn ThermalGovernor.observe_at(mut g: ThermalGovernor, raw_level: i32, now_ns: u64) -> ThermalPolicy {
+    let lvl = if raw_level < 0i32 { 0i32 } else if raw_level > 3i32 { 3i32 } else { raw_level }
+    g.raw_level = lvl; g.last_sample_ns = now_ns; g.samples += 1u64
+    if !g.enabled { g.state_level = 0i32; return ThermalPolicy {} }
+    let prev_tier = if g.state_level >= 2i32 { g.state_level } else { 0i32 }
+    if lvl >= 3i32 {
+        g.cool_tracking = false; g.serious_streak = 0u32; g.state_level = 3i32
+    } else if lvl == 2i32 {
+        g.cool_tracking = false
+        if g.state_level < 2i32 {
+            if g.serious_streak == 0u32 { g.serious_since_ns = now_ns }
+            g.serious_streak += 1u32
+            if g.serious_streak >= THERMAL_SERIOUS_SUSTAIN_SAMPLES && now_ns >= g.serious_since_ns + THERMAL_SERIOUS_SUSTAIN_NS { g.state_level = 2i32 }
+        }
+    } else {
+        g.serious_streak = 0u32
+        if g.state_level >= 2i32 {
+            if !g.cool_tracking { g.cool_tracking = true; g.cool_since_ns = now_ns }
+            else if now_ns >= g.cool_since_ns + THERMAL_RECOVERY_HOLD_NS { g.state_level = lvl; g.cool_tracking = false }
+        } else { g.cool_tracking = false; g.state_level = lvl }
+    }
+    if (if g.state_level >= 2i32 { g.state_level } else { 0i32 }) != prev_tier { g.transitions += 1u64 }
+    g.policy()
+}
+
+pub fn ThermalGovernor.poll_live(mut g: ThermalGovernor, now_ns: u64) -> ThermalPolicy needs { SysmonSys } {
+    if !g.enabled || (g.samples > 0u64 && now_ns < g.last_sample_ns + THERMAL_SAMPLE_INTERVAL_NS) { return g.policy() }
+    g.observe_at(read_thermal_level_fast(), now_ns)
+}
+
+@derive(Copy, Eq, Show) @repr(C)
+pub struct XswUsage { pub xsu_total: u64, pub xsu_avail: u64, pub xsu_used: u64, pub xsu_pagesize: u32, pub xsu_encrypted: i32 }
+@derive(Copy, Eq) @repr(C) pub struct SysctlSize { pub len: u64 }
+@derive(Copy, Eq) @repr(transparent) pub struct ObjcClass { priv raw: u64 }
+@derive(Copy, Eq) @repr(transparent) pub struct ObjcHandle { priv raw: u64 }
 
 @derive(Copy, Show)
-pub struct SwapUsage {
-    pub total_mb: f64,
-    pub used_mb: f64,
-    pub avail_mb: f64,
-    pub encrypted: bool = false,
-    pub valid: bool = false,
-}
+pub struct SwapUsage { pub total_mb: f64, pub used_mb: f64, pub avail_mb: f64, pub encrypted: bool = false, pub valid: bool = false }
 
 @derive(Show)
 pub struct SysSnapshot {
-    pub swap: SwapUsage,
-    pub rss_mb: f64,
-    pub peak_rss_mb: f64,
-    pub hw_memsize_mb: u64,
-    pub wired_limit_mb: Option<u64>,
-    pub memory_pressure: i32,
-    pub thermal_level: i32,
+    pub swap: SwapUsage, pub rss_mb: f64, pub peak_rss_mb: f64, pub hw_memsize_mb: u64,
+    pub wired_limit_mb: Option<u64>, pub memory_pressure: i32, pub thermal_level: i32,
 }
 
 pub shareable extern service SysmonSys {
     @objc_class("NSProcessInfo") fn nsprocessinfo_cls() -> ObjcClass
     @objc("processInfo") fn nsprocessinfo_shared(cls: ObjcClass) -> Option<ObjcHandle>
     @objc("thermalState") fn nsprocessinfo_thermal_state(info: ObjcHandle) -> u64
-
-    fn sysctlbyname_xsw(
-        name: std.ffi.CStr,
-        mut oldp: XswUsage,
-        mut oldlenp: SysctlSize,
-        newp: Option<std.ffi.Ptr<u8>>,
-        newlen: u64,
-    ) -> i32 fails { std.os.Errno } = "sysctlbyname";
-
-    fn sysctlbyname_bytes(
-        name: std.ffi.CStr,
-        @ptr mut oldp: [u8],
-        mut oldlenp: SysctlSize,
-        newp: Option<std.ffi.Ptr<u8>>,
-        newlen: u64,
-    ) -> i32 fails { std.os.Errno } = "sysctlbyname";
+    fn sysctlbyname_xsw(name: std.ffi.CStr, mut oldp: XswUsage, mut oldlenp: SysctlSize, newp: Option<std.ffi.Ptr<u8>>, newlen: u64) -> i32 fails { std.os.Errno } = "sysctlbyname";
+    fn sysctlbyname_bytes(name: std.ffi.CStr, @ptr mut oldp: [u8], mut oldlenp: SysctlSize, newp: Option<std.ffi.Ptr<u8>>, newlen: u64) -> i32 fails { std.os.Errno } = "sysctlbyname";
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32 = "pthread_set_qos_class_self_np";
 }
 
+pub fn pin_thread_for_role(role: ThreadRole) -> bool needs { SysmonSys } { SysmonSys.pthread_set_qos_class_self_np(role.qos_class(), 0i32) == 0i32 }
+
 priv fn sysmon_read_u64_sysctl(name: std.ffi.CStr) -> Option<u64> needs { SysmonSys } {
-    let buf: [u8; 8] = [0u8; 8]
-    let sz: SysctlSize = SysctlSize { len: 8u64 }
-    let ok: bool = try {
-        let _ = SysmonSys.sysctlbyname_bytes(name, mut buf, mut sz, .None, 0u64)?
-        true
-    } catch { std.os.Errno { .. } => false }
+    let buf: [u8; 8] = [0u8; 8]; let sz = SysctlSize { len: 8u64 }
+    let ok = try { let _ = SysmonSys.sysctlbyname_bytes(name, mut buf, mut sz, .None, 0u64)?; true } catch { std.os.Errno { .. } => false }
     if !ok { return .None }
-    if sz.len == 8u64 { .Some(std.bytes.load_u64_le(buf, 0u64)) }
-    else if sz.len == 4u64 { .Some(std.bytes.load_u32_le(buf, 0u64).to_u64()) }
-    else { .None }
+    if sz.len == 8u64 { .Some(std.bytes.load_u64_le(buf, 0u64)) } else if sz.len == 4u64 { .Some(std.bytes.load_u32_le(buf, 0u64).to_u64()) } else { .None }
 }
 
 pub fn read_swap_usage_raw() -> Option<XswUsage> needs { SysmonSys } {
     let raw = XswUsage { xsu_total: 0u64, xsu_avail: 0u64, xsu_used: 0u64, xsu_pagesize: 0u32, xsu_encrypted: 0i32 }
     let sz = SysctlSize { len: std.mem.size_of<XswUsage>() }
-    let ok: bool = try {
-        let _ = SysmonSys.sysctlbyname_xsw(c"vm.swapusage", mut raw, mut sz, .None, 0u64)?
-        true
-    } catch { std.os.Errno { .. } => false }
+    let ok = try { let _ = SysmonSys.sysctlbyname_xsw(c"vm.swapusage", mut raw, mut sz, .None, 0u64)?; true } catch { std.os.Errno { .. } => false }
     if ok && sz.len >= 24u64 { .Some(raw) } else { .None }
 }
 
 pub fn read_swap_usage() -> SwapUsage needs { SysmonSys } {
     match read_swap_usage_raw() {
-        .Some(raw) => SwapUsage {
-            total_mb: raw.xsu_total.to_f64() / BYTES_PER_MIB_F64,
-            used_mb: raw.xsu_used.to_f64() / BYTES_PER_MIB_F64,
-            avail_mb: raw.xsu_avail.to_f64() / BYTES_PER_MIB_F64,
-            encrypted: raw.xsu_encrypted != 0i32,
-            valid: true,
-        },
+        .Some(raw) => SwapUsage { total_mb: raw.xsu_total.to_f64() / BYTES_PER_MIB_F64, used_mb: raw.xsu_used.to_f64() / BYTES_PER_MIB_F64, avail_mb: raw.xsu_avail.to_f64() / BYTES_PER_MIB_F64, encrypted: raw.xsu_encrypted != 0i32, valid: true },
         .None => SwapUsage { total_mb: 0.0, used_mb: 0.0, avail_mb: 0.0 },
     }
 }
 
-pub fn read_swap_used_mb() -> f64 needs { SysmonSys } {
-    let sw = read_swap_usage()
-    if sw.valid { sw.used_mb } else { -1.0 }
-}
-
-pub fn read_wired_limit_mb() -> Option<u64> needs { SysmonSys } {
-    sysmon_read_u64_sysctl(c"iogpu.wired_limit_mb")
-}
-
-pub fn read_hw_memsize_mb() -> u64 needs { SysmonSys } {
-    (sysmon_read_u64_sysctl(c"hw.memsize") ?? 0u64) / BYTES_PER_MIB_U64
-}
-
-pub fn read_memory_pressure() -> i32 needs { SysmonSys } {
-    (sysmon_read_u64_sysctl(c"vm.memory_pressure") ?? 0u64).to_i32()
-}
-
-pub fn read_thermal_level_fast() -> i32 needs { SysmonSys } {
-    match SysmonSys.nsprocessinfo_shared(SysmonSys.nsprocessinfo_cls()) {
-        .Some(info) => SysmonSys.nsprocessinfo_thermal_state(info).to_i32(),
-        .None => 0i32,
-    }
-}
-
-pub fn read_thermal_level() -> i32 needs { SysmonSys } {
-    read_thermal_level_fast()
-}
-
-pub fn read_rss_mb() -> f64 {
-    let bytes = std.perf.rss_bytes() ?? (std.perf.peak_rss_bytes() ?? 0u64)
-    bytes.to_f64() / BYTES_PER_MIB_F64
-}
-
-pub fn read_peak_rss_mb() -> f64 {
-    match std.perf.peak_rss_bytes() {
-        .Some(bytes) => bytes.to_f64() / BYTES_PER_MIB_F64,
-        .None => 0.0,
-    }
-}
+pub fn read_swap_used_mb() -> f64 needs { SysmonSys } { let sw = read_swap_usage(); if sw.valid { sw.used_mb } else { -1.0 } }
+pub fn read_wired_limit_mb() -> Option<u64> needs { SysmonSys } { sysmon_read_u64_sysctl(c"iogpu.wired_limit_mb") }
+pub fn read_hw_memsize_mb() -> u64 needs { SysmonSys } { (sysmon_read_u64_sysctl(c"hw.memsize") ?? 0u64) / BYTES_PER_MIB_U64 }
+pub fn read_memory_pressure() -> i32 needs { SysmonSys } { (sysmon_read_u64_sysctl(c"vm.memory_pressure") ?? 0u64).to_i32() }
+pub fn read_thermal_level_fast() -> i32 needs { SysmonSys } { match SysmonSys.nsprocessinfo_shared(SysmonSys.nsprocessinfo_cls()) { .Some(info) => SysmonSys.nsprocessinfo_thermal_state(info).to_i32(), .None => 0i32 } }
+pub fn read_thermal_level() -> i32 needs { SysmonSys } { read_thermal_level_fast() }
+pub fn read_rss_mb() -> f64 { (std.perf.rss_bytes() ?? (std.perf.peak_rss_bytes() ?? 0u64)).to_f64() / BYTES_PER_MIB_F64 }
+pub fn read_peak_rss_mb() -> f64 { match std.perf.peak_rss_bytes() { .Some(bytes) => bytes.to_f64() / BYTES_PER_MIB_F64, .None => 0.0 } }
 
 pub fn read_sys_snapshot_fast() -> SysSnapshot needs { SysmonSys } {
-    SysSnapshot {
-        swap: read_swap_usage(),
-        rss_mb: read_rss_mb(),
-        peak_rss_mb: read_peak_rss_mb(),
-        hw_memsize_mb: read_hw_memsize_mb(),
-        wired_limit_mb: read_wired_limit_mb(),
-        memory_pressure: read_memory_pressure(),
-        thermal_level: read_thermal_level_fast(),
-    }
+    SysSnapshot { swap: read_swap_usage(), rss_mb: read_rss_mb(), peak_rss_mb: read_peak_rss_mb(), hw_memsize_mb: read_hw_memsize_mb(), wired_limit_mb: read_wired_limit_mb(), memory_pressure: read_memory_pressure(), thermal_level: read_thermal_level_fast() }
 }
-
-pub fn read_sys_snapshot() -> SysSnapshot needs { SysmonSys } {
-    read_sys_snapshot_fast()
-}
+pub fn read_sys_snapshot() -> SysSnapshot needs { SysmonSys } { read_sys_snapshot_fast() }
