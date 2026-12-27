@@ -92,6 +92,7 @@ pub linear struct StageModel {
     pub is_8gb_host: bool,
     pub scratch_bytes: u64,
     pub head_msb: Option<qwen4_metal.GpuBuffer> = .None,
+    pub disable_head_msb: bool = false,
     pub gdn_ssm_mode: u32 = GDN_SSM_MODE_FP16,
     pub shortlist_buf: Option<qwen4_metal.GpuBuffer> = .None,
     pub shortlist_static_len: u32 = 0u32,
@@ -108,6 +109,19 @@ pub fn mtp_full_vocab_from_env() -> bool needs { std.sys.Env } {
         return s == "1" || s == "true" || s == "yes" || s == "on"
     }
     false
+}
+
+pub fn head_msb_disabled_from_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("QWEN4_HEAD_MSB_DISABLE") is .Some(v) {
+        let s = v.trim().lower()
+        return s == "1" || s == "true" || s == "yes" || s == "on"
+    }
+    false
+}
+
+priv fn stage_head_msb_ref(m: StageModel) -> Option<qwen4_metal.BufferRef> {
+    if m.disable_head_msb { return .None }
+    match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
 }
 
 pub fn AneStageOffload.active_for_prefill(ane: AneStageOffload, batch: u32, seq_len: u32) -> bool {
@@ -784,7 +798,9 @@ pub fn StageModel.load(
     let ple_store = stage_init_ple(weights, weights_dir, rank)
     let ane = stage_init_ane(ctx, scratch, weights, weights_dir, rank, ane_mode, is_8gb_host)
     let topology = weights.manifest.topology.clone()
-    let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host { stage_head_msb(ctx, weights.lm_head) } else { .None }
+    let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host {
+        stage_head_msb(ctx, weights.lm_head)
+    } else { .None }
     let (shortlist_buf, shortlist_static_len) = stage_init_shortlist(ctx, weights)
 
     StageModel {
@@ -1395,7 +1411,7 @@ pub fn StageModel.forward_coda_sampled(
     defer stage_drain_early_cbs_quiet(early_guard.view_of(), m.ctx.shared_event, final_sig)
     let (logits_out, tokens, tail_ms) = stage_head_with_ane(
         move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, head_in, logits_rows, greedy, !greedy,
-        match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }, mut m.ane, move ane_chain, .None,
+        stage_head_msb_ref(m), mut m.ane, move ane_chain, .None,
     )?
     let ecbs = std.mem.replace(mut early_guard, [])
     let early_ms = stage_wait_early_cbs(ecbs.view_of())?
@@ -1412,11 +1428,12 @@ priv fn stage_head_msb(ctx: qwen4_metal.MetalContext, w: Option<QLinearWeights>)
 {
     let .Some(head) = w else { return .None }
     if head.bits != 6u32 || head.gs != 64u32 || head.k != 2048u32 || head.n != 248320u32 { return .None }
-    let .Ok(buf) = try ctx.alloc_shared(248320u64 * 1152u64) else { return .None }
+    let .Ok(buf) = try ctx.alloc_shared(248320u64 * 1024u64) else { return .None }
     let .Ok(cmd) = try ctx.begin_batch() else { buf.free(); return .None }
     let status = try {
-        cmd.set_pso(ctx, "qwen4_head_pack")?
+        cmd.set_pso(ctx, "qwen4_head_pack_msb4")?
         cmd.set_bufs(0u64, [head.w, buf.as_ref()])?
+        cmd.set_bytes(2u64, params_16([248320u32 * 128u32, 0u32, 0u32, 0u32]))?
         cmd.dispatch_tg(124160u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
     }
     if status.is_err() { cmd.discard(); buf.free(); return .None }
@@ -1425,7 +1442,8 @@ priv fn stage_head_msb(ctx: qwen4_metal.MetalContext, w: Option<QLinearWeights>)
 }
 
 /// Encodes greedy LM head directly into caller-provided `out_ids` (`[rows]` i32):
-/// uses `encode_shortlist_greedy_head` when `shortlist` is `.Some`, otherwise full Q6 greedy / qlinear+argmax.
+/// uses `encode_shortlist_greedy_head` (MSB-4 when `msb` is `.Some`) when `shortlist` is `.Some`,
+/// otherwise full exact MSB-4+Q6-refine / Q6 greedy / qlinear+argmax.
 priv fn stage_encode_greedy_head_into(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     head: QLinearWeights, x: qwen4_metal.BufferRef, out_ids: qwen4_metal.BufferRef,
@@ -1433,7 +1451,7 @@ priv fn stage_encode_greedy_head_into(
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     cmd.phase("head")
     if shortlist is .Some((sl_buf, sl_len)) {
-        encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, head, x, sl_buf, sl_len, out_ids, .None, rows)?
+        encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, head, x, sl_buf, sl_len, out_ids, .None, rows, msb)?
         return
     }
     let count = rows.to_u64() * head.n.to_u64()
@@ -1477,7 +1495,7 @@ priv fn stage_head_with_ane(
         let ids = if argmax {
             let buf = scratch.alloc(n * 4u64)?
             if use_shortlist && shortlist is .Some((sl_buf, sl_len)) {
-                encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, head, x, sl_buf, sl_len, buf, .None, rows)?
+                encode_shortlist_greedy_head(mut cmd, ctx, mut scratch, head, x, sl_buf, sl_len, buf, .None, rows, msb)?
             } else {
                 encode_greedy_head(mut cmd, ctx, mut scratch, logits, buf, .None, rows, head.n, if fused { .Some(head) } else { .None }, msb)?
             }
@@ -1666,7 +1684,7 @@ priv fn stage_launch_mtp_core(
     let sl_opt = stage_mtp_shortlist_ref(m, lm_head, read_logits)
     let head_res = try stage_head_with_ane(
         move cmd, m.ctx, mut m.scratch, m.trace_ops, mut m.timings, lm_head, mtp_out, emit_rows, true, read_logits,
-        match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }, mut no_ane, [], sl_opt,
+        stage_head_msb_ref(m), mut no_ane, [], sl_opt,
     )
     if move no_ane is .Some(a) { a.close() }
     let (logits_out, draft_toks, gpu_ms) = head_res?
@@ -1744,7 +1762,7 @@ pub fn StageModel.forward_mtp_chain(
     let step_mark = m.scratch.offset
 
     let sl_opt = stage_mtp_shortlist_ref(m, lm_head, false)
-    let msb_opt: Option<qwen4_metal.BufferRef> = match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
+    let msb_opt: Option<qwen4_metal.BufferRef> = stage_head_msb_ref(m)
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     if m.trace_ops { cmd.start_trace(m.ctx); cmd.phase("mtp_chain") }
 
