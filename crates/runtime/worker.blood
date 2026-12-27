@@ -981,7 +981,7 @@ pub linear struct PipelineWorker {
     priv ple_store_shared: Option<Shared<qwen4_ple.PleStore>>,
     priv ple_shadow: Shared<Mutex<PleShadowState>>,
     priv caches_by_req: Map<u32, qwen4_model.SequenceCache>,
-    priv prefix_snaps: Map<u32, qwen4_model.SequencePrefixSnapshot>,
+    priv prefix_snaps: Map<u32, qwen4_model.SequenceSharedPrefix>,
     priv evicted_tombstones: EvictedTombstoneRing,
     priv prefix_disk: Shared<Mutex<qwen4_prefix_disk.DiskPrefixStore>>,
     priv in_flight_spills: Shared<Mutex<Set<u64>>>,
@@ -1134,7 +1134,7 @@ pub fn PipelineWorker.start(
         cfg: cfg.clone(), transport: move transport, bound_port, model: move model, io_ring: move io_ring,
         rx_pool: move rx_pool, ple_store_shared: move ple_store_shared, ple_shadow: move ple_shadow,
         caches_by_req: Map.new<u32, qwen4_model.SequenceCache>(),
-        prefix_snaps: Map.new<u32, qwen4_model.SequencePrefixSnapshot>(),
+        prefix_snaps: Map.new<u32, qwen4_model.SequenceSharedPrefix>(),
         evicted_tombstones: EvictedTombstoneRing.new(),
         prefix_disk: move prefix_disk, in_flight_spills: move in_flight_spills,
         spill_tx: move spill_tx, spill_thread: move spill_thread,
@@ -1159,15 +1159,136 @@ priv fn wk_drop_live_cache(mut w: PipelineWorker, rid: u32) needs { std.Unsafe, 
     }
 }
 
+priv fn rt_release_opt_gpu_buf(mut slot: Option<qwen4_metal.GpuBuffer>) needs { qwen4_metal.MetalSys } {
+    if std.mem.replace(mut slot, .None) is .Some(b) { qwen4_metal.free_buffer(move b) }
+}
+
+priv fn rt_bind_qsa_to_frozen_slab(mut q: qwen4_model.RingTailQsaCache, slab: qwen4_model.QsaPrefixSlab) needs { qwen4_metal.MetalSys } {
+    if slab.kv_mode != q.kv_mode || slab.hkv != q.hkv || slab.head_dim != q.head_dim || slab.prefix_len != q.offset { return }
+    qwen4_model.release_shared_qsa_prefix(std.mem.replace(mut q.shared_prefix, .Some(slab.retain_clone())))
+    q.shared_prefix_len = slab.prefix_len
+    rt_release_opt_gpu_buf(mut q.k_w); rt_release_opt_gpu_buf(mut q.k_s); rt_release_opt_gpu_buf(mut q.k_b)
+    rt_release_opt_gpu_buf(mut q.v_w); rt_release_opt_gpu_buf(mut q.v_s); rt_release_opt_gpu_buf(mut q.v_b)
+    q.kv_capacity = 0u32
+}
+
+/// Flushes any pending GDN rollback replay, freezes a zero-copy `SequenceSharedPrefix`, and binds `sc`
+/// in-place onto the frozen slabs (freeing duplicate private KV buffers so the originating request and
+/// all restored requests share the exact same `QsaPrefixSlab` for Cascade QSA SDPA).
+priv fn rt_freeze_and_bind_shared_prefix(
+    mut model: qwen4_model.StageModel, mut sc: qwen4_model.SequenceCache,
+) -> qwen4_model.SequenceSharedPrefix needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_model.ModelError } {
+    if sc.has_pending_gdn_replay() { model.flush_gdn_replay(mut sc)? }
+    let sp = try { sc.freeze_shared_prefix(model.ctx)? } catch { ce => fail qwen4_model.ModelError.Cache { err: ce } }
+    let n = sc.qsa_caches.len()
+    if sp.qsa_slabs.len() == n {
+        for qi in 0u64..n {
+            if sp.qsa_slabs[qi] is .Some(slab) { rt_bind_qsa_to_frozen_slab(mut sc.qsa_caches[qi], slab) }
+        }
+    }
+    if sp.mtp_slab is .Some(mslab) && std.mem.replace(mut sc.mtp_qsa_cache, .None) is .Some(mc) {
+        rt_bind_qsa_to_frozen_slab(mut mc, mslab)
+        sc.mtp_qsa_cache = .Some(move mc)
+    }
+    move sp
+}
+
+priv fn rt_read_slab_buf_bytes(
+    buf_opt: Option<qwen4_metal.GpuBuffer>, hkv: u32, cap: u32, pfx_len: u32, row_bytes: u64,
+) -> Vec<u8> needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_model.ModelError } {
+    let per_head = pfx_len.to_u64() * row_bytes
+    if per_head == 0u64 { return [] }
+    let .Some(buf) = buf_opt else { fail qwen4_model.ModelError.InvalidConfig { msg: "QsaPrefixSlab missing KV buffer" } }
+    let stride = cap.to_u64() * row_bytes
+    let out = Vec.filled<u8>(hkv.to_u64() * per_head, 0u8)
+    for h in 0u64..hkv.to_u64() {
+        try { qwen4_metal.read_u8_slice(buf, h * stride, mut out[(h * per_head)..((h + 1u64) * per_head)])? }
+        catch { err => fail qwen4_model.ModelError.Metal { err } }
+    }
+    move out
+}
+
+priv fn rt_shared_qsa_to_meta_snap(
+    meta: qwen4_model.QsaMetaSnapshot, slab_opt: Option<qwen4_model.QsaPrefixSlab>,
+) -> qwen4_model.QsaMetaSnapshot needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_model.ModelError } {
+    let (k_w_bytes, k_s_bytes, k_b_bytes, v_w_bytes, v_s_bytes, v_b_bytes): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = match slab_opt {
+        .Some(s) => {
+            if s.prefix_len != meta.offset || s.kv_capacity < s.prefix_len {
+                fail qwen4_model.ModelError.InvalidInput { msg: "QsaPrefixSlab prefix_len=${s.prefix_len} mismatches meta.offset=${meta.offset}" }
+            }
+            let (q, has_b) = (s.is_quantized(), s.has_bias())
+            let (k_rb, v_rb, sb_rb) = (s.k_row_bytes(), s.v_row_bytes(), s.sb_row_bytes())
+            (
+                rt_read_slab_buf_bytes(.Some(s.k_w), s.hkv, s.kv_capacity, s.prefix_len, k_rb)?,
+                if q { rt_read_slab_buf_bytes(s.k_s, s.hkv, s.kv_capacity, s.prefix_len, sb_rb)? } else { [] },
+                if has_b { rt_read_slab_buf_bytes(s.k_b, s.hkv, s.kv_capacity, s.prefix_len, sb_rb)? } else { [] },
+                rt_read_slab_buf_bytes(.Some(s.v_w), s.hkv, s.kv_capacity, s.prefix_len, v_rb)?,
+                if q { rt_read_slab_buf_bytes(s.v_s, s.hkv, s.kv_capacity, s.prefix_len, sb_rb)? } else { [] },
+                if has_b { rt_read_slab_buf_bytes(s.v_b, s.hkv, s.kv_capacity, s.prefix_len, sb_rb)? } else { [] },
+            )
+        },
+        .None => {
+            if meta.offset > 0u32 {
+                fail qwen4_model.ModelError.InvalidInput { msg: "SequenceSharedPrefix missing QsaPrefixSlab for offset=${meta.offset}" }
+            }
+            ([], [], [], [], [], [])
+        },
+    }
+    qwen4_model.QsaMetaSnapshot {
+        offset: meta.offset, index_offset: meta.index_offset, pooled_blocks: meta.pooled_blocks,
+        raw_base_offset: meta.raw_base_offset, compress_ratio: meta.compress_ratio,
+        tail_len: meta.tail_len, tail_k_bf16: meta.tail_k_bf16.clone(), tail_pos: meta.tail_pos.clone(),
+        kv_mode: meta.kv_mode, hkv: meta.hkv,
+        k_w_bytes: move k_w_bytes, k_s_bytes: move k_s_bytes, k_b_bytes: move k_b_bytes,
+        v_w_bytes: move v_w_bytes, v_s_bytes: move v_s_bytes, v_b_bytes: move v_b_bytes,
+        pooled_k_bytes: meta.pooled_k_bytes.clone(),
+    }
+}
+
+/// Serializes a `SequenceSharedPrefix` directly into `.q4pfx` `(PrefixMeta, raw_payload)` bytes
+/// with zero temporary Metal GPU buffer allocations (safe under 8 GB memory-pressure eviction).
+priv fn rt_shared_prefix_to_bytes(
+    sp: qwen4_model.SequenceSharedPrefix, sw: qwen4_model.StageWeights, kv_bits: u32,
+) -> (qwen4_prefix_disk.PrefixMeta, Vec<u8>) needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_model.ModelError } {
+    if sp.qsa_meta.len() != sp.qsa_slabs.len() {
+        fail qwen4_model.ModelError.InvalidInput { msg: "SequenceSharedPrefix qsa_meta/qsa_slabs length mismatch" }
+    }
+    let gdn_c = Vec.with_capacity<qwen4_model.GdnHostSnapshot>(sp.gdn_snaps.len())
+    for g in sp.gdn_snaps { gdn_c.push(qwen4_model.GdnHostSnapshot { conv_bytes: g.conv_bytes.clone(), ssm_bytes: g.ssm_bytes.clone() }) }
+    let ple_c: Option<qwen4_model.PleHostSnapshot> = match sp.ple {
+        .Some(p) => .Some(qwen4_model.PleHostSnapshot { conv_bytes: p.conv_bytes.clone(), tok_hist: p.tok_hist, has_conv_state: p.has_conv_state }),
+        .None => .None,
+    }
+    let qsa_snaps = Vec.with_capacity<qwen4_model.QsaMetaSnapshot>(sp.qsa_meta.len())
+    for qi in 0u64..sp.qsa_meta.len() {
+        qsa_snaps.push(rt_shared_qsa_to_meta_snap(sp.qsa_meta[qi], sp.qsa_slabs[qi])?)
+    }
+    let mtp_meta: Option<qwen4_model.QsaMetaSnapshot> = match sp.mtp_meta {
+        .Some(mm) => .Some(rt_shared_qsa_to_meta_snap(mm, sp.mtp_slab)?),
+        .None => .None,
+    }
+    let host_snap = qwen4_model.SequencePrefixSnapshot {
+        offset: sp.offset, gdn_snaps: move gdn_c, qsa_snaps: move qsa_snaps, ple: move ple_c, mtp_meta: move mtp_meta,
+    }
+    host_snap.to_prefix_bytes(sw, kv_bits)?
+}
+
+priv fn wk_put_prefix_snap(mut w: PipelineWorker, rid: u32, move sp: qwen4_model.SequenceSharedPrefix) needs { qwen4_metal.MetalSys } {
+    if w.prefix_snaps.remove(rid) is .Some(old) { old.free() }
+    w.prefix_snaps.insert(rid, move sp)
+}
+
 priv fn wk_evict_req(mut w: PipelineWorker, rid: u32) needs { std.Unsafe, qwen4_metal.MetalSys } {
     wk_drop_live_cache(mut w, rid)
-    let _ = w.prefix_snaps.remove(rid)
+    if w.prefix_snaps.remove(rid) is .Some(sp) { sp.free() }
     Shared.with_mutex(w.ple_shadow) { mut st => st.evict(rid) }
 }
 
 priv fn wk_evict_all_reqs(mut w: PipelineWorker) needs { std.Unsafe, qwen4_metal.MetalSys } {
     for rid in w.caches_by_req.keys_view().to_vec() { wk_drop_live_cache(mut w, rid) }
-    w.prefix_snaps.clear()
+    for rid in w.prefix_snaps.keys_view().to_vec() {
+        if w.prefix_snaps.remove(rid) is .Some(sp) { sp.free() }
+    }
     Shared.with_mutex(w.ple_shadow) { mut st => st.evict(0u32) }
 }
 
@@ -1529,9 +1650,9 @@ priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep)
             wk_emit_step_output(mut w, header, move batch_items, move out.hidden_bf16, [b_tot.to_u32(), seq_len, stream_w], codec, move meta, rep_gpu_ms, q_wait_a, slot_a)
             if is_batch { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
             if !is_batch && (header.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 {
-                match (try caches[0u64].snapshot_prefix()) {
-                    .Ok(snap) => { w.prefix_snaps.insert(header.req_id, move snap); w.stats.prefix_saves += 1u64 },
-                    .Err(ce) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${header.req_id}): ${std.text.show(ce)}"),
+                match (try rt_freeze_and_bind_shared_prefix(mut w.model, mut caches[0u64])) {
+                    .Ok(sp) => { wk_put_prefix_snap(mut w, header.req_id, move sp); w.stats.prefix_saves += 1u64 },
+                    .Err(me) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${header.req_id}): ${std.text.show(me)}"),
                 }
             }
             wk_return_step_caches(mut w, move caches, rids.view_of(), tomb_mask)
@@ -1558,15 +1679,15 @@ priv fn wk_finish_prefix_restore(
 priv fn wk_try_restore_prefix(mut w: PipelineWorker, old_rid: u32, new_rid: u32) -> Result<(), str>
     needs { std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, qwen4_metal.MetalSys }
 {
-    if w.prefix_snaps.get_view(old_rid) is .Some(snap) {
+    if w.prefix_snaps.get_view(old_rid) is .Some(sp) {
         match (try w.model.make_cache()) {
-            .Ok(new_c) => match (try new_c.restore_from_prefix(w.model.ctx, snap)) {
+            .Ok(new_c) => match (try new_c.attach_shared_prefix_kv(w.model.ctx, sp)) {
                 .Ok(_) => {
                     let th_opt: Option<[i64; 2]> = match new_c.ple { .Some(p) => .Some(p.tok_hist), .None => .None }
                     wk_finish_prefix_restore(mut w, new_rid, move new_c, th_opt, true)
                     return .Ok(())
                 },
-                .Err(ce) => { new_c.free_all(); std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM prefix clone failed req=$old_rid->$new_rid: ${std.text.show(ce)}") },
+                .Err(ce) => { new_c.free_all(); std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM shared-prefix attach failed req=$old_rid->$new_rid: ${std.text.show(ce)}") },
             },
             .Err(me) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] RAM prefix cache alloc failed req=$old_rid->$new_rid: ${std.text.show(me)}"),
         }
@@ -1617,8 +1738,10 @@ priv fn wk_dispatch_control(
     } else if mtype == qwen4_wire.MSG_SPILL_PREFIX {
         w.stats.prefix_spills += 1u64
         wk_drop_live_cache(mut w, req_id)
-        if w.prefix_snaps.remove(req_id) is .Some(snap) {
-            match (try snap.to_prefix_bytes(w.model.weights, w.model.kv_bits)) {
+        if w.prefix_snaps.remove(req_id) is .Some(sp) {
+            let ser_res = try rt_shared_prefix_to_bytes(sp, w.model.weights, w.model.kv_bits)
+            sp.free()
+            match move ser_res {
                 .Ok((meta, raw_pl)) => {
                     let rid_u64 = req_id.to_u64()
                     Shared.with_mutex(w.in_flight_spills) { mut infl => let _ = infl.insert(rid_u64) }
@@ -2607,5 +2730,276 @@ test "live metal GPU: PipelineWorker loopback depth-2 overlap, control drain, an
         assert cli_res.is_ok()
         assert final_st.steps_single == 3u64 && final_st.pings == 2u64 && final_st.resets == 1u64
         assert final_st.active_sequences == 0u64 && final_st.errors == 0u64
+    }
+}
+
+priv fn wk_test_append_raw_filled(mut hdr: std.bytes.Bytes, mut data: std.bytes.Bytes, mut off: u64, name: str, dtype: str, shape: str, nbytes: u64, fill: u8) {
+    wk_test_append_st(mut hdr, mut off, name, dtype, shape, nbytes)
+    let chunk = Vec.filled<u8>(nbytes, fill)
+    data.push_bytes(chunk.view_of())
+}
+
+priv fn wk_test_append_ql_filled(mut hdr: std.bytes.Bytes, mut data: std.bytes.Bytes, mut off: u64, pfx: str, n: u32, k: u32, bits: u32, gs: u32, wf: u8, sf: u8) {
+    let (wc, gc) = ((k.to_u64() * bits.to_u64()) / 32u64, k.to_u64() / gs.to_u64())
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "$pfx.weight", "U32", "[$n,$wc]", n.to_u64() * wc * 4u64, wf)
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "$pfx.scales", "BF16", "[$n,$gc]", n.to_u64() * gc * 2u64, sf)
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "$pfx.biases", "BF16", "[$n,$gc]", n.to_u64() * gc * 2u64, 0u8)
+}
+
+/// Writes a 2-layer (GDN + QSA) rank-1 fixture with non-zero QSA/HC/GDN weights in the front
+/// and sparse-zero MoE tensors at the tail (fast APFS `ftruncate`, real non-zero Cascade QSA outputs).
+priv fn wk_test_write_2layer_gdn_qsa_worker(td: std.r#test.TempDir)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let cfg_json = """
+{"text_config":{"vocab_size":64,"hidden_size":2048,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":256,"head_dim":256,"num_attention_heads":16,"num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":2048,"indexer_compress_ratio":4,"layer_types":["linear_attention","qwen_sparse_attention"],"ple_layer_ids":[],"eos_token_id":[248044]}}
+"""
+    let man_json = """
+{"rank":1,"topology":"F","prelude":[0,1],"coda":[],"has_embed":false,"has_head":false,"has_mtp":false,"has_ple":false,"rmsnorm_ones_centered":false}
+"""
+    std.sys.Fs.write(td.join("config.json")?, std.bytes.of_str(cfg_json))?
+    std.sys.Fs.write(td.join("stage_manifest.json")?, std.bytes.of_str(man_json))?
+    let hdr = std.bytes.Bytes.new(); hdr.push_byte('{')
+    let data = std.bytes.Bytes.new()
+    let off = 0u64
+    let (l0, l1) = ("language_model.model.layers.0", "language_model.model.layers.1")
+    for hcp in ["$l0.attn_hyper_connection", "$l0.mlp_hyper_connection", "$l1.attn_hyper_connection", "$l1.mlp_hyper_connection"] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$hcp.hc_norm.weight", "BF16", "[8192]", 16384u64, 0x3Cu8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.input_mix_weight_down", 256u32, 8192u32, 8u32, 64u32, 0x03u8, 0x38u8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.input_mix_weight_up", 8192u32, 256u32, 8u32, 64u32, 0x05u8, 0x38u8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.block_inject_weight", 4u32, 8192u32, 8u32, 64u32, 0x07u8, 0x38u8)
+    }
+    for (nm, n, k, wf) in [("in_proj_qkv", 8192u32, 2048u32, 0x04u8), ("in_proj_z", 4096u32, 2048u32, 0x05u8), ("in_proj_b", 32u32, 2048u32, 0x03u8), ("in_proj_a", 32u32, 2048u32, 0x02u8), ("out_proj", 2048u32, 4096u32, 0x06u8)] {
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$l0.linear_attn.$nm", n, k, 8u32, 64u32, wf, 0x38u8)
+    }
+    for (nm, sh, nb) in [("conv1d.weight", "[8192,4,1]", 65536u64), ("A_log", "[32]", 64u64), ("dt_bias", "[32]", 64u64), ("norm.weight", "[128]", 256u64)] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$l0.linear_attn.$nm", "BF16", sh, nb, 0x3Au8)
+    }
+    for (nm, n, k, wf) in [("q_proj", 8192u32, 2048u32, 0x04u8), ("k_proj", 512u32, 2048u32, 0x05u8), ("v_proj", 512u32, 2048u32, 0x06u8), ("indexer.index_qk_proj", 640u32, 2048u32, 0x07u8), ("o_proj", 2048u32, 4096u32, 0x05u8)] {
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$l1.self_attn.$nm", n, k, 8u32, 64u32, wf, 0x39u8)
+    }
+    for (nm, sh, nb) in [("q_norm.weight", "[256]", 512u64), ("k_norm.weight", "[256]", 512u64), ("indexer.q_layernorm.weight", "[128]", 256u64), ("indexer.k_layernorm.weight", "[128]", 256u64)] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$l1.self_attn.$nm", "BF16", sh, nb, 0x3Cu8)
+    }
+    // Sparse-zero MoE tails (allocated via ftruncate).
+    for lp in [l0, l1] {
+        wk_test_append_st(mut hdr, mut off, "$lp.mlp.gate.weight", "BF16", "[256,2048]", 1_048_576u64)
+        for (nm, ou, n, k, b, g) in [
+            ("switch_mlp.gate_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+            ("switch_mlp.up_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+            ("switch_mlp.down_proj", 256u32, 2048u32, 512u32, 4u32, 64u32),
+            ("shared_expert.gate_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+            ("shared_expert.up_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+            ("shared_expert.down_proj", 0u32, 2048u32, 512u32, 8u32, 128u32),
+            ("shared_expert_gate", 0u32, 1u32, 2048u32, 8u32, 64u32),
+        ] { wk_test_append_ql(mut hdr, mut off, "$lp.mlp.$nm", ou, n, k, b, g) }
+    }
+    hdr.push_byte('}')
+    while hdr.len() % 8u64 != 0u64 { hdr.push_byte(' ') }
+    let file = std.sys.Fs.open(td.join("rank1_weights.safetensors")?, .ReadWriteCreateNew)?
+    let pfx = std.bytes.Bytes.new(); pfx.push_u64_le(hdr.len()); pfx.push_bytes(hdr); pfx.push_bytes(data)
+    let saved = try { std.os.write_all(file, pfx)?; std.os.ftruncate(mut file, 8u64 + hdr.len() + off)? }
+    std.sys.Fs.close(move file)?
+    if saved is .Err(e) { fail e }
+}
+
+priv fn wk_test_make_h(tokens: u64, seed: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(tokens * 8192u64)
+    for t in 0u64..tokens {
+        for c in 0u64..8192u64 {
+            let v = ((((t * 131u64 + c * 17u64 + seed * 37u64) % 97u64).to_f32() - 48.0f32) * 0.008f32)
+            out.push(qwen4_wire.f32_to_bf16_rne(v))
+        }
+    }
+    move out
+}
+
+priv fn wk_test_bf16_max_diff(a: [u16], b: [u16]) -> f32 {
+    assert a.len() == b.len() && !a.is_empty()
+    let md = 0.0f32
+    for i in 0u64..a.len() {
+        let (fa, fb) = (qwen4_wire.bf16_to_f32(a[i]), qwen4_wire.bf16_to_f32(b[i]))
+        let d = if fa >= fb { fa - fb } else { fb - fa }
+        if d > md { md = d }
+    }
+    md
+}
+
+priv fn wk_test_frame_bf16(frame: qwen4_wire.DecodedFrame) -> Vec<u16> {
+    assert !frame.tensors.is_empty()
+    match frame.tensors[0u64].data { .Bf16 { values } => values.clone(), _ => { assert false; [] } }
+}
+
+test "live metal GPU: PipelineWorker zero-copy shared-prefix save, Cascade B=2 restore parity, Cancel-Preserve, NVMe spill round-trip, and zero Metal leak" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+        SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_wk_sh_pfx")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        wk_test_write_2layer_gdn_qsa_worker(td)?
+        let pfx_dir = td.join("pfx")?
+        let (down_listener, down_port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?
+        defer rt_close_fd_quiet(move down_listener)
+        let stop = Shared.new_atomic(false)
+        defer Shared.release_atomic(move stop)
+        let cfg = WorkerConfig {
+            rank: 1u32, listen_host: "127.0.0.1", listen_port: 0u16,
+            next_host: "127.0.0.1", next_port: down_port,
+            tcp_conns: 1u32, tcp_qos: "be", tcp_buf_kb: 256u32, wire_mode: "raw", kv_bits: qwen4_model.KV_MODE_Q8,
+            weights_dir: td.path().clone(), shader_dir: wk_test_shader_dir(), ane_mode: "off",
+            prefix_disk_dir: move pfx_dir, prefix_max_gb: 0.5f64, prefix_max_write_gb_hr: 10.0f64,
+            scratch_mb: 32u64, is_tail_rank: true, tail_rank: 1u32, pipeline_slots: 4u32, enable_warmup: false,
+        }
+        let w = PipelineWorker.start(cfg, stop)?
+        errdefer { let _ = w.close() }
+        let h_pfx = wk_test_make_h(16u64, 1u64)
+        let h_d1 = wk_test_make_h(1u64, 11u64)
+        let h_d2 = wk_test_make_h(1u64, 29u64)
+
+        // Warm up scratch allocation before capturing Metal memory baseline.
+        let ref_c1: Vec<qwen4_model.SequenceCache> = [w.model.make_cache()?]
+        let _ = w.model.forward_prelude_and_layers(mut ref_c1.view_of_mut(), .None, .Some(h_pfx.view_of()), .None, 1u32, 16u32, false)?
+        let ref_o1 = w.model.forward_prelude_and_layers(mut ref_c1.view_of_mut(), .None, .Some(h_d1.view_of()), .None, 1u32, 1u32, false)?
+        for c in move ref_c1 { c.free_all() }
+        let ref_c2: Vec<qwen4_model.SequenceCache> = [w.model.make_cache()?]
+        let _ = w.model.forward_prelude_and_layers(mut ref_c2.view_of_mut(), .None, .Some(h_pfx.view_of()), .None, 1u32, 16u32, false)?
+        let ref_o2 = w.model.forward_prelude_and_layers(mut ref_c2.view_of_mut(), .None, .Some(h_d2.view_of()), .None, 1u32, 1u32, false)?
+        for c in move ref_c2 { c.free_all() }
+        assert wk_test_bf16_max_diff(ref_o1.hidden_bf16.view_of(), ref_o2.hidden_bf16.view_of()) > 1e-3f32
+        let base_alloc = w.model.ctx.current_allocated_size()
+
+        // 1) FLAG_SAVE_PREFIX on req 10 -> freezes QsaPrefixSlab AND binds req 10 onto it (kv_capacity == 0).
+        let item_save = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: qwen4_wire.FLAG_SAVE_PREFIX, req_id: 10u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(), h_in: .Some(h_pfx.clone()), batch: 1u32, seq_len: 16u32,
+        }
+        wk_drain_inflight(mut w, w.submit_one(move item_save, false))
+        let down_fd = qwen4_wire.accept_tcp(down_listener, 256u32, "be")?
+        defer rt_close_fd_quiet(move down_fd)
+        let f_save = qwen4_wire.recv_frame(down_fd.borrow())?
+        assert f_save.header.msg_type == qwen4_wire.MSG_STEP && f_save.header.req_id == 10u32
+        assert w.stats.prefix_saves == 1u64
+        let (slab_bytes, slab_kw_raw, slab_vw_raw) = match w.prefix_snaps.get_view(10u32) {
+            .Some(sp) => match sp.qsa_slabs[0u64] {
+                .Some(s) => (sp.total_slab_bytes(), s.k_w.ptr.raw(), s.v_w.ptr.raw()),
+                .None => { assert false; (0u64, 0u64, 0u64) },
+            },
+            .None => { assert false; (0u64, 0u64, 0u64) },
+        }
+        assert slab_bytes > 0u64 && slab_kw_raw != 0u64
+        match w.caches_by_req.get_view(10u32) {
+            .Some(c10) => {
+                assert c10.shared_prefix_bytes() == slab_bytes && c10.qsa_caches[0u64].kv_capacity == 0u32
+                match c10.qsa_caches[0u64].shared_prefix { .Some(s) => assert s.k_w.ptr.raw() == slab_kw_raw && s.v_w.ptr.raw() == slab_vw_raw, .None => assert false }
+            },
+            .None => assert false,
+        }
+
+        // 2) Zero-copy RAM restore into 2 concurrent requests (20, 30) sharing the EXACT same QsaPrefixSlab.
+        for new_rid in [20u32, 30u32] {
+            let r_item = WorkItem {
+                recv_ns: std.perf.now_ns(),
+                header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESTORE_PREFIX, flags: qwen4_wire.FLAG_RESTORE_OK, req_id: 10u32, step_id: 0u32, aux: new_rid, payload_len: 0u32 },
+                raw_payload: std.bytes.Bytes.new(),
+            }
+            wk_drain_inflight(mut w, w.submit_one(move r_item, false))
+            let ack = qwen4_wire.recv_frame(down_fd.borrow())?
+            assert ack.header.msg_type == qwen4_wire.MSG_RESTORE_PREFIX && (ack.header.flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8
+            match w.caches_by_req.get_view(new_rid) {
+                .Some(cn) => {
+                    assert cn.shared_prefix_bytes() == slab_bytes && cn.qsa_caches[0u64].kv_capacity == 0u32
+                    match cn.qsa_caches[0u64].shared_prefix { .Some(s) => assert s.k_w.ptr.raw() == slab_kw_raw && s.v_w.ptr.raw() == slab_vw_raw, .None => assert false }
+                },
+                .None => assert false,
+            }
+        }
+        assert w.stats.prefix_restores_ram == 2u64
+
+        // 3) Batched Cascade QSA decode (B=2) on restored (20, 30) matches unshared B=1 references (< 1e-3).
+        let h_b2 = Vec.with_capacity<u16>(2u64 * 8192u64)
+        for v in h_d1 { h_b2.push(v) }; for v in h_d2 { h_b2.push(v) }
+        let b2_item = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 2u32, aux: 2u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(),
+            batch_items: [qwen4_wire.BatchItem { req_id: 20u32, step_id: 2u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 30u32, step_id: 2u32, aux: 0u32 }],
+            h_in: .Some(move h_b2), batch: 2u32, seq_len: 1u32,
+        }
+        wk_drain_inflight(mut w, w.submit_one(move b2_item, false))
+        let f_b2 = qwen4_wire.recv_frame(down_fd.borrow())?
+        let b2_vals = wk_test_frame_bf16(f_b2)
+        assert b2_vals.len() == 2u64 * 8192u64
+        assert wk_test_bf16_max_diff(b2_vals.view_of()[0u64..8192u64], ref_o1.hidden_bf16.view_of()) < 1e-3f32
+        assert wk_test_bf16_max_diff(b2_vals.view_of()[8192u64..(2u64 * 8192u64)], ref_o2.hidden_bf16.view_of()) < 1e-3f32
+
+        // 4) Cancel-Preserve: evict req 20 out-of-order; surviving req 10 and req 30 keep valid shared slab!
+        let ev_20 = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 20u32, step_id: 0u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(),
+        }
+        wk_drain_inflight(mut w, w.submit_one(move ev_20, false))
+        assert !w.caches_by_req.contains(20u32) && w.caches_by_req.contains(10u32) && w.caches_by_req.contains(30u32)
+
+        // 5) MSG_SPILL_PREFIX(10) serializes SequenceSharedPrefix to NVMe & frees RAM slab without UAF on req 30!
+        let spill_10 = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_SPILL_PREFIX, flags: 0u8, req_id: 10u32, step_id: 0u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(),
+        }
+        wk_drain_inflight(mut w, w.submit_one(move spill_10, false))
+        assert w.stats.prefix_spills == 1u64 && !w.prefix_snaps.contains(10u32) && !w.caches_by_req.contains(10u32)
+        // Surviving req 30 still decodes cleanly after prefix_snaps[10] was freed.
+        let surv_30 = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 30u32, step_id: 3u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(), h_in: .Some(h_d1.clone()), batch: 1u32, seq_len: 1u32,
+        }
+        wk_drain_inflight(mut w, w.submit_one(move surv_30, false))
+        let f_s30 = qwen4_wire.recv_frame(down_fd.borrow())?
+        assert f_s30.header.req_id == 30u32
+
+        // 6) Restore req 10 -> req 40 from NVMe `.q4pfx` disk spill and verify exact decode parity (< 1e-3)!
+        let r_disk = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESTORE_PREFIX, flags: qwen4_wire.FLAG_RESTORE_OK, req_id: 10u32, step_id: 0u32, aux: 40u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(),
+        }
+        wk_drain_inflight(mut w, w.submit_one(move r_disk, false))
+        let ack_d = qwen4_wire.recv_frame(down_fd.borrow())?
+        assert (ack_d.header.flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8 && w.stats.prefix_restores_disk == 1u64
+        // Overwrite FLAG_SAVE_PREFIX twice on req 40 (verifies replaced SequenceSharedPrefix is freed cleanly).
+        let dec_40 = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: qwen4_wire.FLAG_SAVE_PREFIX, req_id: 40u32, step_id: 2u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(), h_in: .Some(h_d1.clone()), batch: 1u32, seq_len: 1u32,
+        }
+        wk_drain_inflight(mut w, w.submit_one(move dec_40, false))
+        let f_40 = qwen4_wire.recv_frame(down_fd.borrow())?
+        assert wk_test_bf16_max_diff(wk_test_frame_bf16(f_40).view_of(), ref_o1.hidden_bf16.view_of()) < 1e-3f32
+        let dec_40_ov = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: qwen4_wire.FLAG_SAVE_PREFIX, req_id: 40u32, step_id: 3u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(), h_in: .Some(h_d2.clone()), batch: 1u32, seq_len: 1u32,
+        }
+        wk_drain_inflight(mut w, w.submit_one(move dec_40_ov, false))
+        let _ = qwen4_wire.recv_frame(down_fd.borrow())?
+
+        // 7) MSG_RESET(0) frees every live cache and every shared prefix slab -> 0 bytes leaked!
+        let rst_all = WorkItem {
+            recv_ns: std.perf.now_ns(),
+            header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 0u32, step_id: 99u32, aux: 0u32, payload_len: 0u32 },
+            raw_payload: std.bytes.Bytes.new(),
+        }
+        wk_drain_inflight(mut w, w.submit_one(move rst_all, false))
+        assert w.caches_by_req.is_empty() && w.prefix_snaps.is_empty()
+        assert w.model.ctx.current_allocated_size() == base_alloc
+
+        let final_st = w.close()
+        assert final_st.errors == 0u64 && final_st.active_sequences == 0u64 && final_st.ram_prefix_entries == 0u64
     }
 }

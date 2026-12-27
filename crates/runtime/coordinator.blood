@@ -462,7 +462,9 @@ priv fn coord_downstream_accept_loop(move st: CoordDownstreamAcceptStart) needs 
 priv struct CoordMockCache { priv offset: u32 = 0u32, priv mtp_offset: u32 = 0u32, priv spec_start_offset: u32 = 0u32, priv spec_active: bool = false }
 priv struct CoordMockStage { priv cfg: MockR0Config, priv mtp_calls: u64 = 0u64 }
 priv enum CoordReqCache { Live(qwen4_model.SequenceCache), Mock(CoordMockCache) }
-priv enum CoordPrefixSnap { Live(qwen4_model.SequencePrefixSnapshot), Mock { offset: u32, mtp_offset: u32 } }
+priv enum CoordPrefixSnap { Live(qwen4_model.SequenceSharedPrefix), Mock { offset: u32, mtp_offset: u32 } }
+priv fn coord_prefix_snap_free(move snap: CoordPrefixSnap) needs { qwen4_metal.MetalSys } { if move snap is .Live(sp) { sp.free() } }
+priv fn coord_prefix_snap_free_opt(move opt: Option<CoordPrefixSnap>) needs { qwen4_metal.MetalSys } { if move opt is .Some(snap) { coord_prefix_snap_free(move snap) } }
 priv linear enum CoordStage { Live(qwen4_model.StageModel), Mock(CoordMockStage) }
 priv struct CoordBackendInfo {
     priv embed: Option<qwen4_model.QLinearWeights>, priv vocab_size: u64, priv stream_width: u64,
@@ -537,15 +539,27 @@ priv fn coord_stage_commit_spec(mut stage: CoordStage, move caches: Vec<CoordReq
         },
     }
 }
-priv fn coord_cache_snapshot_prefix_ram(c: CoordReqCache) -> CoordPrefixSnap needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
-    match c { .Live(sc) => .Live(try { sc.snapshot_prefix()? } catch { ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } } }), .Mock(mc) => .Mock { offset: mc.offset, mtp_offset: mc.mtp_offset } }
+priv fn coord_cache_snapshot_prefix_ram(mut stage: CoordStage, mut c: CoordReqCache) -> CoordPrefixSnap needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
+    match move stage {
+        .Live(m) => {
+            let res: Result<CoordPrefixSnap, RuntimeError> = match move c {
+                .Live(sc) => { let r = coord_map_model(try rt_freeze_and_bind_shared_prefix(mut m, mut sc)); c = .Live(move sc); match move r { .Ok(sp) => .Ok(.Live(move sp)), .Err(e) => .Err(e) } },
+                .Mock(mc) => { c = .Mock(move mc); .Err(RuntimeError.InvalidState { msg: "cache/stage mismatch in snapshot_prefix_ram" }) },
+            }
+            stage = .Live(move m); res?
+        },
+        .Mock(ms) => {
+            stage = .Mock(move ms)
+            match c { .Mock(mc) => .Mock { offset: mc.offset, mtp_offset: mc.mtp_offset }, .Live(_) => fail RuntimeError.InvalidState { msg: "cache/stage mismatch in snapshot_prefix_ram" } }
+        },
+    }
 }
 priv fn coord_stage_restore_prefix_ram_fresh(mut stage: CoordStage, mut c: CoordReqCache, snap: CoordPrefixSnap) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     match snap {
         .Live(ls) => match move stage {
             .Live(m) => {
                 let res: Result<(), RuntimeError> = match move c {
-                    .Live(sc) => { let r = try sc.restore_from_prefix(m.ctx, ls); c = .Live(move sc); match r { .Ok(()) => .Ok(()), .Err(ce) => .Err(RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } }) } },
+                    .Live(sc) => { let r = try sc.attach_shared_prefix_kv(m.ctx, ls); c = .Live(move sc); match r { .Ok(()) => .Ok(()), .Err(ce) => .Err(RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } }) } },
                     .Mock(mc) => { c = .Mock(move mc); .Err(RuntimeError.InvalidState { msg: "cache/snapshot mismatch" }) },
                 }
                 stage = .Live(move m); res?
@@ -555,11 +569,11 @@ priv fn coord_stage_restore_prefix_ram_fresh(mut stage: CoordStage, mut c: Coord
         .Mock { offset, mtp_offset } => match move c { .Mock(_) => c = .Mock(CoordMockCache { offset, mtp_offset }), .Live(sc) => { c = .Live(move sc); fail RuntimeError.InvalidState { msg: "cache/snapshot mismatch" } } },
     }
 }
-priv fn coord_stage_snapshot_prefix_disk(mut stage: CoordStage, c: CoordReqCache, mtp_pending_hidden: [u16], kv_bits: u32) -> (qwen4_prefix_disk.PrefixMeta, Vec<u8>) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
+priv fn coord_stage_snapshot_prefix_disk(mut stage: CoordStage, snap: CoordPrefixSnap, mtp_pending_hidden: [u16], kv_bits: u32) -> (qwen4_prefix_disk.PrefixMeta, Vec<u8>) needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
     match move stage {
         .Live(m) => {
-            let res: Result<(qwen4_prefix_disk.PrefixMeta, Vec<u8>), RuntimeError> = match c {
-                .Live(sc) => match coord_map_model(try m.snapshot_prefix_bytes(sc)) {
+            let res: Result<(qwen4_prefix_disk.PrefixMeta, Vec<u8>), RuntimeError> = match snap {
+                .Live(sp) => match coord_map_model(try rt_shared_prefix_to_bytes(sp, m.weights, m.kv_bits)) {
                     .Ok((meta, raw)) => {
                         if !mtp_pending_hidden.is_empty() {
                             let hb = mtp_pending_hidden.len() * 2u64; meta.mtp_pending_hidden = .Some(qwen4_prefix_disk.TensorDesc { shape: [1u64, mtp_pending_hidden.len()], dtype: .Bf16, byte_len: hb })
@@ -569,14 +583,14 @@ priv fn coord_stage_snapshot_prefix_disk(mut stage: CoordStage, c: CoordReqCache
                     },
                     .Err(e) => .Err(e),
                 },
-                .Mock(_) => .Err(RuntimeError.InvalidState { msg: "cache/stage mismatch in snapshot_prefix_disk" }),
+                .Mock { .. } => .Err(RuntimeError.InvalidState { msg: "snapshot/stage mismatch in snapshot_prefix_disk" }),
             }
             stage = .Live(move m); res?
         },
         .Mock(ms) => {
-            stage = .Mock(move ms); let .Mock(mc) = c else { fail RuntimeError.InvalidState { msg: "cache/stage mismatch in snapshot_prefix_disk" } }
+            stage = .Mock(move ms); let .Mock { offset, mtp_offset } = snap else { fail RuntimeError.InvalidState { msg: "snapshot/stage mismatch in snapshot_prefix_disk" } }
             let out = std.bytes.Bytes.with_capacity(12u64 + mtp_pending_hidden.len() * 2u64)
-            out.push_u32_le(mc.offset); out.push_u32_le(mc.mtp_offset); out.push_u32_le(mtp_pending_hidden.len().to_u32()); for u in mtp_pending_hidden { out.push_u16_le(u) }
+            out.push_u32_le(offset); out.push_u32_le(mtp_offset); out.push_u32_le(mtp_pending_hidden.len().to_u32()); for u in mtp_pending_hidden { out.push_u16_le(u) }
             let rv = out.into_vec(); (qwen4_prefix_disk.PrefixMeta.raw_blob(0u32, kv_bits, rv.len()), move rv)
         },
     }
@@ -739,7 +753,7 @@ priv linear struct CoordActiveReq {
     priv loop_breaks: u64 = 0u64, priv last_loop_break_pos: u64 = 0u64, priv thinking_tokens: u64 = 0u64, priv thinking_soft_nudged: bool = false, priv thinking_force_closed: bool = false,
     priv delta_sink: std.sync.Sink<TokenDelta>, priv cancel: CancelFlag, priv wake: WakeHook,
 }
-priv fn coord_drop_active_req(move r: CoordActiveReq) needs { qwen4_metal.MetalSys } { let CoordActiveReq { cache, delta_sink, cancel, wake, .. } = move r; if move cache is .Some(c) { coord_cache_free(move c) }; delta_sink.close(); delta_sink.release(); cancel.release(); wake.release() }
+priv fn coord_drop_active_req(move r: CoordActiveReq) needs { qwen4_metal.MetalSys } { let CoordActiveReq { cache, snap, delta_sink, cancel, wake, .. } = move r; if move cache is .Some(c) { coord_cache_free(move c) }; coord_prefix_snap_free_opt(move snap); delta_sink.close(); delta_sink.release(); cancel.release(); wake.release() }
 @inline(always) priv fn coord_req_next_sample_params(mut r: CoordActiveReq) -> qwen4_sampler.SampleParams { r.sample.rng_seed = r.sample.rng_seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64); r.sample }
 @inline(always) priv fn coord_req_is_pure_greedy(r: CoordActiveReq) -> bool { (r.sample.temp <= 0.0f32 || r.sample.top_k == 1i32) && r.sample.dry_mult <= 0.0f32 && r.sample.rep_pen == 1.0f32 && r.sample.pres_pen == 0.0f32 && r.sample.freq_pen == 0.0f32 }
 @inline(always) priv fn coord_req_emit_delta(r: CoordActiveReq, move delta: TokenDelta) { let _ = r.delta_sink.try_send(move delta); r.wake.wake() }
@@ -834,9 +848,11 @@ priv fn coord_reset_ring_req(mut eng: CoordEngine, req_id: u64, keep_prefix: boo
 }
 
 priv fn coord_ram_has_rid(eng: CoordEngine, rid: u64) -> bool { for e in eng.ram_prefixes { if e.req_id == rid { return true } }; false }
-priv fn coord_remove_ram_prefix(mut eng: CoordEngine, rid: u64) { for ri in 0u64..eng.ram_prefixes.len() { if eng.ram_prefixes[ri].req_id == rid { let _ = coord_take_at(mut eng.ram_prefixes, ri); return } } }
+priv fn coord_remove_ram_prefix(mut eng: CoordEngine, rid: u64) needs { qwen4_metal.MetalSys } { for ri in 0u64..eng.ram_prefixes.len() { if eng.ram_prefixes[ri].req_id == rid { if coord_take_at(mut eng.ram_prefixes, ri) is .Some(e) { coord_prefix_snap_free(move e.snap) }; return } } }
 priv fn coord_clear_all_prefixes(mut eng: CoordEngine) needs { std.sys.Fs, qwen4_metal.MetalSys } {
-    eng.ram_prefixes.clear(); eng.disk_prefixes.clear()
+    let old = std.mem.replace(mut eng.ram_prefixes, [])
+    for e in move old { coord_prefix_snap_free(move e.snap) }
+    eng.disk_prefixes.clear()
     if eng.prefix_disk is .Some(pd) { pd.clear() }
 }
 
@@ -928,13 +944,10 @@ priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine) -> bool need
     for i in 0u64..eng.ram_prefixes.len() { if coord_find_active_idx(eng.active.view_of(), eng.ram_prefixes[i].req_id).is_none() { ev_idx_opt = .Some(i); break } }
     let .Some(ev_idx) = ev_idx_opt else { return false }
     let .Some(entry) = coord_take_at(mut eng.ram_prefixes, ev_idx) else { return false }
-    let ev_rid = entry.req_id; let p_len = entry.prompt_tokens.len(); let spilled = false
+    let CoordRamPrefixEntry { req_id: ev_rid, prompt_tokens, wire_mode, snap, has_mtp, mtp_snap_pending_hidden, .. } = move entry
+    let p_len = prompt_tokens.len(); let spilled = false
     if eng.prefix_disk.is_some() && p_len >= COORD_DEFAULT_PREFIX_MIN_TOKENS && p_len <= eng.cfg.max_disk_prefix_tokens {
-        let snap_res: Result<(qwen4_prefix_disk.PrefixMeta, Vec<u8>), RuntimeError> = try {
-            let tmp_c = coord_stage_make_cache(mut eng.stage)?
-            let r = try { coord_stage_restore_prefix_ram_fresh(mut eng.stage, mut tmp_c, entry.snap)?; coord_stage_snapshot_prefix_disk(mut eng.stage, tmp_c, entry.mtp_snap_pending_hidden.view_of(), eng.cfg.kv_bits)? }
-            coord_cache_free(move tmp_c); r?
-        }
+        let snap_res = try coord_stage_snapshot_prefix_disk(mut eng.stage, snap, mtp_snap_pending_hidden.view_of(), eng.cfg.kv_bits)
         if move snap_res is .Ok((meta, raw_bytes)) {
             let now_spill_ns = std.sys.Clock.now()
             let saved_ok = if eng.prefix_disk is .Some(pd) {
@@ -942,7 +955,7 @@ priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine) -> bool need
             } else { false }
             if saved_ok {
                 spilled = true
-                eng.disk_prefixes.push(CoordDiskPrefixEntry { req_id: ev_rid, prompt_tokens: entry.prompt_tokens.clone(), wire_mode: entry.wire_mode, has_mtp: entry.has_mtp && !entry.mtp_snap_pending_hidden.is_empty(), tokens: p_len })
+                eng.disk_prefixes.push(CoordDiskPrefixEntry { req_id: ev_rid, prompt_tokens: move prompt_tokens, wire_mode, has_mtp: has_mtp && !mtp_snap_pending_hidden.is_empty(), tokens: p_len })
                 if !eng.cfg.topology_mode.is_standalone() && coord_downstream_is_connected(eng.downstream) {
                     let _ = try coord_send_ring_frame(mut eng, qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_SPILL_PREFIX, flags: 0u8, req_id: ev_rid.to_u32(), step_id: 0u32, aux: 0u32, payload_len: 0u32 }, b"")
                 }
@@ -950,6 +963,7 @@ priv fn coord_evict_oldest_ram_prefix_to_disk(mut eng: CoordEngine) -> bool need
             }
         }
     }
+    coord_prefix_snap_free(move snap)
     if !spilled { coord_reset_ring_req(mut eng, ev_rid) }
     true
 }
@@ -964,13 +978,15 @@ priv fn coord_enforce_ram_prefix_budget(mut eng: CoordEngine) needs { std.Unsafe
 
 priv fn coord_publish_ram_prefix(mut eng: CoordEngine, ai: u64, first_greedy_tok: Option<i32>) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_metal.MetalSys } {
     let p_len = eng.active[ai].prompt_tokens.len()
-    if eng.cfg.max_cached_prefixes == 0u64 || eng.active[ai].force_tokens.is_some() || p_len < COORD_DEFAULT_PREFIX_MIN_TOKENS || p_len > eng.cfg.max_cached_prefix_tokens { return }
+    if eng.cfg.max_cached_prefixes == 0u64 || eng.active[ai].force_tokens.is_some() || p_len < COORD_DEFAULT_PREFIX_MIN_TOKENS || p_len > eng.cfg.max_cached_prefix_tokens {
+        coord_prefix_snap_free_opt(std.mem.replace(mut eng.active[ai].snap, .None)); return
+    }
     let wmode = eng.active[ai].effective_wire_mode; let has_mtp = eng.active[ai].use_mtp && !eng.active[ai].mtp_snap_pending_hidden.is_empty()
     for i in 0u64..eng.ram_prefixes.len() {
         let e = eng.ram_prefixes[i]
         if e.wire_mode == wmode && e.has_mtp == has_mtp && coord_tokens_equal(e.prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of()) {
             if eng.ram_prefixes[i].first_greedy_tok.is_none() && first_greedy_tok.is_some() { eng.ram_prefixes[i].first_greedy_tok = first_greedy_tok }
-            let _ = std.mem.replace(mut eng.active[ai].snap, .None); return
+            coord_prefix_snap_free_opt(std.mem.replace(mut eng.active[ai].snap, .None)); return
         }
     }
     let .Some(snap) = std.mem.replace(mut eng.active[ai].snap, .None) else { return }
@@ -1576,9 +1592,14 @@ priv fn coord_handle_completed_step(mut eng: CoordEngine, step: CoordInFlightSte
     if step.kind is .Prefill {
         if prime_off is .Some(off) { coord_mtp_prime_chunk(mut eng, ai, out.raw_hidden_bf16.view_of()[(off * sw)..out.raw_hidden_bf16.len()], step.tokens.view_of()[off..step.tokens.len()]) }
         if !step.is_final_prefill { return }; let raw_first = coord_sample_one(mut eng, ai, out, 0u64)
-        if step.save_prefix && eng.active[ai].cache is .Some(c_ref) && (try coord_cache_snapshot_prefix_ram(c_ref)) is .Ok(sn) {
-            eng.active[ai].snap = .Some(move sn); eng.active[ai].mtp_snap_offset = eng.active[ai].mtp_hist_offset; eng.active[ai].mtp_snap_pending_hidden = eng.active[ai].mtp_pending_hidden.clone()
-            coord_publish_ram_prefix(mut eng, ai, if coord_req_is_pure_greedy(eng.active[ai]) { .Some(raw_first) } else { .None })
+        if step.save_prefix && std.mem.replace(mut eng.active[ai].cache, .None) is .Some(c_live) {
+            let snap_res = try coord_cache_snapshot_prefix_ram(mut eng.stage, mut c_live)
+            eng.active[ai].cache = .Some(move c_live)
+            if move snap_res is .Ok(sn) {
+                coord_prefix_snap_free_opt(std.mem.replace(mut eng.active[ai].snap, .Some(move sn)))
+                eng.active[ai].mtp_snap_offset = eng.active[ai].mtp_hist_offset; eng.active[ai].mtp_snap_pending_hidden = eng.active[ai].mtp_pending_hidden.clone()
+                coord_publish_ram_prefix(mut eng, ai, if coord_req_is_pure_greedy(eng.active[ai]) { .Some(raw_first) } else { .None })
+            }
         }
         let _ = coord_finish_prefill_first_tok(mut eng, ai, raw_first, has_other_q); return
     }
@@ -2122,9 +2143,10 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
 priv fn coord_engine_teardown(move eng: CoordEngine)
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let CoordEngine { stage, vocab_job, prefix_disk, downstream, tx_sink, tx_reset_seen, event_rx, pong_rx, restore_rx, waiting, active, tap_subs, .. } = move eng
+    let CoordEngine { stage, vocab_job, prefix_disk, downstream, tx_sink, tx_reset_seen, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, .. } = move eng
     coord_tx_shutdown_and_release(move tx_sink); Shared.release_atomic<bool>(move tx_reset_seen)
     if move prefix_disk is .Some(pd) { pd.close() }
+    for e in move ram_prefixes { coord_prefix_snap_free(move e.snap) }
     waiting.drain_with { move w => coord_drop_active_req(move w) }
     active.drain_with { move a => coord_drop_active_req(move a) }
     tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
@@ -2703,5 +2725,196 @@ test "zero-bounce coda->MTP + deferred commit_spec + upgraded extend_into + imme
         assert ref_r.tokens.len() == 20u64 && ref_r.metrics.prompt_lookup_hits > 0u64
         // Concurrent conc=8 (4 waves x B=2) must produce bit-exact tokens under zero-bounce coda->MTP + deferred commit + ANE vocab
         assert coord_test_run_wave_conc(mut coord, 8u64, 70i32, ref_r.tokens.view_of(), 20u32)? == 4u64
+    }
+}
+
+priv fn coord_test_write_live_r0_stage(td: std.r#test.TempDir)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let lines = std.bytes.Bytes.with_capacity(4096u64)
+    for b in 0u64..128u64 { lines.push_byte(b64.byte((b >> 2u64) & 63u64)); lines.push_byte(b64.byte((b & 3u64) << 4u64)); lines.push_str("== "); lines.push_u64(b); lines.push_byte('\n') }
+    let tok_cfg = "{\"added_tokens_decoder\":{\"128\":{\"content\":\"<|endoftext|>\",\"special\":true},\"129\":{\"content\":\"<|im_start|>\",\"special\":true},\"130\":{\"content\":\"<|im_end|>\",\"special\":true}}}"
+    std.sys.Fs.write(td.join("tiktoken.model")?, lines.into_vec())?
+    std.sys.Fs.write(td.join("tokenizer_config.json")?, std.bytes.of_str(tok_cfg))?
+
+    let cfg_json = """
+{"text_config":{"vocab_size":160,"hidden_size":2048,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":256,"head_dim":256,"num_attention_heads":16,"num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":2048,"indexer_compress_ratio":4,"layer_types":["linear_attention","qwen_sparse_attention"],"ple_layer_ids":[],"eos_token_id":[130]}}
+"""
+    let man_json = """
+{"rank":0,"topology":"F","prelude":[],"coda":[0,1],"has_embed":true,"has_head":true,"has_mtp":false,"has_ple":false,"rmsnorm_ones_centered":false}
+"""
+    std.sys.Fs.write(td.join("config.json")?, std.bytes.of_str(cfg_json))?
+    std.sys.Fs.write(td.join("stage_manifest.json")?, std.bytes.of_str(man_json))?
+
+    let hdr = std.bytes.Bytes.new(); hdr.push_byte('{'); let data = std.bytes.Bytes.new(); let off = 0u64
+    // Varied embed rows and Q6 lm_head so distinct prefixes/suffixes produce deterministic varied tokens.
+    let emb_w = std.bytes.Bytes.with_capacity(160u64 * 512u64 * 4u64)
+    for r in 0u64..160u64 {
+        let b0 = ((r * 3u64 + 1u64) & 255u64).to_u32(); let b1 = ((r * 7u64 + 5u64) & 255u64).to_u32()
+        let packed = b0 | (b1 << 8u32) | (((b0 + 13u32) & 255u32) << 16u32) | (((b1 + 29u32) & 255u32) << 24u32)
+        for _ in 0u64..512u64 { emb_w.push_u32_le(packed) }
+    }
+    wk_test_append_st(mut hdr, mut off, "language_model.model.embed_tokens.weight", "U32", "[160,512]", emb_w.len()); data.push_bytes(emb_w.view_of())
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "language_model.model.embed_tokens.scales", "BF16", "[160,32]", 160u64 * 32u64 * 2u64, 0x3Eu8)
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "language_model.model.embed_tokens.biases", "BF16", "[160,32]", 160u64 * 32u64 * 2u64, 0u8)
+    // Mixer + Q6 lm_head
+    let mix = "language_model.model.hyper_connection_mixer"
+    wk_test_append_raw_filled(mut hdr, mut data, mut off, "$mix.hc_norm.weight", "BF16", "[8192]", 16384u64, 0x3Cu8)
+    wk_test_append_ql_filled(mut hdr, mut data, mut off, "$mix.input_mix_weight_down", 256u32, 8192u32, 8u32, 64u32, 0x03u8, 0x38u8)
+    wk_test_append_ql_filled(mut hdr, mut data, mut off, "$mix.input_mix_weight_up", 8192u32, 256u32, 8u32, 64u32, 0x05u8, 0x38u8)
+    let (h_wc, h_gc) = ((2048u64 * 6u64) / 32u64, 2048u64 / 64u64)
+    let (h_wb, h_sb, h_bb) = (std.bytes.Bytes.with_capacity(160u64 * h_wc * 4u64), std.bytes.Bytes.with_capacity(160u64 * h_gc * 2u64), std.bytes.Bytes.with_capacity(160u64 * h_gc * 2u64))
+    let st = 0x9E37_79B9_7F4A_7C15u64
+    for r in 0u64..160u64 {
+        for _ in 0u64..h_wc { st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64); h_wb.push_u32_le((st >> 32u64).to_u32()) }
+        for _ in 0u64..h_gc {
+            st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            h_sb.push_u16_le(qwen4_sampler.f32_to_bf16_rne((((st >> 40u64) & 255u64).to_f32() - 128.0f32) * 0.002f32))
+            let b_val = if r == 130u64 { -4.0f32 } else { (((st >> 32u64) & 255u64).to_f32() - 128.0f32) * 0.01f32 }
+            h_bb.push_u16_le(qwen4_sampler.f32_to_bf16_rne(b_val))
+        }
+    }
+    wk_test_append_st(mut hdr, mut off, "language_model.lm_head.weight", "U32", "[160,$h_wc]", h_wb.len()); data.push_bytes(h_wb.view_of())
+    wk_test_append_st(mut hdr, mut off, "language_model.lm_head.scales", "BF16", "[160,$h_gc]", h_sb.len()); data.push_bytes(h_sb.view_of())
+    wk_test_append_st(mut hdr, mut off, "language_model.lm_head.biases", "BF16", "[160,$h_gc]", h_bb.len()); data.push_bytes(h_bb.view_of())
+
+    let (l0, l1) = ("language_model.model.layers.0", "language_model.model.layers.1")
+    for hcp in ["$l0.attn_hyper_connection", "$l0.mlp_hyper_connection", "$l1.attn_hyper_connection", "$l1.mlp_hyper_connection"] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$hcp.hc_norm.weight", "BF16", "[8192]", 16384u64, 0x3Cu8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.input_mix_weight_down", 256u32, 8192u32, 8u32, 64u32, 0x03u8, 0x38u8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.input_mix_weight_up", 8192u32, 256u32, 8u32, 64u32, 0x05u8, 0x38u8)
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$hcp.block_inject_weight", 4u32, 8192u32, 8u32, 64u32, 0x07u8, 0x38u8)
+    }
+    for (nm, n, k, wf) in [("in_proj_qkv", 8192u32, 2048u32, 0x04u8), ("in_proj_z", 4096u32, 2048u32, 0x05u8), ("in_proj_b", 32u32, 2048u32, 0x03u8), ("in_proj_a", 32u32, 2048u32, 0x02u8), ("out_proj", 2048u32, 4096u32, 0x06u8)] {
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$l0.linear_attn.$nm", n, k, 8u32, 64u32, wf, 0x38u8)
+    }
+    for (nm, sh, nb) in [("conv1d.weight", "[8192,4,1]", 65536u64), ("A_log", "[32]", 64u64), ("dt_bias", "[32]", 64u64), ("norm.weight", "[128]", 256u64)] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$l0.linear_attn.$nm", "BF16", sh, nb, 0x3Au8)
+    }
+    for (nm, n, k, wf) in [("q_proj", 8192u32, 2048u32, 0x04u8), ("k_proj", 512u32, 2048u32, 0x05u8), ("v_proj", 512u32, 2048u32, 0x06u8), ("indexer.index_qk_proj", 640u32, 2048u32, 0x07u8), ("o_proj", 2048u32, 4096u32, 0x05u8)] {
+        wk_test_append_ql_filled(mut hdr, mut data, mut off, "$l1.self_attn.$nm", n, k, 8u32, 64u32, wf, 0x39u8)
+    }
+    for (nm, sh, nb) in [("q_norm.weight", "[256]", 512u64), ("k_norm.weight", "[256]", 512u64), ("indexer.q_layernorm.weight", "[128]", 256u64), ("indexer.k_layernorm.weight", "[128]", 256u64)] {
+        wk_test_append_raw_filled(mut hdr, mut data, mut off, "$l1.self_attn.$nm", "BF16", sh, nb, 0x3Cu8)
+    }
+    for lp in [l0, l1] {
+        wk_test_append_st(mut hdr, mut off, "$lp.mlp.gate.weight", "BF16", "[256,2048]", 1_048_576u64)
+        for (nm, ou, n, k, b, g) in [
+            ("switch_mlp.gate_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+            ("switch_mlp.up_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+            ("switch_mlp.down_proj", 256u32, 2048u32, 512u32, 4u32, 64u32),
+            ("shared_expert.gate_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+            ("shared_expert.up_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+            ("shared_expert.down_proj", 0u32, 2048u32, 512u32, 8u32, 128u32),
+            ("shared_expert_gate", 0u32, 1u32, 2048u32, 8u32, 64u32),
+        ] { wk_test_append_ql(mut hdr, mut off, "$lp.mlp.$nm", ou, n, k, b, g) }
+    }
+    hdr.push_byte('}')
+    while hdr.len() % 8u64 != 0u64 { hdr.push_byte(' ') }
+    let file = std.sys.Fs.open(td.join("rank0_weights.safetensors")?, .ReadWriteCreateNew)?
+    let pfx = std.bytes.Bytes.new(); pfx.push_u64_le(hdr.len()); pfx.push_bytes(hdr); pfx.push_bytes(data)
+    let saved = try { std.os.write_all(file, pfx)?; std.os.ftruncate(mut file, 8u64 + hdr.len() + off)? }
+    std.sys.Fs.close(move file)?
+    if saved is .Err(e) { fail e }
+}
+
+priv fn coord_test_live_alloc_bytes(mut stage: CoordStage) -> u64 needs { qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => { let nb = m.ctx.current_allocated_size(); stage = .Live(move m); nb },
+        .Mock(ms) => { stage = .Mock(move ms); 0u64 },
+    }
+}
+
+test "live metal GPU: Coordinator live StageModel zero-copy shared-prefix RAM attach, Cascade B=2 parity, Cancel-Preserve, NVMe spill round-trip, and zero Metal leak" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+        SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_coord_sh_pfx")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        coord_test_write_live_r0_stage(td)?
+        let cfg = CoordinatorConfig.standalone_r0(td.path(), wk_test_shader_dir())
+        cfg.prefix_disk_dir = td.join("pfx")?; cfg.prefix_disk_max_gb = 0.5f64; cfg.prefix_disk_write_gb_hr = 10.0f64
+        cfg.kv_bits = qwen4_model.KV_MODE_Q8; cfg.ane_mode = "off"; cfg.scratch_mb = 32u64
+        cfg.prefill_chunk = 32u32; cfg.default_draft_k = 0u32; cfg.batch_draft_k = 0u32
+        cfg.micro_batch_max = 4u32; cfg.max_cached_prefixes = 1u64
+        let coord = Coordinator.start(cfg)?; defer coord.shutdown()
+
+        let prompt_a = Vec.with_capacity<i32>(72u64)
+        for i in 0u64..72u64 { prompt_a.push((20u64 + (i % 60u64)).to_i32()) }
+        let prompt_b = prompt_a.clone(); prompt_b.push(90i32)
+        let prompt_c = prompt_a.clone(); prompt_c.push(95i32)
+        let prompt_other = Vec.with_capacity<i32>(72u64)
+        for i in 0u64..72u64 { prompt_other.push((40u64 + ((i * 3u64) % 55u64)).to_i32()) }
+
+        // Warm baseline with caching disabled on an unshared run to capture exact greedy references for B & C.
+        coord.engine.cfg.max_cached_prefixes = 0u64
+        let ref_b = coord.generate(.Tokens { ids: prompt_b.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+        let ref_c = coord.generate(.Tokens { ids: prompt_c.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+        assert ref_b.tokens.len() == 4u64 && ref_c.tokens.len() == 4u64
+        let base_alloc = coord_test_live_alloc_bytes(mut coord.engine.stage)
+
+        // 1) Enable RAM prefix cache (cap=1): Request A saves zero-copy SequenceSharedPrefix.
+        coord.engine.cfg.max_cached_prefixes = 1u64
+        let res_a = coord.generate(.Tokens { ids: prompt_a.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(3u32) })?
+        assert res_a.metrics.cached_prefix_tokens == 0u64 && coord.engine.ram_prefixes.len() == 1u64
+        let (slab_bytes, slab_kw_raw) = match coord.engine.ram_prefixes[0u64].snap {
+            .Live(sp) => match sp.qsa_slabs[0u64] { .Some(s) => (sp.total_slab_bytes(), s.k_w.ptr.raw()), .None => { assert false; (0u64, 0u64) } },
+            .Mock { .. } => { assert false; (0u64, 0u64) },
+        }
+        assert slab_bytes > 0u64 && slab_kw_raw != 0u64
+
+        // 2) Submit concurrent B, C, and D (Cancel-Preserve) sharing prompt_a -> verify identical QsaPrefixSlab & B=2 Cascade decode parity!
+        let hb = coord.submit(.Tokens { ids: prompt_b.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(4u32) }, WakeHook.none())?; defer hb.release()
+        let hc = coord.submit(.Tokens { ids: prompt_c.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(4u32) }, WakeHook.none())?; defer hc.release()
+        let hd = coord.submit(.Tokens { ids: prompt_b.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(8u32) }, WakeHook.none())?; defer hd.release()
+        let (saw_shared_b2, cancelled_d) = (false, false)
+        let (done_b, done_c, done_d) = (false, false, false)
+        let (toks_b, toks_c): (Vec<i32>, Vec<i32>) = ([], [])
+        let (hit_b, hit_c) = (0u64, 0u64)
+        while !(done_b && done_c && done_d) {
+            assert coord.step_once(1_000_000u64)
+            if !saw_shared_b2 && coord.engine.active.len() >= 2u64 {
+                let matching = 0u64
+                for ai in 0u64..coord.engine.active.len() {
+                    if coord.engine.active[ai].cache is .Some(.Live(sc)) && sc.shared_prefix_bytes() == slab_bytes {
+                        if sc.qsa_caches[0u64].shared_prefix is .Some(s) && s.k_w.ptr.raw() == slab_kw_raw { matching += 1u64 }
+                    }
+                }
+                if matching >= 2u64 { saw_shared_b2 = true }
+            }
+            if !cancelled_d && saw_shared_b2 { hd.cancel_request(); cancelled_d = true }
+            if !done_b { match coord_drain_handle(hb) { .Pending => {}, .Terminal(.Ok(r)) => { toks_b = move r.tokens; hit_b = r.metrics.cached_prefix_tokens; done_b = true }, .Closed | .Terminal(.Err(_)) => { assert false; done_b = true } } }
+            if !done_c { match coord_drain_handle(hc) { .Pending => {}, .Terminal(.Ok(r)) => { toks_c = move r.tokens; hit_c = r.metrics.cached_prefix_tokens; done_c = true }, .Closed | .Terminal(.Err(_)) => { assert false; done_c = true } } }
+            if !done_d { match coord_drain_handle(hd) { .Pending => {}, .Terminal(_) | .Closed => { done_d = true } } }
+        }
+        assert saw_shared_b2 && cancelled_d && coord.engine.active.is_empty()
+        assert hit_b == prompt_a.len() && hit_c == prompt_a.len()
+        assert toks_b.view_of() == ref_b.tokens.view_of() && toks_c.view_of() == ref_c.tokens.view_of()
+
+        // 3) Evict prompt_a from RAM (cap=1) to NVMe disk via prompt_other, wait for E-core writer, then disk-restore!
+        let res_e = coord.generate(.Tokens { ids: prompt_other.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(2u32) })?
+        assert res_e.metrics.cached_prefix_tokens == 0u64 && coord.engine.ram_prefixes.len() == 1u64 && coord.engine.disk_prefixes.len() >= 1u64
+        assert coord.engine.disk_prefixes[0u64].tokens == prompt_a.len()
+        let disk_rid = coord.engine.disk_prefixes[0u64].req_id
+        for _w in 0u64..200u64 {
+            let ready = if coord.engine.prefix_disk is .Some(pd) { (try pd.load_direct_if_ready(disk_rid)) is .Ok(.Some(_)) } else { false }
+            if ready { break }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        let res_f = coord.generate(.Tokens { ids: prompt_b.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+        assert res_f.metrics.cached_prefix_tokens == prompt_a.len() && res_f.tokens.view_of() == ref_b.tokens.view_of()
+
+        // 4) Clear all prefixes -> verify 0 bytes of Metal memory leaked!
+        coord_clear_all_prefixes(mut coord.engine)
+        assert coord.engine.ram_prefixes.is_empty() && coord.engine.active.is_empty()
+        assert coord_test_live_alloc_bytes(mut coord.engine.stage) == base_alloc
+
+        // 5) Repopulate a live RAM prefix right before defer coord.shutdown() to verify teardown frees slabs cleanly.
+        let _ = coord.generate(.Tokens { ids: prompt_a.clone() }, GenerateParams { ignore_eos: true, ..GenerateParams.greedy(2u32) })?
+        assert coord.engine.ram_prefixes.len() == 1u64
     }
 }
