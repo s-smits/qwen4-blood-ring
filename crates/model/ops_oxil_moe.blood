@@ -12,9 +12,11 @@ pub const OXIL_MOE_MAX_TOKENS: u32 = 32u32
 pub fn oxil_moe_kernel_names() -> Vec<str> {
     [
         "qwen4_oxil_route_pack_256",
+        "qwen4_oxil_gu_pack256_m5",
         "qwen4_oxil_gu_pack256_m3",
         "qwen4_oxil_gu_pack256_c2",
         "qwen4_oxil_gu_pack256_c1",
+        "qwen4_oxil_down_pack256_m5",
         "qwen4_oxil_down_pack256_m3",
         "qwen4_oxil_down_pack256_c2",
         "qwen4_oxil_down_pack256_c1",
@@ -30,13 +32,13 @@ priv fn oxil_dispatch_tiers(
     zinc_params: [u8],
     ox_indirect: qwen4_metal.BufferRef,
     num_tokens: u32,
-    psos: [str; 3],
-    ind_offs: [u64; 3],
-    tg_sgs: [u64; 3],
+    psos: [str; 4],
+    ind_offs: [u64; 4],
+    tg_sgs: [u64; 4],
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let min_toks: [u32; 3] = [3u32, 2u32, 1u32]
+    let min_toks: [u32; 4] = [5u32, 3u32, 2u32, 1u32]
     cmd.begin_concurrent_group()?
-    for i in 0u64..3u64 {
+    for i in 0u64..4u64 {
         if num_tokens >= min_toks[i] {
             cmd.set_pso(ctx, psos[i])?
             cmd.set_bufs(0u64, bufs)?
@@ -74,8 +76,8 @@ priv fn encode_oxil_moe_stages(
 
     let ox_active = scratch.alloc(256u64 * 4u64)?
     let ox_offsets = scratch.alloc(257u64 * 4u64)?
-    let ox_num_active = scratch.alloc(16u64)?
-    let ox_indirect = scratch.alloc(72u64)?
+    let ox_num_active = scratch.alloc(20u64)?
+    let ox_indirect = scratch.alloc(96u64)?
     let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
 
     // Stage 2: 1-TG route_pack_256 || se_down in parallel on concurrent encoders.
@@ -88,35 +90,35 @@ priv fn encode_oxil_moe_stages(
     cmd.end_concurrent_group()
     cmd.memory_barrier_buffers()?
 
-    // Stage 3: Count-specialized LPT-ordered Gate+Up+SwiGLU (disjoint H slots -> zero inter-tier barrier).
+    // Stage 3: 4-tier count-specialized LPT-ordered Gate+Up+SwiGLU (disjoint H slots -> zero inter-tier barrier).
     let gu_bufs: [qwen4_metal.BufferRef; 12] = [
         x, ox_active, ox_offsets, inds, ox_num_active,
         moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid,
     ]
     oxil_dispatch_tiers(
         mut cmd, ctx, gu_bufs, 12u64, zinc_params, ox_indirect, num_tokens,
-        ["qwen4_oxil_gu_pack256_m3", "qwen4_oxil_gu_pack256_c2", "qwen4_oxil_gu_pack256_c1"],
-        [0u64, 24u64, 48u64],
-        [2u64, 2u64, 2u64],
+        ["qwen4_oxil_gu_pack256_m5", "qwen4_oxil_gu_pack256_m3", "qwen4_oxil_gu_pack256_c2", "qwen4_oxil_gu_pack256_c1"],
+        [0u64, 24u64, 48u64, 72u64],
+        [4u64, 2u64, 2u64, 2u64],
     )?
 
-    // Stage 4: Count-specialized LPT-ordered Down projection (disjoint D_part slots -> zero inter-tier barrier).
+    // Stage 4: 4-tier count-specialized LPT-ordered Down projection (disjoint D_part slots -> zero inter-tier barrier).
     let dn_bufs: [qwen4_metal.BufferRef; 9] = [
         h_mid, ox_active, ox_offsets, inds, ox_num_active,
         moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
     ]
     oxil_dispatch_tiers(
         mut cmd, ctx, dn_bufs, 9u64, zinc_params, ox_indirect, num_tokens,
-        ["qwen4_oxil_down_pack256_m3", "qwen4_oxil_down_pack256_c2", "qwen4_oxil_down_pack256_c1"],
-        [12u64, 36u64, 60u64],
-        [2u64, 2u64, 4u64],
+        ["qwen4_oxil_down_pack256_m5", "qwen4_oxil_down_pack256_m3", "qwen4_oxil_down_pack256_c2", "qwen4_oxil_down_pack256_c1"],
+        [12u64, 36u64, 60u64, 84u64],
+        [4u64, 4u64, 2u64, 4u64],
     )?
 
-    // Stage 5: Vectorized 8-expert weighted sum + optional shared expert add.
+    // Stage 5: Vectorized 128-bit 8-expert weighted sum + optional shared expert add.
     cmd.set_pso(ctx, "qwen4_oxil_reduce_bf16")?
     cmd.set_bufs(0u64, [d_part, scores, shared_y, out_shgate, y])?
     cmd.set_bytes(5u64, zinc_params)?
-    cmd.dispatch_tg(2u64, t_u64, 1u64, 256u64, 1u64, 1u64)?
+    cmd.dispatch_tg(2u64, t_u64, 1u64, 128u64, 1u64, 1u64)?
 }
 
 /// Encodes OXIL 1-TG cross-stream deduplicated MoE + Shared Expert for `t_len` in `1..=32`.
@@ -261,6 +263,11 @@ priv fn oxil_free_bufs(bufs: [qwen4_metal.GpuBuffer]) needs { qwen4_metal.MetalS
 }
 
 @overflow(wrap)
+priv fn oxil_bf16_to_f32(h: u16) -> f32 {
+    f32.from_bits(h.to_u32() << 16u32)
+}
+
+@overflow(wrap)
 priv fn oxil_verify_bf16_parity(
     ox_buf: qwen4_metal.GpuBuffer, ref_buf: qwen4_metal.GpuBuffer, elems: u64, max_allowed_ulp: i32,
 ) -> (i32, u64) needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_metal.MetalError } {
@@ -272,6 +279,11 @@ priv fn oxil_verify_bf16_parity(
     let max_ulp: i32 = 0i32
     let exact_cnt: u64 = 0u64
     let nonzero_cnt: u64 = 0u64
+    let max_abs: f64 = 0.0f64
+    let max_mag: f64 = 0.0f64
+    let dot: f64 = 0.0f64
+    let na2: f64 = 0.0f64
+    let nb2: f64 = 0.0f64
     for i in 0u64..elems {
         let ha = a[i]
         let hb = b[i]
@@ -280,8 +292,25 @@ priv fn oxil_verify_bf16_parity(
         let u = oxil_bf16_ulp_diff(ha, hb)
         if u == 0i32 { exact_cnt += 1u64 }
         if u > max_ulp { max_ulp = u }
+        let fa: f64 = oxil_bf16_to_f32(ha).to_f64()
+        let fb: f64 = oxil_bf16_to_f32(hb).to_f64()
+        let diff: f64 = if fa >= fb { fa - fb } else { fb - fa }
+        let mag: f64 = if fb >= 0.0f64 { fb } else { -fb }
+        if diff > max_abs { max_abs = diff }
+        if mag > max_mag { max_mag = mag }
+        dot += fa * fb
+        na2 += fa * fa
+        nb2 += fb * fb
     }
-    assert nonzero_cnt > 0u64 && max_ulp <= max_allowed_ulp
+    assert nonzero_cnt > 0u64
+    if max_allowed_ulp >= 0i32 {
+        assert max_ulp <= max_allowed_ulp
+    } else {
+        // MMA parity (`m5` simdgroup_half8x8): verify cos >= 0.99999 and bounded relative error (<= 1%).
+        let cos: f64 = dot / ((na2 * nb2).sqrt())
+        let rel_lim: f64 = if max_mag * 0.01f64 > 0.05f64 { max_mag * 0.01f64 } else { 0.05f64 }
+        assert cos >= 0.99999f64 && max_abs <= rel_lim
+    }
     (max_ulp, exact_cnt)
 }
 
@@ -342,7 +371,7 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
         let scratch = qwen4_metal.ScratchArena.new(ctx, 16u64 * 1024u64 * 1024u64)?
         defer scratch.free()
 
-        for t_len in [1u32, 2u32, 4u32, 8u32, 16u32, 32u32] {
+        for t_len in [1u32, 2u32, 4u32, 8u32, 12u32, 16u32, 32u32] {
             let elems: u64 = t_len.to_u64() * 2048u64
             scratch.reset()
             let _guard = scratch.alloc(512u64)?
@@ -356,7 +385,7 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
             encode_moe_impl(mut cmd_a, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .GpuFused, .ZincPairs)?
             assert scratch.offset == entry_mark
             let _ = cmd_a.commit_and_wait()?
-            let fused_lim: i32 = if t_len >= 8u32 && t_len <= 16u32 { 8i32 } else { 1i32 }
+            let fused_lim: i32 = if t_len >= 5u32 { -1i32 } else { 0i32 }
             let (max_ulp_a, exact_a) = oxil_verify_bf16_parity(ox_out, zn_out, elems, fused_lim)?
             assert exact_a > 0u64
 
@@ -368,7 +397,7 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
             encode_moe_impl(mut cmd_b, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .AnePregated { shared_y: ane_buf.as_ref() }, .ZincPairs)?
             assert scratch.offset == entry_mark
             let _ = cmd_b.commit_and_wait()?
-            let (max_ulp_b, exact_b) = oxil_verify_bf16_parity(ox_out, zn_out, elems, 1i32)?
+            let (max_ulp_b, exact_b) = oxil_verify_bf16_parity(ox_out, zn_out, elems, if t_len >= 5u32 { -1i32 } else { 0i32 })?
             std.sys.Stdio.eprintln(
                 "oxil_moe_pack256 vs zinc_v3 T=$t_len: gpu_fused(max_ulp=$max_ulp_a, 0ulp=$exact_a/$elems) ane_pregated(max_ulp=$max_ulp_b, 0ulp=$exact_b/$elems) peak_scratch=${scratch.peak_offset}B",
             )
@@ -383,7 +412,7 @@ test "live metal GPU: encode_oxil_moe_pack256 vs Zinc v3 parity (T=2,4,8,16 + T=
         encode_moe_impl(mut cmd_r, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), 8u32, .RoutedOnly, .ZincPairs)?
         assert scratch.offset == 0u64
         let _ = cmd_r.commit_and_wait()?
-        let (max_ulp_r, exact_r) = oxil_verify_bf16_parity(ox_out, zn_out, 8u64 * 2048u64, 1i32)?
+        let (max_ulp_r, exact_r) = oxil_verify_bf16_parity(ox_out, zn_out, 8u64 * 2048u64, -1i32)?
         std.sys.Stdio.eprintln("oxil_moe_pack256 vs zinc_v3 T=8 routed_only: max_ulp=$max_ulp_r 0ulp=$exact_r/${8u64 * 2048u64}")
 
         scratch.reset()
@@ -457,7 +486,7 @@ test "live metal GPU: count-specialized OXIL PSOs, affine24 0-ULP parity, and T=
                 }
             }
 
-            for t_len in [1u32, 4u32, 8u32, 16u32] {
+            for t_len in [1u32, 4u32, 8u32, 12u32, 16u32] {
                 let elems: u64 = t_len.to_u64() * 2048u64
                 scratch.reset()
                 ox_out.zero_cpu()
@@ -466,8 +495,9 @@ test "live metal GPU: count-specialized OXIL PSOs, affine24 0-ULP parity, and T=
                 encode_oxil_moe_pack256_routed_only(mut cmd_chk, ctx, mut scratch, lw, x_buf.as_ref(), ox_out.as_ref(), t_len)?
                 encode_moe_impl(mut cmd_chk, ctx, mut scratch, lw, x_buf.as_ref(), zn_out.as_ref(), t_len, .RoutedOnly, .ZincPairs)?
                 let _ = cmd_chk.commit_and_wait()?
-                let (max_ulp, exact_cnt) = oxil_verify_bf16_parity(ox_out, zn_out, elems, 0i32)?
-                assert max_ulp == 0i32 && exact_cnt == elems
+                let lim: i32 = if dist == 1u32 && t_len >= 5u32 { -1i32 } else { 0i32 }
+                let (max_ulp, exact_cnt) = oxil_verify_bf16_parity(ox_out, zn_out, elems, lim)?
+                if lim == 0i32 { assert max_ulp == 0i32 && exact_cnt == elems }
 
                 for _w in 0u32..2u32 {
                     let c = ctx.begin_batch_concurrent()?
@@ -481,8 +511,8 @@ test "live metal GPU: count-specialized OXIL PSOs, affine24 0-ULP parity, and T=
                     let us = c.commit_and_wait()? * 1000.0f64
                     if us < best_us { best_us = us }
                 }
-                let (con_ulp, con_exact) = oxil_verify_bf16_parity(ox_out, zn_out, elems, 0i32)?
-                assert con_ulp == 0i32 && con_exact == elems
+                let (con_ulp, con_exact) = oxil_verify_bf16_parity(ox_out, zn_out, elems, lim)?
+                if lim == 0i32 { assert con_ulp == 0i32 && con_exact == elems }
                 std.sys.Stdio.eprintln(
                     "oxil_bench[$label] T=$t_len: routed_best=${best_us.to_u64()}us 0ulp=$exact_cnt/$elems (mismatches=${elems - exact_cnt})",
                 )
