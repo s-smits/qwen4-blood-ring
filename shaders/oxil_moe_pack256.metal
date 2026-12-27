@@ -1,5 +1,7 @@
 #include "common.h"
 
+#pragma clang fp reassociate(off)
+
 // ============================================================================
 // OXIL 1-TG Cross-Stream MoE Route-Pack & Count-Specialized Q4 g64 Kernels
 // Metal 3.2, Apple7-compatible (zero Apple9-only bfloat MMA or Metal 4 ops).
@@ -69,9 +71,10 @@ static inline float2 ox_msb2_sb(float2 sb) {
 }
 
 static inline bfloat ox_bf16_swiglu(float g, float u) {
+    #pragma clang fp contract(off)
     const float gr = float(bfloat(g));
     const float ur = float(bfloat(u));
-    return bfloat((gr * (1.0f / (1.0f + precise::exp(-gr)))) * ur);
+    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
 }
 
 // Zero-I2F Apple7 half2 SWAR unpack of 8 Q4 nibbles into 2 half4 vectors (half the regs of float4).
@@ -207,7 +210,9 @@ static inline void ox_gu_2rows(
             if (EXACT || t < chunk) {
                 const device bfloat* xp = X + (x_off[t] + k_off);
                 const float4 x0 = q4_ld_bf16x4(xp + 0u), x1 = q4_ld_bf16x4(xp + 4u);
-                sx[t] = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+                float s = (x0.x + x0.y) + (x0.z + x0.w);
+                s += (x1.x + x1.y) + (x1.z + x1.w);
+                sx[t] = s;
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x0, x1, qg0[t], qu0[t], qg1[t], qu1[t]);
             }
         }
@@ -230,7 +235,10 @@ static inline void ox_gu_2rows(
             if (EXACT || t < chunk) {
                 const device bfloat* xp = X + (x_off[t] + k_off);
                 const float4 x2 = q4_ld_bf16x4(xp + 8u), x3 = q4_ld_bf16x4(xp + 12u);
-                sx[t] += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+                float s = sx[t];
+                s += (x2.x + x2.y) + (x2.z + x2.w);
+                s += (x3.x + x3.y) + (x3.z + x3.w);
+                sx[t] = s;
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, qg0[t], qu0[t], qg1[t], qu1[t]);
                 g0[t] += fma(sbg0.x, qg0[t], sbg0.y * sx[t]);
                 u0[t] += fma(sbu0.x, qu0[t], sbu0.y * sx[t]);
@@ -295,8 +303,8 @@ static inline void ox_gu_2rows_c1_gateskip(
 
     const float vg0 = simd_sum(g0), vg1 = simd_sum(g1);
     const float gr0 = float(bfloat(vg0)), gr1 = float(bfloat(vg1));
-    const float sg0 = gr0 * (1.0f / (1.0f + precise::exp(-gr0)));
-    const float sg1 = gr1 * (1.0f / (1.0f + precise::exp(-gr1)));
+    const float sg0 = gr0 * precise::divide(1.0f, 1.0f + precise::exp(-gr0));
+    const float sg1 = gr1 * precise::divide(1.0f, 1.0f + precise::exp(-gr1));
     const bool need0 = fabs(sg0) >= eps;
     const bool need1 = fabs(sg1) >= eps;
 
@@ -359,7 +367,9 @@ static inline void ox_down_4rows(
         if (EXACT || t < chunk) {
             const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
             const float4 x0 = q4_ld_bf16x4(hp + 0u), x1 = q4_ld_bf16x4(hp + 4u);
-            sx[t] = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            float s = (x0.x + x0.y) + (x0.z + x0.w);
+            s += (x1.x + x1.y) + (x1.z + x1.w);
+            sx[t] = s;
             ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x0, x1, q0[t], q1[t], q2[t], q3[t]);
         }
     }
@@ -371,7 +381,10 @@ static inline void ox_down_4rows(
         if (EXACT || t < chunk) {
             const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
             const float4 x2 = q4_ld_bf16x4(hp + 8u), x3 = q4_ld_bf16x4(hp + 12u);
-            sx[t] += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            float s = sx[t];
+            s += (x2.x + x2.y) + (x2.z + x2.w);
+            s += (x3.x + x3.y) + (x3.z + x3.w);
+            sx[t] = s;
             ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, q0[t], q1[t], q2[t], q3[t]);
             const float v0 = simd_sum(fma(sb0.x, q0[t], sb0.y * sx[t]));
             const float v1 = simd_sum(fma(sb1.x, q1[t], sb1.y * sx[t]));
@@ -411,7 +424,9 @@ static inline void ox_down_4rows_exp(
             if (t < chunk) {
                 const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
                 const float4 x0 = q4_ld_bf16x4(hp + 0u), x1 = q4_ld_bf16x4(hp + 4u);
-                sx[t] = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+                float s = (x0.x + x0.y) + (x0.z + x0.w);
+                s += (x1.x + x1.y) + (x1.z + x1.w);
+                sx[t] = s;
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x0, x1, q0[t], q1[t], q2[t], q3[t]);
             }
         }
@@ -422,7 +437,10 @@ static inline void ox_down_4rows_exp(
             if (t < chunk) {
                 const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
                 const float4 x2 = q4_ld_bf16x4(hp + 8u), x3 = q4_ld_bf16x4(hp + 12u);
-                sx[t] += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+                float s = sx[t];
+                s += (x2.x + x2.y) + (x2.z + x2.w);
+                s += (x3.x + x3.y) + (x3.z + x3.w);
+                sx[t] = s;
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, q0[t], q1[t], q2[t], q3[t]);
             }
         }
@@ -452,6 +470,8 @@ static inline void ox_exact_topk8(
     thread float& out_maxval,
     thread float& out_normalizer
 ) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
     float ld[2][4];
     #pragma unroll
     for (uint s = 0u; s < 2u; ++s) {
@@ -484,7 +504,7 @@ static inline void ox_exact_topk8(
         n = simd_sum(n);
         lane_sum = (lane == s) ? n : lane_sum;
     }
-    const float normalizer = 1.0f / simd_sum(lane_sum);
+    const float normalizer = precise::divide(1.0f, simd_sum(lane_sum));
     out_maxval = maxval;
     out_normalizer = normalizer;
 
@@ -567,6 +587,7 @@ kernel void qwen4_oxil_route_pack_256(
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    #pragma clang fp contract(off)
     const uint T = params.num_tokens;
     if (T == 0u || T > 32u) {
         if (tid == 0u) {
@@ -628,7 +649,7 @@ kernel void qwen4_oxil_route_pack_256(
                 const float denom = float(bfloat(total));
                 #pragma unroll
                 for (uint j = 0u; j < 8u; ++j) {
-                    const float w = float(bfloat(sel_p[j] / denom));
+                    const float w = float(bfloat(precise::divide(sel_p[j], denom)));
                     raw_exp[tok * 8u + j] = sel_i[j];
                     if (prune_mode != 0u) {
                         raw_p[tok * 8u + j] = sel_p[j];
@@ -777,7 +798,7 @@ kernel void qwen4_oxil_route_pack_256(
                 #pragma unroll
                 for (uint j = 0u; j < 8u; ++j) {
                     const float p = raw_p[tid * 8u + j];
-                    out_scores[tid * 8u + j] = (p == 0.0f) ? 0.0f : float(bfloat(p / new_denom));
+                    out_scores[tid * 8u + j] = (p == 0.0f) ? 0.0f : float(bfloat(precise::divide(p, new_denom)));
                 }
             } else {
                 #pragma unroll
@@ -1247,6 +1268,7 @@ kernel void qwen4_oxil_reduce_bf16(
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint  tid   [[thread_index_in_threadgroup]]
 ) {
+    #pragma clang fp contract(off)
     const uint tok  = tgpig.y;
     const uint col4 = tgpig.x * 256u + tid;
     if (tok >= params.num_tokens || col4 >= 512u) {
