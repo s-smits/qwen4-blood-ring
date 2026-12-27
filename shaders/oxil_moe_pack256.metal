@@ -76,6 +76,22 @@ static inline bfloat ox_bf16_swiglu(float g, float u) {
     return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
 }
 
+// 128-bit aligned load of 8 BF16 elements -> two float4 vectors (halves LDG instructions on Apple7).
+static inline void ox_ld_bf16x8(const device bfloat* p, thread float4& v0, thread float4& v1) {
+    const uint4 q = *reinterpret_cast<const device uint4*>(p);
+    v0 = q4_u16x4_to_f4(as_type<ushort4>(q.xy));
+    v1 = q4_u16x4_to_f4(as_type<ushort4>(q.zw));
+}
+
+static inline float ox_load16_swar(const device bfloat* p, thread float4* xv) {
+    ox_ld_bf16x8(p + 0u, xv[0], xv[1]);
+    ox_ld_bf16x8(p + 8u, xv[2], xv[3]);
+    float s = ((xv[0].x + xv[0].y) + (xv[0].z + xv[0].w)) + ((xv[1].x + xv[1].y) + (xv[1].z + xv[1].w));
+    s += (xv[2].x + xv[2].y) + (xv[2].z + xv[2].w);
+    s += (xv[3].x + xv[3].y) + (xv[3].z + xv[3].w);
+    return s;
+}
+
 // Zero-I2F Apple7 half2 SWAR unpack of 8 Q4 nibbles into 2 half4 vectors (half the regs of float4).
 static inline void ox_unpack8_half(uint32_t w, thread half4& q0, thread half4& q1) {
     const half2 h04 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - 1024.0h;
@@ -207,8 +223,8 @@ static inline void ox_gu_2rows(
         #pragma unroll
         for (uint t = 0u; t < MAX_C; ++t) {
             if (EXACT || t < chunk) {
-                const device bfloat* xp = X + (x_off[t] + k_off);
-                const float4 x0 = q4_ld_bf16x4(xp + 0u), x1 = q4_ld_bf16x4(xp + 4u);
+                float4 x0, x1;
+                ox_ld_bf16x8(X + (x_off[t] + k_off), x0, x1);
                 sx[t] = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x0, x1, qg0[t], qu0[t], qg1[t], qu1[t]);
             }
@@ -230,8 +246,8 @@ static inline void ox_gu_2rows(
         #pragma unroll
         for (uint t = 0u; t < MAX_C; ++t) {
             if (EXACT || t < chunk) {
-                const device bfloat* xp = X + (x_off[t] + k_off);
-                const float4 x2 = q4_ld_bf16x4(xp + 8u), x3 = q4_ld_bf16x4(xp + 12u);
+                float4 x2, x3;
+                ox_ld_bf16x8(X + (x_off[t] + k_off + 8u), x2, x3);
                 sx[t] += (x2.x + x2.y) + (x2.z + x2.w);
                 sx[t] += (x3.x + x3.y) + (x3.z + x3.w);
                 ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, qg0[t], qu0[t], qg1[t], qu1[t]);
@@ -360,8 +376,8 @@ static inline void ox_down_4rows(
     #pragma unroll
     for (uint t = 0u; t < MAX_C; ++t) {
         if (EXACT || t < chunk) {
-            const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
-            const float4 x0 = q4_ld_bf16x4(hp + 0u), x1 = q4_ld_bf16x4(hp + 4u);
+            float4 x0, x1;
+            ox_ld_bf16x8(H + ulong(pos_base + t) * K + lane * 16u, x0, x1);
             sx[t] = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
             ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x0, x1, q0[t], q1[t], q2[t], q3[t]);
         }
@@ -372,8 +388,8 @@ static inline void ox_down_4rows(
     #pragma unroll
     for (uint t = 0u; t < MAX_C; ++t) {
         if (EXACT || t < chunk) {
-            const device bfloat* hp = H + ulong(pos_base + t) * K + lane * 16u;
-            const float4 x2 = q4_ld_bf16x4(hp + 8u), x3 = q4_ld_bf16x4(hp + 12u);
+            float4 x2, x3;
+            ox_ld_bf16x8(H + ulong(pos_base + t) * K + lane * 16u + 8u, x2, x3);
             sx[t] += (x2.x + x2.y) + (x2.z + x2.w);
             sx[t] += (x3.x + x3.y) + (x3.z + x3.w);
             ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, x2, x3, q0[t], q1[t], q2[t], q3[t]);
@@ -1209,39 +1225,65 @@ static inline void ox_down_entry(
     if (TIER == 1u) {
         const uint ts0 = sorted_slots[start];
         float4 xt0[4];
-        const float sx0 = q4_q4_load16_swar(H + ulong(start) * K + lane * 16u, xt0);
+        const float sx0 = ox_load16_swar(H + ulong(start) * K + lane * 16u, xt0);
         device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
         for (uint r = 0u; r < RPS; r += 4u) {
             const uint ro = r * 32u;
             const uint2 w0 = wd_p[ro + 0u], w1 = wd_p[ro + 32u], w2 = wd_p[ro + 64u], w3 = wd_p[ro + 96u];
+            half4 a0, a1, b0, b1, c0, c1, d0, d1;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            ox_unpack8_half(w0.x, a0, a1); ox_unpack8_half(w1.x, b0, b1);
+            ox_unpack8_half(w2.x, c0, c1); ox_unpack8_half(w3.x, d0, d1);
+            ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[0], xt0[1], s0, s1, s2, s3);
+
             const ulong sb_r = s0_base + r * GROUPS;
             const float2 sb0 = down_meta.load(sb_r +  0ul), sb1 = down_meta.load(sb_r +  8ul);
             const float2 sb2 = down_meta.load(sb_r + 16ul), sb3 = down_meta.load(sb_r + 24ul);
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            ox_dot16_4way_swar(w0, w1, w2, w3, xt0, sb0, sb1, sb2, sb3, sx0, d0, d1, d2, d3);
-            d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+
+            ox_unpack8_half(w0.y, a0, a1); ox_unpack8_half(w1.y, b0, b1);
+            ox_unpack8_half(w2.y, c0, c1); ox_unpack8_half(w3.y, d0, d1);
+            ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[2], xt0[3], s0, s1, s2, s3);
+
+            const float v0 = simd_sum(fma(sb0.x, s0, sb0.y * sx0));
+            const float v1 = simd_sum(fma(sb1.x, s1, sb1.y * sx0));
+            const float v2 = simd_sum(fma(sb2.x, s2, sb2.y * sx0));
+            const float v3 = simd_sum(fma(sb3.x, s3, sb3.y * sx0));
             if (lane == 0u) {
-                q4_st_bf16x4(dst0 + r, float4(d0, d1, d2, d3));
+                q4_st_bf16x4(dst0 + r, float4(v0, v1, v2, v3));
             }
         }
     } else if (TIER == 2u) {
         const uint ts0 = sorted_slots[start];
         const uint ts1 = sorted_slots[start + 1u];
         float4 xt0[4], xt1[4];
-        const float sx0 = q4_q4_load16_swar(H + ulong(start)      * K + lane * 16u, xt0);
-        const float sx1 = q4_q4_load16_swar(H + ulong(start + 1u) * K + lane * 16u, xt1);
+        const float sx0 = ox_load16_swar(H + ulong(start)      * K + lane * 16u, xt0);
+        const float sx1 = ox_load16_swar(H + ulong(start + 1u) * K + lane * 16u, xt1);
         device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
         device bfloat* dst1 = D_part + ulong(ts1) * N + row0;
         for (uint r = 0u; r < RPS; r += 4u) {
             const uint ro = r * 32u;
             const uint2 w0 = wd_p[ro + 0u], w1 = wd_p[ro + 32u], w2 = wd_p[ro + 64u], w3 = wd_p[ro + 96u];
+            half4 p0, p1, q0, q1, r0, r1, t0, t1;
+            float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            ox_unpack8_half(w0.x, p0, p1); ox_unpack8_half(w1.x, q0, q1);
+            ox_unpack8_half(w2.x, r0, r1); ox_unpack8_half(w3.x, t0, t1);
+            ox_dot8_4way(p0, p1, q0, q1, r0, r1, t0, t1, xt0[0], xt0[1], u0, u1, u2, u3);
+            ox_dot8_4way(p0, p1, q0, q1, r0, r1, t0, t1, xt1[0], xt1[1], v0, v1, v2, v3);
+
             const ulong sb_r = s0_base + r * GROUPS;
             const float2 sb0 = down_meta.load(sb_r +  0ul), sb1 = down_meta.load(sb_r +  8ul);
             const float2 sb2 = down_meta.load(sb_r + 16ul), sb3 = down_meta.load(sb_r + 24ul);
-            float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f, a2 = 0.0f, b2 = 0.0f, a3 = 0.0f, b3 = 0.0f;
-            ox_dot16_4x2_swar(w0, w1, w2, w3, xt0, sx0, xt1, sx1, sb0, sb1, sb2, sb3, a0, a1, a2, a3, b0, b1, b2, b3);
-            a0 = simd_sum(a0); b0 = simd_sum(b0); a1 = simd_sum(a1); b1 = simd_sum(b1);
-            a2 = simd_sum(a2); b2 = simd_sum(b2); a3 = simd_sum(a3); b3 = simd_sum(b3);
+
+            ox_unpack8_half(w0.y, p0, p1); ox_unpack8_half(w1.y, q0, q1);
+            ox_unpack8_half(w2.y, r0, r1); ox_unpack8_half(w3.y, t0, t1);
+            ox_dot8_4way(p0, p1, q0, q1, r0, r1, t0, t1, xt0[2], xt0[3], u0, u1, u2, u3);
+            ox_dot8_4way(p0, p1, q0, q1, r0, r1, t0, t1, xt1[2], xt1[3], v0, v1, v2, v3);
+
+            const float a0 = simd_sum(fma(sb0.x, u0, sb0.y * sx0)), b0 = simd_sum(fma(sb0.x, v0, sb0.y * sx1));
+            const float a1 = simd_sum(fma(sb1.x, u1, sb1.y * sx0)), b1 = simd_sum(fma(sb1.x, v1, sb1.y * sx1));
+            const float a2 = simd_sum(fma(sb2.x, u2, sb2.y * sx0)), b2 = simd_sum(fma(sb2.x, v2, sb2.y * sx1));
+            const float a3 = simd_sum(fma(sb3.x, u3, sb3.y * sx0)), b3 = simd_sum(fma(sb3.x, v3, sb3.y * sx1));
             if (lane == 0u) {
                 q4_st_bf16x4(dst0 + r, float4(a0, a1, a2, a3));
                 q4_st_bf16x4(dst1 + r, float4(b0, b1, b2, b3));
