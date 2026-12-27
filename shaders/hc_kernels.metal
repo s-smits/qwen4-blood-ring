@@ -540,7 +540,7 @@ static inline void hc_up_v5_mma(
     const half4 bi_h = half4(q4_ld_bf16x4(up_b + ulong(n0 + r) * 4ul) * 64.0f);
 
     uint4 p0 = W4[0u];
-    uint4 p1 = (BK == 128u) ? W4[1u] : uint4(0u);
+    uint4 p1 = (BK == 128u) ? W4[1u] : W4[4u];
 
     simdgroup_float8x8 acc[NM];
     #pragma clang loop unroll(full)
@@ -550,7 +550,6 @@ static inline void hc_up_v5_mma(
     const uint ac  = (BK == 128u) ? ((tid & 15u) << 3u) : ((tid & 7u) << 3u);
     threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(w_sg + r * BK_PAD + ((BK == 128u) ? (c * 32u) : (c * 16u)));
 
-    #pragma clang loop unroll(full)
     for (uint t = 0u; t < K_ITERS; ++t) {
         const uint k_base = t * BK;
         if (BK == 128u) {
@@ -579,10 +578,11 @@ static inline void hc_up_v5_mma(
 
         const uint g = (BK == 128u) ? (t * 2u + (c >> 1u)) : t;
         const half sa = sc_h[g], ba = bi_h[g];
-        wdst[0u] = fma(q4_q8_unpack4_h4(p0.x), sa, ba);
-        wdst[1u] = fma(q4_q8_unpack4_h4(p0.y), sa, ba);
-        wdst[2u] = fma(q4_q8_unpack4_h4(p0.z), sa, ba);
-        wdst[3u] = fma(q4_q8_unpack4_h4(p0.w), sa, ba);
+        const uint4 pw = (BK == 64u && (t & 1u) != 0u) ? p1 : p0;
+        wdst[0u] = fma(q4_q8_unpack4_h4(pw.x), sa, ba);
+        wdst[1u] = fma(q4_q8_unpack4_h4(pw.y), sa, ba);
+        wdst[2u] = fma(q4_q8_unpack4_h4(pw.z), sa, ba);
+        wdst[3u] = fma(q4_q8_unpack4_h4(pw.w), sa, ba);
         if (BK == 128u) {
             wdst[4u] = fma(q4_q8_unpack4_h4(p1.x), sa, ba);
             wdst[5u] = fma(q4_q8_unpack4_h4(p1.y), sa, ba);
@@ -591,9 +591,11 @@ static inline void hc_up_v5_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (t + 1u < K_ITERS) {
-            if (BK == 128u) { p0 = W4[8u]; p1 = W4[9u]; }
-            else            { p0 = W4[(t + 1u) * 4u]; }
+        if (BK == 128u) {
+            if (t == 0u) { p0 = W4[8u]; p1 = W4[9u]; }
+        } else {
+            if (t == 0u)      p0 = W4[8u];
+            else if (t == 1u) p1 = W4[12u];
         }
 
         #pragma clang loop unroll(full)
@@ -622,10 +624,10 @@ static inline void hc_up_v5_mma(
     if (tid < rows * 8u) {
         const uint m = tid >> 3u, hl = tid & 7u, h = h0 + hl, off = m * 8u + hl;
         const device bfloat* xnr = xn + ulong(m) * HC_K + h;
-        const float g0 = (1.0f / (1.0f + metal::exp(-out_all[0u * SG_STRIDE + off] * 0.015625f))) * float(xnr[0u * HC_H]);
-        const float g1 = (1.0f / (1.0f + metal::exp(-out_all[1u * SG_STRIDE + off] * 0.015625f))) * float(xnr[1u * HC_H]);
-        const float g2 = (1.0f / (1.0f + metal::exp(-out_all[2u * SG_STRIDE + off] * 0.015625f))) * float(xnr[2u * HC_H]);
-        const float g3 = (1.0f / (1.0f + metal::exp(-out_all[3u * SG_STRIDE + off] * 0.015625f))) * float(xnr[3u * HC_H]);
+        const float g0 = q4_sigmoid_fast(out_all[0u * SG_STRIDE + off] * 0.015625f) * float(xnr[0u * HC_H]);
+        const float g1 = q4_sigmoid_fast(out_all[1u * SG_STRIDE + off] * 0.015625f) * float(xnr[1u * HC_H]);
+        const float g2 = q4_sigmoid_fast(out_all[2u * SG_STRIDE + off] * 0.015625f) * float(xnr[2u * HC_H]);
+        const float g3 = q4_sigmoid_fast(out_all[3u * SG_STRIDE + off] * 0.015625f) * float(xnr[3u * HC_H]);
         mixed[ulong(m) * HC_H + h] = bfloat(((g0 + g1) + (g2 + g3)) * 0.25f);
     }
 }
