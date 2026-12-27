@@ -43,6 +43,36 @@ pub struct StageOutput {
     pub gpu_ms: f64,
 }
 
+/// Linear handle representing a submitted (in-flight or synchronous-fallback) worker forward pass.
+/// Must be consumed by `StageModel.forward_worker_finish` or `StageModel.forward_worker_abort`.
+pub linear struct WorkerInFlight {
+    priv handle: Option<qwen4_metal.InFlightHandle>,
+    priv early_cbs: Vec<qwen4_metal.ObjcHandle> = [],
+    priv sync_out: Option<StageOutput> = .None,
+    pub batch: u32,
+    pub seq_len: u32,
+    pub h_offset: u64,
+    pub h_elems: u64,
+    pub bank: u8,
+    pub slot_used: bool,
+    pub prior_ms: f64,
+    pub layer_start: u64,
+    pub layer_end: u64,
+    pub is_verify: bool,
+}
+
+@inline(always)
+pub fn WorkerInFlight.is_async(inflight: WorkerInFlight) -> bool { inflight.handle.is_some() }
+
+/// Non-blocking completion probe (`true` for synchronous fallbacks or once GPU CB completes).
+@inline(always)
+pub fn WorkerInFlight.is_finished(inflight: WorkerInFlight) -> bool needs { qwen4_metal.MetalSys } {
+    match inflight.handle {
+        .Some(h) => h.is_finished(),
+        .None => true,
+    }
+}
+
 /// Output of Rank-0 `forward_coda_and_head` (BF16 logits + `raw_hidden` for MTP).
 pub struct CodaOutput {
     pub greedy_tokens: Vec<i32> = [],
@@ -101,6 +131,9 @@ pub linear struct StageModel {
     priv shortlist_ht_key: Vec<u32> = [],
     priv shortlist_ht_gen: Vec<u32> = [],
     priv shortlist_gen: u32 = 0u32,
+    priv scratch_bank1: Option<qwen4_metal.ScratchArena> = .None,
+    priv active_bank: u8 = 0u8,
+    priv bank_busy: [bool; 2] = [false, false],
 }
 
 pub fn mtp_full_vocab_from_env() -> bool needs { std.sys.Env } {
@@ -227,7 +260,14 @@ priv fn stage_complete_with_ane_chain(
 }
 priv fn stage_wait_early_cbs(early_cbs: [qwen4_metal.ObjcHandle]) -> f64 needs { qwen4_metal.MetalSys } fails { ModelError } {
     let total = 0.0f64
-    for h in early_cbs { total += try { qwen4_metal.wait_cmd(h)? } catch { err => fail ModelError.Metal { err } } }
+    let first_err: Option<qwen4_metal.MetalError> = .None
+    for h in early_cbs {
+        match (try qwen4_metal.wait_cmd(h)) {
+            .Ok(ms) => { total += ms },
+            .Err(err) => { if first_err.is_none() { first_err = .Some(err) } },
+        }
+    }
+    if first_err is .Some(err) { fail ModelError.Metal { err } }
     total
 }
 priv fn stage_drain_early_cbs_quiet(early_cbs: [qwen4_metal.ObjcHandle], ev: qwen4_metal.ObjcHandle, final_sig: u64) needs { qwen4_metal.MetalSys } {
@@ -831,11 +871,12 @@ pub fn StageModel.make_cache(m: StageModel) -> SequenceCache needs { std.Unsafe,
 pub fn StageModel.close(move m: StageModel)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let StageModel { ctx, weights, scratch, ple_store, ane, head_msb, shortlist_buf, .. } = move m
+    let StageModel { ctx, weights, scratch, scratch_bank1, ple_store, ane, head_msb, shortlist_buf, .. } = move m
     if shortlist_buf is .Some(b) { b.free() }
     if head_msb is .Some(b) { b.free() }
     if move ane is .Some(a) { a.close() }
     if move ple_store is .Some(p) { qwen4_ple.PleStore.close(move p) }
+    if move scratch_bank1 is .Some(sb1) { sb1.free() }
     scratch.free()
     weights.free(mut ctx)
     ctx.destroy()
@@ -1106,7 +1147,7 @@ priv fn stage_run_layers(
     let persistent_branch = stage_alloc_scratch(mut m.scratch, rows_u64 * h_dim * 2u64)?
     let persistent_inj = stage_alloc_scratch(mut m.scratch, rows_u64 * hc_cnt * 2u64)?
     let loop_mark = m.scratch.offset
-    let rewind_per_layer = total_rows > 16u32
+    let rewind_per_layer = total_rows > 16u32 || (m.scratch.buf.len <= 16u64 * 1_048_576u64 && total_rows > 4u32)
 
     let ane_prefill_active = !m.trace_ops && match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
     let ane_decode_active = !ane_prefill_active && !m.trace_ops
@@ -1295,12 +1336,67 @@ pub fn StageModel.forward_prelude_and_layers(
     m.forward_worker(mut caches, tokens_opt, h_in_opt, ple_emb_opt, batch, seq_len, is_verify, [], .None)?
 }
 
+pub fn StageModel.can_pipeline_worker(m: StageModel, batch: u32, seq_len: u32) -> bool {
+    if m.trace_ops || batch == 0u32 || seq_len == 0u32 || m.weights.manifest.has_head || m.weights.manifest.has_mtp {
+        return false
+    }
+    let total_rows = batch.to_u64() * seq_len.to_u64()
+    if total_rows > 16u64 { return false }
+    let ane_active = match m.ane {
+        .Some(a) => a.active_for_prefill(batch, seq_len) || a.active_for_decode(total_rows.to_u32()),
+        .None => false,
+    }
+    !ane_active
+}
+
+pub fn StageModel.has_scratch_bank1(m: StageModel) -> bool { m.scratch_bank1.is_some() }
+
+pub fn StageModel.scratch_bank1_bytes(m: StageModel) -> u64 {
+    match m.scratch_bank1 { .Some(b1) => b1.buf.len, .None => 0u64 }
+}
+
+/// Lazily allocates the Bank-1 decode scratch arena (`16 MiB` on 8 GB hosts, `32 MiB` on 16 GB hosts).
+pub fn StageModel.try_ensure_scratch_bank1(mut m: StageModel) -> bool needs { qwen4_metal.MetalSys } {
+    if m.scratch_bank1.is_some() { return true }
+    let cap = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+    match (try qwen4_metal.ScratchArena.new(m.ctx, cap)) {
+        .Ok(sa) => { m.scratch_bank1 = .Some(move sa); true },
+        .Err(_) => false,
+    }
+}
+
+priv fn stage_encode_worker_inputs(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    embed_opt: Option<QLinearWeights>, h_buf: qwen4_metal.BufferRef,
+    tokens_opt: Option<[i32]>, h_in_opt: Option<[u16]>, raw: [u8], slot: Option<qwen4_metal.GpuBuffer>,
+    total_rows: u32, rows_u64: u64, h_elems: u64,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    match (tokens_opt, h_in_opt) {
+        (.Some(toks), _) => {
+            if toks.len() < rows_u64 { fail ModelError.InvalidInput { msg: "tokens length ${toks.len()} < $rows_u64" } }
+            let .Some(embed_w) = embed_opt else { fail ModelError.MissingComponent { what: "StageWeights.embed_tokens" } }
+            let tok_buf = stage_alloc_scratch(mut scratch, rows_u64 * 4u64)?
+            stage_write_i32(scratch.buf, tok_buf.offset, toks[0u64..rows_u64])?
+            try { encode_embed(mut cmd, ctx, embed_w, tok_buf, h_buf, total_rows, true)? } catch { err => fail ModelError.Metal { err } }
+        },
+        (.None, .Some(h_in)) => {
+            if h_in.len() < h_elems { fail ModelError.InvalidInput { msg: "h_in length ${h_in.len()} < $h_elems" } }
+            match slot { .Some(buf) => stage_write_u16(buf, 0u64, h_in[0u64..h_elems])?, .None => stage_write_u16(scratch.buf, h_buf.offset, h_in[0u64..h_elems])? }
+        },
+        (.None, .None) => {
+            if raw.is_empty() { fail ModelError.InvalidInput { msg: "missing worker input" } }
+            try { match slot { .Some(buf) => buf.write_u8_slice(0u64, raw)?, .None => scratch.buf.write_u8_slice(h_buf.offset, raw)? } } catch { err => fail ModelError.Metal { err } }
+        },
+    }
+}
+
 pub fn StageModel.forward_worker(
     mut m: StageModel, mut caches: [SequenceCache],
     tokens_opt: Option<[i32]>, h_in_opt: Option<[u16]>, ple_emb_opt: Option<[u16]>,
     batch: u32, seq_len: u32, is_verify: bool, raw: [u8], slot: Option<qwen4_metal.GpuBuffer>,
 ) -> StageOutput needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     if batch == 0u32 || seq_len == 0u32 { return StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: 0.0f64 } }
+    if m.bank_busy[0u64] { fail ModelError.InvalidInput { msg: "forward_worker called while Bank-0 async step is in flight" } }
     if caches.len() != batch.to_u64() { fail ModelError.InvalidInput { msg: "caches.len() (${caches.len()}) != batch ($batch)" } }
     let (total_rows, rows_u64) = (batch * seq_len, (batch * seq_len).to_u64())
     let h_elems = rows_u64 * m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64()
@@ -1316,30 +1412,168 @@ pub fn StageModel.forward_worker(
 
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     if m.trace_ops { cmd.start_trace(m.ctx) }
-    let init_res = try {
-        match (tokens_opt, h_in_opt) {
-            (.Some(toks), _) => {
-                if toks.len() < rows_u64 { fail ModelError.InvalidInput { msg: "tokens length ${toks.len()} < $rows_u64" } }
-                let .Some(embed_w) = m.weights.embed_tokens else { fail ModelError.MissingComponent { what: "StageWeights.embed_tokens" } }
-                let tok_buf = stage_alloc_scratch(mut m.scratch, rows_u64 * 4u64)?
-                stage_write_i32(m.scratch.buf, tok_buf.offset, toks[0u64..rows_u64])?
-                try { encode_embed(mut cmd, m.ctx, embed_w, tok_buf, h_buf, total_rows, true)? } catch { err => fail ModelError.Metal { err } }
-            },
-            (.None, .Some(h_in)) => {
-                if h_in.len() < h_elems { fail ModelError.InvalidInput { msg: "h_in length ${h_in.len()} < $h_elems" } }
-                match slot { .Some(buf) => stage_write_u16(buf, 0u64, h_in[0u64..h_elems])?, .None => stage_write_u16(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])? }
-            },
-            (.None, .None) => {
-                if raw.is_empty() { fail ModelError.InvalidInput { msg: "missing worker input" } }
-                try { match slot { .Some(buf) => buf.write_u8_slice(0u64, raw)?, .None => m.scratch.buf.write_u8_slice(h_buf.offset, raw)? } } catch { err => fail ModelError.Metal { err } }
-            },
-        }
-    }
+    let init_res = try stage_encode_worker_inputs(
+        mut cmd, m.ctx, mut m.scratch, m.weights.embed_tokens, h_buf, tokens_opt, h_in_opt, raw, slot, total_rows, rows_u64, h_elems,
+    )
     if init_res is .Err(e) { cmd.discard(); fail e }
     let prelude_end = m.weights.manifest.prelude.len()
     let (cmd_done, _, _, prior_ms, early_cbs, ane_chain) = stage_run_layers(mut m, mut caches, move cmd, h_buf, pos_ids_buf, ple_buf_opt, batch, seq_len, is_verify, false, 0u64, prelude_end)?
     let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd_done, move early_cbs, move ane_chain, 0u64, prelude_end, seq_len, is_verify, m.trace_ops)?
     StageOutput { hidden_bf16: if slot.is_some() { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }, batch, seq_len, gpu_ms: prior_ms + fin_ms }
+}
+
+/// Submits a worker stage forward pass asynchronously into Bank 0 or lazily-allocated Bank 1
+/// when `allow_async && can_pipeline_worker(batch, seq_len)` holds (enabling zero-bubble depth-2
+/// GPU overlap across disjoint `SequenceCache` batches), or falls back transparently to
+/// synchronous `forward_worker` when non-pipelinable (prefill, `trace_ops`, ANE-active, or >128K ctx).
+pub fn StageModel.forward_worker_submit(
+    mut m: StageModel, mut caches: [SequenceCache],
+    tokens_opt: Option<[i32]>, h_in_opt: Option<[u16]>, ple_emb_opt: Option<[u16]>,
+    batch: u32, seq_len: u32, is_verify: bool, raw: [u8], slot: Option<qwen4_metal.GpuBuffer>,
+    allow_async: bool,
+) -> WorkerInFlight needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
+    if batch == 0u32 || seq_len == 0u32 {
+        return WorkerInFlight {
+            handle: .None, sync_out: .Some(StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: 0.0f64 }),
+            batch, seq_len, h_offset: 0u64, h_elems: 0u64, bank: 0u8, slot_used: slot.is_some(),
+            prior_ms: 0.0f64, layer_start: 0u64, layer_end: 0u64, is_verify,
+        }
+    }
+    if caches.len() != batch.to_u64() { fail ModelError.InvalidInput { msg: "caches.len() (${caches.len()}) != batch ($batch)" } }
+
+    let needs_large_scratch = false
+    if m.scratch.buf.len < m.scratch_bytes {
+        let max_decode_past = 131_072u32 + KV_GROW_STEP
+        for cache in caches { if cache.offset > max_decode_past { needs_large_scratch = true; break } }
+    }
+    let want_async = allow_async && !needs_large_scratch && m.can_pipeline_worker(batch, seq_len)
+    if !want_async {
+        let out = m.forward_worker(mut caches, tokens_opt, h_in_opt, ple_emb_opt, batch, seq_len, is_verify, raw, slot)?
+        return WorkerInFlight {
+            handle: .None, sync_out: .Some(move out), batch, seq_len,
+            h_offset: 0u64, h_elems: 0u64, bank: 0u8, slot_used: slot.is_some(),
+            prior_ms: 0.0f64, layer_start: 0u64, layer_end: 0u64, is_verify,
+        }
+    }
+
+    let (total_rows, rows_u64) = (batch * seq_len, (batch * seq_len).to_u64())
+    let h_elems = rows_u64 * m.weights.config.hc_count.to_u64() * m.weights.config.hidden_size.to_u64()
+    let h_bytes = h_elems * 2u64
+    if !raw.is_empty() && (raw.len() != h_bytes || tokens_opt.is_some() || h_in_opt.is_some()) { fail ModelError.InvalidInput { msg: "invalid raw activation length or conflicting inputs" } }
+    if slot is .Some(buf) && buf.len < h_bytes { fail ModelError.InvalidInput { msg: "invalid shared activation slot" } }
+
+    let target_bank: u8 = if !m.bank_busy[0u64] {
+        0u8
+    } else if !m.bank_busy[1u64] {
+        1u8
+    } else {
+        fail ModelError.InvalidInput { msg: "both decode scratch banks are already in flight" }
+    }
+    if target_bank == 1u8 && !m.try_ensure_scratch_bank1() {
+        let req_bytes = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+        fail ModelError.Metal { err: qwen4_metal.MetalError.BufferAllocFailed { bytes: req_bytes } }
+    }
+
+    // Swap Bank 1 into `m.scratch` for the duration of encoding; defer restores Bank 0 on every exit.
+    let swapped_bank1 = false
+    if target_bank == 1u8 {
+        let .Some(b1) = std.mem.replace(mut m.scratch_bank1, .None) else {
+            fail ModelError.MissingComponent { what: "StageModel.scratch_bank1" }
+        }
+        let b0 = std.mem.replace(mut m.scratch, move b1)
+        m.scratch_bank1 = .Some(move b0)
+        swapped_bank1 = true
+    }
+    defer {
+        if swapped_bank1 {
+            if std.mem.replace(mut m.scratch_bank1, .None) is .Some(b0) {
+                let b1 = std.mem.replace(mut m.scratch, move b0)
+                m.scratch_bank1 = .Some(move b1)
+            }
+        }
+    }
+
+    stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify, m.is_8gb_host)?
+    m.scratch.reset()
+    let h_buf = match slot { .Some(buf) => buf.slice(0u64, h_bytes), .None => stage_alloc_scratch(mut m.scratch, h_bytes)? }
+    let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, [], rows_u64, false)?
+    let ple_buf_opt = stage_prepare_ple_embeddings(mut m.ple_store, m.weights.manifest.has_ple, m.weights.config.hidden_size.to_u64(), mut m.scratch, mut caches, tokens_opt, ple_emb_opt, batch, seq_len, is_verify)?
+
+    let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
+    let init_res = try stage_encode_worker_inputs(
+        mut cmd, m.ctx, mut m.scratch, m.weights.embed_tokens, h_buf, tokens_opt, h_in_opt, raw, slot, total_rows, rows_u64, h_elems,
+    )
+    if init_res is .Err(e) { cmd.discard(); fail e }
+    let prelude_end = m.weights.manifest.prelude.len()
+    let (cmd_done, _, _, prior_ms, early_cbs, ane_chain) = stage_run_layers(
+        mut m, mut caches, move cmd, h_buf, pos_ids_buf, ple_buf_opt, batch, seq_len, is_verify, false, 0u64, prelude_end,
+    )?
+    if !ane_chain.is_empty() {
+        let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd_done, move early_cbs, move ane_chain, 0u64, prelude_end, seq_len, is_verify, m.trace_ops)?
+        let hidden_bf16 = if slot.is_some() { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }
+        return WorkerInFlight {
+            handle: .None,
+            sync_out: .Some(StageOutput { hidden_bf16: move hidden_bf16, batch, seq_len, gpu_ms: prior_ms + fin_ms }),
+            batch, seq_len, h_offset: h_buf.offset, h_elems, bank: target_bank, slot_used: slot.is_some(),
+            prior_ms: 0.0f64, layer_start: 0u64, layer_end: prelude_end, is_verify,
+        }
+    }
+
+    let handle = qwen4_metal.InFlightHandle.from_cmd(qwen4_metal.commit_async(move cmd_done))
+    m.active_bank = target_bank
+    m.bank_busy[target_bank.to_u64()] = true
+    WorkerInFlight {
+        handle: .Some(move handle), early_cbs: move early_cbs, sync_out: .None,
+        batch, seq_len, h_offset: h_buf.offset, h_elems, bank: target_bank,
+        slot_used: slot.is_some(), prior_ms, layer_start: 0u64, layer_end: prelude_end, is_verify,
+    }
+}
+
+/// Awaits an in-flight worker stage CB, applies post-wait GDN/QSA cache exchanges, reads `hidden_bf16`
+/// from the submitted scratch bank (when `!slot_used`), and releases the bank.
+pub fn StageModel.forward_worker_finish(
+    mut m: StageModel, mut caches: [SequenceCache], move inflight: WorkerInFlight,
+) -> StageOutput needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let WorkerInFlight {
+        handle, early_cbs, sync_out, batch, seq_len, h_offset, h_elems,
+        bank, slot_used, prior_ms, layer_start, layer_end, is_verify,
+    } = move inflight
+    let .Some(h) = move handle else {
+        stage_drain_early_cbs_quiet(early_cbs.view_of(), qwen4_metal.ObjcHandle.zero(), 0u64)
+        return match move sync_out {
+            .Some(out) => move out,
+            .None => StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: prior_ms },
+        }
+    }
+    let bank_idx = bank.to_u64()
+    let ecbs = move early_cbs
+    defer {
+        stage_drain_early_cbs_quiet(ecbs.view_of(), qwen4_metal.ObjcHandle.zero(), 0u64)
+        if bank_idx < 2u64 { m.bank_busy[bank_idx] = false }
+    }
+    let tail_ms = try { h.wait()? } catch { err => fail ModelError.Metal { err } }
+    let ecbs_done = std.mem.replace(mut ecbs, [])
+    let early_ms = stage_wait_early_cbs(ecbs_done.view_of())?
+    stage_finalize_layers(m.ctx, mut caches, layer_start, layer_end, seq_len, is_verify)?
+    let hidden_bf16: Vec<u16> = if slot_used {
+        []
+    } else if bank == 1u8 {
+        let .Some(b1) = m.scratch_bank1 else { fail ModelError.MissingComponent { what: "StageModel.scratch_bank1" } }
+        stage_read_u16(b1.buf, h_offset, h_elems)?
+    } else {
+        stage_read_u16(m.scratch.buf, h_offset, h_elems)?
+    }
+    StageOutput { hidden_bf16: move hidden_bf16, batch, seq_len, gpu_ms: prior_ms + early_ms + tail_ms }
+}
+
+/// Infallible abort/teardown helper: waits for GPU completion on all CBs referenced by `inflight`,
+/// releases them safely (zero UAF), and clears the bank busy flag.
+pub fn StageModel.forward_worker_abort(mut m: StageModel, move inflight: WorkerInFlight) needs { qwen4_metal.MetalSys } {
+    let WorkerInFlight { handle, early_cbs, bank, .. } = move inflight
+    let had_handle = handle.is_some()
+    if move handle is .Some(h) { h.abort() }
+    stage_drain_early_cbs_quiet(early_cbs.view_of(), qwen4_metal.ObjcHandle.zero(), 0u64)
+    if had_handle && bank.to_u64() < 2u64 { m.bank_busy[bank.to_u64()] = false }
 }
 
 pub fn StageModel.forward_coda_and_head(mut m: StageModel, mut caches: [SequenceCache], h_in: [u16], batch: u32, seq_len: u32, last_only_logits: bool) -> CodaOutput
@@ -2811,5 +3045,178 @@ test "MTP dynamic shortlist dedup skips static core, deduplicates, and resets in
         let got2: [i32; 1] = [0i32]
         buf.read_i32_slice(MTP_SHORTLIST_STATIC_LEN.to_u64() * 4u64, mut got2)?
         assert got2[0u64] == 60_000i32
+    }
+}
+
+priv fn stage_test_build_worker_4layer_dir(td: std.r#test.TempDir)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let cfg_json = """
+{"text_config":{"vocab_size":64,"hidden_size":2048,"num_hidden_layers":4,"hc_count":4,"hc_lowrank":256,"head_dim":256,"num_attention_heads":16,"num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":2048,"indexer_compress_ratio":4,"layer_types":["linear_attention","qwen_sparse_attention","linear_attention","qwen_sparse_attention"],"ple_layer_ids":[],"eos_token_id":[248044]}}
+"""
+    let manifest_json = """
+{"rank":1,"topology":"F","prelude":[0,1,2,3],"coda":[],"has_embed":false,"has_head":false,"has_mtp":false,"has_ple":false,"rmsnorm_ones_centered":false}
+"""
+    let w = StageTestWeights { header: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), size: 0u64 }
+    w.header.push_byte('{')
+    for li in 0u32..4u32 {
+        let lp = "language_model.model.layers.$li"
+        let wf = (0x03u32 + li * 2u32).to_u8()
+        stage_test_append_hc(mut w, "$lp.attn_hyper_connection", true, wf, 0x38u8)
+        stage_test_append_hc(mut w, "$lp.mlp_hyper_connection", true, wf + 1u8, 0x38u8)
+        if (li & 1u32) == 0u32 {
+            for (name, n, k, d) in [("in_proj_qkv", 8192u32, 2048u32, 0u8), ("in_proj_z", 4096u32, 2048u32, 1u8), ("in_proj_b", 32u32, 2048u32, 2u8), ("in_proj_a", 32u32, 2048u32, 3u8), ("out_proj", 2048u32, 4096u32, 1u8)] {
+                stage_test_append_ql(mut w, "$lp.linear_attn.$name", 0u32, n, k, 8u32, 64u32, wf + d, 0x39u8)
+            }
+            for (name, shape, bytes) in [("conv1d.weight", "[8192,4,1]", 65536u64), ("A_log", "[32]", 64u64), ("dt_bias", "[32]", 64u64), ("norm.weight", "[128]", 256u64)] {
+                stage_test_append_raw(mut w, "$lp.linear_attn.$name", "BF16", shape, bytes, 0x3Cu8)
+            }
+        } else {
+            stage_test_append_qsa(mut w, "$lp.self_attn", wf, 0x39u8, 0x3Cu8)
+        }
+        stage_test_append_moe(mut w, "$lp.mlp", 0x11u8 + li.to_u8(), 0x38u8, 0x07u8 + li.to_u8(), 0x39u8)
+    }
+    stage_test_write_dir(td, cfg_json, manifest_json, mut w)?
+    // Rename rank0_weights.safetensors -> rank1_weights.safetensors for rank 1 worker manifest.
+    std.sys.Fs.rename(td.join("rank0_weights.safetensors")?, td.join("rank1_weights.safetensors")?)?
+}
+
+priv fn stage_test_make_h(seed: u64, rows: u64) -> Vec<u16> {
+    let n = rows * 8192u64
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        out.push(f32_to_bf16_rne((((i * 13u64 + seed * 37u64 + 7u64) % 89u64).to_f32() - 44.0f32) * 0.008f32))
+    }
+    move out
+}
+
+priv fn stage_test_run_depth2_pair(
+    mut m: StageModel, mut ca: [SequenceCache], mut cb: [SequenceCache],
+    ha: [u16], hb: [u16], seq_len: u32, is_verify: bool,
+    slot_a: Option<qwen4_metal.GpuBuffer>, slot_b: Option<qwen4_metal.GpuBuffer>,
+) -> (StageOutput, StageOutput, u8, u8)
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError }
+{
+    let ia = m.forward_worker_submit(mut ca, .None, .Some(ha), .None, 1u32, seq_len, is_verify, [], slot_a, true)?
+    let ib = match (try m.forward_worker_submit(mut cb, .None, .Some(hb), .None, 1u32, seq_len, is_verify, [], slot_b, true)) {
+        .Ok(x) => move x,
+        .Err(e) => { m.forward_worker_abort(move ia); fail e },
+    }
+    assert ia.is_async() && ib.is_async() && ia.bank != ib.bank
+    let (ba, bb) = (ia.bank, ib.bank)
+    let pa = match (try m.forward_worker_finish(mut ca, move ia)) {
+        .Ok(o) => move o,
+        .Err(e) => { m.forward_worker_abort(move ib); fail e },
+    }
+    let pb = m.forward_worker_finish(mut cb, move ib)?
+    (move pa, move pb, ba, bb)
+}
+
+test "live metal GPU: StageModel depth-2 forward_worker_submit/finish 0-ULP parity (decode, verify+rollback, slot, lazy bank1, abort)" {
+    provide {
+        std.Unsafe, std.sys.Host, std.os.Libc, std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_stage_depth2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sdir = model_test_shader_dir("embed_ple_mtp.metal")
+        stage_test_build_worker_4layer_dir(td)?
+
+        let m = StageModel.load(td.path(), sdir, 1u32, KV_MODE_Q8, "off", 32u64)?
+        errdefer { StageModel.close(move m) }
+
+        // 1. Eligibility checks & initial lazy Bank-1 state.
+        assert m.can_pipeline_worker(1u32, 1u32) && m.can_pipeline_worker(4u32, 4u32) && m.can_pipeline_worker(2u32, 1u32)
+        assert !m.can_pipeline_worker(0u32, 1u32) && !m.can_pipeline_worker(1u32, 0u32)
+        assert !m.can_pipeline_worker(1u32, 17u32) && !m.can_pipeline_worker(5u32, 4u32)
+        m.trace_ops = true; assert !m.can_pipeline_worker(1u32, 1u32); m.trace_ops = false
+        assert !m.has_scratch_bank1() && m.scratch_bank1_bytes() == 0u64
+
+        // 2. B=1 single-stream submit -> finish keeps Bank-1 unallocated (0 extra MiB at B=1).
+        let c_b1_ref: Vec<SequenceCache> = [m.make_cache()?]
+        let c_b1_pip: Vec<SequenceCache> = [m.make_cache()?]
+        defer { for c in move c_b1_ref { c.free_all() }; for c in move c_b1_pip { c.free_all() } }
+        let h_b1 = stage_test_make_h(1u64, 1u64)
+        let ref_b1 = m.forward_worker(mut c_b1_ref.view_of_mut(), .None, .Some(h_b1.view_of()), .None, 1u32, 1u32, false, [], .None)?
+        let inf_b1 = m.forward_worker_submit(mut c_b1_pip.view_of_mut(), .None, .Some(h_b1.view_of()), .None, 1u32, 1u32, false, [], .None, true)?
+        assert inf_b1.is_async() && inf_b1.bank == 0u8 && !m.has_scratch_bank1()
+        let pip_b1 = m.forward_worker_finish(mut c_b1_pip.view_of_mut(), move inf_b1)?
+        assert !m.has_scratch_bank1() && pip_b1.hidden_bf16 == ref_b1.hidden_bf16 && pip_b1.gpu_ms > 0.0f64
+
+        // 3. Depth-2 overlapped decode across 2 disjoint sequences (exercises early_cbs + Bank-0/Bank-1 ping-pong).
+        let ref_a: Vec<SequenceCache> = [m.make_cache()?]
+        let ref_b: Vec<SequenceCache> = [m.make_cache()?]
+        let pip_a: Vec<SequenceCache> = [m.make_cache()?]
+        let pip_b: Vec<SequenceCache> = [m.make_cache()?]
+        defer {
+            for c in move ref_a { c.free_all() }; for c in move ref_b { c.free_all() }
+            for c in move pip_a { c.free_all() }; for c in move pip_b { c.free_all() }
+        }
+
+        let exp_bank1 = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+        for step in 0u64..3u64 {
+            let ha = stage_test_make_h(10u64 + step * 2u64, 1u64)
+            let hb = stage_test_make_h(11u64 + step * 2u64, 1u64)
+            let ra = m.forward_worker(mut ref_a.view_of_mut(), .None, .Some(ha.view_of()), .None, 1u32, 1u32, false, [], .None)?
+            let rb = m.forward_worker(mut ref_b.view_of_mut(), .None, .Some(hb.view_of()), .None, 1u32, 1u32, false, [], .None)?
+            let (pa, pb, ba, bb) = stage_test_run_depth2_pair(mut m, mut pip_a.view_of_mut(), mut pip_b.view_of_mut(), ha.view_of(), hb.view_of(), 1u32, false, .None, .None)?
+            assert ba == 0u8 && bb == 1u8 && m.has_scratch_bank1() && m.scratch_bank1_bytes() == exp_bank1
+            assert pa.hidden_bf16 == ra.hidden_bf16 && pb.hidden_bf16 == rb.hidden_bf16
+        }
+
+        // 4. Zero-copy shared GpuBuffer slot-backed depth-2 overlap.
+        let slot0 = m.ctx.alloc_shared(8192u64 * 2u64)?; defer slot0.free()
+        let slot1 = m.ctx.alloc_shared(8192u64 * 2u64)?; defer slot1.free()
+        let hs0 = stage_test_make_h(40u64, 1u64)
+        let hs1 = stage_test_make_h(41u64, 1u64)
+        let rs0 = m.forward_worker(mut ref_a.view_of_mut(), .None, .Some(hs0.view_of()), .None, 1u32, 1u32, false, [], .None)?
+        let rs1 = m.forward_worker(mut ref_b.view_of_mut(), .None, .Some(hs1.view_of()), .None, 1u32, 1u32, false, [], .None)?
+        let (ps0, ps1, _, _) = stage_test_run_depth2_pair(mut m, mut pip_a.view_of_mut(), mut pip_b.view_of_mut(), hs0.view_of(), hs1.view_of(), 1u32, false, .Some(slot0.clone()), .Some(slot1.clone()))?
+        assert ps0.hidden_bf16.is_empty() && ps1.hidden_bf16.is_empty()
+        let got_s0 = Vec.filled<u16>(8192u64, 0u16); slot0.read_u16_slice(0u64, mut got_s0)?
+        let got_s1 = Vec.filled<u16>(8192u64, 0u16); slot1.read_u16_slice(0u64, mut got_s1)?
+        assert got_s0 == rs0.hidden_bf16 && got_s1 == rs1.hidden_bf16
+
+        // 5. Depth-2 speculative verify (L=3, is_verify=true) + partial rollback (keep=1) & full accept (keep=3) + post-commit decode parity.
+        let hva = stage_test_make_h(70u64, 3u64)
+        let hvb = stage_test_make_h(71u64, 3u64)
+        let rva = m.forward_worker(mut ref_a.view_of_mut(), .None, .Some(hva.view_of()), .None, 1u32, 3u32, true, [], .None)?
+        let rvb = m.forward_worker(mut ref_b.view_of_mut(), .None, .Some(hvb.view_of()), .None, 1u32, 3u32, true, [], .None)?
+        let (pva, pvb, _, _) = stage_test_run_depth2_pair(mut m, mut pip_a.view_of_mut(), mut pip_b.view_of_mut(), hva.view_of(), hvb.view_of(), 3u32, true, .None, .None)?
+        assert pva.hidden_bf16 == rva.hidden_bf16 && pvb.hidden_bf16 == rvb.hidden_bf16
+
+        m.commit_speculative(mut ref_a[0u64], 1u32, 3u32)?; m.commit_speculative(mut pip_a[0u64], 1u32, 3u32)?
+        m.commit_speculative(mut ref_b[0u64], 3u32, 3u32)?; m.commit_speculative(mut pip_b[0u64], 3u32, 3u32)?
+        let hpa = stage_test_make_h(80u64, 1u64)
+        let hpb = stage_test_make_h(81u64, 1u64)
+        let rpa = m.forward_worker(mut ref_a.view_of_mut(), .None, .Some(hpa.view_of()), .None, 1u32, 1u32, false, [], .None)?
+        let rpb = m.forward_worker(mut ref_b.view_of_mut(), .None, .Some(hpb.view_of()), .None, 1u32, 1u32, false, [], .None)?
+        let (ppa, ppb, _, _) = stage_test_run_depth2_pair(mut m, mut pip_a.view_of_mut(), mut pip_b.view_of_mut(), hpa.view_of(), hpb.view_of(), 1u32, false, .None, .None)?
+        assert ppa.hidden_bf16 == rpa.hidden_bf16 && ppb.hidden_bf16 == rpb.hidden_bf16
+        let (ma_r, ba_r) = m.snapshot_prefix_bytes(ref_a[0u64])?; let (ma_p, ba_p) = m.snapshot_prefix_bytes(pip_a[0u64])?
+        let (mb_r, bb_r) = m.snapshot_prefix_bytes(ref_b[0u64])?; let (mb_p, bb_p) = m.snapshot_prefix_bytes(pip_b[0u64])?
+        assert ma_r == ma_p && ba_r == ba_p && mb_r == mb_p && bb_r == bb_p
+
+        // 6. Synchronous fallback (allow_async=false) + forward_worker_abort clean drain & bank recovery.
+        let sync_inf = m.forward_worker_submit(mut pip_a.view_of_mut(), .None, .Some(hpa.view_of()), .None, 1u32, 1u32, false, [], .None, false)?
+        assert !sync_inf.is_async()
+        let sync_out = m.forward_worker_finish(mut pip_a.view_of_mut(), move sync_inf)?
+        assert sync_out.hidden_bf16.len() == 8192u64
+
+        let ab0 = m.forward_worker_submit(mut pip_a.view_of_mut(), .None, .Some(hpa.view_of()), .None, 1u32, 1u32, false, [], .None, true)?
+        let ab1 = match (try m.forward_worker_submit(mut pip_b.view_of_mut(), .None, .Some(hpb.view_of()), .None, 1u32, 1u32, false, [], .None, true)) {
+            .Ok(x) => move x,
+            .Err(e) => { m.forward_worker_abort(move ab0); fail e },
+        }
+        assert ab0.is_async() && ab1.is_async() && ab0.bank != ab1.bank
+        m.forward_worker_abort(move ab0)
+        m.forward_worker_abort(move ab1)
+        let after_ab = m.forward_worker_submit(mut pip_a.view_of_mut(), .None, .Some(hpa.view_of()), .None, 1u32, 1u32, false, [], .None, true)?
+        assert after_ab.is_async() && after_ab.bank == 0u8
+        let after_out = m.forward_worker_finish(mut pip_a.view_of_mut(), move after_ab)?
+        assert after_out.hidden_bf16.len() == 8192u64
+
+        m.close()
     }
 }

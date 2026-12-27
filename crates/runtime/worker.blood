@@ -1286,17 +1286,28 @@ priv fn wk_gather_and_commit_caches(
     (move batch_caches, move batch_rids, move err_msg)
 }
 
+priv fn wk_fail_step_rids(
+    mut w: PipelineWorker,
+    rids: [u32],
+    move caches: Vec<qwen4_model.SequenceCache>,
+    msg: str,
+) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
+    w.pipeliner.abort_all()
+    for bad_c in move caches { bad_c.free_all() }
+    for rid in rids { wk_evict_req(mut w, rid) }
+    w.stats.errors += 1u64
+    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] $msg")
+}
+
 priv fn wk_fail_step(
     mut w: PipelineWorker,
     items: [qwen4_wire.BatchItem],
     move caches: Vec<qwen4_model.SequenceCache>,
     msg: str,
 ) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    w.pipeliner.abort_all()
-    for bad_c in move caches { bad_c.free_all() }
-    for bi in items { wk_evict_req(mut w, bi.req_id) }
-    w.stats.errors += 1u64
-    std.sys.Stdio.eprintln("[rank${w.cfg.rank}] $msg")
+    let rids = Vec.with_capacity<u32>(items.len())
+    for bi in items { rids.push(bi.req_id) }
+    wk_fail_step_rids(mut w, rids.view_of(), move caches, msg)
 }
 
 priv fn wk_return_step_caches(
@@ -1360,12 +1371,92 @@ priv fn wk_emit_step_output(
     })
 }
 
-priv fn wk_run_stage_forward(
+priv struct JoinedTailMeta {
+    b1: u64,
+    b2: u64,
+    header: qwen4_wire.FrameHeader,
+    batch_items: Vec<qwen4_wire.BatchItem>,
+    meta: Vec<qwen4_wire.WireMeta>,
+    q_wait_ms: f64,
+}
+
+/// Linear state for an in-flight (or synchronous-fallback) GPU step owned by `PipelineWorker.run_loop`.
+/// Holds `caches` and `slot_a` strictly out of `caches_by_req` / `io_ring` until `forward_worker_finish`
+/// (or `forward_worker_abort`) waits for GPU completion.
+priv linear struct InFlightWorkerStep {
+    inflight: qwen4_model.WorkerInFlight,
+    caches: Vec<qwen4_model.SequenceCache>,
+    rids: Vec<u32>,
+    tomb_mask: u64,
+    is_batch: bool,
+    header: qwen4_wire.FrameHeader,
+    batch_items: Vec<qwen4_wire.BatchItem>,
+    meta: Vec<qwen4_wire.WireMeta>,
+    codec: qwen4_wire.WireMode,
+    slot_a: Option<u64>,
+    q_wait_a: f64,
+    submit_ns: u64,
+    joined_b: Option<JoinedTailMeta>,
+}
+
+/// Returns `true` iff `item` is a step frame whose `req_id`s are strictly disjoint from `in_flight_rids`.
+pub fn wk_rids_disjoint_item(in_flight_rids: [u32], item: WorkItem) -> bool {
+    let mtype = item.header.msg_type
+    if mtype == qwen4_wire.MSG_STEP_BATCH {
+        for bi in item.batch_items {
+            for r in in_flight_rids { if bi.req_id == r { return false } }
+        }
+        true
+    } else if mtype == qwen4_wire.MSG_STEP {
+        let rid = item.header.req_id
+        for r in in_flight_rids { if rid == r { return false } }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn wk_item_can_async(w: PipelineWorker, item: WorkItem) -> bool {
+    if item.decode_error.is_some() { return false }
+    let mtype = item.header.msg_type
+    if mtype == qwen4_wire.MSG_STEP {
+        if item.seq_len == 0u32 || (item.raw_h_len == 0u64 && item.tokens.is_none() && item.h_in.is_none()) {
+            return false
+        }
+        w.model.can_pipeline_worker(1u32, item.seq_len)
+    } else if mtype == qwen4_wire.MSG_STEP_BATCH {
+        let b_cnt = item.batch_items.len()
+        if b_cnt == 0u64 || b_cnt > 64u64 || item.seq_len == 0u32 || b_cnt != item.batch.to_u64() {
+            return false
+        }
+        w.model.can_pipeline_worker(item.batch, item.seq_len)
+    } else {
+        false
+    }
+}
+
+priv fn wk_can_overlap_with_pending(w: PipelineWorker, pending_rids: [u32], item: WorkItem) -> bool {
+    if !wk_item_can_async(w, item) { return false }
+    if !wk_rids_disjoint_item(pending_rids, item) { return false }
+    if w.model.scratch.buf.len < w.model.scratch_bytes {
+        let max_decode_past = 131_072u32 + qwen4_model.KV_GROW_STEP
+        if item.header.msg_type == qwen4_wire.MSG_STEP_BATCH {
+            for bi in item.batch_items {
+                if w.caches_by_req.get_view(bi.req_id) is .Some(c) && c.offset > max_decode_past { return false }
+            }
+        } else {
+            if w.caches_by_req.get_view(item.header.req_id) is .Some(c) && c.offset > max_decode_past { return false }
+        }
+    }
+    true
+}
+
+priv fn wk_submit_stage_forward(
     mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache],
     ring: WorkerIoRing, slot: Option<u64>, raw: [u8],
     toks: Option<Vec<i32>>, hidden: Option<Vec<u16>>, ple: Option<Vec<u16>>,
-    batch: u32, seq_len: u32, is_verify: bool,
-) -> (qwen4_model.StageOutput, f64)
+    batch: u32, seq_len: u32, is_verify: bool, allow_async: bool,
+) -> (qwen4_model.WorkerInFlight, u64)
     needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys }
     fails { qwen4_model.ModelError }
 {
@@ -1374,12 +1465,86 @@ priv fn wk_run_stage_forward(
     let p: Option<[u16]> = match ple { .Some(v) => .Some(v.view_of()), .None => .None }
     let buf: Option<qwen4_metal.GpuBuffer> = match slot { .Some(i) => .Some(ring.egress[i].clone()), .None => .None }
     let t_g0 = std.perf.now_ns()
-    let out = match (try model.forward_worker(mut caches, t, h, p, batch, seq_len, is_verify, raw, buf)) {
-        .Ok(o) => o,
+    let inflight = match (try model.forward_worker_submit(mut caches, t, h, p, batch, seq_len, is_verify, raw, buf, allow_async)) {
+        .Ok(inf) => move inf,
         .Err(e) => { if slot is .Some(i) { ring.return_egress_slot(i) }; fail e },
     }
-    let wall_gpu_ms = (std.perf.now_ns() - t_g0).to_f64() / 1_000_000.0f64
-    (move out, if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms })
+    (move inflight, t_g0)
+}
+
+/// Awaits `step`, handles zero-copy egress handoff / joined tail split + TX enqueue,
+/// runs optional prefix snapshot, and returns `caches` to `w.caches_by_req`.
+priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep)
+    needs { std.Unsafe, std.sys.Stdio, SysmonSys, qwen4_metal.MetalSys }
+{
+    let InFlightWorkerStep {
+        inflight, caches, rids, tomb_mask, is_batch, header, batch_items,
+        meta, codec, slot_a, q_wait_a, submit_ns, joined_b,
+    } = move step
+    let b_tot = rids.len()
+    let seq_len = inflight.seq_len
+    let fwd_res = try w.model.forward_worker_finish(mut caches.view_of_mut(), move inflight)
+    let wall_gpu_ms = (std.perf.now_ns() - submit_ns).to_f64() / 1_000_000.0f64
+    let out = match move fwd_res {
+        .Ok(o) => move o,
+        .Err(me) => {
+            if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }
+            wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_tot L=$seq_len): ${std.text.show(me)}")
+            return
+        },
+    }
+    let rep_gpu_ms = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
+    let stream_w = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
+
+    match move joined_b {
+        .Some(jb) => {
+            let row_elems = seq_len.to_u64() * stream_w.to_u64()
+            let row_bytes = row_elems * 2u64
+            // Copy batch `b`'s tail out of shared `sa` BEFORE handing `sa` to async TX.
+            let (a_vec, b_vec, slot_b): (Vec<u16>, Vec<u16>, Option<u64>) = match slot_a {
+                .Some(sa) => {
+                    let b_off = jb.b1 * row_bytes
+                    let sb = w.io_ring.split_egress_tail(sa, b_off, jb.b2 * row_bytes)
+                    let bv: Vec<u16> = if sb.is_some() { [] } else {
+                        let tmp = Vec.filled<u16>(jb.b2 * row_elems, 0u16)
+                        if (try w.io_ring.egress[sa].read_u16_slice(b_off, mut tmp)) is .Err(me) {
+                            w.io_ring.return_egress_slot(sa)
+                            wk_fail_step_rids(mut w, rids.view_of(), move caches, "Joined egress read error (B=$b_tot L=$seq_len): ${std.text.show(me)}")
+                            return
+                        }
+                        move tmp
+                    }
+                    ([], move bv, sb)
+                },
+                .None => {
+                    let h_all = out.hidden_bf16.view_of()
+                    (std.slice.to_vec(h_all[0u64..(jb.b1 * row_elems)]), std.slice.to_vec(h_all[(jb.b1 * row_elems)..(b_tot * row_elems)]), .None)
+                },
+            }
+            wk_emit_step_output(mut w, header, move batch_items, move a_vec, [jb.b1.to_u32(), seq_len, stream_w], codec, move meta, rep_gpu_ms, q_wait_a, slot_a)
+            wk_emit_step_output(mut w, jb.header, move jb.batch_items, move b_vec, [jb.b2.to_u32(), seq_len, stream_w], codec, move jb.meta, rep_gpu_ms, jb.q_wait_ms, slot_b)
+            w.stats.steps_batch += 2u64
+            wk_return_step_caches(mut w, move caches, rids.view_of(), tomb_mask)
+        },
+        .None => {
+            // Enqueue TX BEFORE prefix snapshot so host KV copy overlaps with wire TX + next rank GPU.
+            wk_emit_step_output(mut w, header, move batch_items, move out.hidden_bf16, [b_tot.to_u32(), seq_len, stream_w], codec, move meta, rep_gpu_ms, q_wait_a, slot_a)
+            if is_batch { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
+            if !is_batch && (header.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 {
+                match (try caches[0u64].snapshot_prefix()) {
+                    .Ok(snap) => { w.prefix_snaps.insert(header.req_id, move snap); w.stats.prefix_saves += 1u64 },
+                    .Err(ce) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${header.req_id}): ${std.text.show(ce)}"),
+                }
+            }
+            wk_return_step_caches(mut w, move caches, rids.view_of(), tomb_mask)
+        },
+    }
+}
+
+priv fn wk_drain_inflight(mut w: PipelineWorker, move pending_gpu: Option<InFlightWorkerStep>)
+    needs { std.Unsafe, std.sys.Stdio, SysmonSys, qwen4_metal.MetalSys }
+{
+    if move pending_gpu is .Some(step) { wk_drain_step(mut w, move step) }
 }
 
 priv fn wk_finish_prefix_restore(
@@ -1481,9 +1646,9 @@ priv fn wk_dispatch_control(
     } else { std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Ignoring unknown wire msg_type=$mtype req=$req_id") }
 }
 
-/// Dispatches a single `WorkItem` on the Dedicated Single GPU Thread.
-/// Unifies `MSG_STEP` (B=1) and `MSG_STEP_BATCH` (B=1..4) through one GPU execution path.
-pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
+/// Prepares and submits a single `WorkItem` on the Dedicated Single GPU Thread, returning
+/// `.Some(InFlightWorkerStep)` when GPU work was submitted (or `.None` for control/error/tombstone).
+priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, allow_async: bool) -> Option<InFlightWorkerStep>
     needs {
         std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
         SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
@@ -1503,11 +1668,11 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
 
     if decode_error is .Some(err_msg) {
         wk_fail_step(mut w, [qwen4_wire.BatchItem { req_id, step_id, aux }], [], "RX decode error (msg=$mtype req=$req_id): $err_msg")
-        return
+        return .None
     }
     if mtype != qwen4_wire.MSG_STEP && mtype != qwen4_wire.MSG_STEP_BATCH {
         wk_dispatch_control(mut w, hdr, move raw_payload, is_tail)
-        return
+        return .None
     }
 
     let is_batch = mtype == qwen4_wire.MSG_STEP_BATCH
@@ -1526,7 +1691,7 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     if invalid {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
         wk_fail_step(mut w, eff_items_v, [], "Invalid step frame (msg=$mtype items=$b_cnt batch=$item_batch L=$seq_len)")
-        return
+        return .None
     }
 
     let tomb_mask: u64 = 0u64
@@ -1540,14 +1705,14 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     if n_tomb == b_cnt {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
         w.stats.tombstone_drops += n_tomb
-        return
+        return .None
     }
 
     let (batch_caches, batch_rids, gather_err) = wk_gather_and_commit_caches(mut w, eff_items_v, tomb_mask)
     if gather_err is .Some(msg) {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
         wk_fail_step(mut w, eff_items_v, move batch_caches, msg)
-        return
+        return .None
     }
 
     let is_verify = ((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32
@@ -1556,33 +1721,43 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     let out_bytes = b_cnt * seq_len.to_u64() * stream_w.to_u64() * 2u64
     let slot: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, out_bytes) } else { .None }
 
-    let fwd_res = try wk_run_stage_forward(
+    let sub_res = try wk_submit_stage_forward(
         mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot,
         raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)],
-        tokens, h_in, pre_ple, b_cnt.to_u32(), seq_len, is_verify,
+        tokens, h_in, pre_ple, b_cnt.to_u32(), seq_len, is_verify, allow_async,
     )
     if has_raw_h {
         wk_rx_pool_return(w.rx_pool, move raw_payload)
         w.stats.raw_fast_rx_hits += 1u64
     }
 
-    match move fwd_res {
-        .Ok((out, rep_gpu_ms)) => {
-            // Enqueue TX BEFORE prefix snapshot so host KV copy overlaps with wire TX + next rank GPU.
+    match move sub_res {
+        .Ok((inflight, submit_ns)) => {
             let tx_items: Vec<qwen4_wire.BatchItem> = if is_batch { move batch_items } else { [] }
-            wk_emit_step_output(mut w, hdr, move tx_items, move out.hidden_bf16, [b_cnt.to_u32(), seq_len, stream_w], codec, move item_meta, rep_gpu_ms, q_wait_ms, slot)
-            if is_batch { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
-
-            if !is_batch && (flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 {
-                match (try batch_caches[0u64].snapshot_prefix()) {
-                    .Ok(snap) => { w.prefix_snaps.insert(req_id, move snap); w.stats.prefix_saves += 1u64 },
-                    .Err(ce) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=$req_id): ${std.text.show(ce)}"),
-                }
-            }
-            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), tomb_mask)
+            .Some(InFlightWorkerStep {
+                inflight: move inflight, caches: move batch_caches, rids: move batch_rids,
+                tomb_mask, is_batch, header: hdr, batch_items: move tx_items,
+                meta: move item_meta, codec, slot_a: slot, q_wait_a: q_wait_ms,
+                submit_ns, joined_b: .None,
+            })
         },
-        .Err(me) => wk_fail_step(mut w, eff_items_v, move batch_caches, "Forward error (msg=$mtype B=$b_cnt): ${std.text.show(me)}"),
+        .Err(me) => {
+            wk_fail_step(mut w, eff_items_v, move batch_caches, "Forward error (msg=$mtype B=$b_cnt): ${std.text.show(me)}")
+            .None
+        },
     }
+}
+
+/// Dispatches a single `WorkItem` synchronously on the Dedicated Single GPU Thread.
+/// Unifies `MSG_STEP` (B=1) and `MSG_STEP_BATCH` (B=1..4) through one GPU execution path.
+pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
+    needs {
+        std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+        SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    }
+{
+    let pending = w.submit_one(move item, false)
+    wk_drain_inflight(mut w, move pending)
 }
 
 /// Returns `true` if `item` is a decode or speculative verify `MSG_STEP_BATCH` (`L in 1..=4`)
@@ -1632,10 +1807,12 @@ priv fn wk_append_item_raw_bytes(item: WorkItem, mut dst: std.bytes.Bytes) {
     }
 }
 
-/// Runs TWO compatible already-queued decode/verify `MSG_STEP_BATCH` items through ONE single
-/// Metal `forward_worker` pass (sharing 1 weight read) with zero-alloc raw BF16 RX joining
+/// Submits TWO compatible already-queued decode/verify `MSG_STEP_BATCH` items through ONE single
+/// Metal `forward_worker_submit` pass (sharing 1 weight read) with zero-alloc raw BF16 RX joining
 /// and direct `WorkerIoRing` slice staging on raw egress.
-priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkItem, move b: WorkItem)
+priv fn PipelineWorker.submit_joined_pair(
+    mut w: PipelineWorker, move a: WorkItem, move b: WorkItem, allow_async: bool,
+) -> Option<InFlightWorkerStep>
     needs {
         std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
         SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
@@ -1663,7 +1840,7 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
         if a_has_raw { wk_rx_pool_return(w.rx_pool, move a.raw_payload) }
         if b_has_raw { wk_rx_pool_return(w.rx_pool, move b.raw_payload) }
         wk_fail_step(mut w, all_items.view_of(), move batch_caches, "Joined batch: $msg")
-        return
+        return .None
     }
 
     w.join_raw_scratch.clear()
@@ -1675,40 +1852,25 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
     let codec = resolve_outgoing_codec_for_transport(a.header.flags, w.cfg.rank, w.cfg.effective_is_tail_rank(), w.transport.is_usb4)
     let row_bytes = row_elems * 2u64
     let slot_a: Option<u64> = if codec is .Raw { wk_acquire_slot(w.io_ring, b_tot * row_bytes) } else { .None }
-    let fwd_res = try wk_run_stage_forward(
+    let sub_res = try wk_submit_stage_forward(
         mut w.model, mut batch_caches.view_of_mut(), w.io_ring, slot_a, w.join_raw_scratch.view_of(),
-        .None, .None, .None, b_tot.to_u32(), seq_len, is_verify,
+        .None, .None, .None, b_tot.to_u32(), seq_len, is_verify, allow_async,
     )
 
-    match move fwd_res {
-        .Ok((out, rep_gpu_ms)) => {
-            // Copy batch `b`'s tail out of shared `sa` BEFORE handing `sa` to async TX.
-            let (a_vec, b_vec, slot_b): (Vec<u16>, Vec<u16>, Option<u64>) = match slot_a {
-                .Some(sa) => {
-                    let b_off = b1 * row_bytes
-                    let sb = w.io_ring.split_egress_tail(sa, b_off, b2 * row_bytes)
-                    let bv: Vec<u16> = if sb.is_some() { [] } else {
-                        let tmp = Vec.filled<u16>(b2 * row_elems, 0u16)
-                        if (try w.io_ring.egress[sa].read_u16_slice(b_off, mut tmp)) is .Err(me) {
-                            w.io_ring.return_egress_slot(sa)
-                            wk_fail_step(mut w, all_items.view_of(), move batch_caches, "Joined egress read error (B=$b_tot L=$seq_len): ${std.text.show(me)}")
-                            return
-                        }
-                        move tmp
-                    }
-                    ([], move bv, sb)
-                },
-                .None => {
-                    let h_all = out.hidden_bf16.view_of()
-                    (std.slice.to_vec(h_all[0u64..(b1 * row_elems)]), std.slice.to_vec(h_all[(b1 * row_elems)..(b_tot * row_elems)]), .None)
-                },
-            }
-            wk_emit_step_output(mut w, a.header, move a.batch_items, move a_vec, [b1.to_u32(), seq_len, stream_w], codec, move a.meta, rep_gpu_ms, q_wait_a, slot_a)
-            wk_emit_step_output(mut w, b.header, move b.batch_items, move b_vec, [b2.to_u32(), seq_len, stream_w], codec, move b.meta, rep_gpu_ms, q_wait_b, slot_b)
-            w.stats.steps_batch += 2u64
-            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), 0u64)
+    match move sub_res {
+        .Ok((inflight, submit_ns)) => .Some(InFlightWorkerStep {
+            inflight: move inflight, caches: move batch_caches, rids: move batch_rids,
+            tomb_mask: 0u64, is_batch: true, header: a.header, batch_items: move a.batch_items,
+            meta: move a.meta, codec, slot_a, q_wait_a, submit_ns,
+            joined_b: .Some(JoinedTailMeta {
+                b1, b2, header: b.header, batch_items: move b.batch_items,
+                meta: move b.meta, q_wait_ms: q_wait_b,
+            }),
+        }),
+        .Err(me) => {
+            wk_fail_step(mut w, all_items.view_of(), move batch_caches, "Forward error (joined MSG_STEP_BATCH B=$b_tot L=$seq_len): ${std.text.show(me)}")
+            .None
         },
-        .Err(me) => wk_fail_step(mut w, all_items.view_of(), move batch_caches, "Forward error (joined MSG_STEP_BATCH B=$b_tot L=$seq_len): ${std.text.show(me)}"),
     }
 }
 
@@ -1718,9 +1880,82 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
         SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
     }
 {
-    let pending: Option<WorkItem> = .None
+    let pending_work: Option<WorkItem> = .None
+    let pending_gpu: Option<InFlightWorkerStep> = .None
+
     loop {
-        let item_opt: Option<WorkItem> = match std.mem.replace(mut pending, .None) {
+        if std.mem.replace(mut pending_gpu, .None) is .Some(pg) {
+            if !pg.inflight.is_async() {
+                wk_drain_step(mut w, move pg)
+                continue
+            }
+            let next_opt: Option<WorkItem> = match std.mem.replace(mut pending_work, .None) {
+                .Some(p) => .Some(move p),
+                .None => {
+                    let try_res = w.work_rx.try_recv()
+                    std.Result.ok(move try_res)
+                },
+            }
+            // When other sequences are live on this worker and GPU is still running step N,
+            // wait in short 100 us slices for staggered step N+1 arrivals so depth-2 overlap
+            // engages even across ring-staggered micro-batches (0.000 ms penalty at B=1).
+            if next_opt.is_none() && !w.caches_by_req.is_empty() {
+                while !wk_stop_requested(w.stop) && !pg.inflight.is_finished() {
+                    let r = w.work_rx.recv_timeout(100_000u64)
+                    if r is .Err(.Timeout) { continue }
+                    if r is .Err(.Closed) { break }
+                    next_opt = std.Result.ok(move r)
+                    break
+                }
+            }
+
+            match move next_opt {
+                .None => {
+                    // Queue empty (e.g. B=1) or step N already completed: drain step N immediately.
+                    wk_drain_step(mut w, move pg)
+                    continue
+                },
+                .Some(next_item) => {
+                    let can_ov = wk_can_overlap_with_pending(w, pg.rids.view_of(), next_item)
+                    let bank_ok = if can_ov {
+                        if pg.inflight.bank == 0u8 { w.model.try_ensure_scratch_bank1() } else { true }
+                    } else { false }
+
+                    if can_ov && bank_ok {
+                        // Submit step N+1 into the OTHER scratch bank BEFORE draining step N -> 0.000 ms GPU gap!
+                        let submitted_next: Option<InFlightWorkerStep> = if wk_item_join_candidate(w, next_item) {
+                            let j_res = w.work_rx.try_recv()
+                            if std.Result.ok(move j_res) is .Some(join_b) {
+                                let join_ok = wk_can_join_decode_batches(w, next_item, join_b)
+                                    && wk_rids_disjoint_item(pg.rids.view_of(), join_b)
+                                    && w.model.can_pipeline_worker(next_item.batch + join_b.batch, next_item.seq_len)
+                                if join_ok {
+                                    w.submit_joined_pair(move next_item, move join_b, true)
+                                } else {
+                                    pending_work = .Some(move join_b)
+                                    w.submit_one(move next_item, true)
+                                }
+                            } else {
+                                w.submit_one(move next_item, true)
+                            }
+                        } else {
+                            w.submit_one(move next_item, true)
+                        }
+                        wk_drain_step(mut w, move pg)
+                        wk_drain_inflight(mut w, std.mem.replace(mut pending_gpu, move submitted_next))
+                        continue
+                    } else {
+                        // Control frame, prefill, ANE-active, error, shared req_id, or Bank-1 OOM:
+                        // drain step N FIRST before touching caches or control state.
+                        wk_drain_step(mut w, move pg)
+                        pending_work = .Some(move next_item)
+                        continue
+                    }
+                },
+            }
+        }
+
+        let item_opt: Option<WorkItem> = match std.mem.replace(mut pending_work, .None) {
             .Some(p) => .Some(move p),
             .None => {
                 let recv_res = w.work_rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS)
@@ -1733,14 +1968,24 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker)
             },
         }
         let .Some(item) = move item_opt else { continue }
-        if wk_item_join_candidate(w, item) && w.work_rx.try_recv() is .Ok(next_item) {
-            if wk_can_join_decode_batches(w, item, next_item) {
-                w.dispatch_joined_pair(move item, move next_item)
-                continue
+        if wk_item_join_candidate(w, item) {
+            let j_res = w.work_rx.try_recv()
+            if std.Result.ok(move j_res) is .Some(next_item) {
+                if wk_can_join_decode_batches(w, item, next_item) {
+                    let allow_async = w.model.can_pipeline_worker(item.batch + next_item.batch, item.seq_len)
+                    wk_drain_inflight(mut w, std.mem.replace(mut pending_gpu, w.submit_joined_pair(move item, move next_item, allow_async)))
+                    continue
+                }
+                pending_work = .Some(move next_item)
             }
-            pending = .Some(move next_item)
         }
-        w.dispatch_one(move item)
+        let allow_async = wk_item_can_async(w, item)
+        wk_drain_inflight(mut w, std.mem.replace(mut pending_gpu, w.submit_one(move item, allow_async)))
+    }
+
+    wk_drain_inflight(mut w, move pending_gpu)
+    if move pending_work is .Some(leftover) && leftover.raw_h_len > 0u64 {
+        wk_rx_pool_return(w.rx_pool, move leftover.raw_payload)
     }
 }
 
@@ -2132,4 +2377,239 @@ test "zero-copy raw BF16 join buffer preserves raw and decoded slices" {
     assert std.bytes.load_u16_le(joined.view_of(), 2u64) == 0x4030u16
     assert std.bytes.load_u16_le(joined.view_of(), 4u64) == 0x3F80u16
     assert std.bytes.load_u16_le(joined.view_of(), 6u64) == 0x4000u16
+}
+
+test "wk_rids_disjoint_item enforces strict disjointness across single, batch, and control frames" {
+    let hdr_s1 = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 10u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+    let hdr_s2 = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 20u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+    let hdr_b = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+    let it_s1 = WorkItem { recv_ns: 0u64, header: hdr_s1, raw_payload: std.bytes.Bytes.new() }
+    let it_s2 = WorkItem { recv_ns: 0u64, header: hdr_s2, raw_payload: std.bytes.Bytes.new() }
+    let it_b_disj = WorkItem {
+        recv_ns: 0u64, header: hdr_b, raw_payload: std.bytes.Bytes.new(),
+        batch_items: [qwen4_wire.BatchItem { req_id: 30u32, step_id: 1u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 40u32, step_id: 1u32, aux: 0u32 }],
+        batch: 2u32, seq_len: 1u32,
+    }
+    let it_b_ovlp = WorkItem {
+        recv_ns: 0u64, header: hdr_b, raw_payload: std.bytes.Bytes.new(),
+        batch_items: [qwen4_wire.BatchItem { req_id: 30u32, step_id: 1u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 10u32, step_id: 1u32, aux: 0u32 }],
+        batch: 2u32, seq_len: 1u32,
+    }
+    assert !wk_rids_disjoint_item([10u32], it_s1)
+    assert wk_rids_disjoint_item([10u32], it_s2)
+    assert wk_rids_disjoint_item([10u32, 20u32], it_b_disj)
+    assert !wk_rids_disjoint_item([10u32, 20u32], it_b_ovlp)
+    assert wk_rids_disjoint_item([], it_s1) && wk_rids_disjoint_item([], it_b_disj)
+
+    // Control messages must NEVER overlap with an in-flight GPU step.
+    for ctrl in [qwen4_wire.MSG_PING, qwen4_wire.MSG_RESET, qwen4_wire.MSG_SPILL_PREFIX, qwen4_wire.MSG_RESTORE_PREFIX] {
+        let ch = qwen4_wire.FrameHeader { msg_type: ctrl, flags: 0u8, req_id: 99u32, step_id: 0u32, aux: 0u32, payload_len: 0u32 }
+        let ci = WorkItem { recv_ns: 0u64, header: ch, raw_payload: std.bytes.Bytes.new() }
+        assert !wk_rids_disjoint_item([10u32], ci)
+    }
+}
+
+test "WorkerIoRing depth-2 double-egress + TX + joined-split 4-slot accounting" {
+    provide { std.Unsafe, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        let ring = WorkerIoRing.alloc(ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)?
+        defer ring.free()
+        let half_bytes = 256u64
+        let full_bytes = 512u64
+        // Simulate: TX holding slot_tx, Step N holding slot_n (joined pair), Step N+1 holding slot_n1.
+        let .Some(slot_tx) = wk_acquire_slot(ring, half_bytes) else { assert false; return }
+        let .Some(slot_n) = wk_acquire_slot(ring, full_bytes) else { assert false; return }
+        let .Some(slot_n1) = wk_acquire_slot(ring, half_bytes) else { assert false; return }
+        assert slot_tx != slot_n && slot_n != slot_n1 && slot_tx != slot_n1
+        let data = Vec.with_capacity<u16>(256u64)
+        for i in 0u64..256u64 { data.push((0x3F00u64 + i).to_u16()) }
+        ring.egress[slot_n].write_u16_slice(0u64, data.view_of())?
+        // Split Step N's tail into the 4th slot while Step N+1 and TX are simultaneously active!
+        let .Some(slot_split) = ring.split_egress_tail(slot_n, half_bytes, half_bytes) else { assert false; return }
+        assert slot_split != slot_tx && slot_split != slot_n && slot_split != slot_n1
+        // 5th concurrent acquisition gracefully returns .None (non-blocking, zero deadlock).
+        assert wk_acquire_slot(ring, half_bytes).is_none()
+        let tail = Vec.filled<u16>(128u64, 0u16)
+        ring.egress[slot_split].read_u16_slice(0u64, mut tail)?
+        assert tail.view_of() == data.view_of()[128u64..256u64]
+        ring.return_egress_slot(slot_tx); ring.return_egress_slot(slot_n)
+        ring.return_egress_slot(slot_n1); ring.return_egress_slot(slot_split)
+        // All 4 slots are reusable after return.
+        for _i in 0u64..4u64 {
+            let .Some(s) = wk_acquire_slot(ring, half_bytes) else { assert false; return }
+            ring.return_egress_slot(s)
+        }
+    }
+}
+
+priv fn wk_test_shader_dir() -> str needs { std.sys.Fs } {
+    let ok_here: bool = try { std.sys.Fs.exists("shaders/embed_ple_mtp.metal")? } catch { std.sys.IoError { .. } => false }
+    if ok_here { "shaders" } else { "../../shaders" }
+}
+
+priv fn wk_test_append_st(mut hdr: std.bytes.Bytes, mut off: u64, name: str, dtype: str, shape: str, nbytes: u64) {
+    if off != 0u64 { hdr.push_byte(',') }
+    let end = off + nbytes
+    hdr.push_str("\"$name\":{\"dtype\":\"$dtype\",\"shape\":$shape,\"data_offsets\":[$off,$end]}")
+    off = end
+}
+
+priv fn wk_test_append_ql(mut hdr: std.bytes.Bytes, mut off: u64, pfx: str, outer: u32, n: u32, k: u32, bits: u32, gs: u32) {
+    let (wc, gc, ou) = ((k.to_u64() * bits.to_u64()) / 32u64, k.to_u64() / gs.to_u64(), if outer > 0u32 { outer.to_u64() } else { 1u64 })
+    let ws = if outer > 0u32 { "[$outer,$n,$wc]" } else { "[$n,$wc]" }
+    let sbs = if outer > 0u32 { "[$outer,$n,$gc]" } else { "[$n,$gc]" }
+    wk_test_append_st(mut hdr, mut off, "$pfx.weight", "U32", ws, ou * n.to_u64() * wc * 4u64)
+    wk_test_append_st(mut hdr, mut off, "$pfx.scales", "BF16", sbs, ou * n.to_u64() * gc * 2u64)
+    wk_test_append_st(mut hdr, mut off, "$pfx.biases", "BF16", sbs, ou * n.to_u64() * gc * 2u64)
+}
+
+priv fn wk_test_write_1layer_worker(td: std.r#test.TempDir)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let cfg_json = """
+{"text_config":{"vocab_size":64,"hidden_size":2048,"num_hidden_layers":1,"hc_count":4,"hc_lowrank":256,"head_dim":256,"num_attention_heads":16,"num_key_value_heads":2,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":2048,"indexer_compress_ratio":4,"layer_types":["linear_attention"],"ple_layer_ids":[],"eos_token_id":[248044]}}
+"""
+    let man_json = """
+{"rank":1,"topology":"F","prelude":[0],"coda":[],"has_embed":false,"has_head":false,"has_mtp":false,"has_ple":false,"rmsnorm_ones_centered":false}
+"""
+    std.sys.Fs.write(td.join("config.json")?, std.bytes.of_str(cfg_json))?
+    std.sys.Fs.write(td.join("stage_manifest.json")?, std.bytes.of_str(man_json))?
+    let hdr = std.bytes.Bytes.new(); hdr.push_byte('{'); let off = 0u64
+    let l0 = "language_model.model.layers.0"
+    for hcp in ["$l0.attn_hyper_connection", "$l0.mlp_hyper_connection"] {
+        wk_test_append_st(mut hdr, mut off, "$hcp.hc_norm.weight", "BF16", "[8192]", 16384u64)
+        wk_test_append_ql(mut hdr, mut off, "$hcp.input_mix_weight_down", 0u32, 256u32, 8192u32, 8u32, 64u32)
+        wk_test_append_ql(mut hdr, mut off, "$hcp.input_mix_weight_up", 0u32, 8192u32, 256u32, 8u32, 64u32)
+        wk_test_append_ql(mut hdr, mut off, "$hcp.block_inject_weight", 0u32, 4u32, 8192u32, 8u32, 64u32)
+    }
+    for (nm, n, k) in [("in_proj_qkv", 8192u32, 2048u32), ("in_proj_z", 4096u32, 2048u32), ("in_proj_b", 32u32, 2048u32), ("in_proj_a", 32u32, 2048u32), ("out_proj", 2048u32, 4096u32)] {
+        wk_test_append_ql(mut hdr, mut off, "$l0.linear_attn.$nm", 0u32, n, k, 8u32, 64u32)
+    }
+    for (nm, sh, nb) in [("conv1d.weight", "[8192,4,1]", 65536u64), ("A_log", "[32]", 64u64), ("dt_bias", "[32]", 64u64), ("norm.weight", "[128]", 256u64)] {
+        wk_test_append_st(mut hdr, mut off, "$l0.linear_attn.$nm", "BF16", sh, nb)
+    }
+    wk_test_append_st(mut hdr, mut off, "$l0.mlp.gate.weight", "BF16", "[256,2048]", 1_048_576u64)
+    for (nm, ou, n, k, b, g) in [
+        ("switch_mlp.gate_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+        ("switch_mlp.up_proj", 256u32, 512u32, 2048u32, 4u32, 64u32),
+        ("switch_mlp.down_proj", 256u32, 2048u32, 512u32, 4u32, 64u32),
+        ("shared_expert.gate_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+        ("shared_expert.up_proj", 0u32, 512u32, 2048u32, 8u32, 128u32),
+        ("shared_expert.down_proj", 0u32, 2048u32, 512u32, 8u32, 128u32),
+        ("shared_expert_gate", 0u32, 1u32, 2048u32, 8u32, 64u32),
+    ] { wk_test_append_ql(mut hdr, mut off, "$l0.mlp.$nm", ou, n, k, b, g) }
+    hdr.push_byte('}')
+    while hdr.len() % 8u64 != 0u64 { hdr.push_byte(' ') }
+    let file = std.sys.Fs.open(td.join("rank1_weights.safetensors")?, .ReadWriteCreateNew)?
+    let pfx = std.bytes.Bytes.new(); pfx.push_u64_le(hdr.len()); pfx.push_bytes(hdr)
+    let saved = try { std.os.write_all(file, pfx)?; std.os.ftruncate(mut file, 8u64 + hdr.len() + off)? }
+    std.sys.Fs.close(move file)?
+    if saved is .Err(e) { fail e }
+}
+
+priv linear struct WkLoopbackClient {
+    in_port: u16,
+    down_listener: std.os.Fd,
+    stop: Shared<Atomic<bool>>,
+}
+
+priv fn wk_test_loopback_client(move c: WkLoopbackClient) -> Result<(), str>
+    needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock }
+{
+    let WkLoopbackClient { in_port, down_listener, stop } = move c
+    defer {
+        Shared.with(stop) { flag => flag.store(true, std.sync.Ordering.Release) }
+        Shared.release_atomic(move stop)
+        rt_close_fd_quiet(move down_listener)
+    }
+    let res = try {
+        let up_fd = qwen4_wire.connect_tcp("127.0.0.1", in_port, 256u32, "be", 2000u64)?
+        defer rt_close_fd_quiet(move up_fd)
+        let h_vec = Vec.filled<u16>(8192u64, 0x3C00u16)
+        let pl = qwen4_wire.pack_step_payload(h_vec.view_of(), [1u32, 1u32, 8192u32], .Raw, [])?
+        // Send 2 disjoint decode steps back-to-back (depth-2 overlap) + same-req follow-up + PING + RESET + PING.
+        for (rid, sid) in [(11u32, 1u32), (22u32, 1u32), (11u32, 2u32)] {
+            let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: rid, step_id: sid, aux: 0u32, payload_len: pl.len().to_u32() }
+            qwen4_wire.send_frame(up_fd.borrow(), hdr, pl.view_of())?
+        }
+        qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 0u32, step_id: 9u32, aux: 0u32, payload_len: 0u32 }, [])?
+        qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 0u32, step_id: 10u32, aux: 0u32, payload_len: 0u32 }, [])?
+
+        let down_fd = qwen4_wire.accept_tcp(down_listener, 256u32, "be")?
+        defer rt_close_fd_quiet(move down_fd)
+        let f0 = qwen4_wire.recv_frame(down_fd.borrow())?
+        let f1 = qwen4_wire.recv_frame(down_fd.borrow())?
+        let f2 = qwen4_wire.recv_frame(down_fd.borrow())?
+        let f3 = qwen4_wire.recv_frame(down_fd.borrow())?
+        if !(f0.header.msg_type == qwen4_wire.MSG_STEP && f0.header.req_id == 11u32 && f0.tensors[0u64].shape == [1u32, 1u32, 8192u32]) {
+            fail qwen4_wire.WireError.InvalidShape { reason: "unexpected f0 frame" }
+        }
+        if !(f1.header.msg_type == qwen4_wire.MSG_STEP && f1.header.req_id == 22u32 && f1.tensors[0u64].shape == [1u32, 1u32, 8192u32]) {
+            fail qwen4_wire.WireError.InvalidShape { reason: "unexpected f1 frame" }
+        }
+        if !(f2.header.msg_type == qwen4_wire.MSG_STEP && f2.header.req_id == 11u32 && f2.header.step_id == 2u32) {
+            fail qwen4_wire.WireError.InvalidShape { reason: "unexpected f2 frame" }
+        }
+        if f3.header.msg_type != qwen4_wire.MSG_PONG {
+            fail qwen4_wire.WireError.InvalidShape { reason: "expected f3 MSG_PONG" }
+        }
+        qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 0u32, step_id: 11u32, aux: 0u32, payload_len: 0u32 }, [])?
+        let f4 = qwen4_wire.recv_frame(down_fd.borrow())?
+        if f4.header.msg_type != qwen4_wire.MSG_PONG {
+            fail qwen4_wire.WireError.InvalidShape { reason: "expected f4 MSG_PONG" }
+        }
+    }
+    match res { .Ok(_) => .Ok(()), .Err(e) => .Err("${std.text.show(e)}") }
+}
+
+test "live metal GPU: PipelineWorker loopback depth-2 overlap, control drain, and teardown order" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+        SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys,
+        qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_worker_depth2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        wk_test_write_1layer_worker(td)?
+        let pfx_dir = td.join("pfx")?
+        let (down_listener, down_port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?
+
+        let stop = Shared.new_atomic(false)
+        let cfg = WorkerConfig {
+            rank: 1u32, listen_host: "127.0.0.1", listen_port: 0u16,
+            next_host: "127.0.0.1", next_port: down_port,
+            tcp_conns: 1u32, tcp_qos: "be", tcp_buf_kb: 256u32, wire_mode: "raw", kv_bits: qwen4_model.KV_MODE_Q8,
+            weights_dir: td.path().clone(), shader_dir: wk_test_shader_dir(), ane_mode: "off",
+            prefix_disk_dir: move pfx_dir, prefix_max_gb: 0.1f64, prefix_max_write_gb_hr: 1.0f64,
+            scratch_mb: 32u64, is_tail_rank: true, tail_rank: 1u32, pipeline_slots: 4u32, enable_warmup: false,
+        }
+        let worker = match (try PipelineWorker.start(cfg, stop)) {
+            .Ok(w) => move w,
+            .Err(e) => { rt_close_fd_quiet(move down_listener); Shared.release_atomic(move stop); fail e },
+        }
+        let client_arg = WkLoopbackClient { in_port: worker.bound_port, down_listener: move down_listener, stop: stop.share() }
+        let c_thread = match std.sys.Thread.spawn(move client_arg, std.sys.Thread.Options { name: .Some("test.wk.cli") }, { move ca =>
+            wk_test_loopback_client(move ca)
+        }) {
+            .Ok(th) => move th,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                let WkLoopbackClient { down_listener: dl, stop: st, .. } = move arg
+                rt_close_fd_quiet(move dl); Shared.release_atomic(move st)
+                let _ = worker.close()
+                Shared.release_atomic(move stop)
+                assert false; return
+            },
+        }
+
+        worker.run_loop()
+        let final_st = worker.close()
+        let cli_res = std.sys.Thread.join(move c_thread)
+        Shared.release_atomic(move stop)
+        assert cli_res.is_ok()
+        assert final_st.steps_single == 3u64 && final_st.pings == 2u64 && final_st.resets == 1u64
+        assert final_st.active_sequences == 0u64 && final_st.errors == 0u64
+    }
 }
