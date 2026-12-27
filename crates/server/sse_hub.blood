@@ -79,10 +79,22 @@ pub enum FlightKind { ChatStream, ChatJson, BenchJson, TapStream }
 
 priv linear struct ActiveFlight {
     priv request_id: u64, priv kind: FlightKind, priv completion_id: str, priv created: i64, priv model: str,
-    priv include_usage: bool, priv sent_initial: bool, priv finished: bool,
+    priv sse_prefix: str, priv include_usage: bool, priv sent_initial: bool, priv finished: bool,
     priv delta_ch: Option<std.sync.Channel<TokenDelta>>, priv tap_ch: Option<std.sync.Channel<TapEvent>>,
     priv cancel: CancelToken,
     priv acc_content: std.bytes.Bytes, priv acc_reasoning: std.bytes.Bytes, priv acc_tool_calls: Vec<ToolCallOut>,
+}
+
+priv fn build_sse_chunk_prefix(id: str, created: i64, model: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(144u64 + id.len() + model.len())
+    b.push_str("data: {\"id\":")
+    std.json.push_str(mut b, id)
+    b.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    b.push_i64(created)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+    b.into_str_lossy()
 }
 
 priv fn active_flight_drop(move f: ActiveFlight, do_cancel: bool) {
@@ -104,9 +116,16 @@ priv linear struct FlightRegistryState {
     priv active_inference: u64,
 }
 
-priv fn remove_flight_locked(mut st: FlightRegistryState, request_id: u64, force_cancel: bool, cancel_if_unfinished: bool) -> bool {
+priv fn remove_flight_locked(
+    mut st: FlightRegistryState, tap_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    request_id: u64, force_cancel: bool, cancel_if_unfinished: bool,
+) -> bool {
     if st.tap_by_req_id.remove(request_id) is .Some(skey) {
-        if st.tap_subs.remove(skey) is .Some(sub) { tap_sub_drop(move sub) }
+        if st.tap_subs.remove(skey) is .Some(sub) {
+            tap_sub_drop(move sub)
+            let n_taps = st.tap_subs.len()
+            Shared.with(tap_count) { a => a.store(n_taps, std.sync.Ordering.Release) }
+        }
     }
     let .Some(key) = st.by_req_id.remove(request_id) else { return false }
     let .Some(fl) = st.flights.remove(key) else { return false }
@@ -116,7 +135,10 @@ priv fn remove_flight_locked(mut st: FlightRegistryState, request_id: u64, force
     do_cancel
 }
 
-pub struct FlightRegistry { priv inner: std.sync.Shared<std.sync.Mutex<FlightRegistryState>> }
+pub struct FlightRegistry {
+    priv inner: std.sync.Shared<std.sync.Mutex<FlightRegistryState>>,
+    priv tap_count: std.sync.Shared<std.sync.Atomic<u64>>,
+}
 
 pub fn FlightRegistry.new() -> FlightRegistry {
     FlightRegistry {
@@ -125,18 +147,22 @@ pub fn FlightRegistry.new() -> FlightRegistry {
             tap_subs: std.SlotMap.new<TapSubEntry>(), tap_by_req_id: Map.new(),
             active_inference: 0u64,
         }),
+        tap_count: std.sync.Shared.new_atomic<u64>(0u64),
     }
 }
 
-pub fn FlightRegistry.share(reg: FlightRegistry) -> FlightRegistry { FlightRegistry { inner: reg.inner.share() } }
+pub fn FlightRegistry.share(reg: FlightRegistry) -> FlightRegistry {
+    FlightRegistry { inner: reg.inner.share(), tap_count: reg.tap_count.share() }
+}
 
 pub fn FlightRegistry.release(move reg: FlightRegistry) {
-    let FlightRegistry { inner } = move reg
+    let FlightRegistry { inner, tap_count } = move reg
     std.sync.Shared.release_mutex_with<FlightRegistryState>(move inner, |move st: FlightRegistryState| {
         let FlightRegistryState { flights, tap_subs, .. } = move st
         for sub in move tap_subs.into_values() { tap_sub_drop(move sub) }
         for fl in move flights.into_values() { active_flight_drop(move fl, true) }
     })
+    std.sync.Shared.release_atomic<u64>(move tap_count)
 }
 
 pub fn FlightRegistry.register_inference(
@@ -144,13 +170,14 @@ pub fn FlightRegistry.register_inference(
 ) -> (std.sync.Sink<TokenDelta>, CancelToken) {
     let ch = std.sync.Channel.new<TokenDelta>(DELTA_CHANNEL_CAP)
     let sink = ch.sink(); let cancel = CancelToken.new(); let cancel_out = cancel.share()
+    let sse_prefix: str = if kind is .ChatStream { build_sse_chunk_prefix(completion_id, created, model) } else { "" }
     let fl = ActiveFlight {
-        request_id, kind, completion_id: completion_id.clone(), created, model: model.clone(), include_usage,
-        sent_initial: false, finished: false, delta_ch: .Some(move ch), tap_ch: .None, cancel: move cancel,
+        request_id, kind, completion_id: completion_id.clone(), created, model: model.clone(), sse_prefix: move sse_prefix,
+        include_usage, sent_initial: false, finished: false, delta_ch: .Some(move ch), tap_ch: .None, cancel: move cancel,
         acc_content: std.bytes.Bytes.new(), acc_reasoning: std.bytes.Bytes.new(), acc_tool_calls: [],
     }
     std.sync.Shared.with_mutex<FlightRegistryState, ()>(reg.inner, |mut st: FlightRegistryState| {
-        let _ = remove_flight_locked(mut st, request_id, true, true)
+        let _ = remove_flight_locked(mut st, reg.tap_count, request_id, true, true)
         let key = st.flights.insert(move fl)
         st.by_req_id.insert(request_id, key); st.active_inference += 1u64
     })
@@ -161,16 +188,18 @@ pub fn FlightRegistry.register_tap(reg: FlightRegistry, request_id: u64) {
     let ch = std.sync.Channel.new<TapEvent>(TAP_CHANNEL_CAP)
     let sub = TapSubEntry { request_id, sink: ch.sink() }
     let fl = ActiveFlight {
-        request_id, kind: .TapStream, completion_id: "", created: 0i64, model: "", include_usage: false,
+        request_id, kind: .TapStream, completion_id: "", created: 0i64, model: "", sse_prefix: "", include_usage: false,
         sent_initial: false, finished: false, delta_ch: .None, tap_ch: .Some(move ch), cancel: CancelToken.new(),
         acc_content: std.bytes.Bytes.new(), acc_reasoning: std.bytes.Bytes.new(), acc_tool_calls: [],
     }
     std.sync.Shared.with_mutex<FlightRegistryState, ()>(reg.inner, |mut st: FlightRegistryState| {
-        let _ = remove_flight_locked(mut st, request_id, true, true)
+        let _ = remove_flight_locked(mut st, reg.tap_count, request_id, true, true)
         let fkey = st.flights.insert(move fl)
         st.by_req_id.insert(request_id, fkey)
         let skey = st.tap_subs.insert(move sub)
         st.tap_by_req_id.insert(request_id, skey)
+        let n_taps = st.tap_subs.len()
+        Shared.with(reg.tap_count) { a => a.store(n_taps, std.sync.Ordering.Release) }
     })
 }
 
@@ -199,17 +228,26 @@ priv fn finish_sse_done(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> http.
     http.PullStep.Done
 }
 
+@inline(always)
+priv fn emit_sse_str_delta(prefix: str, key_colon: str, text: str, mut out: std.bytes.Bytes) {
+    out.push_str(prefix)
+    out.push_str(key_colon)
+    std.json.push_str(mut out, text)
+    out.push_str("},\"finish_reason\":null}]}\n\n")
+}
+
 priv fn pull_chat_stream(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> http.PullStep {
     if !fl.sent_initial {
         fl.sent_initial = true
-        emit_flight_chunk(fl, mut out, ChatChunkDelta { role: .Some("assistant") }, .None, .None, .None)
+        out.push_str(fl.sse_prefix)
+        out.push_str("\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
     }
     let .Some(ch) = fl.delta_ch else { return finish_sse_done(mut fl, mut out) }
     for _i in 0u64..MAX_SSE_DELTAS_PER_PULL {
         match ch.try_recv() {
             .Ok(delta) => match delta {
-                .Reasoning { text } => emit_flight_chunk(fl, mut out, ChatChunkDelta { reasoning_content: .Some(text.clone()) }, .None, .None, .None),
-                .Content { text } => emit_flight_chunk(fl, mut out, ChatChunkDelta { content: .Some(text.clone()) }, .None, .None, .None),
+                .Reasoning { text } => emit_sse_str_delta(fl.sse_prefix, "\"reasoning_content\":", text, mut out),
+                .Content { text } => emit_sse_str_delta(fl.sse_prefix, "\"content\":", text, mut out),
                 .ToolCall { tool_call } => emit_flight_chunk(fl, mut out, ChatChunkDelta { tool_calls: [tool_call.clone()] }, .None, .None, .None),
                 .Done { finish_reason, usage, metrics } => {
                     let opt_u: Option<TokenUsage> = if fl.include_usage { .Some(usage) } else { .None }
@@ -312,10 +350,11 @@ pub fn FlightRegistry.pull(reg: FlightRegistry, request_id: u64, mut out: std.by
 
 pub fn FlightRegistry.on_close(reg: FlightRegistry, request_id: u64, reason: http.StreamCloseReason) -> bool {
     let force: bool = !(reason is .Closed)
-    Shared.with_mutex(reg.inner) { mut st => remove_flight_locked(mut st, request_id, force, true) }
+    Shared.with_mutex(reg.inner) { mut st => remove_flight_locked(mut st, reg.tap_count, request_id, force, true) }
 }
 
 pub fn FlightRegistry.broadcast_tap(reg: FlightRegistry, ev: TapEvent) -> u64 {
+    if (Shared.with(reg.tap_count) { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 { return 0u64 }
     Shared.with_mutex(reg.inner) { mut st =>
         let delivered: u64 = 0u64
         let subs = st.tap_subs.values_view()

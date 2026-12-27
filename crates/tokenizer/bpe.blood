@@ -573,10 +573,13 @@ priv fn next_pretoken_end(bytes: [u8], pos: u64) -> u64 {
 
 // ---------------- O(L log L) Byte-Pair Merge + Flat Open-Addressed Lookup ---------------- //
 
-priv struct BpeScratch { priv prev: Vec<u32>, priv next: Vec<u32>, priv ranks: Vec<u32>, priv heap: Vec<u64> }
+priv struct BpeScratch { priv prev: Vec<u32>, priv next: Vec<u32>, priv ranks: Vec<u32>, priv tok_id: Vec<u32>, priv heap: Vec<u64> }
 
 priv fn make_bpe_scratch() -> BpeScratch {
-    BpeScratch { prev: Vec.with_capacity(64u64), next: Vec.with_capacity(64u64), ranks: Vec.with_capacity(64u64), heap: Vec.with_capacity(64u64) }
+    BpeScratch {
+        prev: Vec.with_capacity(64u64), next: Vec.with_capacity(64u64),
+        ranks: Vec.with_capacity(64u64), tok_id: Vec.with_capacity(64u64), heap: Vec.with_capacity(64u64),
+    }
 }
 
 @overflow(wrap)
@@ -629,6 +632,63 @@ priv fn bpe_update_rank(tok: Tokenizer, piece: [u8], pos: u64, end_pos: u64, mut
     if r != std.u32.MAX { bpe_heap_push(mut sc.heap, (r.to_u64() << 32u64) | pos) }
 }
 
+/// Zero-heap stack-resident BPE merge for short chunks (`3 <= n <= 16`) with direct `tok_id` tracking
+/// (eliminates binary heap overhead and all post-merge hash-table re-probes).
+@overflow(wrap)
+priv fn bpe_encode_chunk_small(tok: Tokenizer, piece: [u8], mut out: Vec<i32>) {
+    let n = piece.len()
+    let dead = std.u32.MAX
+    let prev: [u32; 16] = [dead; 16]
+    let next: [u32; 16] = [dead; 16]
+    let ranks: [u32; 16] = [dead; 16]
+    let tok_id: [u32; 16] = [dead; 16]
+    let pairs = tok.pair_byte_rank.view_of()
+    for i in 0u64..n {
+        if i > 0u64 { prev[i] = (i - 1u64).to_u32() }
+        next[i] = (i + 1u64).to_u32()
+        tok_id[i] = tok.single_byte_rank[piece[i].to_u64()]
+        if i + 1u64 < n { ranks[i] = pairs[(piece[i].to_u64() << 8u64) | piece[i + 1u64].to_u64()] }
+    }
+    loop {
+        let best_r = dead
+        let best_pos = 0u64
+        let cur = 0u64
+        while cur < n {
+            let r = ranks[cur]
+            if r < best_r { best_r = r; best_pos = cur }
+            let nxt = next[cur].to_u64()
+            if nxt <= cur { break }
+            cur = nxt
+        }
+        if best_r == dead { break }
+        let nxt = next[best_pos].to_u64()
+        let nn = next[nxt].to_u64()
+        tok_id[best_pos] = best_r
+        next[best_pos] = nn.to_u32()
+        next[nxt] = dead
+        ranks[nxt] = dead
+        if nn < n { prev[nn] = best_pos.to_u32() }
+        if nn < n {
+            let nnn = next[nn].to_u64()
+            ranks[best_pos] = if nnn <= n { lookup_piece_rank(tok, piece[best_pos..nnn]) } else { dead }
+        } else {
+            ranks[best_pos] = dead
+        }
+        if prev[best_pos] != dead {
+            let p_u64 = prev[best_pos].to_u64()
+            ranks[p_u64] = lookup_piece_rank(tok, piece[p_u64..nn])
+        }
+    }
+    let cur = 0u64
+    while cur < n {
+        let r = tok_id[cur]
+        if r != dead { out.push(r.to_i32()) }
+        let nxt = next[cur].to_u64()
+        if nxt <= cur || nxt > n { break }
+        cur = nxt
+    }
+}
+
 @overflow(wrap)
 priv fn bpe_encode_chunk(tok: Tokenizer, piece: [u8], mut sc: BpeScratch, mut out: Vec<i32>) {
     let n = piece.len()
@@ -644,14 +704,17 @@ priv fn bpe_encode_chunk(tok: Tokenizer, piece: [u8], mut sc: BpeScratch, mut ou
         if r1 != dead { out.push(r1.to_i32()) }
         return
     }
+    if n <= 16u64 { bpe_encode_chunk_small(tok, piece, mut out); return }
     sc.prev.clear()
     sc.next.clear()
     sc.ranks.clear()
+    sc.tok_id.clear()
     sc.heap.clear()
     let pairs = tok.pair_byte_rank.view_of()
     for i in 0u64..n {
         sc.prev.push(if i == 0u64 { dead } else { (i - 1u64).to_u32() })
         sc.next.push((i + 1u64).to_u32())
+        sc.tok_id.push(tok.single_byte_rank[piece[i].to_u64()])
         let r = if i + 1u64 < n { pairs[(piece[i].to_u64() << 8u64) | piece[i + 1u64].to_u64()] } else { dead }
         sc.ranks.push(r)
         if r != dead { bpe_heap_push(mut sc.heap, (r.to_u64() << 32u64) | i) }
@@ -664,6 +727,7 @@ priv fn bpe_encode_chunk(tok: Tokenizer, piece: [u8], mut sc: BpeScratch, mut ou
         let nxt = sc.next[pos].to_u64()
         if nxt >= n || sc.ranks[pos] != rank || nxt >= sc.next.len() { continue }
         let nn = sc.next[nxt].to_u64()
+        sc.tok_id[pos] = rank
         sc.next[pos] = nn.to_u32()
         sc.next[nxt] = dead
         sc.ranks[nxt] = dead
@@ -680,11 +744,12 @@ priv fn bpe_encode_chunk(tok: Tokenizer, piece: [u8], mut sc: BpeScratch, mut ou
     }
     let cur = 0u64
     let nv = sc.next.view_of()
+    let tv = sc.tok_id.view_of()
     while cur < n && cur < nv.len() {
+        let r = tv[cur]
+        if r != dead { out.push(r.to_i32()) }
         let nxt = nv[cur].to_u64()
         if nxt <= cur || nxt > n { break }
-        let r = lookup_piece_rank(tok, piece[cur..nxt])
-        if r != dead { out.push(r.to_i32()) }
         cur = nxt
     }
 }
