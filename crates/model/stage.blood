@@ -129,11 +129,17 @@ pub linear struct StageModel {
     pub gdn_ssm_mode: u32 = GDN_SSM_MODE_FP16,
     pub shortlist_buf: Option<qwen4_metal.GpuBuffer> = .None,
     pub shortlist_static_len: u32 = 0u32,
+    pub shortlist_fast_len: u32 = 0u32,
+    pub shortlist_full_len: u32 = 0u32,
+    pub shortlist_pinned: bool = false,
     pub shortlist_len: u32 = 0u32,
+    pub shortlist_promotions: u64 = 0u64,
+    pub shortlist_cooldowns: u64 = 0u64,
     pub use_full_mtp_vocab: bool = false,
     priv shortlist_ht_key: Vec<u32> = [],
     priv shortlist_ht_gen: Vec<u32> = [],
     priv shortlist_gen: u32 = 0u32,
+    priv shortlist_clean_epochs: u32 = 0u32,
     priv scratch_bank1: Option<qwen4_metal.ScratchArena> = .None,
     priv active_bank: u8 = 0u8,
     priv bank_busy: [bool; 2] = [false, false],
@@ -150,6 +156,23 @@ priv fn stage_env_bool(key: str) -> bool needs { std.sys.Env } {
 }
 pub fn mtp_full_vocab_from_env() -> bool needs { std.sys.Env } { stage_env_bool("QWEN4_MTP_FULL_VOCAB") }
 pub fn head_msb_disabled_from_env() -> bool needs { std.sys.Env } { stage_env_bool("QWEN4_HEAD_MSB_DISABLE") }
+
+/// Parses `QWEN4_MTP_SHORTLIST_STATIC` (e.g. `24576`, `49152`, or `0` for full vocab).
+pub fn mtp_shortlist_static_from_env() -> Option<u32> needs { std.sys.Env } {
+    if std.sys.Env.var("QWEN4_MTP_SHORTLIST_STATIC") is .Some(v) {
+        let s = v.trim()
+        if s.is_empty() { return .None }
+        let acc = 0u64
+        for i in 0u64..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { return .None }
+            acc = acc * 10u64 + (b - '0').to_u64()
+            if acc > 0xFFFF_FFFFu64 { return .None }
+        }
+        return .Some(acc.to_u32())
+    }
+    .None
+}
 
 priv fn stage_head_msb_ref(m: StageModel) -> Option<qwen4_metal.BufferRef> {
     if m.disable_head_msb { return .None }
@@ -831,31 +854,163 @@ priv fn stage_init_ple(weights: StageWeights, weights_dir: str, rank: u32) -> Op
     }
 }
 
+pub const MTP_SHORTLIST_FAST_STATIC_LEN: u32 = 24_576u32
+pub const MTP_SHORTLIST_FULL_STATIC_LEN: u32 = MTP_SHORTLIST_STATIC_LEN
+pub const MTP_SHORTLIST_COOLDOWN_EPOCHS: u32 = 16u32
+
 priv const SHORTLIST_HT_SIZE: u64 = 8_192u64
 priv const SHORTLIST_HT_MASK: u32 = 8_191u32
 
-priv fn stage_init_shortlist(ctx: qwen4_metal.MetalContext, weights: StageWeights) -> (Option<qwen4_metal.GpuBuffer>, u32)
+@inline(always)
+priv fn stage_shortlist_in_static(u: u32, static_len: u32) -> bool {
+    if static_len <= MTP_SHORTLIST_CORE0_END {
+        u < static_len
+    } else {
+        u < MTP_SHORTLIST_CORE0_END || (u >= MTP_SHORTLIST_CORE1_START && u < MTP_SHORTLIST_CORE1_START + (static_len - MTP_SHORTLIST_CORE0_END))
+    }
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_fill_static_range(dst: std.ffi.MutPtr<u32>, start_idx: u32, target_len: u32, vocab: u32) -> u32
+    needs { std.Unsafe }
+{
+    let idx = start_idx
+    while idx < target_len {
+        let tok = if idx < MTP_SHORTLIST_CORE0_END {
+            idx
+        } else {
+            MTP_SHORTLIST_CORE1_START + (idx - MTP_SHORTLIST_CORE0_END)
+        }
+        if tok >= vocab { break }
+        dst.write_at(idx.to_u64(), tok)
+        idx += 1u32
+    }
+    idx
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_ht_bump(mut ht_gen: Vec<u32>, mut gen: u32) {
+    if ht_gen.len() != SHORTLIST_HT_SIZE { return }
+    gen += 1u32
+    if gen == 0u32 { for i in 0u64..SHORTLIST_HT_SIZE { ht_gen[i] = 0u32 }; gen = 1u32 }
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_ht_contains(ht_key: [u32], ht_gen: [u32], gen: u32, u: u32) -> bool {
+    if gen == 0u32 || ht_key.len() != SHORTLIST_HT_SIZE || ht_gen.len() != SHORTLIST_HT_SIZE { return false }
+    let slot = ((u.wrapping_mul(2_654_435_761u32)) >> 19u32) & SHORTLIST_HT_MASK
+    let probes = 0u32
+    while ht_gen[slot.to_u64()] == gen && probes < SHORTLIST_HT_SIZE.to_u32() {
+        if ht_key[slot.to_u64()] == u { return true }
+        slot = (slot + 1u32) & SHORTLIST_HT_MASK
+        probes += 1u32
+    }
+    false
+}
+
+priv fn stage_init_shortlist(ctx: qwen4_metal.MetalContext, weights: StageWeights) -> (Option<qwen4_metal.GpuBuffer>, u32, u32)
     needs { std.Unsafe, qwen4_metal.MetalSys }
 {
-    if !weights.manifest.has_mtp { return (.None, 0u32) }
-    let .Some(head) = weights.lm_head else { return (.None, 0u32) }
+    if !weights.manifest.has_mtp { return (.None, 0u32, 0u32) }
+    let .Some(head) = weights.lm_head else { return (.None, 0u32, 0u32) }
     if head.bits != 6u32 || head.gs != 64u32 || (head.k & 63u32) != 0u32 || head.n <= MTP_SHORTLIST_STATIC_LEN {
-        return (.None, 0u32)
+        return (.None, 0u32, 0u32)
     }
-    let .Ok(buf) = try ctx.alloc_shared(MTP_SHORTLIST_MAX_LEN.to_u64() * 4u64) else { return (.None, 0u32) }
+    let .Ok(buf) = try ctx.alloc_shared(MTP_SHORTLIST_MAX_LEN.to_u64() * 4u64) else { return (.None, 0u32, 0u32) }
     let dst = std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw())
-    let idx = 0u64
-    for t in 0u32..MTP_SHORTLIST_CORE0_END { dst.write_at(idx, t); idx += 1u64 }
+    let fast_len = stage_shortlist_fill_static_range(dst, 0u32, MTP_SHORTLIST_FAST_STATIC_LEN, head.n)
     let core1_end = if MTP_SHORTLIST_CORE1_END < head.n { MTP_SHORTLIST_CORE1_END } else { head.n }
-    if MTP_SHORTLIST_CORE1_START < core1_end {
-        for t in MTP_SHORTLIST_CORE1_START..core1_end { dst.write_at(idx, t); idx += 1u64 }
+    let full_len = MTP_SHORTLIST_CORE0_END + if core1_end > MTP_SHORTLIST_CORE1_START { core1_end - MTP_SHORTLIST_CORE1_START } else { 0u32 }
+    (.Some(move buf), fast_len, full_len)
+}
+
+/// Pins the static MTP shortlist tier to `static_len` (e.g. `24576` fast or `49152` full via
+/// `QWEN4_MTP_SHORTLIST_STATIC`, or `0` to disable shortlist and scan full vocab).
+pub fn StageModel.set_mtp_shortlist_static(mut m: StageModel, static_len: u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if static_len == 0u32 {
+        m.use_full_mtp_vocab = true
+        m.shortlist_pinned = true
+        return
     }
-    (.Some(move buf), idx.to_u32())
+    let .Some(buf) = m.shortlist_buf else { return }
+    let vocab = match m.weights.lm_head { .Some(h) => h.n, .None => return }
+    let cap_ids = (buf.len / 4u64).to_u32()
+    let max_static = if m.shortlist_full_len > 0u32 && m.shortlist_full_len < cap_ids {
+        m.shortlist_full_len
+    } else if cap_ids < MTP_SHORTLIST_FULL_STATIC_LEN {
+        cap_ids
+    } else {
+        MTP_SHORTLIST_FULL_STATIC_LEN
+    }
+    let eff = if static_len > max_static { max_static } else { static_len }
+    let written = stage_shortlist_fill_static_range(std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw()), 0u32, eff, vocab)
+    m.shortlist_static_len = written
+    m.shortlist_len = written
+    m.shortlist_pinned = true
+    m.shortlist_clean_epochs = 0u32
+    m.use_full_mtp_vocab = false
+    stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+}
+
+/// Adaptive two-tier MTP shortlist feedback hook called on accepted target tokens.
+/// - Immediately promotes Fast (`24,576`) -> Full (`49,152`) whenever an accepted target token
+///   falls outside the Fast static core AND was not already in the dynamic recent buffer.
+/// - Cools back down Full (`49,152`) -> Fast (`24,576`) after `MTP_SHORTLIST_COOLDOWN_EPOCHS`
+///   consecutive clean epochs whose accepted tokens stay within the Fast static core or dynamic buffer.
+/// Returns `true` when a tier promotion or cooldown transition occurred.
+pub fn StageModel.observe_mtp_shortlist_tokens(mut m: StageModel, accepted_tokens: [i32]) -> bool
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if accepted_tokens.is_empty() || m.use_full_mtp_vocab || m.shortlist_pinned
+        || m.shortlist_fast_len == 0u32 || m.shortlist_full_len <= m.shortlist_fast_len
+    {
+        return false
+    }
+    let .Some(buf) = m.shortlist_buf else { return false }
+    let vocab = match m.weights.lm_head { .Some(h) => h.n, .None => return false }
+    let saw_miss = false
+    for tok in accepted_tokens {
+        if tok < 0i32 { continue }
+        let u = tok.to_u32()
+        if u >= vocab { continue }
+        if stage_shortlist_in_static(u, m.shortlist_fast_len) { continue }
+        if stage_shortlist_ht_contains(m.shortlist_ht_key.view_of(), m.shortlist_ht_gen.view_of(), m.shortlist_gen, u) { continue }
+        saw_miss = true
+        break
+    }
+    if saw_miss {
+        m.shortlist_clean_epochs = 0u32
+        if m.shortlist_static_len < m.shortlist_full_len {
+            let cap_ids = (buf.len / 4u64).to_u32()
+            let target = if m.shortlist_full_len < cap_ids { m.shortlist_full_len } else { cap_ids }
+            let written = stage_shortlist_fill_static_range(std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw()), m.shortlist_static_len, target, vocab)
+            m.shortlist_static_len = written
+            m.shortlist_len = written
+            m.shortlist_promotions += 1u64
+            stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+            return true
+        }
+        return false
+    }
+    if m.shortlist_static_len > m.shortlist_fast_len {
+        m.shortlist_clean_epochs += 1u32
+        if m.shortlist_clean_epochs >= MTP_SHORTLIST_COOLDOWN_EPOCHS {
+            m.shortlist_static_len = m.shortlist_fast_len
+            m.shortlist_len = m.shortlist_fast_len
+            m.shortlist_clean_epochs = 0u32
+            m.shortlist_cooldowns += 1u64
+            stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+            return true
+        }
+    }
+    false
 }
 
 /// Appends up to `MTP_SHORTLIST_DYN_MAX` (4,096) unique dynamic prompt/recent token IDs
-/// (excluding the static bilingual core `[0..36864)` + `[95000..107288)`) into `shortlist_buf`
-/// directly in shared memory in `< 5 us` with zero heap allocations.
+/// (excluding the currently active static tier) into `shortlist_buf` directly in shared memory
+/// in `< 5 us` with zero heap allocations.
 pub fn StageModel.update_mtp_shortlist_dynamic(mut m: StageModel, extra_tokens: [i32])
     needs { std.Unsafe, qwen4_metal.MetalSys }
 {
@@ -929,13 +1084,14 @@ pub fn StageModel.load(
     let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host && !disable_head_msb {
         stage_head_msb(ctx, weights.lm_head)
     } else { .None }
-    let (shortlist_buf, shortlist_static_len) = stage_init_shortlist(ctx, weights)
+    let (shortlist_buf, shortlist_fast_len, shortlist_full_len) = stage_init_shortlist(ctx, weights)
 
     StageModel {
         head_msb: move head_msb, disable_head_msb, ctx: move ctx, weights: move weights, scratch: move scratch,
         ple_store: move ple_store, ane: move ane, rank, topology: move topology, kv_bits,
         ane_mode: ane_mode.clone(), weights_dir: weights_dir.clone(), is_8gb_host, scratch_bytes,
-        shortlist_buf: move shortlist_buf, shortlist_static_len, shortlist_len: shortlist_static_len,
+        shortlist_buf: move shortlist_buf, shortlist_static_len: shortlist_fast_len,
+        shortlist_fast_len, shortlist_full_len, shortlist_len: shortlist_fast_len,
     }
 }
 
@@ -3047,7 +3203,7 @@ priv fn stage_shortlist_dedup_into(
         if dyn_cnt >= limit { break }
         if tok < 0i32 { continue }
         let u = tok.to_u32()
-        if u >= vocab || u < MTP_SHORTLIST_CORE0_END || (u >= MTP_SHORTLIST_CORE1_START && u < MTP_SHORTLIST_CORE1_END) { continue }
+        if u >= vocab || stage_shortlist_in_static(u, base) { continue }
         let slot = ((u.wrapping_mul(2_654_435_761u32)) >> 19u32) & SHORTLIST_HT_MASK
         let dup = false
         while ht_gen[slot.to_u64()] == gen {
@@ -3328,5 +3484,121 @@ test "live Metal <-> ANE zero-copy AneSharedExpertLut4 decode overlap (M=1,4,8,1
             std.sys.Stdio.eprintln("[ane-event-abort] PASS: ANE-fail unblocked Metal CB + GPU-abort returned in $ab_ms ms")
         }
         m_off.close(); m_se.close()
+    }
+}
+
+test "live metal GPU: adaptive two-tier MTP shortlist (24k fast default, auto-promote to 49k, cooldown, QWEN4_MTP_SHORTLIST_STATIC pin & forward_mtp_chain parity)" {
+    provide {
+        std.Unsafe, std.sys.Host, std.os.Libc, std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        // 1) Verify full 248k-scale Fast (24,576) -> Full (49,152) layout & dedup skipping active static tier.
+        {
+            let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+            let buf = ctx.alloc_shared(MTP_SHORTLIST_MAX_LEN.to_u64() * 4u64)?; defer buf.free()
+            let dst = std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw())
+            let fast_n = stage_shortlist_fill_static_range(dst, 0u32, MTP_SHORTLIST_FAST_STATIC_LEN, 248_320u32)
+            assert fast_n == 24_576u32
+            // Fast tier accepts dynamic tokens in [24576..36864) and [95000..107288) into dynamic tail!
+            let (ht_k, ht_g, gen): (Vec<u32>, Vec<u32>, u32) = ([], [], 0u32)
+            let len_fast_dyn = stage_shortlist_dedup_into(dst, fast_n, MTP_SHORTLIST_DYN_MAX, 248_320u32, [100i32, 24_575i32, 24_576i32, 30_000i32, 98_000i32, 30_000i32], mut ht_k, mut ht_g, mut gen)
+            assert len_fast_dyn == 24_576u32 + 3u32
+            assert stage_shortlist_ht_contains(ht_k.view_of(), ht_g.view_of(), gen, 30_000u32)
+            assert stage_shortlist_ht_contains(ht_k.view_of(), ht_g.view_of(), gen, 98_000u32)
+            assert !stage_shortlist_ht_contains(ht_k.view_of(), ht_g.view_of(), gen, 99_999u32)
+            // Promote [24576..49152): fills 24576..36864 and 95000..107288 cleanly.
+            let full_n = stage_shortlist_fill_static_range(dst, fast_n, MTP_SHORTLIST_FULL_STATIC_LEN, 248_320u32)
+            assert full_n == 49_152u32
+            let sample_ids: [i32; 4] = [0i32; 4]
+            buf.read_i32_slice(24_575u64 * 4u64, mut sample_ids[0u64..2u64])?
+            buf.read_i32_slice(36_863u64 * 4u64, mut sample_ids[2u64..4u64])?
+            assert sample_ids == [24_575i32, 24_576i32, 36_863i32, 95_000i32]
+            let tail_id: [i32; 1] = [0i32]
+            buf.read_i32_slice(49_151u64 * 4u64, mut tail_id)?
+            assert tail_id[0u64] == 107_287i32
+            // After promotion, Full tier skips [24576..36864) and [95000..107288) from dynamic dedup.
+            let len_full_dyn = stage_shortlist_dedup_into(dst, full_n, MTP_SHORTLIST_DYN_MAX, 248_320u32, [24_576i32, 98_000i32, 120_000i32], mut ht_k, mut ht_g, mut gen)
+            assert len_full_dyn == 49_152u32 + 1u32
+        }
+
+        // 2) Live Metal GPU StageModel two-tier observe_mtp_shortlist_tokens + promote + cooldown + pin + forward_mtp_chain parity.
+        let td = std.r#test.TempDir.with_prefix("qwen4_mtp_twotier")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sdir = model_test_shader_dir("embed_ple_mtp.metal")
+        let cfg_json = stage_test_cfg_json(2u32, "\"linear_attention\",\"qwen_sparse_attention\"", "")
+        let manifest_json = "{\"rank\":0,\"topology\":\"F\",\"prelude\":[0],\"coda\":[1],\"has_embed\":true,\"has_head\":true,\"has_mtp\":true,\"has_ple\":false,\"rmsnorm_ones_centered\":false}"
+        let w = StageTestWeights { header: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), size: 0u64 }; w.header.push_byte('{')
+        let emb_w = std.bytes.Bytes.with_capacity(64u64 * 512u64 * 4u64)
+        for r in 0u64..64u64 {
+            let (b0, b1) = (((r * 5u64 + 3u64) & 255u64).to_u32(), ((r * 11u64 + 7u64) & 255u64).to_u32())
+            let packed = b0 | (b1 << 8u32) | (((b0 + 17u32) & 255u32) << 16u32) | (((b1 + 23u32) & 255u32) << 24u32)
+            for _ in 0u64..512u64 { emb_w.push_u32_le(packed) }
+        }
+        stage_test_append_raw_bytes(mut w, "language_model.model.embed_tokens.weight", "U32", "[64,512]", emb_w.view_of())
+        stage_test_append_raw(mut w, "language_model.model.embed_tokens.scales", "BF16", "[64,32]", 64u64 * 32u64 * 2u64, 0x3Eu8)
+        stage_test_append_raw(mut w, "language_model.model.embed_tokens.biases", "BF16", "[64,32]", 64u64 * 32u64 * 2u64, 0u8)
+        stage_test_append_hc(mut w, "language_model.model.hyper_connection_mixer", false)
+        stage_test_append_varied_q6_head(mut w, "language_model.lm_head", 64u32, 2048u32)
+        let l0 = "language_model.model.layers.0"
+        stage_test_append_hc(mut w, "$l0.attn_hyper_connection", true); stage_test_append_hc(mut w, "$l0.mlp_hyper_connection", true)
+        stage_test_append_gdn(mut w, "$l0.linear_attn"); stage_test_append_moe(mut w, "$l0.mlp")
+        let l1 = "language_model.model.layers.1"
+        stage_test_append_hc(mut w, "$l1.attn_hyper_connection", true); stage_test_append_hc(mut w, "$l1.mlp_hyper_connection", true)
+        stage_test_append_qsa(mut w, "$l1.self_attn"); stage_test_append_moe(mut w, "$l1.mlp")
+        stage_test_append_raw(mut w, "mtp.pre_fc_norm_embedding.weight", "BF16", "[2048]", 4096u64, 0u8)
+        stage_test_append_raw(mut w, "mtp.pre_fc_norm_hidden.weight", "BF16", "[8192]", 16384u64, 0u8)
+        stage_test_append_ql(mut w, "mtp.fc_embedding", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0x05u8, 0x39u8)
+        stage_test_append_ql(mut w, "mtp.fc_hidden", 0u32, 2048u32, 2048u32, 8u32, 64u32, 0x03u8, 0x39u8)
+        stage_test_append_hc(mut w, "mtp.layers.0.attn_hyper_connection", true, 0x02u8, 0x38u8)
+        stage_test_append_hc(mut w, "mtp.layers.0.mlp_hyper_connection", true, 0x02u8, 0x38u8)
+        stage_test_append_hc(mut w, "mtp.hyper_connection_mixer", false, 0x02u8, 0x38u8)
+        stage_test_append_qsa(mut w, "mtp.layers.0.self_attn", 0x04u8, 0x39u8, 0x3Cu8)
+        stage_test_append_moe(mut w, "mtp.layers.0.mlp", 0x11u8, 0x38u8, 0x07u8, 0x39u8)
+        stage_test_write_dir(td, cfg_json, manifest_json, mut w)?
+
+        let m = StageModel.load(td.path(), sdir, 0u32, KV_MODE_Q8, "off", 32u64)?
+        errdefer { StageModel.close(move m) }
+        // Attach a 64-entry shortlist buffer with Fast=24, Full=64 to exercise live GPU promotion/cooldown/parity.
+        let sl_buf = m.ctx.alloc_shared(64u64 * 4u64)?
+        let _ = stage_shortlist_fill_static_range(std.ffi.MutPtr.from_raw<u32>(sl_buf.ptr.raw()), 0u32, 24u32, 64u32)
+        m.shortlist_buf = .Some(move sl_buf); m.shortlist_static_len = 24u32; m.shortlist_fast_len = 24u32; m.shortlist_full_len = 64u32; m.shortlist_len = 24u32
+
+        // Dynamic prompt token (42) stays inside Fast tier without spurious promotion!
+        m.update_mtp_shortlist_dynamic([5i32, 42i32])
+        assert m.shortlist_len == 25u32 && !m.observe_mtp_shortlist_tokens([5i32, 42i32])
+        assert m.shortlist_static_len == 24u32 && m.shortlist_promotions == 0u64
+
+        // Out-of-tier accepted token (55, not in [0..24) and not in dynamic buffer) triggers immediate promotion 24 -> 64!
+        assert m.observe_mtp_shortlist_tokens([5i32, 55i32])
+        assert m.shortlist_static_len == 64u32 && m.shortlist_len == 64u32 && m.shortlist_promotions == 1u64
+
+        // Live Metal GPU forward_mtp_chain(K=3) after promotion to Full(64) must match full-vocab 248k path bit-for-bit!
+        let h_in = stage_test_make_h(33u64, 2u64)
+        let c_sl: Vec<SequenceCache> = [m.make_cache()?]
+        let c_fv: Vec<SequenceCache> = [m.make_cache()?]
+        defer { for c in move c_sl { c.free_all() }; for c in move c_fv { c.free_all() } }
+        let ch_sl = m.forward_mtp_chain(mut c_sl.view_of_mut(), [3i32, 7i32], h_in.view_of(), [], [], 1u32, 2u32, 3u32)?
+        m.use_full_mtp_vocab = true
+        let ch_fv = m.forward_mtp_chain(mut c_fv.view_of_mut(), [3i32, 7i32], h_in.view_of(), [], [], 1u32, 2u32, 3u32)?
+        m.use_full_mtp_vocab = false
+        assert ch_sl.draft_tokens == ch_fv.draft_tokens
+
+        // Sustained out-of-tier tokens prevent cooldown; then MTP_SHORTLIST_COOLDOWN_EPOCHS clean epochs cool back down to Fast(24)!
+        for _ in 0u32..(MTP_SHORTLIST_COOLDOWN_EPOCHS - 1u32) { assert !m.observe_mtp_shortlist_tokens([1i32, 2i32]) }
+        assert !m.observe_mtp_shortlist_tokens([50i32]) // resets clean counter
+        assert m.shortlist_static_len == 64u32 && m.shortlist_cooldowns == 0u64
+        for _ in 0u32..(MTP_SHORTLIST_COOLDOWN_EPOCHS - 1u32) { assert !m.observe_mtp_shortlist_tokens([1i32, 2i32]) }
+        assert m.observe_mtp_shortlist_tokens([1i32, 2i32])
+        assert m.shortlist_static_len == 24u32 && m.shortlist_len == 24u32 && m.shortlist_cooldowns == 1u64
+
+        // Pin override via set_mtp_shortlist_static(48) disables auto-promotion/cooldown, and 0 enables full vocab.
+        m.set_mtp_shortlist_static(48u32)
+        assert m.shortlist_pinned && m.shortlist_static_len == 48u32 && m.shortlist_len == 48u32
+        assert !m.observe_mtp_shortlist_tokens([60i32])
+        assert m.shortlist_static_len == 48u32
+        m.set_mtp_shortlist_static(0u32)
+        assert m.use_full_mtp_vocab && m.shortlist_pinned
+        m.close()
     }
 }

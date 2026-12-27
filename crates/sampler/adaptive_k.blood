@@ -52,6 +52,39 @@ pub const WIRED_K4_ACCEPT_EMA: f64 = 0.72f64
 pub const WIRED_K5_ACCEPT_EMA: f64 = 0.80f64
 pub const WIRED_SLOT_K4_EMA: f64 = 2.65f64
 pub const WIRED_SLOT_K5_EMA: f64 = 3.20f64
+pub const WIRED_B2_JUMP_K5_ALPHA: f64 = 0.88f64
+
+/// Exact expected accepted + bonus tokens per speculative verify round (`sum_{j=0..=K} alpha^j`).
+@inline
+pub fn expected_tokens_per_round(alpha: f64, draft_k: u32) -> f64 {
+    let a: f64 = if alpha != alpha || alpha <= 0.0f64 { 0.0f64 } else if alpha >= 1.0f64 { 1.0f64 } else { alpha }
+    let tok: f64 = 1.0f64
+    let p: f64 = 1.0f64
+    for _ in 0u32..draft_k {
+        p *= a
+        tok += p
+    }
+    tok
+}
+
+/// Real Apple7 (M1) stage round cost model (ms) for `B` lanes at draft depth `K` (`M = B*(K+1)`).
+/// Captures the measured `BM=8 -> BM=16` verify cliff (`M=8: 37.41 ms -> M=10: 49.36 ms -> M=12: 52.75 ms`),
+/// exposed fast-shortlist MTP overhead inside the `BM=8` window, and ring wire tax.
+@inline
+pub fn m1_stage_cost_ms(batch: u32, draft_k: u32, wire_tax_ms: f64) -> f64 {
+    let b: u32 = if batch == 0u32 { 1u32 } else { batch }
+    let m: f64 = (b * (draft_k + 1u32)).to_f64()
+    let verify_ms: f64 = if m <= 8.0f64 {
+        29.01f64 + 1.05f64 * m
+    } else if m <= 16.0f64 {
+        49.36f64 + 1.695f64 * (m - 10.0f64)
+    } else {
+        59.53f64 + 2.20f64 * (m - 16.0f64)
+    }
+    let mtp_marginal_ms: f64 = if draft_k == 0u32 { 0.0f64 } else if m <= 8.0f64 { 0.65f64 * draft_k.to_f64() } else { 0.0f64 }
+    let tax: f64 = if wire_tax_ms < 0.0f64 || wire_tax_ms != wire_tax_ms { WIRED_USB4_RING_TAX_MS } else { wire_tax_ms }
+    verify_ms + mtp_marginal_ms + tax
+}
 
 pub fn AdaptiveKConfig.wired_usb4() -> AdaptiveKConfig { AdaptiveKConfig.wired_ring(WIRED_USB4_RING_TAX_MS) }
 @inline pub fn AdaptiveKConfig.is_wired(c: AdaptiveKConfig) -> bool { c.wire_tax_ms <= 2.0f32 }
@@ -249,14 +282,15 @@ pub fn AdaptiveKTracker.recommended_batch_k(t: AdaptiveKTracker, lanes: [LaneSpe
         return 0u32
     }
     if wired_b2_hi && min_rem_k >= 4u32 {
+        let skip_k4: bool = min_rem_k >= 5u32
         let desired_hi: u32 = if tr_warm {
             if t.accept_ema >= WIRED_K5_ACCEPT_EMA { 5u32 }
-            else if t.accept_ema >= WIRED_K4_ACCEPT_EMA { 4u32 }
+            else if !skip_k4 && t.accept_ema >= WIRED_K4_ACCEPT_EMA { 4u32 }
             else if t.accept_ema >= t.config.k3_ema_thresh.to_f64() { 3u32 }
             else if t.accept_ema >= t.config.k2_ema_thresh.to_f64() { 2u32 }
             else { 1u32 }
         } else if avg_ema >= WIRED_SLOT_K5_EMA { 5u32 }
-            else if avg_ema >= WIRED_SLOT_K4_EMA { 4u32 }
+            else if !skip_k4 && avg_ema >= WIRED_SLOT_K4_EMA { 4u32 }
             else if avg_ema >= t.config.slot_k3_ema() { 3u32 }
             else if avg_ema >= t.config.slot_k2_ema() { 2u32 }
             else { 1u32 }
@@ -271,6 +305,66 @@ pub fn AdaptiveKTracker.recommended_batch_k(t: AdaptiveKTracker, lanes: [LaneSpe
     }
     let desired: u32 = if avg_ema >= t.config.slot_k3_ema() { 3u32 } else if avg_ema >= t.config.slot_k2_ema() { 2u32 } else { 1u32 }
     min_u32(desired, min_rem_k)
+}
+
+/// Real-M1 cost-model-aware `E[tok]/ms` maximizer for `B >= 1` micro-batches.
+/// - At `B = 2` on wired rings: holds the `BM=8` (`M=8`, `K=3`, `37.41 ms`) sweet spot for moderate
+///   general-chat acceptance (`alpha < 0.88`), skips the `K=4` (`L=5`, `M=10`, `49.36 ms`) dead zone,
+///   and jumps directly `K=3 -> K=5` (`L=6`, `M=12`, `52.75 ms`) once `E[tok(5)]/T(2,5) > E[tok(3)]/T(2,3)`.
+/// - At `B = 3` and `B = 4` on wired rings: keeps `B*(K+1)` aligned to Apple7 `BM=8` (`<= 8`) or
+///   `BM=16` (`<= 16`) sweet spots (`B=4 -> K=1 <-> K=3`, `B=3 -> K=1 <-> K=3..4`), never paying the
+///   half-empty `BM=16` cliff.
+@overflow(wrap)
+pub fn AdaptiveKTracker.recommended_batch_k_cost_aware(t: AdaptiveKTracker, lanes: [LaneSpecState], max_batch_k: u32) -> u32 {
+    let b: u64 = lanes.len()
+    if b == 0u64 || max_batch_k == 0u32 { return 0u32 }
+    if !t.config.is_wired() { return t.recommended_batch_k(lanes, max_batch_k) }
+    let b_u32: u32 = if b > BATCH_SPEC_MAX_LANES.to_u64() { BATCH_SPEC_MAX_LANES } else { b.to_u32() }
+    let eff_m_tot: u32 = if b_u32 <= 2u32 && max_batch_k >= 4u32 {
+        let base_m: u32 = t.recommended_m_tot(b_u32)
+        if base_m < 12u32 { 12u32 } else { base_m }
+    } else {
+        t.recommended_m_tot(b_u32)
+    }
+    let row_cap_l: u32 = eff_m_tot / b_u32
+    if row_cap_l <= 1u32 { return 0u32 }
+    let hard_k_cap: u32 = if b_u32 <= 2u32 { 5u32 } else if b_u32 == 3u32 { 4u32 } else { 3u32 }
+    let min_rem_k: u32 = min_u32(min_u32(max_batch_k, hard_k_cap), row_cap_l - 1u32)
+    let ema_sum: f64 = 0.0f64; let min_rounds: u64 = 0xFFFF_FFFFu64
+    for i in 0u64..b {
+        let ln: LaneSpecState = lanes[i]
+        ema_sum += ln.accept_ema
+        if ln.rounds < min_rounds { min_rounds = ln.rounds }
+        let rem_k: u32 = if ln.remaining_tokens > 1u32 { ln.remaining_tokens - 1u32 } else { 0u32 }
+        if rem_k < min_rem_k { min_rem_k = rem_k }
+    }
+    if min_rem_k == 0u32 { return 0u32 }
+    if min_rounds < t.config.warmup_rounds.to_u64() {
+        // Start warmup at the BM=8 sweet spot (`B*L <= 8`) before paying any BM=16 cliff.
+        let warm_cap: u32 = if b_u32 <= 1u32 { min_rem_k } else if b_u32 == 2u32 { 3u32 } else { 1u32 }
+        return min_u32(min_rem_k, warm_cap)
+    }
+    let tr_warm: bool = t.rounds >= t.config.warmup_rounds.to_u64()
+    let alpha: f64 = if tr_warm {
+        t.accept_ema
+    } else {
+        let avg_ema: f64 = ema_sum / b.to_f64()
+        let raw_a: f64 = (avg_ema - 1.0f64) / 3.0f64
+        if raw_a < 0.0f64 { 0.0f64 } else if raw_a > 1.0f64 { 1.0f64 } else { raw_a }
+    }
+    if alpha != alpha { return 0u32 }
+    if t.config.k1_ema_thresh > 0.0f32 && alpha < t.config.k1_ema_thresh.to_f64() { return 0u32 }
+    let wire_tax: f64 = t.config.wire_tax_ms.to_f64()
+    let best_k: u32 = 0u32
+    let best_rate: f64 = expected_tokens_per_round(alpha, 0u32) / m1_stage_cost_ms(b_u32, 0u32, wire_tax)
+    for k in 1u32..=(min_rem_k) {
+        let rate: f64 = expected_tokens_per_round(alpha, k) / m1_stage_cost_ms(b_u32, k, wire_tax)
+        if rate > best_rate {
+            best_rate = rate
+            best_k = k
+        }
+    }
+    best_k
 }
 
 pub fn AdaptiveKTracker.prompt_lookup_k(t: AdaptiveKTracker, active_reqs: i32, default_k: i32) -> i32 {
@@ -296,4 +390,64 @@ pub fn AdaptiveKTracker.try_prompt_lookup_single(t: AdaptiveKTracker, tokens: [i
 
 pub fn AdaptiveKTracker.acceptance_rate(t: AdaptiveKTracker) -> f64 {
     if t.total_proposed == 0u64 { t.accept_ema } else { t.total_accepted.to_f64() / t.total_proposed.to_f64() }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_cost_aware_k_loop(tr: AdaptiveKTracker, lanes: [LaneSpecState], max_k: u32, iters: u64) -> u32 {
+    let acc: u32 = 0u32
+    for _ in 0u64..iters { acc += tr.recommended_batch_k_cost_aware(lanes, max_k) }
+    acc
+}
+
+test "cost-model-aware AdaptiveKTracker skips B=2 K=4 and B=3..4 K=2 dead zones, holds K=3 on chat, jumps K=3->5 at >=0.88" {
+    let b2_lanes: [LaneSpecState; 2] = [LaneSpecState { req_id: 1u32, accept_ema: 2.5f64, rounds: 4u64, remaining_tokens: 128u32, in_grammar_or_constrained: false, exclude_eos_next: false }, LaneSpecState { req_id: 2u32, accept_ema: 2.5f64, rounds: 4u64, remaining_tokens: 128u32, in_grammar_or_constrained: false, exclude_eos_next: false }]
+    let b3_lanes: [LaneSpecState; 3] = [b2_lanes[0u64], b2_lanes[1u64], b2_lanes[0u64]]
+    let b4_lanes: [LaneSpecState; 4] = [b2_lanes[0u64], b2_lanes[1u64], b2_lanes[0u64], b2_lanes[1u64]]
+
+    // 1) Real-M1 stage cost curve verifies BM=8 -> BM=16 cliff at B=2 (M=8: ~40ms -> M=10: ~50ms -> M=12: ~53.5ms)
+    let c_b2_k3 = m1_stage_cost_ms(2u32, 3u32, WIRED_USB4_RING_TAX_MS)
+    let c_b2_k4 = m1_stage_cost_ms(2u32, 4u32, WIRED_USB4_RING_TAX_MS)
+    let c_b2_k5 = m1_stage_cost_ms(2u32, 5u32, WIRED_USB4_RING_TAX_MS)
+    assert c_b2_k4 - c_b2_k3 >= 9.0f64 && c_b2_k5 - c_b2_k4 <= 4.0f64
+
+    // 2) Full alpha sweep 0.00..1.00: B=2 NEVER picks dead-zone K=4; B=3 and B=4 NEVER pick dead-zone K=2!
+    let saw_b2_k3 = false; let saw_b2_k5 = false
+    let saw_b4_k1 = false; let saw_b4_k3 = false
+    for step in 0u32..101u32 {
+        let a = step.to_f64() / 100.0f64
+        let tr = AdaptiveKTracker.for_wired_usb4()
+        tr.rounds = 5u64; tr.accept_ema = a
+        let k2 = tr.recommended_batch_k_cost_aware(b2_lanes, 5u32)
+        assert k2 != 4u32
+        if k2 == 3u32 { saw_b2_k3 = true }
+        if k2 == 5u32 { saw_b2_k5 = true }
+        let k3 = tr.recommended_batch_k_cost_aware(b3_lanes, 4u32)
+        assert k3 != 2u32
+        let k4 = tr.recommended_batch_k_cost_aware(b4_lanes, 3u32)
+        assert k4 != 2u32
+        if k4 == 1u32 { saw_b4_k1 = true }
+        if k4 == 3u32 { saw_b4_k3 = true }
+    }
+    assert saw_b2_k3 && saw_b2_k5 && saw_b4_k1 && saw_b4_k3
+
+    // 3) General chat alpha=0.80..0.85 holds B=2 K=3 (BM=8 sweet spot), high-accept alpha=0.92 ramps to K=5!
+    let tr_chat = AdaptiveKTracker.for_wired_usb4(); tr_chat.rounds = 4u64
+    tr_chat.accept_ema = 0.80f64; assert tr_chat.recommended_batch_k_cost_aware(b2_lanes, 5u32) == 3u32
+    tr_chat.accept_ema = 0.85f64; assert tr_chat.recommended_batch_k_cost_aware(b2_lanes, 5u32) == 3u32
+    tr_chat.accept_ema = 0.92f64; assert tr_chat.recommended_batch_k_cost_aware(b2_lanes, 5u32) == 5u32
+    // Rapid drop on rejection: 2 zero-accept rounds drop cleanly from K=5 to <= 2, 4 more to 0.
+    tr_chat.update(0i32, 5i32); tr_chat.update(0i32, 5i32)
+    assert tr_chat.recommended_batch_k_cost_aware(b2_lanes, 5u32) <= 2u32
+    for _ in 0u32..5u32 { tr_chat.update(0i32, 2i32) }
+    assert tr_chat.recommended_batch_k_cost_aware(b2_lanes, 5u32) == 0u32
+
+    // 4) Warmup starts at BM=8 sweet spot (B=2 -> K=3, B=4 -> K=1) and zero heap allocs on hot path.
+    let fresh_b2: [LaneSpecState; 2] = [LaneSpecState.new(1u32, 64u32), LaneSpecState.new(2u32, 64u32)]
+    let fresh_b4: [LaneSpecState; 4] = [LaneSpecState.new(1u32, 64u32), LaneSpecState.new(2u32, 64u32), LaneSpecState.new(3u32, 64u32), LaneSpecState.new(4u32, 64u32)]
+    let tr_fresh = AdaptiveKTracker.for_wired_usb4()
+    assert tr_fresh.recommended_batch_k_cost_aware(fresh_b2, 5u32) == 3u32
+    assert tr_fresh.recommended_batch_k_cost_aware(fresh_b4, 3u32) == 1u32
+    assert zero_alloc_cost_aware_k_loop(tr_chat, b2_lanes, 5u32, 64u64) == 0u32
+    tr_chat.accept_ema = 0.92f64
+    assert zero_alloc_cost_aware_k_loop(tr_chat, b2_lanes, 5u32, 64u64) == 320u32
 }
