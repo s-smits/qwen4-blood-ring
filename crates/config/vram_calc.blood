@@ -32,7 +32,10 @@ pub const GDN_CONV_KERNEL: u64 = 4u64
 pub const GDN_CONV_DIM: u64 = 8192u64
 pub const GDN_CONV_STATE_BYTES: u64 = 49_152u64
 pub const GDN_SSM_STATE_BYTES: u64 = 2_097_152u64
+pub const GDN_SSM_FP16_STATE_BYTES: u64 = 1_048_704u64
 pub const GDN_STATE_BYTES_PER_LAYER_SEQ: u64 = 2_146_304u64
+pub const GDN_STATE_FP16_BYTES_PER_LAYER_SEQ: u64 = 1_097_856u64
+pub const AFFINE24_MOE_SAVING_PER_LAYER_BYTES: u64 = 12_582_912u64
 
 pub const MOE_NUM_EXPERTS: u64 = 256u64
 pub const MOE_INTER_SIZE: u64 = 512u64
@@ -91,6 +94,9 @@ pub struct VramCalcOptions {
     pub per_layer_eval: bool = true,
     pub ane_enabled: bool = true,
     pub os_reserve_mb: u32 = DEFAULT_OS_RESERVE_MIB,
+    pub gdn_ssm_fp16: bool = true,
+    pub affine24_moe: bool = false,
+    pub embed_on_r0: bool = false,
 }
 
 @derive(Eq, Show)
@@ -149,7 +155,9 @@ pub struct SplitPreset {
 }
 
 pub fn VramCalcOptions.blood_default() -> VramCalcOptions { VramCalcOptions {} }
-pub fn VramCalcOptions.legacy_mlx_default() -> VramCalcOptions { VramCalcOptions { use_blood_runtime: false, prefill_chunk: 128u32 } }
+pub fn VramCalcOptions.legacy_mlx_default() -> VramCalcOptions {
+    VramCalcOptions { use_blood_runtime: false, prefill_chunk: 128u32, gdn_ssm_fp16: false }
+}
 
 priv fn vc_ane_mode_enabled(mode: str) -> bool {
     let m = std.text.trim(mode).lower()
@@ -164,6 +172,7 @@ pub fn VramCalcOptions.from_profile(profile: ClusterProfile, use_blood_runtime: 
         draft_lm_head_bits: profile.model.draft_lm_head_bits,
         ane_enabled: vc_ane_mode_enabled(profile.ane.prefill_mode) || vc_ane_mode_enabled(profile.ane.decode_mode),
         os_reserve_mb: if profile.model.os_reserve_mb > 0u32 { profile.model.os_reserve_mb } else { DEFAULT_OS_RESERVE_MIB },
+        gdn_ssm_fp16: use_blood_runtime,
     }
 }
 
@@ -264,19 +273,22 @@ pub fn build_topology_f_layers(split: [u32]) -> Vec<Vec<u32>> {
     out
 }
 
-priv fn breakdown_for_layers(lids: [u32], rank: u32, valid_rank: bool, draft_bits: u32) -> ComponentByteBreakdown {
+priv fn breakdown_for_layers(
+    lids: [u32], rank: u32, valid_rank: bool, draft_bits: u32, affine24_moe: bool, r1_has_embed: bool,
+) -> ComponentByteBreakdown {
     let qsa_n = 0u32
     let gdn_n = 0u32
     for li in lids { if is_full_attn_layer(li) { qsa_n += 1u32 } else { gdn_n += 1u32 } }
-    let gdn_b = gdn_n.to_u64() * gdn_layer_bytes()
-    let qsa_b = qsa_n.to_u64() * qsa_layer_bytes()
+    let moe_save = if affine24_moe { AFFINE24_MOE_SAVING_PER_LAYER_BYTES } else { 0u64 }
+    let gdn_b = gdn_n.to_u64() * (gdn_layer_bytes() - moe_save)
+    let qsa_b = qsa_n.to_u64() * (qsa_layer_bytes() - moe_save)
     let is_r0 = valid_rank && rank == 0u32
     let is_r1 = valid_rank && rank == 1u32
-    let emb_b = if is_r0 || is_r1 { embed_tokens_bytes() } else { 0u64 }
+    let emb_b = if is_r0 || (is_r1 && r1_has_embed) { embed_tokens_bytes() } else { 0u64 }
     let head_b = if is_r0 { lm_head_bytes() } else { 0u64 }
     let draft_b = if is_r0 { draft_lm_head_bytes(draft_bits) } else { 0u64 }
     let mixer_b = if is_r0 { final_mixer_bytes() } else { 0u64 }
-    let mtp_b = if is_r0 { mtp_layer_bytes() } else { 0u64 }
+    let mtp_b = if is_r0 { mtp_layer_bytes() - moe_save } else { 0u64 }
     let ple_b = if is_r1 { ple_layer_bytes() } else { 0u64 }
     let shard_b = gdn_b + qsa_b + emb_b + head_b + mixer_b + mtp_b + ple_b
     ComponentByteBreakdown {
@@ -291,8 +303,8 @@ priv fn breakdown_for_layers(lids: [u32], rank: u32, valid_rank: bool, draft_bit
 pub fn stage_weight_breakdown(split: [u32], rank: u32, draft_lm_head_bits: u32) -> ComponentByteBreakdown {
     let layer_lists = build_topology_f_layers(split)
     let r = rank.to_u64()
-    if r < layer_lists.len() { breakdown_for_layers(layer_lists[r].view_of(), rank, true, draft_lm_head_bits) }
-    else { breakdown_for_layers([], rank, false, draft_lm_head_bits) }
+    if r < layer_lists.len() { breakdown_for_layers(layer_lists[r].view_of(), rank, true, draft_lm_head_bits, false, true) }
+    else { breakdown_for_layers([], rank, false, draft_lm_head_bits, false, true) }
 }
 
 pub fn kv_bytes_per_token(kv_bits: u32) -> u64 {
@@ -340,6 +352,10 @@ pub fn legacy_indexer_bytes(ctx_tokens: u32, geometric: bool) -> (u64, u32) {
 
 pub fn gdn_state_bytes_per_seq() -> u64 {
     GDN_NUM_V_HEADS * GDN_V_HEAD_DIM * GDN_K_HEAD_DIM * 4u64 + (GDN_CONV_KERNEL - 1u64) * GDN_CONV_DIM * 2u64
+}
+
+pub fn gdn_state_bytes_per_seq_for(gdn_ssm_fp16: bool) -> u64 {
+    (if gdn_ssm_fp16 { GDN_SSM_FP16_STATE_BYTES } else { GDN_SSM_STATE_BYTES }) + GDN_CONV_STATE_BYTES
 }
 
 pub fn ple_cache_bytes(ple_cache_rows: u64, conc: u32, include_conv_state: bool) -> u64 {
@@ -408,7 +424,8 @@ priv fn vc_estimate_rank_core(
     let r = rank.to_u64()
     let valid_rank = r < layer_lists.len()
     let lids: Vec<u32> = if valid_rank { layer_lists[r].clone() } else { [] }
-    let weights = breakdown_for_layers(lids.view_of(), rank, valid_rank, opts.draft_lm_head_bits)
+    let r1_has_embed = !opts.embed_on_r0 && !(ram_gb <= 8.0 && lids.len() >= 11u64)
+    let weights = breakdown_for_layers(lids.view_of(), rank, valid_rank, opts.draft_lm_head_bits, opts.affine24_moe, r1_has_embed)
 
     let has_mtp = valid_rank && rank == 0u32
     let has_ple = valid_rank && rank == 1u32
@@ -420,10 +437,11 @@ priv fn vc_estimate_rank_core(
     let pfx_idx = if !has_prefix { 0u64 } else if opts.use_blood_runtime { ringtail_indexer_bytes(opts.prefix_len).0 } else { legacy_indexer_bytes(opts.prefix_len, opts.indexer_geometric).0 }
 
     let ple_bytes = if has_ple { ple_cache_bytes(opts.ple_cache_rows, conc, opts.use_blood_runtime) } else { 0u64 }
-    let gdn_bytes = weights.gdn_layer_count.to_u64() * conc.to_u64() * gdn_state_bytes_per_seq()
+    let gdn_per_seq = gdn_state_bytes_per_seq_for(opts.gdn_ssm_fp16 && opts.use_blood_runtime)
+    let gdn_bytes = weights.gdn_layer_count.to_u64() * conc.to_u64() * gdn_per_seq
     let kv_bytes_total = 0u64
     let idx_bytes_total = 0u64
-    let prefix_bytes_total = if has_prefix { opts.prefix_slots.to_u64() * weights.gdn_layer_count.to_u64() * gdn_state_bytes_per_seq() } else { 0u64 }
+    let prefix_bytes_total = if has_prefix { opts.prefix_slots.to_u64() * weights.gdn_layer_count.to_u64() * gdn_per_seq } else { 0u64 }
     let qsa_bf16_count = 0u32
 
     for li in lids {
@@ -629,6 +647,8 @@ pub fn builtin_split_presets() -> Vec<SplitPreset> {
         make_preset("ethernet-9-13-9-9-q84", "Ethernet Pareto A default 9/13/9/9 (R0/R1 balanced within 0.4 ms, 2 QSA/8G Air)", [9u32, 13u32, 9u32, 9u32], r4.clone(), k84.clone()),
         make_preset("usb4-16-8-8-8-8-10-11-11-q84", "4x2.5GbE + 2x2 USB4 (16/8/8/8 GB) balanced 8/10/11/11 (K8/V4 on all 8G Airs, -10ms R0)", [8u32, 10u32, 11u32, 11u32], [16u32, 8u32, 8u32, 8u32], [8u32, 84u32, 84u32, 84u32]),
         make_preset("usb4-16-8-8-8-8-10-11-11-q4", "4x2.5GbE + 2x2 USB4 (16/8/8/8 GB) balanced 8/10/11/11 (Q4 KV on 8G Airs for 64k+ ctx)", [8u32, 10u32, 11u32, 11u32], [16u32, 8u32, 8u32, 8u32], [8u32, 4u32, 4u32, 4u32]),
+        make_preset("usb4-16-8-8-8-7-11-11-11-tq4", "R0-light 4x2.5GbE + 2x2 USB4 (16/8/8/8 GB) 7/11/11/11 (embed on R0, TQ4 KV + FP16 GDN on 8G Airs)", [7u32, 11u32, 11u32, 11u32], [16u32, 8u32, 8u32, 8u32], [8u32, 44u32, 44u32, 44u32]),
+        make_preset("usb4-16-16-8-8-6-12-11-11-tq4", "R0-light 4x2.5GbE + 2x2 USB4 (16/16/8/8 GB) 6/12/11/11 (TQ4 KV + FP16 GDN on 8G Airs, 240+ tok/s conc=8)", [6u32, 12u32, 11u32, 11u32], r4.clone(), [8u32, 8u32, 44u32, 44u32]),
         make_preset("ethernet-8-12-10-10-q84", "Ethernet equalized 8/12/10/10 (3 QSA on R3 -> cap <=4x64k on 8G or use 4x16G)", [8u32, 12u32, 10u32, 10u32], r4.clone(), k84.clone()),
         make_preset("five-air-6-10-8-8-8-q84", "Wired 5-Air 6/10/8/8/8 (2 QSA on every rank, 8L on R2/R3/R4 8G Airs)", [6u32, 10u32, 8u32, 8u32, 8u32], [16u32, 16u32, 8u32, 8u32, 8u32], [8u32, 8u32, 4u32, 84u32, 84u32]),
         make_preset("ethernet-9-12-10-9-q84", "Ethernet Pareto B 9/12/10/9 (10L on 8G R2, tight at 4x128Ki)", [9u32, 12u32, 10u32, 9u32], r4.clone(), k84.clone()),
