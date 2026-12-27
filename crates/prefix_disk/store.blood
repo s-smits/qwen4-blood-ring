@@ -391,6 +391,10 @@ priv fn scan_existing_entries(mut s: DiskPrefixStore) needs { std.sys.Fs } {
 priv struct SpillCounters {
     inflight_bytes: u64 = 0u64,
     max_inflight_bytes: u64,
+    budget_max_hr: u64 = 0u64,
+    budget_window_ns: u64 = DEFAULT_WINDOW_NS,
+    budget_window_bytes: u64 = 0u64,
+    budget_last_write_ns: u64 = 0u64,
     queued: u64 = 0u64,
     written: u64 = 0u64,
     budget_skipped: u64 = 0u64,
@@ -438,13 +442,13 @@ priv fn spill_worker_loop(move start: SpillWorkerStart) needs { std.sys.Fs, std.
         let cmd = rx.recv() catch { std.sync.ChannelClosed {} => break }
         match move cmd {
             .Write { job, reserved_bytes } => {
-                let res = if job.now_ns > 0u64 {
-                    try store.save_at(job.rid, job.meta, job.raw_payload.view_of(), job.now_ns)
-                } else {
-                    try store.save(job.rid, job.meta, job.raw_payload.view_of())
-                }
+                let eff_now = if job.now_ns > 0u64 { job.now_ns } else { std.sys.Clock.now() }
+                let res = try store.save_at(job.rid, job.meta, job.raw_payload.view_of(), eff_now)
+                let cur_win = store.stats(eff_now).write_window_bytes
                 Shared.with_mutex(counters) { mut c =>
                     c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes)
+                    c.budget_window_bytes = cur_win
+                    c.budget_last_write_ns = eff_now
                     match res {
                         .Ok(.Written { .. }) => c.written += 1u64,
                         .Ok(.BudgetExceeded) => c.budget_skipped += 1u64,
@@ -483,8 +487,10 @@ pub fn SpillSink.open(
     cfg: DiskPrefixConfig,
     max_inflight_bytes: u64 = DEFAULT_MAX_INFLIGHT_SPILL_BYTES,
 ) -> SpillSink needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { PrefixError } {
+    let budget_max_hr = cfg.max_write_bytes_per_hour
+    let budget_window_ns = if cfg.window_ns == 0u64 { 1u64 } else { cfg.window_ns }
     let store = DiskPrefixStore.open(cfg)?
-    let counters = Shared.new_mutex(SpillCounters { max_inflight_bytes })
+    let counters = Shared.new_mutex(SpillCounters { max_inflight_bytes, budget_max_hr, budget_window_ns })
     let ch = std.sync.Channel.unbounded<SpillCmd>()
     let tx = ch.sink()
     let start = SpillWorkerStart { store: move store, rx: move ch, counters: Shared.share(counters) }
@@ -507,8 +513,16 @@ pub fn SpillSink.open(
 
 pub fn SpillSink.try_enqueue(s: SpillSink, move job: SpillJob) -> SpillEnqueueOutcome {
     let need = job.raw_payload.len()
+    let now_ns = job.now_ns
     let outcome = Shared.with_mutex(s.counters) { mut c =>
         if c.closed { return SpillEnqueueOutcome.Closed }
+        // Reject wear-capped spills synchronously so callers do not record phantom disk entries.
+        let win_active = c.budget_last_write_ns > 0u64
+            && (now_ns == 0u64 || now_ns < c.budget_last_write_ns + c.budget_window_ns)
+        if c.budget_max_hr == 0u64 || (win_active && c.budget_window_bytes >= c.budget_max_hr) {
+            c.budget_skipped += 1u64
+            return SpillEnqueueOutcome.BackpressureDropped { needed_bytes: need, inflight_bytes: c.inflight_bytes, limit_bytes: c.max_inflight_bytes }
+        }
         if c.inflight_bytes > c.max_inflight_bytes || need > c.max_inflight_bytes - c.inflight_bytes {
             c.backpressure_drops += 1u64
             return SpillEnqueueOutcome.BackpressureDropped { needed_bytes: need, inflight_bytes: c.inflight_bytes, limit_bytes: c.max_inflight_bytes }

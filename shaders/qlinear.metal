@@ -955,49 +955,27 @@ kernel void ql_qmm_skinny_q6_greedy(
         x, w, scales, biases, p.M, p.K, p.N, p.w_stride, p.g_stride, y_row, y_col, simd_gid, simd_lid, smem);
 
     const uint num_blocks = num_tgs.x;
-    if (BN == 16u) {
+    #pragma unroll
+    for (uint dr = 0u; dr < ROWS_PER_SG; ++dr) {
+        const uint r = simd_gid * ROWS_PER_SG + dr, gm = y_row + r;
+        if (gm >= p.M) continue;
+        float bv = 0.0f;
+        int bi = -1;
         #pragma unroll
-        for (uint dr = 0u; dr < ROWS_PER_SG; dr += 2u) {
-            const uint r = simd_gid * ROWS_PER_SG + dr + (simd_lid >> 4u);
-            const uint c = simd_lid & 15u, gm = y_row + r, gn = y_col + c;
-            float bv = 0.0f;
-            int bi = -1;
-            if (gm < p.M && gn < p.N) ql_argmax_update(float(bfloat(smem[r * STAGE_LD + c])), int(gn), bv, bi);
-            #pragma unroll
-            for (uint off = 8u; off > 0u; off >>= 1u) {
-                const float ov = simd_shuffle_xor(bv, off);
-                const int   oi = simd_shuffle_xor(bi, off);
-                if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
-            }
-            if (c == 0u && gm < p.M) {
-                const ulong idx = ulong(gm) * ulong(num_blocks) + ulong(tgid.x);
-                partial_vals[idx] = (bi >= 0) ? bv : as_type<float>(0xFF800000u);
-                partial_idxs[idx] = bi;
-            }
+        for (uint c_off = 0u; c_off < BN; c_off += 32u) {
+            const uint c = c_off + simd_lid, gn = y_col + c;
+            if (gn < p.N) ql_argmax_update(float(bfloat(smem[r * STAGE_LD + c])), int(gn), bv, bi);
         }
-    } else {
         #pragma unroll
-        for (uint dr = 0u; dr < ROWS_PER_SG; ++dr) {
-            const uint r = simd_gid * ROWS_PER_SG + dr, gm = y_row + r;
-            if (gm >= p.M) continue;
-            float bv = 0.0f;
-            int bi = -1;
-            #pragma unroll
-            for (uint c_off = 0u; c_off < BN; c_off += 32u) {
-                const uint c = c_off + simd_lid, gn = y_col + c;
-                if (gn < p.N) ql_argmax_update(float(bfloat(smem[r * STAGE_LD + c])), int(gn), bv, bi);
-            }
-            #pragma unroll
-            for (uint off = 16u; off > 0u; off >>= 1u) {
-                const float ov = simd_shuffle_xor(bv, off);
-                const int   oi = simd_shuffle_xor(bi, off);
-                if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
-            }
-            if (simd_lid == 0u) {
-                const ulong idx = ulong(gm) * ulong(num_blocks) + ulong(tgid.x);
-                partial_vals[idx] = (bi >= 0) ? bv : as_type<float>(0xFF800000u);
-                partial_idxs[idx] = bi;
-            }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const int   oi = simd_shuffle_xor(bi, off);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+        }
+        if (simd_lid == 0u) {
+            const ulong idx = ulong(gm) * ulong(num_blocks) + ulong(tgid.x);
+            partial_vals[idx] = (bi >= 0) ? bv : as_type<float>(0xFF800000u);
+            partial_idxs[idx] = bi;
         }
     }
 }
@@ -1771,8 +1749,7 @@ kernel void qwen4_head_prep_x_msb4(
 ) {
     const uint r = tgid.y, M = p.x;
     if (r >= M) return;
-    const bool use_mma = (p.y != 0u);
-    const uint ovf_thresh = use_mma ? 0x477FE000u : 0x78000000u; // > 65504.0f (MMA) or >= ~1e34 (QMV)
+    const uint ovf_thresh = 0x78000000u; // >= ~1e34 (QMV)
 
     if (lane == 0u) {
         threshold[r] = 0u;
@@ -1782,7 +1759,7 @@ kernel void qwen4_head_prep_x_msb4(
     seed_keys[ulong(r) * 64ul + lane + 32u] = 0u;
 
     const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + ulong(r) * 2048ul + ulong(lane) * 64ul);
-    float sx = 0.0f, ax = 0.0f, dx = 0.0f;
+    float sx = 0.0f, ax = 0.0f;
     uint bad_lane = 0u;
     #pragma unroll
     for (uint i = 0u; i < 16u; ++i) {
@@ -1792,16 +1769,12 @@ kernel void qwen4_head_prep_x_msb4(
         bad_lane |= uint((au.x > ovf_thresh) | (au.y > ovf_thresh) | (au.z > ovf_thresh) | (au.w > ovf_thresh));
         sx += (v.x + v.y) + (v.z + v.w);
         ax += (av.x + av.y) + (av.z + av.w);
-        if (use_mma) {
-            const float4 dv = abs(float4(half4(v)) - v);
-            dx += (dv.x + dv.y) + (dv.z + dv.w);
-        }
     }
+    // Guard against MTL_MATH_MODE_FAST FTZ on tiny normal BF16 activations where 0.0005f * ax < FLT_MIN.
+    bad_lane |= uint(ax > 0.0f && as_type<uint>(ax) < 0x06000000u);
     const ulong g_idx = ulong(r) * 32ul + lane;
     sx_out[g_idx] = sx;
-    es_eb_out[g_idx] = use_mma
-        ? float2(fma(1.55f, ax, 62.0f * dx), fma(0.001f, ax, dx))
-        : float2(1.51f * ax, 0.0005f * ax);
+    es_eb_out[g_idx] = float2(1.51f * ax, 0.0005f * ax);
 
     const float tot_ax = simd_sum(ax);
     const bool any_bad = simd_any(bad_lane != 0u) || (as_type<uint>(tot_ax) >= 0x78000000u);

@@ -2,7 +2,7 @@
 
 Pure-Blood + Metal 3.2 + Apple Neural Engine (ANE) distributed pipeline-parallel inference server for **Qwen4-35B-A3B** (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) across heterogeneous Apple Silicon Macs (tested on two 16 GB + two 8 GB fanless M1 MacBook Airs, `~50 W` total wall draw).
 
-Serves an OpenAI-compatible `/v1/chat/completions` API with streaming `<think>` and `<tool_call>` parsing, distributed prefix caching, `K=1..5` speculative MTP (dynamic shortlist `draft_lm_head` + single-command-buffer GPU-chained drafting) + CPU prompt-lookup drafting, 4-stream Walsh-Hadamard `h4_6444`/`h4_8444` and asymmetric `wht644`/`wht665` activation wire compression over striped TCP (or raw BF16 over wired 2.5 GbE / `2×2` 40 Gbps USB4), custom Apple7 `simdgroup_half8x8` Metal 3.2 kernels (QLinear `BM=64 SW=4`, HyperConnections, Zinc MoE, concurrent OXIL MoE, default-ON native-FP16 GDN SSM states with `S=5..6` verify and fused speculative rollback-prologue, adaptive least-squares `TQ4` KV, and 2-level `Quest-RoPE` + `TILE_T=4` Split-K sparse gathered KV), a built-in VRAM/wired-memory calculator (`qwen4-blood vram-calc`), and a live TUI monitor (`qwen4-blood watch`). Supports **`8 × 64k` (`518k` active tokens)** and **`4 × 128k` (`512k+` active tokens)** within `48 GB` aggregate unified RAM, in **`~49.0k` LOC** with zero Python, MLX, C, or Objective-C files in the repository.
+Serves an OpenAI-compatible `/v1/chat/completions` API with streaming `<think>` and `<tool_call>` parsing, distributed prefix caching, `K=1..5` speculative MTP (dynamic shortlist `draft_lm_head` + single-command-buffer GPU-chained drafting) + CPU prompt-lookup drafting, 4-stream Walsh-Hadamard `h4_6444`/`h4_8444` and asymmetric `wht644`/`wht665` activation wire compression over striped TCP (or raw BF16 over wired 2.5 GbE / `2×2` 40 Gbps USB4), custom Apple7 `simdgroup_half8x8` Metal 3.2 kernels (QLinear `BM=64 SW=4`, HyperConnections, Zinc MoE, concurrent OXIL MoE, default-ON native-FP16 GDN SSM states with `S=5..6` verify and fused speculative rollback-prologue, adaptive least-squares `TQ4` KV, and 2-level `Quest-RoPE` + `TILE_T=4` Split-K sparse gathered KV), a built-in VRAM/wired-memory calculator (`qwen4-blood vram-calc`), and a live TUI monitor (`qwen4-blood watch`). Supports **`8 × 64k` (`518k` active tokens)** and **`4 × 128k` (`512k+` active tokens)** within `48 GB` aggregate unified RAM, in **`~50.4k` LOC** with zero Python, MLX, C, or Objective-C files in the repository.
 
 ![Throughput progression and network ceiling](assets/01_throughput_and_network_ceiling.png)
 
@@ -41,8 +41,8 @@ All measurements ran on idle M1 MacBook Airs with real weights and `+0.0 MiB` ad
 | R0 `B4 L2` (`K=1`, ctx=256) wall (`gpu`) | `67.90 ms` | **`37.64 ms`** (`36.98 ms` GPU) | **`-44.6%`** vs baseline; **`212.5 tok/s/rank`** (`B=2 L=4`: **`37.75 ms` / `211.9`**, `ctx=4096`: **`39.18 ms`**, default `FP16` GDN SSM) |
 | R0 `B4 L3` (`K=2`, ctx=256) wall (`gpu`) | — | **`53.33 ms`** (`52.55 ms` GPU) | **`225.0 tok/s/rank`** (`B=2 L=5`: **`49.45 ms`**, `B=2 L=6`: **`52.91 ms` / `226.8`**) via `BN=64` `skinny16`, `s6` GDN, tail-fused `L=5..7` QSA |
 | R0 `B4 L4` (`K=3`, ctx=256) wall (`gpu`) | — | **`60.15 ms`** (`59.37 ms` GPU) | **`266.0 tok/s/rank`** (`-13.15 ms` vs `73.30 ms`) |
-| R0 lossless MTP `B1 L1 / B2 L2 / B4 L2` (shortlist) | — | **`3.16 / 3.81 / 5.57 ms`** | **`2.28×–2.80×` faster** (`2.77 / 3.31 / 4.99 ms` GPU, **`316 / 525 / 718 tok/s/rank`**, 0 extra weight RAM, exact full-248k target verify) |
-| R0 lossless MTP `B1 K=3 / B2 K=3 / B2 K=4` GPU-chained | — | **`8.76 / 9.65 / 12.80 ms`** | **`2.85×` faster** (`8.26 / 9.16 / 12.25 ms` GPU, **`343 / 622 / 625 tok/s/rank`**, `-17.9 / -23.7 ms` saved on R0) |
+| R0 lossless MTP `B1 L1 / B2 L1 / B2 L2` (`MSB-4` shortlist) | — | **`2.81 / 3.28 / 3.77 ms`** | **`2.7×–3.3×` faster** (`2.35 / 2.96 / 3.20 ms` GPU, **`356 / 610 / 531 tok/s/rank`**, `-32 MiB` RAM vs `5,5,4,4`, exact full-248k target verify) |
+| R0 lossless MTP `B1 K=3 / B2 K=3 / B2 K=4` GPU-chained | — | **`7.51 / 9.29 / 12.31 ms`** | **`3.0×` faster** (`6.98 / 8.71 / 11.65 ms` GPU, **`400 / 646 / 650 tok/s/rank`**, `-18.2 / -24.2 ms` saved on R0) |
 | R3 `B1 L1 / B4 L1` (8 GB Air, `affine24`) | `13.67 / —` | **`11.38 / 19.35 ms`** | Packed `affine24` saves `108 MiB`/worker (`0` BF16 diffs; **`206.8 tok/s/rank`** at `B4 L1`) |
 | R3 `B4 L2` (8 GB Air, `affine24`, `kv=84` / `TQ4`) | `43.68 ms` | **`25.68 ms`** (`25.09 ms` GPU) | **`311.5 tok/s/rank`** (`TQ4` `kv=44`: **`25.98 ms` / `308.0`**, `544 B/tok`, `-35%` KV RAM; `4.12 GiB` Metal, `+0.0 MiB` swap) |
 | R3 `B4 L3 / L4` (8 GB Air, `affine24`) | — | **`36.56 / 42.51 ms`** | `35.96 / 41.86 ms` GPU (**`328.2 / 376.4 tok/s/rank`**, `B=2 L=6`: `36.60 ms`, `4.12 GiB` Metal, `+0.0 MiB` swap) |
@@ -50,7 +50,7 @@ All measurements ran on idle M1 MacBook Airs with real weights and `+0.0 MiB` ad
 | R0 ANE + Metal prefill `L=256 / 512` (`--ane auto`) | `547.8 / 849.9 ms` | **`321.8 / 550.9 ms`** | **`795.5 / 929.5 tok/s/rank`** (`wall - gpu = 2.4 / 3.4 ms` via dual-bank async `MTLSharedEvent` IOSurfaces, `+0.0 MiB` swap) |
 | 10-layer QSA `Quest-RoPE` indexer (`128K`, M1) | `10.17–11.48 ms` | **`3.33–3.54 ms`** (`B=4 L=2`) | **`3.05×–3.25×`** at `B=4 L=2` (`4.17×–4.41×` at `B=1 L=1`; `0 B` `< 16K`, `99.76%` top-512 recall, `0.00000` golden diff) |
 
-**Exact MLX parity:** Across the real-weight R0 golden suites, the Metal 3.2 kernels passed **39/39** out of the box with default-ON `GDN_SSM_MODE_FP16` (`r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`, `0/16,384` verify mismatches), plus **3/3 + 3/3 + 3/3** (`prompt`, `prompt64`, `continuation`: **200 of 200** advancing greedy next-token IDs across 64- and 256-token real prompts from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt) with **0 of 1,638,400** BF16 hidden mismatches), solo-vs-batch joined-pair parity, 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity, and **218/218** uncached Blood release tests.
+**Exact MLX parity:** Across the real-weight R0 golden suites, the Metal 3.2 kernels passed **39/39** out of the box with default-ON `GDN_SSM_MODE_FP16` (`r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`, `0/16,384` verify mismatches), plus **3/3 + 3/3 + 3/3** (`prompt`, `prompt64`, `continuation`: **200 of 200** advancing greedy next-token IDs across 64- and 256-token real prompts from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt) with **0 of 1,638,400** BF16 hidden mismatches), solo-vs-batch joined-pair parity, 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity, and **226/226** uncached Blood release tests.
 
 ### Full 524k 8 GB memory soak & optional lossless `affine24` packing
 
@@ -59,7 +59,8 @@ All measurements ran on idle M1 MacBook Airs with real weights and `+0.0 MiB` ad
 | Worker and layout | Peak Metal | Peak extra swap | Full-context decode | Result |
 | --- | ---: | ---: | ---: | --- |
 | R2, `4 × 131,072`, Q4 | `4.803 GiB` | `+0.0` to `+24.4 MiB` (idle) | `24.12 ms/step` | **Pass** (idle) |
-| R3, `8 × 65,536`, K8/V4 | `5.111 GiB` | `+0.0 MiB` (`-162.8 MiB` post-soak) | `23.33 ms/step` | **Pass** |
+| R3, `8 × 65,536`, K8/V4 (default FP16 GDN) | `5.069 GiB` | `+0.0 MiB` thru slot 6 (`4.85 GiB`) | `20.20 ms/step` (`-13.4%`) | **Pass** (`< 5.75 GiB`) |
+| R3, `8 × 65,536`, `TQ4` (`kv=44`, default FP16 GDN) | `4.787 GiB` | `+83.3 MiB` post-soak (`-289 MiB` Metal) | `20.41 ms/step` (`-12.5%`) | **Pass** (`< 5.75 GiB`) |
 
 ```sh
 # Optional lossless expert packing on each 8 GB worker
