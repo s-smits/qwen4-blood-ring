@@ -1125,7 +1125,7 @@ static inline void ql_qmm64_tile(
             simdgroup_store(acc[im][2], out_s + 128u, 8u);
             simdgroup_store(acc[im][3], out_s + 192u, 8u);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         uint local_ovf = 0u;
         if (sg_ok) {
             const threadgroup uint4* ou4 = reinterpret_cast<const threadgroup uint4*>(out_s);

@@ -1429,7 +1429,7 @@ kernel void qwen4_gdn_wy_scan16(
             op_reg[j] = my_w0[w_idx] * d_t;
             my_w0[w_idx] = (t_l < B) ? fma(-d_t, my_w1[w_idx], vv[j]) : 0.0f;
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 r0, r1, oa0, oa1, u0, u1;
         simdgroup_load(r0, my_w0, 16u);
@@ -1437,7 +1437,7 @@ kernel void qwen4_gdn_wy_scan16(
         gdn_wy_tri_mma(r0, r1, smem.cyw.y_s, oa0, oa1);
         gdn_wy_tri_mma(r0, r1, smem.cyw.c_s, u0, u1);
         gdn_wy_store_pair16(oa0, oa1, my_w1);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (t_l < B) {
             float4 yv;

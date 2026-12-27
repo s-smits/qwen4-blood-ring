@@ -912,6 +912,12 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
         let plen = hdr.payload_len.to_u64()
         let pl_view: [u8] = if plen > 0u64 { cur_buf.view_of()[pl_off..(pl_off + plen)] } else { b"" }
         let (item, pf_opt): (WorkItem, Option<PlePrefetchHint>) = if mtype != qwen4_wire.MSG_STEP && mtype != qwen4_wire.MSG_STEP_BATCH {
+            if sh.has_ple && (mtype == qwen4_wire.MSG_RESET || mtype == qwen4_wire.MSG_RESTORE_PREFIX || mtype == qwen4_wire.MSG_SPILL_PREFIX) {
+                Shared.with_mutex(sh.ple_shadow) { mut st => st.on_control_msg(mtype, hdr.req_id, hdr.aux) }
+            }
+            let (owned, off) = if plen > 0u64 {
+                (std.mem.replace(mut cur_buf, wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, false)), pl_off)
+            } else { (std.bytes.Bytes.new(), 0u64) }
             if mtype == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 {
                 embed_rows = EmbedRows.new()
                 if cur_buf.len() > RX_POOL_BUF_BYTES {
@@ -919,23 +925,24 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
                 }
                 wk_rx_pool_trim_large(sh.rx_pool)
             }
-            if sh.has_ple && (mtype == qwen4_wire.MSG_RESET || mtype == qwen4_wire.MSG_RESTORE_PREFIX || mtype == qwen4_wire.MSG_SPILL_PREFIX) {
-                Shared.with_mutex(sh.ple_shadow) { mut st => st.on_control_msg(mtype, hdr.req_id, hdr.aux) }
-            }
-            let (owned, off) = if plen > 0u64 {
-                (std.mem.replace(mut cur_buf, wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, false)), pl_off)
-            } else { (std.bytes.Bytes.new(), 0u64) }
             (WorkItem { recv_ns, header: hdr, raw_payload: move owned, raw_h_off: off, raw_h_len: plen }, .None)
         } else if qwen4_wire.try_parse_raw_bf16_view(mtype, pl_view) is .Some(fast) {
-            let was_large = cur_buf.len() > RX_POOL_BUF_BYTES
-            let owned = std.mem.replace(mut cur_buf, wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, was_large))
+            let frame_large = (pl_off + plen) > RX_POOL_BUF_BYTES
+            let next_buf = wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, frame_large)
+            let owned = std.mem.replace(mut cur_buf, move next_buf)
+            if !frame_large && owned.len() > RX_POOL_BUF_BYTES { wk_rx_pool_trim_large(sh.rx_pool) }
             (WorkItem {
                 recv_ns, header: hdr, raw_payload: move owned,
                 raw_h_off: pl_off + fast.data_off, raw_h_len: fast.data_len,
                 batch_items: move fast.batch_items, batch: fast.batch, seq_len: fast.seq_len, meta: move fast.meta,
             }, .None)
         } else {
-            wk_decode_non_raw_step(mut embed_rows, recv_ns, hdr, pl_view, sh)
+            let res = wk_decode_non_raw_step(mut embed_rows, recv_ns, hdr, pl_view, sh)
+            if (pl_off + plen) <= RX_POOL_BUF_BYTES && cur_buf.len() > RX_POOL_BUF_BYTES {
+                cur_buf = std.bytes.Bytes.with_capacity(RX_POOL_BUF_BYTES); cur_buf.resize(RX_POOL_BUF_BYTES, 0u8)
+                wk_rx_pool_trim_large(sh.rx_pool)
+            }
+            move res
         }
         if sh.work_tx.send(move item).is_err() { break }
         // Warm next prefill chunk's PLE rows off-GPU while the GPU processes the current chunk.
@@ -1746,7 +1753,6 @@ priv fn wk_dispatch_control(
             raw_payload.view_of()[pl_off..(pl_off + pl_len)]
         } else { raw_payload.view_of() }
         let out_payload = build_ping_pong_payload(w.cfg.rank, in_pl, read_sys_snapshot_fast())
-        if !raw_payload.is_empty() { wk_rx_pool_return(w.rx_pool, move raw_payload) }
         let out_hdr = qwen4_wire.FrameHeader {
             msg_type: if is_tail { qwen4_wire.MSG_PONG } else { qwen4_wire.MSG_PING },
             payload_len: out_payload.len().to_u32(), ..hdr,
@@ -1764,6 +1770,7 @@ priv fn wk_dispatch_control(
         } else {
             w.evicted_tombstones.record(req_id); wk_evict_req(mut w, req_id)
             Shared.with_mutex(w.prefix_disk) { mut ds => ds.evict(req_id.to_u64()) }
+            if w.caches_by_req.is_empty() { w.io_ring.release_prefill_if_idle(); wk_rx_pool_trim_large(w.rx_pool) }
         }
         if !is_tail { let _ = w.tx_sender.send_raw(qwen4_wire.FrameHeader { payload_len: 0u32, ..hdr }, []) }
     } else if mtype == qwen4_wire.MSG_SPILL_PREFIX {
@@ -1795,6 +1802,7 @@ priv fn wk_dispatch_control(
         } else { out_flags = out_flags & (~qwen4_wire.FLAG_RESTORE_OK); wk_evict_req(mut w, aux) }
         let _ = w.tx_sender.send_raw(qwen4_wire.FrameHeader { flags: out_flags, payload_len: 0u32, ..hdr }, [])
     } else { std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Ignoring unknown wire msg_type=$mtype req=$req_id") }
+    if !raw_payload.is_empty() { wk_rx_pool_return(w.rx_pool, move raw_payload) }
 }
 
 /// Prepares and submits a single `WorkItem` on the Dedicated Single GPU Thread, returning
