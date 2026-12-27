@@ -12,7 +12,9 @@ pub fn qlinear_kernel_names() -> Vec<str> {
         "qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy",
         "qwen4_head_pack_msb4", "qwen4_head_prep_x_msb4",
         "qwen4_head_coarse_msb4_qmv_m1",
+        "qwen4_head_coarse_msb4_m8", "qwen4_head_coarse_msb4_m16",
         "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine",
+        "qwen4_head_seed_batch", "qwen4_head_filter_batch", "qwen4_head_refine_batch",
         "qwen4_qmm_skinny8_q4_g64", "qwen4_qmm_skinny8_q6_g64", "qwen4_qmm_skinny8_q8_g64", "qwen4_qmm_skinny8_q8_g128", "qwen4_qmm_skinny8_fused4_q8_g64",
         "qwen4_qmm_skinny16_q4_g64", "qwen4_qmm_skinny16_q6_g64", "qwen4_qmm_skinny16_q8_g64", "qwen4_qmm_skinny16_q8_g128", "qwen4_qmm_skinny16_fused4_q8_g64",
         "qwen4_qmm_q4_g64", "qwen4_qmm_q6_g64", "qwen4_qmm_q8_g64", "qwen4_qmm_q8_g128", "qwen4_qmm_fused4_q8_g64",
@@ -1008,7 +1010,7 @@ test "live metal GPU: M=10,12,16 skinny16 (Q8/fused4/Q6/Q6-greedy) & zinc_route_
             }
         }
 
-        let vocab = 515u32; let num_blk = (vocab + 63u32) / 64u32
+        let vocab = 515u32; let num_blk = (vocab + 31u32) / 32u32
         let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1024u64 * 1024u64)?; defer scratch.free()
         let ref_ids = ctx.alloc_shared(64u64)?; let grd_ids = ctx.alloc_shared(64u64)?
         let p_vals = ctx.alloc_shared(16u64 * num_blk.to_u64() * 4u64)?; let p_idxs = ctx.alloc_shared(16u64 * num_blk.to_u64() * 4u64)?
@@ -1170,5 +1172,125 @@ test "live metal GPU: Wave-15 Q6 greedy (M=1,2,4,6,8,10,12,16), half4-FMA parity
         encode_greedy_head(mut c192, ctx, mut scratch, x192.as_ref(), grd_ids.as_ref(), .None, 6u32, 40u32, .Some(w192.ql))?
         let _ = c192.commit_and_wait()?
         for r in 0u64..6u64 { assert ql_test_read_i32(grd_ids, 0u64, 6u64)?[r] == 17i32 }
+    }
+}
+
+test "live metal GPU: Wave-17 batched MSB-4 exact 0-ULP parity (M=1..16, out_vals, ties, negative, subnormal, overflow, pruning)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+        let vocab = 248_320u64; let st = 0x1357_9BDF_2468_ACE0u64
+        let wb = ctx.alloc_shared(vocab * 1536u64)?; let sb = ctx.alloc_shared(vocab * 64u64)?; let bb = ctx.alloc_shared(vocab * 64u64)?
+        let x = ctx.alloc_shared(16u64 * 4096u64)?
+        let ids_ref = ctx.alloc_shared(64u64)?; let vals_ref = ctx.alloc_shared(64u64)?
+        let ids_msb = ctx.alloc_shared(64u64)?; let vals_msb = ctx.alloc_shared(64u64)?
+        let ids_nobatch = ctx.alloc_shared(64u64)?
+        defer free_bufs([wb, sb, bb, x, ids_ref, vals_ref, ids_msb, vals_msb, ids_nobatch])
+
+        // Realistic Q6_g64 weights with mixed positive/negative scales
+        let pat_w = Vec.with_capacity<i32>(64u64 * 384u64); let pat_s = Vec.with_capacity<u16>(64u64 * 32u64); let pat_b = Vec.with_capacity<u16>(64u64 * 32u64)
+        for _ in 0u64..(64u64 * 384u64) { pat_w.push((ql_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
+        for idx_sb in 0u64..(64u64 * 32u64) {
+            let sv_mag = 0.0015f32 + ((ql_test_lcg(mut st) >> 56u64).to_f32() / 255.0f32) * 0.0020f32
+            let sv = if (idx_sb & 7u64) == 5u64 { -sv_mag } else { sv_mag }
+            pat_s.push(f32_to_bf16_rne(sv)); pat_b.push(f32_to_bf16_rne(-31.5f32 * sv))
+        }
+        for blk in 0u64..(vocab / 64u64) {
+            wb.write_i32_slice(blk * 64u64 * 1536u64, pat_w.view_of())?
+            sb.write_u16_slice(blk * 64u64 * 64u64, pat_s.view_of())?; bb.write_u16_slice(blk * 64u64 * 64u64, pat_b.view_of())?
+        }
+
+        // 16 diverse rows:
+        // - rows 0..5, 8, 9, 13..15: realistic peaked winners (row 0 ties cleanly with row 247000 -> lowest ID 17 wins!)
+        // - row 6: all-negative logits (uniform negative bias)
+        // - row 7: extreme BF16 (0x7900 -> fail-closed full refine)
+        // - row 10: tiny FP16-subnormal activations (1e-5, 1e-7 -> tests dx soundness!)
+        // - row 11: FP16 overflow (|x| = 131072.0 -> fail-closed full refine)
+        // - row 12: FTZ-threshold tiny BF16 (0x0380 -> fail-closed full refine)
+        // - vocab row 247500 has weight scale overflow (|s|=2048 -> w_bad=1 fail-closed for that column!)
+        let planted: [u64; 16] = [17u64, 1024u64, 54321u64, 123456u64, 200001u64, 248319u64, 33333u64, 77777u64, 88888u64, 99999u64, 111111u64, 150000u64, 180000u64, 210000u64, 230000u64, 240000u64]
+        let x_host = Vec.filled<u16>(16u64 * 2048u64, 0u16)
+        for r in 0u64..16u64 {
+            for k in 0u64..2048u64 { x_host[r * 2048u64 + k] = f32_to_bf16_rne((((ql_test_lcg(mut st) >> 48u64) & 65535u64).to_f32() / 32768.0f32 - 1.0f32) * 0.9f32) }
+            let g_hit = (r * 2u64) % 32u64; let target_row = planted[r]
+            for j in 0u64..64u64 { x_host[r * 2048u64 + g_hit * 64u64 + j] = f32_to_bf16_rne(1.9f32) }
+            wb.write_i32_slice(target_row * 1536u64 + g_hit * 48u64, [-1i32; 12])?
+            sb.write_u16_slice(target_row * 64u64 + g_hit * 2u64, [f32_to_bf16_rne(0.0045f32)])?
+            bb.write_u16_slice(target_row * 64u64 + g_hit * 2u64, [0u16])?
+        }
+        // Exact tie with row 0's planted winner (copy entire row 17 -> row 247000; lower index 17 must win)
+        let w17 = ql_test_read_i32(wb, 17u64 * 1536u64, 384u64)?
+        let s17 = ql_test_read_u16(sb, 17u64 * 64u64, 32u64)?
+        let b17 = ql_test_read_u16(bb, 17u64 * 64u64, 32u64)?
+        wb.write_i32_slice(247000u64 * 1536u64, w17.view_of())?
+        sb.write_u16_slice(247000u64 * 64u64, s17.view_of())?
+        bb.write_u16_slice(247000u64 * 64u64, b17.view_of())?
+        // Row 6: negative-dominant logits (flip x negative on group 12 so all logits stay low/negative)
+        for k in 0u64..2048u64 { x_host[6u64 * 2048u64 + k] = f32_to_bf16_rne(-0.02f32) }
+        x_host[6u64 * 2048u64 + 12u64 * 64u64] = f32_to_bf16_rne(-3.5f32)
+        // Row 7: extreme BF16; Row 10: tiny FP16-subnormal; Row 11: FP16 overflow; Row 12: FTZ-tiny
+        x_host[7u64 * 2048u64] = 0x7900u16
+        for k in 0u64..64u64 { x_host[10u64 * 2048u64 + k] = f32_to_bf16_rne(1.0e-6f32) }
+        x_host[11u64 * 2048u64] = f32_to_bf16_rne(131072.0f32)
+        for k in 0u64..2048u64 { x_host[12u64 * 2048u64 + k] = 0u16 }
+        x_host[12u64 * 2048u64 + 2u64] = 0x0380u16
+        // Weight-scale FP16 overflow column (vocab 247500, q=0, b=0, s=2048 -> 62*|s|>65504 triggers w_bad=1 without beating planted winners)
+        wb.write_i32_slice(247500u64 * 1536u64 + 48u64, [0i32; 12])?
+        sb.write_u16_slice(247500u64 * 64u64 + 2u64, [f32_to_bf16_rne(2048.0f32)])?
+        bb.write_u16_slice(247500u64 * 64u64 + 2u64, [0u16])?
+        x.write_u16_slice(0u64, x_host.view_of())?
+
+        let w = QLinearWeights { w: wb.as_ref(), s: sb.as_ref(), b: bb.as_ref(), n: 248320u32, k: 2048u32, bits: 6u32, gs: 64u32 }
+        let .Some(msb) = stage_head_msb(ctx, .Some(w)) else { assert false; return }; defer msb.free()
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 24u64 * 1024u64 * 1024u64)?; defer scratch.free()
+
+        // Ground-truth exact FP32 Q6 greedy reference via M=1 qwen4_q6_greedy for all 16 rows
+        let gt_ids = Vec.filled<i32>(16u64, 0i32); let gt_vals = Vec.filled<f32>(16u64, 0.0f32)
+        for r in 0u64..16u64 {
+            scratch.reset(); let cr = ctx.begin_batch()?
+            encode_greedy_head(mut cr, ctx, mut scratch, x.slice(r * 4096u64, 4096u64), ids_ref.slice(r * 4u64, 4u64), .Some(vals_ref.slice(r * 4u64, 4u64)), 1u32, 248320u32, .Some(w), .None)?
+            let _ = cr.commit_and_wait()?
+        }
+        let _ = std.slice.copy_from(mut gt_ids[0u64..16u64], ql_test_read_i32(ids_ref, 0u64, 16u64)?.view_of())
+        let _ = std.slice.copy_from(mut gt_vals[0u64..16u64], ql_test_read_f32(vals_ref, 0u64, 16u64)?.view_of())
+
+        // Verify 0-ULP exact argmax AND out_vals parity across M = 1, 2, 4, 8, 10, 12, 16
+        for m in [1u32, 2u32, 4u32, 8u32, 10u32, 12u32, 16u32] {
+            let mu = m.to_u64()
+            scratch.reset(); let c_msb = ctx.begin_batch()?
+            encode_greedy_head(mut c_msb, ctx, mut scratch, x.as_ref(), ids_msb.as_ref(), .Some(vals_msb.as_ref()), m, 248320u32, .Some(w), .Some(msb.as_ref()), true)?
+            let _ = c_msb.commit_and_wait()?
+            let got_ids = ql_test_read_i32(ids_msb, 0u64, mu)?
+            let got_vals = ql_test_read_f32(vals_msb, 0u64, mu)?
+            for r in 0u64..mu {
+                assert got_ids[r] == gt_ids[r]
+                assert got_vals[r].to_bits() == gt_vals[r].to_bits()
+            }
+            // Also verify allow_msb_batch=false fallback path matches
+            scratch.reset(); let c_nb = ctx.begin_batch()?
+            encode_greedy_head(mut c_nb, ctx, mut scratch, x.as_ref(), ids_nobatch.as_ref(), .None, m, 248320u32, .Some(w), .Some(msb.as_ref()), false)?
+            let _ = c_nb.commit_and_wait()?
+            let nb_ids = ql_test_read_i32(ids_nobatch, 0u64, mu)?
+            for r in 0u64..mu { assert nb_ids[r] == gt_ids[r] }
+        }
+        // Verify exact lowest-index tie-break on row 0 (vocab 17 vs identical vocab 247000)
+        assert gt_ids[0u64] == 17i32
+
+        // Verify batched pruning rate (< 5% union survivors on clean peaked M=6 rows 0..5)
+        let ax_b = ctx.alloc_shared(32u64 * 16u64 * 4u64)?; let xh_b = ctx.alloc_shared(16u64 * 2048u64 * 2u64)?
+        let gd_b = ctx.alloc_shared(16u64 * 4u64)?; let ub_b = ctx.alloc_shared(6u64 * vocab * 2u64)?
+        let uid_b = ctx.alloc_shared(vocab * 4u64)?; let umk_b = ctx.alloc_shared(vocab * 2u64)?
+        let lb_b = ctx.alloc_shared(6u64 * 4u64)?; let ct_b = ctx.alloc_shared(6u64 * 4u64)?
+        let sk_b = ctx.alloc_shared(16u64 * 7760u64 * 4u64)?
+        defer free_bufs([ax_b, xh_b, gd_b, ub_b, uid_b, umk_b, lb_b, ct_b, sk_b])
+        let cp = ctx.begin_batch()?
+        dispatch_k(mut cp, ctx, "qwen4_head_prep_x_msb4", [x.as_ref(), ax_b.as_ref(), xh_b.as_ref(), gd_b.as_ref(), lb_b.as_ref(), ct_b.as_ref(), sk_b.as_ref()], params_16([6u32, 1u32, 0u32, 0u32]), 1u64, 6u64, 1u64, 32u64, 1u64, 1u64)?
+        dispatch_k(mut cp, ctx, "qwen4_head_coarse_msb4_m8", [xh_b.as_ref(), ax_b.as_ref(), gd_b.as_ref(), msb.as_ref(), w.s, w.b, ub_b.as_ref(), sk_b.as_ref()], params_16([6u32, 1u32, 0u32, 0u32]), 7760u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        dispatch_k(mut cp, ctx, "qwen4_head_seed_batch", [x.as_ref(), w.w, w.s, w.b, sk_b.as_ref(), lb_b.as_ref()], params_16([7760u32, 0u32, 0u32, 0u32]), 4u64, 6u64, 1u64, 128u64, 1u64, 1u64)?
+        dispatch_k(mut cp, ctx, "qwen4_head_filter_batch", [ub_b.as_ref(), lb_b.as_ref(), uid_b.as_ref(), umk_b.as_ref(), ct_b.as_ref()], params_16([6u32, 256u32, 0u32, 0u32]), 1940u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        let _ = cp.commit_and_wait()?
+        let ucnt = ql_test_read_i32(ct_b, 0u64, 1u64)?[0u64]
+        // 6 clean peaked rows + 1 weight-overflow column (247500) -> tiny union survivor count (< 1% of 248,320)
+        assert ucnt >= 6i32 && ucnt < 2_483i32
     }
 }
