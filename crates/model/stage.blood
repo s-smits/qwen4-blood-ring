@@ -1366,7 +1366,7 @@ priv fn stage_run_layers(
     let loop_mark = m.scratch.offset
     let rewind_per_layer = total_rows > 16u32
 
-    let ane_prefill_active = match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
+    let ane_prefill_active = !m.trace_ops && match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
     let ane_decode_active = !ane_prefill_active && !m.trace_ops
         && match m.ane { .Some(a) => a.active_for_decode(total_rows), .None => false }
     let do_early_kickoff = !ane_prefill_active && !ane_decode_active && !m.trace_ops
@@ -2295,16 +2295,17 @@ priv fn stage_make_td(move shape: Vec<u64>, dt: qwen4_prefix_disk.TensorDType) -
 }
 
 priv fn make_kv_half_meta(
-    quantized: bool, hkv: u64, off: u64, head_dim: u64, bits: u32, group_size: u32,
+    quantized: bool, has_bias: bool, hkv: u64, off: u64, head_dim: u64, bits: u32, group_size: u32,
 ) -> Vec<qwen4_prefix_disk.TensorDesc> fails { ModelError } {
     if quantized {
         let words = (head_dim * bits.to_u64()) / 32u64
         let groups = head_dim / group_size.to_u64()
-        [
+        let out: Vec<qwen4_prefix_disk.TensorDesc> = [
             stage_make_td([1u64, hkv, off, words], .U32)?,
             stage_make_td([1u64, hkv, off, groups], .Bf16)?,
-            stage_make_td([1u64, hkv, off, groups], .Bf16)?,
         ]
+        if has_bias { out.push(stage_make_td([1u64, hkv, off, groups], .Bf16)?) }
+        move out
     } else {
         [stage_make_td([1u64, hkv, off, head_dim], .Bf16)?]
     }
@@ -2322,26 +2323,28 @@ priv fn append_tail_index_bytes(
 }
 
 priv fn stage_pack_kv_half(
-    quantized: bool, w_opt: Option<qwen4_metal.GpuBuffer>, s_opt: Option<qwen4_metal.GpuBuffer>, b_opt: Option<qwen4_metal.GpuBuffer>,
+    quantized: bool, has_bias: bool, w_opt: Option<qwen4_metal.GpuBuffer>, s_opt: Option<qwen4_metal.GpuBuffer>, b_opt: Option<qwen4_metal.GpuBuffer>,
     hkv: u64, cap: u64, off: u64, head_dim: u64, bits: u32, group_size: u32,
     row_bytes: u64, sb_row_bytes: u64, label: str, mut raw: std.bytes.Bytes,
 ) -> Vec<qwen4_prefix_disk.TensorDesc> needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError } {
-    let meta = make_kv_half_meta(quantized, hkv, off, head_dim, bits, group_size)?
+    let meta = make_kv_half_meta(quantized, has_bias, hkv, off, head_dim, bits, group_size)?
     if off > 0u64 {
         let .Some(wb) = w_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_w" } }
         stage_append_kv_slab(wb, hkv, cap, off, row_bytes, mut raw)?
         if quantized {
             let .Some(sb) = s_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_s" } }
-            let .Some(bb) = b_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_b" } }
             stage_append_kv_slab(sb, hkv, cap, off, sb_row_bytes, mut raw)?
-            stage_append_kv_slab(bb, hkv, cap, off, sb_row_bytes, mut raw)?
+            if has_bias {
+                let .Some(bb) = b_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_b" } }
+                stage_append_kv_slab(bb, hkv, cap, off, sb_row_bytes, mut raw)?
+            }
         }
     }
     move meta
 }
 
 priv fn stage_restore_kv_half(
-    quantized: bool, w_opt: Option<qwen4_metal.GpuBuffer>, s_opt: Option<qwen4_metal.GpuBuffer>, b_opt: Option<qwen4_metal.GpuBuffer>,
+    quantized: bool, has_bias: bool, w_opt: Option<qwen4_metal.GpuBuffer>, s_opt: Option<qwen4_metal.GpuBuffer>, b_opt: Option<qwen4_metal.GpuBuffer>,
     raw: [u8], mut pos: u64, hkv: u64, cap: u64, off: u64, row_bytes: u64, sb_row_bytes: u64, label: str,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if off == 0u64 { return }
@@ -2349,9 +2352,11 @@ priv fn stage_restore_kv_half(
     stage_read_kv_slab(raw, mut pos, wb, hkv, cap, off, row_bytes)?
     if quantized {
         let .Some(sb) = s_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_s" } }
-        let .Some(bb) = b_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_b" } }
         stage_read_kv_slab(raw, mut pos, sb, hkv, cap, off, sb_row_bytes)?
-        stage_read_kv_slab(raw, mut pos, bb, hkv, cap, off, sb_row_bytes)?
+        if has_bias {
+            let .Some(bb) = b_opt else { fail ModelError.InvalidConfig { msg: "missing ${label}_b" } }
+            stage_read_kv_slab(raw, mut pos, bb, hkv, cap, off, sb_row_bytes)?
+        }
     }
 }
 
@@ -2395,8 +2400,8 @@ priv fn stage_pack_qsa_cache_bytes(q: RingTailQsaCache, mut raw: std.bytes.Bytes
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { ModelError }
 {
     let (off, hkv, cap, head_dim, idx_d) = (q.offset.to_u64(), q.hkv.to_u64(), q.kv_capacity.to_u64(), q.head_dim.to_u64(), q.idx_head_dim.to_u64())
-    let keys_meta = stage_pack_kv_half(q.is_quantized(), q.k_w, q.k_s, q.k_b, hkv, cap, off, head_dim, q.k_bits, q.group_size, q.k_row_bytes(), q.sb_row_bytes(), "k", mut raw)?
-    let vals_meta = stage_pack_kv_half(q.is_quantized(), q.v_w, q.v_s, q.v_b, hkv, cap, off, head_dim, q.v_bits, q.group_size, q.v_row_bytes(), q.sb_row_bytes(), "v", mut raw)?
+    let keys_meta = stage_pack_kv_half(q.is_quantized(), q.has_bias(), q.k_w, q.k_s, q.k_b, hkv, cap, off, head_dim, q.k_bits, q.group_size, q.k_row_bytes(), q.sb_row_bytes(), "k", mut raw)?
+    let vals_meta = stage_pack_kv_half(q.is_quantized(), q.has_bias(), q.v_w, q.v_s, q.v_b, hkv, cap, off, head_dim, q.v_bits, q.group_size, q.v_row_bytes(), q.sb_row_bytes(), "v", mut raw)?
 
     if q.is_ring_tail {
         let rt_snap = try { q.snapshot_ring_tail_only()? } catch { ce => fail ModelError.Cache { err: ce } }
@@ -2426,23 +2431,24 @@ priv fn pack_qsa_snapshot_bytes(
 ) -> qwen4_prefix_disk.QsaLayerMeta fails { ModelError } {
     let (k_bits, v_bits) = try { decode_kv_bits(qs.kv_mode)? } catch { ce => fail ModelError.Cache { err: ce } }
     let quantized = qs.kv_mode != KV_MODE_BF16
+    let has_bias = quantized && qs.kv_mode != KV_MODE_TQ4
     let group_size = if quantized { KV_GROUP_SIZE } else { 0u32 }
     let (off, hkv) = (qs.offset.to_u64(), qs.hkv.to_u64())
 
-    let keys_meta = make_kv_half_meta(quantized, hkv, off, head_dim, k_bits, group_size)?
+    let keys_meta = make_kv_half_meta(quantized, has_bias, hkv, off, head_dim, k_bits, group_size)?
     if off > 0u64 {
         raw.push_bytes(qs.k_w_bytes.view_of())
         if quantized {
             raw.push_bytes(qs.k_s_bytes.view_of())
-            raw.push_bytes(qs.k_b_bytes.view_of())
+            if has_bias { raw.push_bytes(qs.k_b_bytes.view_of()) }
         }
     }
-    let vals_meta = make_kv_half_meta(quantized, hkv, off, head_dim, v_bits, group_size)?
+    let vals_meta = make_kv_half_meta(quantized, has_bias, hkv, off, head_dim, v_bits, group_size)?
     if off > 0u64 {
         raw.push_bytes(qs.v_w_bytes.view_of())
         if quantized {
             raw.push_bytes(qs.v_s_bytes.view_of())
-            raw.push_bytes(qs.v_b_bytes.view_of())
+            if has_bias { raw.push_bytes(qs.v_b_bytes.view_of()) }
         }
     }
 
@@ -2469,8 +2475,8 @@ priv fn stage_restore_qsa_cache_bytes(
         try { q.ensure_kv_capacity(ctx, off_u32)? } catch { ce => fail ModelError.Cache { err: ce } }
     }
     let cap = q.kv_capacity.to_u64()
-    stage_restore_kv_half(q.is_quantized(), q.k_w, q.k_s, q.k_b, raw, mut pos, hkv, cap, off, q.k_row_bytes(), q.sb_row_bytes(), "k")?
-    stage_restore_kv_half(q.is_quantized(), q.v_w, q.v_s, q.v_b, raw, mut pos, hkv, cap, off, q.v_row_bytes(), q.sb_row_bytes(), "v")?
+    stage_restore_kv_half(q.is_quantized(), q.has_bias(), q.k_w, q.k_s, q.k_b, raw, mut pos, hkv, cap, off, q.k_row_bytes(), q.sb_row_bytes(), "k")?
+    stage_restore_kv_half(q.is_quantized(), q.has_bias(), q.v_w, q.v_s, q.v_b, raw, mut pos, hkv, cap, off, q.v_row_bytes(), q.sb_row_bytes(), "v")?
     q.offset = off_u32
 
     match qm.ring_tail {

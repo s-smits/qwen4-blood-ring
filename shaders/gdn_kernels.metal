@@ -505,11 +505,11 @@ static inline void gdn_stage2_s1_f16(
         const uint dv = sg * 8u + r;
         s *= gh;
         const half4 pk = s * k0;
-        const float dk = simd_sum(float(pk.x + pk.y) + float(pk.z + pk.w));
+        const float dk = simd_sum((float(pk.x) + float(pk.y)) + (float(pk.z) + float(pk.w)));
         const float delta = (float(tv[dv]) - dk) * b0;
-        s = fma(k0, half(delta), s);
+        s = q4_clamp_h4(fma(float4(k0), delta, float4(s)));
         const half4 pq = s * q0;
-        const float out_v = simd_sum(float(pq.x + pq.y) + float(pq.z + pq.w));
+        const float out_v = simd_sum((float(pq.x) + float(pq.y)) + (float(pq.z) + float(pq.w)));
         if (lane == 0u) ty[dv] = bfloat(out_v);
         *reinterpret_cast<device half4*>(dst_h + size_t(r) * size_t(kGdnDK)) = s;
     }
@@ -524,17 +524,17 @@ static inline void gdn_step4_f16(
 ) {
     s0 *= gh; s1 *= gh; s2 *= gh; s3 *= gh;
     const half4 p0 = s0 * kv, p1 = s1 * kv, p2 = s2 * kv, p3 = s3 * kv;
-    const float d0 = (float(tv_row[dv0 + 0u]) - simd_sum(float(p0.x + p0.y) + float(p0.z + p0.w))) * bt;
-    const float d1 = (float(tv_row[dv0 + 1u]) - simd_sum(float(p1.x + p1.y) + float(p1.z + p1.w))) * bt;
-    const float d2 = (float(tv_row[dv0 + 2u]) - simd_sum(float(p2.x + p2.y) + float(p2.z + p2.w))) * bt;
-    const float d3 = (float(tv_row[dv0 + 3u]) - simd_sum(float(p3.x + p3.y) + float(p3.z + p3.w))) * bt;
-    s0 = fma(kv, half(d0), s0); s1 = fma(kv, half(d1), s1);
-    s2 = fma(kv, half(d2), s2); s3 = fma(kv, half(d3), s3);
+    const float d0 = (float(tv_row[dv0 + 0u]) - simd_sum((float(p0.x) + float(p0.y)) + (float(p0.z) + float(p0.w)))) * bt;
+    const float d1 = (float(tv_row[dv0 + 1u]) - simd_sum((float(p1.x) + float(p1.y)) + (float(p1.z) + float(p1.w)))) * bt;
+    const float d2 = (float(tv_row[dv0 + 2u]) - simd_sum((float(p2.x) + float(p2.y)) + (float(p2.z) + float(p2.w)))) * bt;
+    const float d3 = (float(tv_row[dv0 + 3u]) - simd_sum((float(p3.x) + float(p3.y)) + (float(p3.z) + float(p3.w)))) * bt;
+    s0 = q4_clamp_h4(fma(float4(kv), d0, float4(s0))); s1 = q4_clamp_h4(fma(float4(kv), d1, float4(s1)));
+    s2 = q4_clamp_h4(fma(float4(kv), d2, float4(s2))); s3 = q4_clamp_h4(fma(float4(kv), d3, float4(s3)));
     const half4 q0 = s0 * qv, q1 = s1 * qv, q2 = s2 * qv, q3 = s3 * qv;
-    const float o0 = simd_sum(float(q0.x + q0.y) + float(q0.z + q0.w));
-    const float o1 = simd_sum(float(q1.x + q1.y) + float(q1.z + q1.w));
-    const float o2 = simd_sum(float(q2.x + q2.y) + float(q2.z + q2.w));
-    const float o3 = simd_sum(float(q3.x + q3.y) + float(q3.z + q3.w));
+    const float o0 = simd_sum((float(q0.x) + float(q0.y)) + (float(q0.z) + float(q0.w)));
+    const float o1 = simd_sum((float(q1.x) + float(q1.y)) + (float(q1.z) + float(q1.w)));
+    const float o2 = simd_sum((float(q2.x) + float(q2.y)) + (float(q2.z) + float(q2.w)));
+    const float o3 = simd_sum((float(q3.x) + float(q3.y)) + (float(q3.z) + float(q3.w)));
     if (lane == 0u) {
         ty_row[dv0 + 0u] = bfloat(o0); ty_row[dv0 + 1u] = bfloat(o1);
         ty_row[dv0 + 2u] = bfloat(o2); ty_row[dv0 + 3u] = bfloat(o3);

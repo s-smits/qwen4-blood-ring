@@ -1738,7 +1738,9 @@ kernel void qwen4_head_prep_x(
     const float4 am = max(max(a0, a1), max(a2, a3));
     const uint max_u = max(max(as_type<uint>(am.x), as_type<uint>(am.y)),
                            max(as_type<uint>(am.z), as_type<uint>(am.w)));
-    uint x_ovf = uint(max_u >= as_type<uint>(65000.0f));
+    uint x_ovf = uint(max_u >= as_type<uint>(65000.0f))
+        | uint(any(x0 != float4(half4(x0))) || any(x1 != float4(half4(x1)))
+               || any(x2 != float4(half4(x2))) || any(x3 != float4(half4(x3))));
     float eb_m = dot(av, float4(0.60f, 0.60f, 1.60f, 1.60f)) + 1e-27f;
     float bg_m = ax * 0.0012f + 1e-27f;
     float sg_m = ax * 1e-7f + 1e-27f;
@@ -1918,7 +1920,7 @@ kernel void qwen4_head_coarse_mma8(
         const float2 sbf = as_type<float2>(uint2(pf_sb) << 16u);
         const float pf_sc = sbf.x, pf_bi = sbf.y;
         const float asc = abs(pf_sc), abi = abs(pf_bi);
-        col_ovf |= uint(asc > 256.0f || abi > 256.0f);
+        col_ovf |= uint(!(asc <= 12.0f && abi <= 256.0f));
         const half sc_h = half(pf_sc * 128.0f);
         const half4 bi_h = half4(half2(fma(pf_sc, 32.0f, pf_bi * 64.0f)), half2(fma(pf_sc, 96.0f, pf_bi * 64.0f)));
         const ushort4 c0 = as_type<ushort4>(pf_lo.xy);
