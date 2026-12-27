@@ -113,12 +113,30 @@ priv fn qsa_select_direct_splits(seq_len: u32, total_len: u32, bf16: bool) -> u3
     else { 4u32 }
 }
 
-test "direct attention split counts at vector and quantised boundaries" {
+priv fn qsa_select_direct_r_fuse(q_seq_len: u32, bf16: bool, eff_sp: u32) -> u32 {
+    if bf16 && eff_sp == 32u32 { if q_seq_len == 2u32 { 2u32 } else { 1u32 } }
+    else if q_seq_len <= 4u32 { q_seq_len }
+    else if q_seq_len <= 6u32 { 3u32 }
+    else { 4u32 }
+}
+
+test "direct attention split counts and R-fuse tile schedules across L=1..8" {
     for n in [1u32, 2u32] {
         assert qsa_select_direct_splits(n, 512u32, false) == 8u32 && qsa_select_direct_splits(n, 513u32, false) == 16u32
         assert qsa_select_direct_splits(n, 1023u32, true) == 32u32 && qsa_select_direct_splits(n, 1024u32, true) == 16u32
     }
     assert qsa_select_direct_splits(4u32, 16u32, true) == 4u32
+    let exp_r: [(u32, u32, u32); 8] = [
+        (1u32, 1u32, 1u32), (2u32, 2u32, 1u32), (3u32, 3u32, 1u32), (4u32, 4u32, 1u32),
+        (5u32, 3u32, 2u32), (6u32, 3u32, 2u32), (7u32, 4u32, 2u32), (8u32, 4u32, 2u32),
+    ]
+    for (l, want_r, want_tiles) in exp_r {
+        let r = qsa_select_direct_r_fuse(l, false, 4u32)
+        let tiles = (l + r - 1u32) / r
+        let r_eff = (l + tiles - 1u32) / tiles
+        assert r == want_r && tiles == want_tiles && r_eff == want_r
+    }
+    assert qsa_select_direct_r_fuse(1u32, true, 32u32) == 1u32 && qsa_select_direct_r_fuse(2u32, true, 32u32) == 2u32
 }
 
 priv fn qsa_select_sparse_splits(seq_len: u32) -> u32 {
@@ -540,8 +558,7 @@ priv fn qsa_encode_sdpa_direct_batch(
     let total_rows = b * q_seq_len.to_u64()
     let (o_part, m_part, l_part) = qsa_alloc_split_parts(mut scratch, total_rows, cfg, eff_sp)?
     let p1 = qsa_make_params(cfg, q_seq_len, v0.offset, cfg.hq, 0u32, v0.kv_capacity, eff_sp, v0.kv_mode, QSA_FLAG_CAUSAL | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }))
-    let r_fuse = if bf16 && eff_sp == 32u32 { if q_seq_len == 2u32 { 2u32 } else { 1u32 } }
-        else if q_seq_len % 4u32 == 0u32 { 4u32 } else if q_seq_len == 3u32 { 3u32 } else if q_seq_len % 2u32 == 0u32 { 2u32 } else { 1u32 }
+    let r_fuse = qsa_select_direct_r_fuse(q_seq_len, bf16, eff_sp)
     let gy = ((q_seq_len + r_fuse - 1u32) / r_fuse).to_u64() * cfg.hkv.to_u64()
     qsa_dispatch_sdpa_kv(mut cmd, ctx, "qwen4_qsa_direct_sdpa_p1", v0, q_out, [o_part, m_part, l_part], p1,
         v1, v2, v3, true, qsa_pack_views_meta(views, q_seq_len, false), eff_sp.to_u64(), gy, b)?
@@ -1485,5 +1502,231 @@ test "live metal GPU: OXIL TQ4 (kv_bits=44) Dense/Sparse/B=4 parity, R=3 decode,
             (2u32, [240u32, 248u32, 252u32, 256u32]), (3u32, [240u32, 248u32, 252u32, 256u32]),
             (4u32, [240u32, 248u32, 252u32, 256u32]), (2u32, [2060u32, 2072u32, 2088u32, 2104u32]),
         ], 2u16, 0.002f32, true)?
+    }
+}
+
+test "live metal GPU: TQ4 outlier/heavy-tail/Hadamard-peak/extreme-Q stability (prefill64 + warm_decode + cold_v)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let env = qsa_test_env_new(48u64, 65u64)?; defer qsa_test_env_free(move env)
+        let n_kv: u32 = 65u32
+        let k_raw = env.ctx.alloc_shared(n_kv.to_u64() * 1024u64)?; let v_raw = env.ctx.alloc_shared(n_kv.to_u64() * 1024u64)?
+        let q_buf = env.ctx.alloc_shared(n_kv.to_u64() * 16u64 * 512u64)?; let g_buf = env.ctx.alloc_shared(n_kv.to_u64() * 16u64 * 1024u64)?
+        let o_bf = env.ctx.alloc_shared(64u64 * 16u64 * 512u64)?; let o_q4 = env.ctx.alloc_shared(64u64 * 16u64 * 512u64)?; let o_tq = env.ctx.alloc_shared(64u64 * 16u64 * 512u64)?
+        let w_bf = env.ctx.alloc_shared(16u64 * 512u64)?; let w_q4 = env.ctx.alloc_shared(16u64 * 512u64)?; let w_tq = env.ctx.alloc_shared(16u64 * 512u64)?
+        let c_bf = qsa_test_cache(env.ctx, KV_MODE_BF16, true)?; let c_q4 = qsa_test_cache(env.ctx, KV_MODE_Q4, true)?; let c_tq = qsa_test_cache(env.ctx, KV_MODE_TQ4, true)?
+        defer { k_raw.free(); v_raw.free(); q_buf.free(); g_buf.free(); o_bf.free(); o_q4.free(); o_tq.free(); w_bf.free(); w_q4.free(); w_tq.free(); c_bf.free(); c_q4.free(); c_tq.free() }
+
+        let kp = std.ffi.MutPtr.from_raw<u16>(k_raw.ptr.raw()); let vp = std.ffi.MutPtr.from_raw<u16>(v_raw.ptr.raw())
+        let qp = std.ffi.MutPtr.from_raw<u16>(q_buf.ptr.raw()); let gp = std.ffi.MutPtr.from_raw<u16>(g_buf.ptr.raw())
+        let st: u32 = 0x5EED1234u32; let rad: u64 = 0xD2A9634E5C1B8735u64
+        for t in 0u64..n_kv.to_u64() {
+            for h in 0u64..2u64 {
+                for d in 0u64..256u64 {
+                    let g_id = d / 64u64; let lane_d = d & 63u64
+                    let u1 = qsa_test_lcg_f32(mut st); let u2 = qsa_test_lcg_f32(mut st)
+                    // Mix realistic Qwen4 distributions across the 4 groups:
+                    // g0: 2 massive outlier channels; g1: Hadamard-aligned constructive interference peak;
+                    // g2: DC-biased + outlier V; g3: 4 multi-channel outliers + attention sink at t=0.
+                    let rad_sgn = if ((rad >> lane_d) & 1u64) != 0u64 { -1.0f32 } else { 1.0f32 }
+                    let kv = if g_id == 0u64 && (lane_d == 1u64 || lane_d == 3u64) { if lane_d == 1u64 { 28.0f32 } else { -28.0f32 } }
+                        else if g_id == 1u64 { rad_sgn * 3.5f32 + u1 * 0.2f32 }
+                        else if g_id == 2u64 { 2.5f32 + u1 + u2 }
+                        else if lane_d < 4u64 { if (lane_d & 1u64) == 0u64 { 18.0f32 } else { -18.0f32 } }
+                        else { u1 + u2 }
+                    let vv = if g_id == 0u64 && (lane_d == 2u64 || lane_d == 5u64) { if lane_d == 2u64 { 32.0f32 } else { -32.0f32 } }
+                        else if g_id == 1u64 { rad_sgn * 4.0f32 + u2 * 0.2f32 }
+                        else if g_id == 2u64 { 3.0f32 + u1 - u2 }
+                        else if lane_d < 4u64 { if (lane_d & 1u64) == 0u64 { 20.0f32 } else { -20.0f32 } }
+                        else { u1 - u2 }
+                    let sink_k = if t == 0u64 { 2.0f32 } else { 1.0f32 }
+                    kp.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(kv * sink_k))
+                    vp.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(vv))
+                }
+            }
+        }
+        for t in 0u64..n_kv.to_u64() {
+            for h in 0u64..16u64 {
+                for d in 0u64..256u64 {
+                    let qv = qsa_test_lcg_f32(mut st) * 1.5f32
+                    qp.write_at((t * 16u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(qv))
+                    gp.write_at((t * 16u64 + h) * 512u64 + d, qsa_test_f32_to_bf16(qv))
+                    gp.write_at((t * 16u64 + h) * 512u64 + 256u64 + d, qsa_test_f32_to_bf16(0.75f32))
+                }
+            }
+        }
+        c_bf.prepare_append(env.ctx, n_kv)?; c_q4.prepare_append(env.ctx, n_kv)?; c_tq.prepare_append(env.ctx, n_kv)?
+        let q_row_b: u64 = 16u64 * 512u64; let g_row_b: u64 = 16u64 * 1024u64; let kv_row_b: u64 = 1024u64
+        let cmd = env.ctx.begin_batch()?
+        for (vc, pf_out, wd_out) in [
+            (qsa_cache_view(env.cfg, c_bf)?, o_bf.as_ref(), w_bf.as_ref()),
+            (qsa_cache_view(env.cfg, c_q4)?, o_q4.as_ref(), w_q4.as_ref()),
+            (qsa_cache_view(env.cfg, c_tq)?, o_tq.as_ref(), w_tq.as_ref()),
+        ] {
+            // Prefill 64 tokens, then warm decode token 64 (past_len=64, L=1).
+            qsa_encode_kv_append_views(mut cmd, env.ctx, [vc], k_raw.slice(0u64, 64u64 * kv_row_b), v_raw.slice(0u64, 64u64 * kv_row_b), 64u32, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd, env.ctx, mut env.scratch, vc, q_buf.slice(0u64, 64u64 * q_row_b), g_buf.slice(0u64, 64u64 * g_row_b), pf_out, 64u32, 0u32, env.cfg)?
+            let vc_w = vc; vc_w.offset = 64u32
+            qsa_encode_kv_append_views(mut cmd, env.ctx, [vc_w], k_raw.slice(64u64 * kv_row_b, kv_row_b), v_raw.slice(64u64 * kv_row_b, kv_row_b), 1u32, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd, env.ctx, mut env.scratch, vc_w, q_buf.slice(64u64 * q_row_b, q_row_b), g_buf.slice(64u64 * g_row_b, g_row_b), wd_out, 1u32, 64u32, env.cfg)?
+        }
+        let _ = cmd.commit_and_wait()?; env.scratch.offset = 0u64
+        let cos_pf_tq = qsa_test_cosine_bf16(o_bf, o_tq, 64u64 * 16u64 * 256u64)?
+        let cos_wd_tq = qsa_test_cosine_bf16(w_bf, w_tq, 16u64 * 256u64)?
+        // Even with 25% pure Hadamard-delta peaks (g1) + 25% DC-biased blocks (g2) + multi-outliers (g0/g3),
+        // adaptive 4-candidate LS scale refit eliminates outlier clipping collapse.
+        assert cos_pf_tq >= 0.995f64 && cos_wd_tq >= 0.994f64
+
+        // Realistic heavy-tail multi-outlier K/V (2-ch & 4-ch massive spikes + Gaussian background + sink):
+        // TQ4 must beat affine Q4 on cold_v (L=1, past=0), prefill64 (L=64), AND warm_decode (L=1, past=64).
+        let cv_bf = env.ctx.alloc_shared(16u64 * 512u64)?; let cv_q4 = env.ctx.alloc_shared(16u64 * 512u64)?; let cv_tq = env.ctx.alloc_shared(16u64 * 512u64)?
+        let r_bf = qsa_test_cache(env.ctx, KV_MODE_BF16, true)?; let r_q4 = qsa_test_cache(env.ctx, KV_MODE_Q4, true)?; let r_tq = qsa_test_cache(env.ctx, KV_MODE_TQ4, true)?
+        defer { cv_bf.free(); cv_q4.free(); cv_tq.free(); r_bf.free(); r_q4.free(); r_tq.free() }
+        for t in 0u64..n_kv.to_u64() {
+            for h in 0u64..2u64 {
+                for d in 0u64..256u64 {
+                    let lane_d = d & 63u64
+                    let u1 = qsa_test_lcg_f32(mut st); let u2 = qsa_test_lcg_f32(mut st)
+                    let spike_k = if lane_d == 1u64 { 26.0f32 } else if lane_d == 3u64 { -26.0f32 } else { 0.0f32 }
+                    let spike_v = if lane_d == 2u64 { 24.0f32 } else if lane_d == 5u64 { -24.0f32 } else { 0.0f32 }
+                    let sink_k = if t == 0u64 { 2.0f32 } else { 1.0f32 }
+                    kp.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16((u1 + u2 + spike_k) * sink_k))
+                    vp.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(u1 - u2 + spike_v))
+                }
+            }
+        }
+        r_bf.prepare_append(env.ctx, n_kv)?; r_q4.prepare_append(env.ctx, n_kv)?; r_tq.prepare_append(env.ctx, n_kv)?
+        let cmd_r = env.ctx.begin_batch()?
+        for (vc, cv_out, pf_out, wd_out) in [
+            (qsa_cache_view(env.cfg, r_bf)?, cv_bf.as_ref(), o_bf.as_ref(), w_bf.as_ref()),
+            (qsa_cache_view(env.cfg, r_q4)?, cv_q4.as_ref(), o_q4.as_ref(), w_q4.as_ref()),
+            (qsa_cache_view(env.cfg, r_tq)?, cv_tq.as_ref(), o_tq.as_ref(), w_tq.as_ref()),
+        ] {
+            qsa_encode_kv_append_views(mut cmd_r, env.ctx, [vc], k_raw.slice(0u64, 64u64 * kv_row_b), v_raw.slice(0u64, 64u64 * kv_row_b), 64u32, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd_r, env.ctx, mut env.scratch, vc, q_buf.slice(0u64, q_row_b), g_buf.slice(0u64, g_row_b), cv_out, 1u32, 0u32, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd_r, env.ctx, mut env.scratch, vc, q_buf.slice(0u64, 64u64 * q_row_b), g_buf.slice(0u64, 64u64 * g_row_b), pf_out, 64u32, 0u32, env.cfg)?
+            let vc_w = vc; vc_w.offset = 64u32
+            qsa_encode_kv_append_views(mut cmd_r, env.ctx, [vc_w], k_raw.slice(64u64 * kv_row_b, kv_row_b), v_raw.slice(64u64 * kv_row_b, kv_row_b), 1u32, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd_r, env.ctx, mut env.scratch, vc_w, q_buf.slice(64u64 * q_row_b, q_row_b), g_buf.slice(64u64 * g_row_b, g_row_b), wd_out, 1u32, 64u32, env.cfg)?
+        }
+        let _ = cmd_r.commit_and_wait()?; env.scratch.offset = 0u64
+        let cos_cv_tq = qsa_test_cosine_bf16(cv_bf, cv_tq, 16u64 * 256u64)?; let cos_cv_q4 = qsa_test_cosine_bf16(cv_bf, cv_q4, 16u64 * 256u64)?
+        let cos_rpf_tq = qsa_test_cosine_bf16(o_bf, o_tq, 64u64 * 16u64 * 256u64)?; let cos_rpf_q4 = qsa_test_cosine_bf16(o_bf, o_q4, 64u64 * 16u64 * 256u64)?
+        let cos_rwd_tq = qsa_test_cosine_bf16(w_bf, w_tq, 16u64 * 256u64)?; let cos_rwd_q4 = qsa_test_cosine_bf16(w_bf, w_q4, 16u64 * 256u64)?
+        assert cos_cv_tq >= 0.995f64 && cos_cv_tq > cos_cv_q4
+        assert cos_rpf_tq >= 0.995f64 && cos_rpf_tq > cos_rpf_q4
+        assert cos_rwd_tq >= 0.995f64 && cos_rwd_tq > cos_rwd_q4
+
+        // Extreme Q magnitudes (> 65504 overflows FP16 half; 1e-5 is FP16 subnormal) in direct SDPA IS_TQ4:
+        for q_mag in [90000.0f32, 1.0e-5f32] {
+            for h in 0u64..16u64 {
+                for d in 0u64..256u64 {
+                    let qv = (if (d & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }) * q_mag
+                    qp.write_at(h * 256u64 + d, qsa_test_f32_to_bf16(qv))
+                }
+            }
+            let cmd_ext = env.ctx.begin_batch()?
+            let vc_tq = qsa_cache_view(env.cfg, c_tq)?; vc_tq.offset = 64u32
+            qsa_encode_sdpa_dense_view(mut cmd_ext, env.ctx, mut env.scratch, vc_tq, q_buf.slice(0u64, q_row_b), g_buf.slice(0u64, g_row_b), w_tq.as_ref(), 1u32, 64u32, env.cfg)?
+            let _ = cmd_ext.commit_and_wait()?; env.scratch.offset = 0u64
+            qsa_test_check_finite_nz(w_tq, 0u64, 16u64 * 256u64)?
+        }
+    }
+}
+
+test "live metal GPU: fused direct SDPA tail-tile parity for L=3,5,6,7 (B=1 & B=2) across BF16/Q8/Q84/Q4/TQ4" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let env = qsa_test_env_new(48u64, 16u64)?; defer qsa_test_env_free(move env)
+        let y_seq = env.ctx.alloc_shared(16u64 * 512u64)?; defer y_seq.free()
+        let q_dir = env.ctx.alloc_shared(14u64 * 16u64 * 512u64)?; let g_dir = env.ctx.alloc_shared(14u64 * 16u64 * 1024u64)?
+        let o_dir = env.ctx.alloc_shared(14u64 * 16u64 * 512u64)?; let o_ref = env.ctx.alloc_shared(14u64 * 16u64 * 512u64)?
+        defer { q_dir.free(); g_dir.free(); o_dir.free(); o_ref.free() }
+        let qdp = std.ffi.MutPtr.from_raw<u16>(q_dir.ptr.raw()); let gdp = std.ffi.MutPtr.from_raw<u16>(g_dir.ptr.raw())
+        let st_d: u32 = 0x13579BDFu32
+        for r in 0u64..14u64 {
+            for h in 0u64..16u64 {
+                for d in 0u64..256u64 {
+                    let qv = qsa_test_lcg_f32(mut st_d) * 1.25f32
+                    qdp.write_at((r * 16u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(qv))
+                    gdp.write_at((r * 16u64 + h) * 512u64 + d, qsa_test_f32_to_bf16(qv))
+                    gdp.write_at((r * 16u64 + h) * 512u64 + 256u64 + d, qsa_test_f32_to_bf16(0.5f32))
+                }
+            }
+        }
+        qsa_test_fill_x(env.x, 16u64, 419u32)
+        let q_row_b: u64 = 16u64 * 512u64; let g_row_b: u64 = 16u64 * 1024u64
+
+        for mode in [KV_MODE_BF16, KV_MODE_Q8, KV_MODE_Q84, KV_MODE_Q4, KV_MODE_TQ4] {
+            for sl in [3u32, 5u32, 6u32, 7u32] {
+                let sl_u = sl.to_u64()
+                // 1) Isolated direct SDPA tail-tile parity with non-constant K/V: B=2 L=3,5,6,7 vs L=1 stepping
+                let pasts_d: [u32; 2] = [84u32, 96u32]
+                let c_dir = qsa_test_seeded_caches(env.ctx, mode, pasts_d, true)?
+                defer { for c in move c_dir { c.free() } }
+                let kv_tmp = env.ctx.alloc_shared(2u64 * sl_u * 1024u64)?; let vv_tmp = env.ctx.alloc_shared(2u64 * sl_u * 1024u64)?
+                defer { kv_tmp.free(); vv_tmp.free() }
+                let ktp = std.ffi.MutPtr.from_raw<u16>(kv_tmp.ptr.raw()); let vtp = std.ffi.MutPtr.from_raw<u16>(vv_tmp.ptr.raw())
+                for i in 0u64..(2u64 * sl_u * 512u64) {
+                    ktp.write_at(i, qsa_test_f32_to_bf16(qsa_test_lcg_f32(mut st_d) * 2.0f32))
+                    vtp.write_at(i, qsa_test_f32_to_bf16(qsa_test_lcg_f32(mut st_d) * 2.0f32))
+                }
+                prepare_qsa_caches(env.ctx, mut c_dir, sl)?
+                let v0 = qsa_cache_view(env.cfg, c_dir[0u64])?; let v1 = qsa_cache_view(env.cfg, c_dir[1u64])?
+                o_dir.zero_cpu(); o_ref.zero_cpu()
+                let cmd_d = env.ctx.begin_batch()?
+                qsa_encode_kv_append_views(mut cmd_d, env.ctx, [v0, v1], kv_tmp.as_ref(), vv_tmp.as_ref(), sl, env.cfg)?
+                qsa_encode_sdpa_direct_batch(mut cmd_d, env.ctx, mut env.scratch, [v0, v1],
+                    q_dir.slice(0u64, 2u64 * sl_u * q_row_b), g_dir.slice(0u64, 2u64 * sl_u * g_row_b),
+                    o_dir.slice(0u64, 2u64 * sl_u * q_row_b), sl, 4u32, env.cfg)?
+                for b in 0u64..2u64 {
+                    for t in 0u64..sl_u {
+                        let vr = if b == 0u64 { v0 } else { v1 }; vr.offset = pasts_d[b] + t.to_u32()
+                        let row_idx = b * sl_u + t
+                        qsa_encode_sdpa_direct_batch(mut cmd_d, env.ctx, mut env.scratch, [vr],
+                            q_dir.slice(row_idx * q_row_b, q_row_b), g_dir.slice(row_idx * g_row_b, g_row_b),
+                            o_ref.slice(row_idx * q_row_b, q_row_b), 1u32, 4u32, env.cfg)?
+                    }
+                }
+                let _ = cmd_d.commit_and_wait()?; env.scratch.offset = 0u64
+                let n_dir = 2u64 * sl_u * 16u64 * 256u64
+                assert qsa_test_cosine_bf16(o_dir, o_ref, n_dir)? >= 0.99999f64
+                qsa_test_assert_close(o_dir, 0u64, o_ref, 0u64, n_dir, 2u16, 0.002f32)?
+
+                // 1b) Isolated direct SDPA B=1 (non-multi path) parity vs L=1 stepping
+                o_dir.zero_cpu()
+                let cmd_d1 = env.ctx.begin_batch()?
+                qsa_encode_sdpa_direct_batch(mut cmd_d1, env.ctx, mut env.scratch, [v0],
+                    q_dir.slice(0u64, sl_u * q_row_b), g_dir.slice(0u64, sl_u * g_row_b),
+                    o_dir.slice(0u64, sl_u * q_row_b), sl, 4u32, env.cfg)?
+                let _ = cmd_d1.commit_and_wait()?; env.scratch.offset = 0u64
+                let n_dir1 = sl_u * 16u64 * 256u64
+                assert qsa_test_cosine_bf16(o_dir, o_ref, n_dir1)? >= 0.99999f64
+                qsa_test_assert_close(o_dir, 0u64, o_ref, 0u64, n_dir1, 2u16, 0.002f32)?
+
+                // 2) Full-layer B = 1 parity vs sequential L = 1 stepping (includes qmm_skinny8 vs qmv)
+                let c_fused = qsa_test_cache(env.ctx, mode, true)?; let c_step = qsa_test_cache(env.ctx, mode, true)?
+                defer { c_fused.free(); c_step.free() }
+                let past1: u32 = 96u32
+                qsa_test_seed_sparse_cache(env.ctx, mut c_fused, past1)?; qsa_test_seed_sparse_cache(env.ctx, mut c_step, past1)?
+                qsa_test_fill_pos(env.pos, past1.to_i32(), sl_u)
+                env.y.zero_cpu(); qsa_test_run_single(mut env, mut c_fused, env.y, 0u64, sl, .None, true)?
+                y_seq.zero_cpu()
+                for t in 0u64..sl_u { qsa_test_run_single(mut env, mut c_step, y_seq, t, 1u32, .None, true)? }
+                assert c_fused.offset == c_step.offset && c_fused.pooled_blocks == c_step.pooled_blocks
+                assert qsa_test_cosine_bf16(env.y, y_seq, sl_u * 256u64)? >= 0.9995f64
+
+                // 3) Full-layer B = 2 multi-seq batch parity vs 2 independent sequential L = 1 runs
+                let c_bat = qsa_test_seeded_caches(env.ctx, mode, pasts_d, true)?
+                let c_ref = qsa_test_seeded_caches(env.ctx, mode, pasts_d, true)?
+                defer { for c in move c_bat { c.free() } }; defer { for c in move c_ref { c.free() } }
+                qsa_test_fill_pos_batch(env.pos, pasts_d, sl_u)
+                env.y.zero_cpu(); qsa_test_run_batch(mut env, mut c_bat, sl, true)?
+                y_seq.zero_cpu()
+                for b in 0u64..2u64 {
+                    for t in 0u64..sl_u { qsa_test_run_single(mut env, mut c_ref[b], y_seq, b * sl_u + t, 1u32, .None, true)? }
+                    assert c_bat[b].offset == c_ref[b].offset && c_bat[b].pooled_blocks == c_ref[b].pooled_blocks
+                }
+                assert qsa_test_cosine_bf16(env.y, y_seq, 2u64 * sl_u * 256u64)? >= 0.9995f64
+            }
+        }
     }
 }
