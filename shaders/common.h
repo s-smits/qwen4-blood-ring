@@ -44,19 +44,6 @@ constant constexpr uint Q4_MOE_TOPK         = 8u;
 constant constexpr uint Q4_MOE_INTER        = 512u;
 constant constexpr uint Q4_MOE_SHARED_INTER = 512u;
 
-// Opt-in experimental OXIL MoE flags packed into unused upper bits [9..31] of ZincParams.flags.
-// When (flags & OX_EXP_MASK) == 0u, all kernels run the exact untouched 0-ULP baseline path.
-constant constexpr uint OX_EXP_MASK         = 0xFFFFFE00u;
-constant constexpr uint OX_EXP_PRUNE_SHIFT  = 9u;           // 2 bits: 0=off, 1=fstp, 2=drop, 3=snap
-constant constexpr uint OX_EXP_PRUNE_MASK   = 0x3u << 9u;
-constant constexpr uint OX_EXP_MINK_SHIFT   = 11u;          // 3 bits: min_k in [0..7]
-constant constexpr uint OX_EXP_TAU_SHIFT    = 14u;          // 7 bits: tau_q in [0..127]
-constant constexpr uint OX_EXP_BETA_SHIFT   = 21u;          // 5 bits: beta_q in [0..31] (beta = beta_q * 0.05)
-constant constexpr uint OX_EXP_MSB2_SHIFT   = 26u;          // 2 bits: 0=off, 1=gu, 2=all, 3=gateskip(c1)
-constant constexpr uint OX_EXP_MSB2_MASK    = 0x3u << 26u;
-constant constexpr uint OX_EXP_HALF_BIT     = 1u << 28u;    // 1 bit: 256-ch half-width tail experts
-constant constexpr uint OX_EXP_TOPF_SHIFT   = 29u;          // 3 bits: top_full in [0..7], or gateskip eps idx when msb2==3
-
 constant constexpr float Q4_RMS_EPS         = 1e-6f;
 constant constexpr float Q4_LOG2E           = 1.4426950408889634f;
 
