@@ -2,7 +2,9 @@ namespace qwen4_metal
 
 @derive(Copy, Eq, Show)
 pub struct BufferRef { pub handle: ObjcHandle, pub offset: u64, pub len: u64 }
+@inline(always)
 pub fn BufferRef.new(handle: ObjcHandle, offset: u64, len: u64) -> BufferRef { BufferRef { handle, offset, len } }
+@inline(always)
 pub fn BufferRef.slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRef requires rel_off <= r.len && sub_len <= r.len - rel_off {
     BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
 }
@@ -12,7 +14,9 @@ pub fn BufferRef.try_slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRe
 }
 
 pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64 }
+@inline(always)
 pub fn GpuBuffer.as_ref(buf: GpuBuffer) -> BufferRef { BufferRef { handle: buf.handle, offset: 0u64, len: buf.len } }
+@inline(always)
 pub fn GpuBuffer.slice(buf: GpuBuffer, offset: u64, sub_len: u64) -> BufferRef requires offset <= buf.len && sub_len <= buf.len - offset {
     BufferRef { handle: buf.handle, offset, len: sub_len }
 }
@@ -24,6 +28,54 @@ pub struct MetalContext {
     pub shared_event: ObjcHandle, pub next_event_val: u64,
     pub psos: Map<str, ObjcHandle>, pub libs: Vec<ObjcHandle>, pub weight_chunks: Vec<ObjcHandle>,
     pub max_buffer_len: u64, pub recommended_working_set: u64,
+    priv pso_hashes: Vec<u64> = [],
+    priv pso_handles: Vec<ObjcHandle> = [],
+    priv pso_names: Vec<str> = [],
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pso_hash_str(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let h = 0xCBF2_9CE4_8422_2325u64 ^ n
+    let i = if n > 6u64 && b[0] == 'q' && b[5] == '_' { 6u64 } else { 0u64 }
+    while i < n {
+        h = (h ^ b[i].to_u64()) * 0x0000_0100_0000_01B3u64
+        i += 1u64
+    }
+    h ^ (h >> 33u64)
+}
+
+priv fn MetalContext.rebuild_pso_cache(mut ctx: MetalContext) {
+    let count = ctx.psos.len()
+    if count == 0u64 {
+        ctx.pso_hashes = []
+        ctx.pso_handles = []
+        ctx.pso_names = []
+        return
+    }
+    let cap = 64u64
+    while cap < count * 4u64 { cap = cap << 1u64 }
+    let mask = cap - 1u64
+    let hashes = Vec.filled<u64>(cap, 0u64)
+    let handles = Vec.filled<ObjcHandle>(cap, ObjcHandle.zero())
+    let names = Vec.with_capacity<str>(cap)
+    for _ in 0u64..cap { names.push("") }
+    let ks = ctx.psos.keys_view()
+    let vs = ctx.psos.values_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let h = pso_hash_str(k)
+        let idx = h & mask
+        while !handles[idx].is_null() { idx = (idx + 1u64) & mask }
+        hashes[idx] = h
+        handles[idx] = vs[i]
+        names[idx] = k.clone()
+    }
+    ctx.pso_hashes = move hashes
+    ctx.pso_handles = move handles
+    ctx.pso_names = move names
 }
 
 priv fn release_nonnull(h: ObjcHandle) needs { MetalSys } { if !h.is_null() { MetalSys.release(h) } }
@@ -49,6 +101,18 @@ pub fn MetalContext.device_name(ctx: MetalContext) -> str needs { MetalSys } {
 
 pub fn MetalContext.current_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } { MetalSys.current_allocated_size(ctx.device) }
 pub fn MetalContext.get_pso(ctx: MetalContext, name: str) -> ObjcHandle fails { MetalError } {
+    let cap = ctx.pso_handles.len()
+    if cap > 0u64 {
+        let h = pso_hash_str(name)
+        let mask = cap - 1u64
+        let idx = h & mask
+        loop {
+            let pso = ctx.pso_handles[idx]
+            if pso.is_null() { break }
+            if ctx.pso_hashes[idx] == h && ctx.pso_names[idx] == name { return pso }
+            idx = (idx + 1u64) & mask
+        }
+    }
     let .Some(pso) = ctx.psos.get_view_str(name) else { fail MetalError.PsoNotFound { name: name.clone() } }; pso
 }
 
@@ -188,6 +252,7 @@ pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names
         if ctx.psos.remove(k) is .Some(old_pso) { release_nonnull(old_pso) }
         ctx.psos.insert(move k, new_psos[i])
     }
+    ctx.rebuild_pso_cache()
     ctx.libs.push(lib)
 }
 
@@ -209,18 +274,184 @@ priv fn read_shader_text(path: str, label: str) -> str needs { std.sys.Fs } fail
     }
 }
 
+priv const QOS_CLASS_USER_INITIATED_GCD: i64 = 0x19i64
+priv const LIB_JOB_HDR: u64 = 4u64
+priv const LIB_JOB_STRIDE: u64 = 4u64
+priv const PSO_JOB_HDR: u64 = 4u64
+priv const PSO_JOB_STRIDE: u64 = 5u64
+
+/// Stage-1 GCD worker: compiles one MSL source file into an `MTLLibrary` concurrently on a P-core.
+/// `buf` layout: `[0]=dev`, per file `4 + i*4`: `[+0]=src_ns, [+1]=out_lib, [+2]=out_err_kind (0=ok,1=opts,2=compile), [+3]=out_err_ns`.
+@c_fn("qwen4_metal_par_lib_worker")
+priv fn par_lib_worker(ctx_addr: u64, file_idx: u64) {
+    provide { std.Unsafe, MetalSys } {
+        let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
+        let buf = std.ffi.MutPtr.from_raw<u64>(ctx_addr)
+        let dev = ObjcHandle { raw: buf.read_at(0u64) }
+        let slot = LIB_JOB_HDR + file_idx * LIB_JOB_STRIDE
+        let src_ns = ObjcHandle { raw: buf.read_at(slot) }
+
+        let .Some(opts) = MetalSys.new_objc(MetalSys.compile_options_cls()) else {
+            buf.write_at(slot + 2u64, 1u64)
+            return
+        }
+        defer MetalSys.release(opts)
+        MetalSys.set_math_mode(opts, MTL_MATH_MODE_FAST)
+        MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_2)
+
+        let lib_err: Option<ObjcHandle> = .None
+        let .Some(lib) = MetalSys.new_library_src(dev, src_ns, .Some(opts), mut lib_err) else {
+            buf.write_at(slot + 2u64, 2u64)
+            if lib_err is .Some(e) && !e.is_null() {
+                if MetalSys.error_localized_description(e) is .Some(d) {
+                    buf.write_at(slot + 3u64, MetalSys.retain(d).raw_bits())
+                }
+            }
+            return
+        }
+        buf.write_at(slot + 1u64, lib.raw_bits())
+    }
+}
+
+/// Stage-2 GCD worker: builds one `MTLComputePipelineState` from `(lib, fn_ns)` concurrently across all P-cores.
+/// `buf` layout: `[0]=dev`, per kernel `4 + k*5`: `[+0]=lib, [+1]=fn_ns, [+2]=out_pso, [+3]=out_err_kind (0=ok,3=fn,4=pso), [+4]=out_err_ns`.
+@c_fn("qwen4_metal_par_pso_worker")
+priv fn par_pso_worker(ctx_addr: u64, k_idx: u64) {
+    provide { std.Unsafe, MetalSys } {
+        let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
+        let buf = std.ffi.MutPtr.from_raw<u64>(ctx_addr)
+        let dev = ObjcHandle { raw: buf.read_at(0u64) }
+        let slot = PSO_JOB_HDR + k_idx * PSO_JOB_STRIDE
+        let lib = ObjcHandle { raw: buf.read_at(slot) }
+        let fn_ns = ObjcHandle { raw: buf.read_at(slot + 1u64) }
+
+        let .Some(func) = MetalSys.new_function(lib, fn_ns) else {
+            buf.write_at(slot + 3u64, 3u64)
+            return
+        }
+        defer MetalSys.release(func)
+
+        let pso_err: Option<ObjcHandle> = .None
+        let .Some(pso) = MetalSys.new_pso(dev, func, mut pso_err) else {
+            buf.write_at(slot + 3u64, 4u64)
+            if pso_err is .Some(e) && !e.is_null() {
+                if MetalSys.error_localized_description(e) is .Some(d) {
+                    buf.write_at(slot + 4u64, MetalSys.retain(d).raw_bits())
+                }
+            }
+            return
+        }
+        buf.write_at(slot + 2u64, pso.raw_bits())
+    }
+}
+
 pub fn MetalContext.load_shader_dir(mut ctx: MetalContext, shader_dir: str, files: [str], kernel_names_per_file: [Vec<str>], preamble: str = "")
     needs { std.sys.Fs, MetalSys, std.sys.Stdio } fails { MetalError }
 {
     if files.len() != kernel_names_per_file.len() {
         fail MetalError.InvalidArgument { detail: "files length (${files.len()}) != kernel_names_per_file length (${kernel_names_per_file.len()})" }
     }
+    let n_files = files.len()
+    if n_files == 0u64 { return }
     let common_path = std.path.join(shader_dir, "common.h")
     let common_h = if (try { std.sys.Fs.exists(common_path)? } catch { std.sys.IoError { .. } => false }) { read_shader_text(common_path, "common.h")? } else { "" }
     let header = if preamble.is_empty() { move common_h } else { "$preamble\n$common_h" }
-    for i in 0u64..files.len() {
-        ctx.compile_msl(preprocess_msl(header, read_shader_text(std.path.join(shader_dir, files[i]), "shader file")?), kernel_names_per_file[i].view_of())?
+    if n_files == 1u64 {
+        ctx.compile_msl(preprocess_msl(header, read_shader_text(std.path.join(shader_dir, files[0u64]), "shader file")?), kernel_names_per_file[0u64].view_of())?
+        return
     }
+
+    let sources = Vec.with_capacity<str>(n_files)
+    let total_kernels = 0u64
+    for i in 0u64..n_files {
+        sources.push(preprocess_msl(header, read_shader_text(std.path.join(shader_dir, files[i]), "shader file")?))
+        total_kernels += kernel_names_per_file[i].len()
+    }
+
+    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
+    let q = MetalSys.dispatch_get_global_queue(QOS_CLASS_USER_INITIATED_GCD, 0u64)
+
+    // Stage 1: compile all MSL files into MTLLibraries in parallel across P-cores.
+    let lib_buf = Vec.filled<u64>(LIB_JOB_HDR + n_files * LIB_JOB_STRIDE, 0u64)
+    lib_buf[0u64] = ctx.device.raw_bits()
+    for i in 0u64..n_files {
+        lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE] = nsstring_from_str(sources[i])?.raw_bits()
+    }
+    MetalSys.dispatch_apply_f(n_files, q, mut lib_buf, MetalSys.par_lib_worker_fn())
+
+    let lib_err: Option<MetalError> = .None
+    for i in 0u64..n_files {
+        let slot = LIB_JOB_HDR + i * LIB_JOB_STRIDE
+        let ek = lib_buf[slot + 2u64]
+        let ens = ObjcHandle { raw: lib_buf[slot + 3u64] }
+        if ek != 0u64 && lib_err.is_none() {
+            if ek == 1u64 {
+                lib_err = .Some(MetalError.CompileOptionsFailed)
+            } else {
+                let detail = if !ens.is_null() { nsstring_to_str(ens) } else { "<no NSError provided>" }
+                std.sys.Stdio.eprintln("qwen4_metal: MSL compile error (${files[i]}):\n${detail}")
+                lib_err = .Some(MetalError.ShaderCompile { detail })
+            }
+        }
+        release_nonnull(ens)
+    }
+    if move lib_err is .Some(err) {
+        for i in 0u64..n_files { release_nonnull(ObjcHandle { raw: lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE + 1u64] }) }
+        fail err
+    }
+
+    // Stage 2: compile all kernel PSOs in parallel across P-cores (balanced across files of unequal kernel counts).
+    let pso_buf = Vec.filled<u64>(PSO_JOB_HDR + total_kernels * PSO_JOB_STRIDE, 0u64)
+    pso_buf[0u64] = ctx.device.raw_bits()
+    let flat_names = Vec.with_capacity<str>(total_kernels)
+    let k_idx = 0u64
+    for i in 0u64..n_files {
+        let lib_raw = lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE + 1u64]
+        for kname in kernel_names_per_file[i].view_of() {
+            let slot = PSO_JOB_HDR + k_idx * PSO_JOB_STRIDE
+            pso_buf[slot] = lib_raw
+            pso_buf[slot + 1u64] = nsstring_from_str(kname)?.raw_bits()
+            flat_names.push(kname.clone())
+            k_idx += 1u64
+        }
+    }
+    if total_kernels > 0u64 {
+        MetalSys.dispatch_apply_f(total_kernels, q, mut pso_buf, MetalSys.par_pso_worker_fn())
+    }
+
+    let pso_err: Option<MetalError> = .None
+    for k in 0u64..total_kernels {
+        let slot = PSO_JOB_HDR + k * PSO_JOB_STRIDE
+        let ek = pso_buf[slot + 3u64]
+        let ens = ObjcHandle { raw: pso_buf[slot + 4u64] }
+        if ek != 0u64 && pso_err.is_none() {
+            if ek == 3u64 {
+                std.sys.Stdio.eprintln("qwen4_metal: kernel function not found: ${flat_names[k]}")
+                pso_err = .Some(MetalError.FunctionNotFound { name: flat_names[k].clone() })
+            } else {
+                let detail = if !ens.is_null() { nsstring_to_str(ens) } else { "<no NSError provided>" }
+                std.sys.Stdio.eprintln("qwen4_metal: PSO create failed for ${flat_names[k]}:\n${detail}")
+                pso_err = .Some(MetalError.PsoCreateFailed { name: flat_names[k].clone(), detail })
+            }
+        }
+        release_nonnull(ens)
+    }
+    if move pso_err is .Some(err) {
+        for k in 0u64..total_kernels { release_nonnull(ObjcHandle { raw: pso_buf[PSO_JOB_HDR + k * PSO_JOB_STRIDE + 2u64] }) }
+        for i in 0u64..n_files { release_nonnull(ObjcHandle { raw: lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE + 1u64] }) }
+        fail err
+    }
+
+    for k in 0u64..total_kernels {
+        let name = flat_names[k].clone()
+        let pso = ObjcHandle { raw: pso_buf[PSO_JOB_HDR + k * PSO_JOB_STRIDE + 2u64] }
+        if ctx.psos.remove(name) is .Some(old_pso) { release_nonnull(old_pso) }
+        ctx.psos.insert(move name, pso)
+    }
+    for i in 0u64..n_files {
+        ctx.libs.push(ObjcHandle { raw: lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE + 1u64] })
+    }
+    ctx.rebuild_pso_cache()
 }
 
 /// Zero-copy wraps a 16 KiB page-aligned `PROT_READ` `mmap` region (`deallocator: nil`).
@@ -293,7 +524,13 @@ pub fn ScratchArena.new(ctx: MetalContext, capacity_bytes: u64) -> ScratchArena 
 }
 pub fn alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } {
     let eff = if align == 0u64 { DEFAULT_SCRATCH_ALIGN } else { align }
-    let rem = arena.offset % eff; let pad = if rem == 0u64 { 0u64 } else { eff - rem }
+    let pad = if (eff & (eff - 1u64)) == 0u64 {
+        let rem = arena.offset & (eff - 1u64)
+        if rem == 0u64 { 0u64 } else { eff - rem }
+    } else {
+        let rem = arena.offset % eff
+        if rem == 0u64 { 0u64 } else { eff - rem }
+    }
     let avail = arena.buf.len - arena.offset
     if pad > avail || bytes > avail - pad { fail MetalError.ScratchOverflow { requested: bytes, remaining: if pad > avail { avail } else { avail - pad } } }
     let aligned = arena.offset + pad; arena.offset = aligned + bytes
@@ -301,8 +538,20 @@ pub fn alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferR
     BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes }
 }
 pub fn ScratchArena.alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } { alloc_aligned(mut arena, bytes, align)? }
-pub fn ScratchArena.alloc(mut arena: ScratchArena, bytes: u64) -> BufferRef fails { MetalError } { alloc_aligned(mut arena, bytes, DEFAULT_SCRATCH_ALIGN)? }
+@inline(always)
+pub fn ScratchArena.alloc(mut arena: ScratchArena, bytes: u64) -> BufferRef fails { MetalError } {
+    let rem = arena.offset & (DEFAULT_SCRATCH_ALIGN - 1u64)
+    let pad = if rem == 0u64 { 0u64 } else { DEFAULT_SCRATCH_ALIGN - rem }
+    let avail = arena.buf.len - arena.offset
+    if pad > avail || bytes > avail - pad { fail MetalError.ScratchOverflow { requested: bytes, remaining: if pad > avail { avail } else { avail - pad } } }
+    let aligned = arena.offset + pad; arena.offset = aligned + bytes
+    if arena.offset > arena.peak_offset { arena.peak_offset = arena.offset }
+    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes }
+}
+@inline(always)
 pub fn reset(mut arena: ScratchArena) { arena.offset = 0u64 }
+@inline(always)
 pub fn ScratchArena.reset(mut arena: ScratchArena) { arena.offset = 0u64 }
+@inline(always)
 pub fn ScratchArena.remaining(arena: ScratchArena) -> u64 { arena.buf.len - arena.offset }
 pub fn ScratchArena.free(move arena: ScratchArena) needs { MetalSys } { free_buffer(move arena.buf) }

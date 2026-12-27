@@ -225,3 +225,60 @@ test "live metal 3.2 MTLDispatchTypeConcurrent encoder with explicit buffer barr
         }
     }
 }
+
+test "live metal 2-stage parallel load_shader_dir, PSO cache overwrite, and batched set_bufs + set_bytes invalidation" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_metal_par_")?; defer tmp.close()?
+        std.sys.Fs.write(std.path.join(tmp.path(), "common.h"), std.bytes.of_str("#include <metal_stdlib>\nusing namespace metal;\n#ifndef SCALE_VAL\n#define SCALE_VAL 2.0f\n#endif\n"))?
+        std.sys.Fs.write(std.path.join(tmp.path(), "s1.metal"), std.bytes.of_str("#include \"common.h\"\nkernel void k_scale(device const float *a [[buffer(0)]], device float *b [[buffer(1)]], uint i [[thread_position_in_grid]]) { b[i] = a[i] * SCALE_VAL; }\nkernel void k_add1(device const float *a [[buffer(0)]], device float *b [[buffer(1)]], uint i [[thread_position_in_grid]]) { b[i] = a[i] + 1.0f; }\n"))?
+        std.sys.Fs.write(std.path.join(tmp.path(), "s2.metal"), std.bytes.of_str("#include \"common.h\"\nkernel void k_sum3(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device const float *c [[buffer(2)]], device float *out [[buffer(3)]], constant float &bias [[buffer(4)]], uint i [[thread_position_in_grid]]) { out[i] = a[i] + b[i] + c[i] + bias; }\n"))?
+        std.sys.Fs.write(std.path.join(tmp.path(), "bad.metal"), std.bytes.of_str("#include \"common.h\"\nkernel void k_bad( { SYNTAX_ERROR\n"))?
+
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        let klists: Vec<Vec<str>> = [["k_scale", "k_add1"], ["k_sum3"]]
+        ctx.load_shader_dir(tmp.path(), ["s1.metal", "s2.metal"], klists.view_of(), "#define SCALE_VAL 3.0f")?
+        assert (try ctx.get_pso("nonexistent_kernel")).is_err()
+
+        // Fail-closed: bad shader file or missing kernel in a multi-file parallel batch returns exact error
+        let bad_k: Vec<Vec<str>> = [["k_scale"], ["k_bad"]]
+        assert (try ctx.load_shader_dir(tmp.path(), ["s1.metal", "bad.metal"], bad_k.view_of())).is_err()
+        let miss_k: Vec<Vec<str>> = [["k_scale"], ["no_such_fn"]]
+        assert (try ctx.load_shader_dir(tmp.path(), ["s1.metal", "s2.metal"], miss_k.view_of())).is_err()
+
+        let arena = ScratchArena.new(ctx, 16384u64)?; defer arena.free()
+        let a = arena.alloc(16u64)?; let b = arena.alloc(16u64)?; let c = arena.alloc(16u64)?; let out = arena.alloc(16u64)?
+        assert a.offset == 0u64 && b.offset == 256u64 && c.offset == 512u64 && out.offset == 768u64
+        arena.buf.write_f32_slice(a.offset, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+        let bias_bytes = pack_u32_le(std.f32.to_bits(10.0f32))
+
+        let cb = ctx.begin_batch()?
+        // Dense set_bufs -> k_scale (3*a -> b)
+        cb.set_pso(ctx, "k_scale")?; cb.set_bufs(0u64, [a, b])?
+        cb.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        // Single-slot offset change (slot 0 unchanged, slot 1 changes b -> c) -> k_add1 (a+1 -> c)
+        cb.set_pso(ctx, "k_add1")?; cb.set_bufs(0u64, [a, c])?
+        cb.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        // set_bytes on slot 1, then re-bind slot 0..4 including slot 1 (verifies set_bytes invalidated bound_mask!)
+        cb.set_bytes(1u64, bias_bytes.view_of())?
+        cb.set_pso(ctx, "k_sum3")?; cb.set_bufs(0u64, [a, b, c, out])?; cb.set_bytes(4u64, bias_bytes.view_of())?
+        cb.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        // Zero-change set_bufs fast path (re-binding identical slots)
+        cb.set_bufs(0u64, [a, b, c, out])?
+        cb.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        assert cb.commit_and_wait()? > 0.0f64
+
+        let got: [f32; 4] = [0.0f32; 4]
+        arena.buf.read_f32_slice(out.offset, mut got)?
+        // a + 3*a + (a+1) + 10 = 5*a + 11 => [16, 21, 26, 31]
+        assert got == [16.0f32, 21.0f32, 26.0f32, 31.0f32]
+
+        // Overwrite existing PSO in cache (SCALE_VAL=5.0f) and verify get_pso returns new handle
+        ctx.load_shader_dir(tmp.path(), ["s1.metal", "s2.metal"], klists.view_of(), "#define SCALE_VAL 5.0f")?
+        let cb2 = ctx.begin_batch()?
+        cb2.set_pso(ctx, "k_scale")?; cb2.set_bufs(0u64, [a, out])?
+        cb2.dispatch_threads(4u64, 1u64, 1u64, 4u64, 1u64, 1u64)?
+        let _ = cb2.commit_and_wait()?
+        arena.buf.read_f32_slice(out.offset, mut got)?
+        assert got == [5.0f32, 10.0f32, 15.0f32, 20.0f32]
+    }
+}
