@@ -603,19 +603,20 @@ static __attribute__((noinline)) void ql_qmm_fallback_fp32(
 
 template <uint BITS, uint BM, uint BN>
 static inline constexpr uint ql_half_bk() {
-    // Q8 skinny8/skinny16 (BN=32) use BK=128 (full 128B Apple7 cache line per row via 2x uint4,
-    // halving barriers 64->32); Q4/Q6 and BN=64 use BK=64 (<= 6.9 KiB for BN=32 -> 4-5 TGs/core).
-    return (BM <= 16u && BN == 32u && BITS == 8u) ? 128u : 64u;
+    // Only Q8 skinny8 (BM=8, BN=32) uses BK=128 (10,880 B -> 3 TGs/core on Apple7);
+    // BM=16 BN=32 stays at BK=64 (6,912 B -> 4 TGs/core, avoiding Apple7 2-TG occupancy drop).
+    return (BM == 8u && BN == 32u && BITS == 8u) ? 128u : 64u;
 }
 
 template <uint BITS, uint BM, uint BN>
 static inline constexpr uint ql_half_smem_floats() {
+    if (BM == 16u && BN == 64u) return (BM + BN) * 34u;
     return (BM + BN) * ((ql_half_bk<BITS, BM, BN>() + 8u) / 2u);
 }
 
 // Native Apple7 simdgroup_half8x8 tile for BM=8/16/32.
 // Fully branchless clamped+masked K-loop, 128-bit uint4 X/Q8 loads, software-prefetched weights,
-// 2x-rate FP16-pipe dequant (sc*64 for BM<=16), and zero-overhead in-register FP16 overflow detection.
+// exact FP32-pipe dequant (avoids Apple7 sc*64 half-pipe regression), and in-register overflow detection.
 template <uint BITS, uint GS, uint BM, uint BN, bool FUSED = false>
 static inline bool ql_qmm_compute_tile_half(
     const device bfloat* x, const device uint32_t* w,
@@ -624,7 +625,7 @@ static inline bool ql_qmm_compute_tile_half(
     uint y_row, uint y_col, uint simd_gid, uint simd_lid, threadgroup float* smem
 ) {
     constexpr uint BK = ql_half_bk<BITS, BM, BN>();
-    constexpr uint BK_PAD = BK + 8u;
+    constexpr uint BK_PAD = (BM == 16u && BN == 64u) ? (BK + 4u) : (BK + 8u);
     constexpr uint STAGE_LD = BN + 4u;
     constexpr uint WORDS = ql_words_per_16<BITS>();
     constexpr uint GS_SH = ql_gs_shift<GS>();
@@ -703,16 +704,15 @@ static inline bool ql_qmm_compute_tile_half(
 
         const float2 sbf = as_type<float2>(uint2(pf_sb) << 16u);
         const float pf_sc = sbf.x, pf_bi = sbf.y;
-        const half sc_h = half(pf_sc * 64.0f), bi_h = half(pf_bi * 64.0f);
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < W_CHUNKS; ++j) {
             half4 q0, q1, q2, q3;
             ql_unpack_w16_words<BITS>(pf_w + j * WORDS, q0, q1, q2, q3);
             if (BM <= 16u) {
-                wdst[j * 4u + 0u] = fma(q0, sc_h, bi_h);
-                wdst[j * 4u + 1u] = fma(q1, sc_h, bi_h);
-                wdst[j * 4u + 2u] = fma(q2, sc_h, bi_h);
-                wdst[j * 4u + 3u] = fma(q3, sc_h, bi_h);
+                wdst[j * 4u + 0u] = half4(fma(float4(q0), pf_sc, pf_bi));
+                wdst[j * 4u + 1u] = half4(fma(float4(q1), pf_sc, pf_bi));
+                wdst[j * 4u + 2u] = half4(fma(float4(q2), pf_sc, pf_bi));
+                wdst[j * 4u + 3u] = half4(fma(float4(q3), pf_sc, pf_bi));
             } else {
                 wdst[j * 4u + 0u] = ql_f4_rne_bf16_to_h4(fma(float4(q0), pf_sc, pf_bi));
                 wdst[j * 4u + 1u] = ql_f4_rne_bf16_to_h4(fma(float4(q1), pf_sc, pf_bi));
@@ -777,15 +777,14 @@ static inline bool ql_qmm_compute_tile_half(
         }
     }
 
-    // Scale BM<=16 accumulators back by 1/64 and check raw IEEE-754 exponent bits in registers
-    // (immune to MTLMathModeFast nnan/ninf) so one barrier covers both smem and overflow flags.
+    // Check raw IEEE-754 exponent bits in registers (immune to MTLMathModeFast nnan/ninf)
+    // so one barrier covers both smem and overflow flags.
     uint local_ovf = 0u;
     #pragma clang loop unroll(full)
     for (uint tm = 0u; tm < TM; ++tm)
         #pragma clang loop unroll(full)
         for (uint tn = 0u; tn < TN; ++tn) {
             thread auto& frag = acc[tm][tn].thread_elements();
-            if (BM <= 16u) { frag[0] *= 0.015625f; frag[1] *= 0.015625f; }
             local_ovf |= uint((as_type<uint>(frag[0]) & 0x7F800000u) == 0x7F800000u)
                        | uint((as_type<uint>(frag[1]) & 0x7F800000u) == 0x7F800000u);
             simdgroup_store(acc[tm][tn], smem + (sg_m + tm * 8u) * STAGE_LD + sg_n + tn * 8u,
@@ -983,7 +982,7 @@ kernel void ql_qmm_skinny_q6_greedy(
 template [[host_name("qwen4_qmm_skinny8_q6_greedy")]] kernel void ql_qmm_skinny_q6_greedy<8u, 32u>(
     const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*,
     device float*, device int*, constant QLinearParams&, uint3, uint3, uint, uint);
-template [[host_name("qwen4_qmm_skinny16_q6_greedy")]] kernel void ql_qmm_skinny_q6_greedy<16u, 32u>(
+template [[host_name("qwen4_qmm_skinny16_q6_greedy")]] kernel void ql_qmm_skinny_q6_greedy<16u, 64u>(
     const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*,
     device float*, device int*, constant QLinearParams&, uint3, uint3, uint, uint);
 
