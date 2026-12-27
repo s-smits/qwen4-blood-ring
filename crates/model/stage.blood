@@ -1742,8 +1742,17 @@ priv fn stage_drain_early_cb_quiet(early_cb: Option<qwen4_metal.ObjcHandle>) nee
 /// Executes all decoder layers owned by `m.weights.layers` into `h_buf [B * L, 8192]`.
 /// Uses 2-CB early kickoff on decode/verify stages (`>= 4` layers, `total_rows <= 16`, no ANE/trace):
 /// commits Layers `0..1` asynchronously so Apple M1 GPU starts executing while the CPU encodes
-/// Layers `2..end` into CB2; caller waits on CB2 then collects `early_cb` (already completed on the
-/// serial queue). Returns `(cmd, pending_branch, pending_inj, acc_gpu_ms, early_cb)`.
+/// Controls whether the final layer's MLP/MoE block runs on all rows, only the last row
+/// (exact last-token prefill when `need_raw_hidden == false`), or is skipped completely
+/// (exact non-final prefill chunk when `skip_head && !need_raw_hidden`).
+priv enum LastMlpMode {
+    AllRows,
+    LastRowOnly,
+    Skip,
+}
+
+/// Runs decoder layers `layer_start..layer_end` in one command buffer (splitting only for ANE
+/// overlap or the 2-layer early kickoff on decode `total_rows <= 16`).
 priv fn stage_run_layers(
     mut m: StageModel,
     mut caches: [SequenceCache],
@@ -1758,6 +1767,7 @@ priv fn stage_run_layers(
     layer_start: u64,
     layer_end: u64,
     run_ple: bool = true,
+    last_mlp_mode: LastMlpMode = .AllRows,
 ) -> (
     qwen4_metal.CmdBatch,
     Option<qwen4_metal.BufferRef>,
@@ -2066,25 +2076,53 @@ priv fn stage_run_layers(
             }
         }
 
-        // All attention results now live in persistent_branch. With equal HC
-        // layouts, the first MLP kernel consumes inj_a before the later kernels
+        // All attention results now live in persistent_branch.
+        if is_last && (last_mlp_mode is .Skip) {
+            // Non-final prefill chunk without raw_hidden: final layer's QSA/GDN already
+            // populated the cache, so hc.moe + 256-expert MoE + SharedExpert are dead work.
+            pending_branch = .None
+            pending_inj = .None
+            break
+        }
+        let mlp_last_only: bool = is_last && (last_mlp_mode is .LastRowOnly) && batch == 1u32 && seq_len > 1u32
+        let mlp_rows: u32 = if mlp_last_only { 1u32 } else { total_rows }
+        let last_row_idx: u64 = (seq_len - 1u32).to_u64()
+        let mlp_h_buf = if mlp_last_only {
+            let row_h_bytes: u64 = hc_cnt * h_dim * 2u64
+            h_buf.slice(last_row_idx * row_h_bytes, row_h_bytes)
+        } else { h_buf }
+        let mlp_branch = if mlp_last_only {
+            let row_b_bytes: u64 = h_dim * 2u64
+            persistent_branch.slice(last_row_idx * row_b_bytes, row_b_bytes)
+        } else { persistent_branch }
+        let mlp_inj_a: Option<qwen4_metal.BufferRef> = if mlp_last_only {
+            match inj_a {
+                .Some(ia) => {
+                    let row_i_bytes: u64 = hc_cnt * 2u64
+                    .Some(ia.slice(last_row_idx * row_i_bytes, row_i_bytes))
+                },
+                .None => .None,
+            }
+        } else { inj_a }
+
+        // With equal HC layouts, the first MLP kernel consumes inj_a before the later kernels
         // overwrite that slot. Keep it separate when the layouts differ.
-        if ane_prefill_active {
+        if ane_prefill_active && !mlp_last_only {
             m.scratch.offset = if lw.mlp_hc.inject.is_some() { loop_mark } else { after_attn_hc }
         }
 
         // 3. MLP Hyper-Connection (fuses attention/GDN branch residual write into h_buf).
         cmd.phase("hc.moe")
         let (mixed_m, inj_m) = match (try encode_hc_forward_ex(
-            mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, h_buf,
-            .Some(persistent_branch), inj_a, total_rows, ones_centered,
+            mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, mlp_h_buf,
+            .Some(mlp_branch), mlp_inj_a, mlp_rows, ones_centered,
         )) {
             .Ok(pair) => pair,
             .Err(me) => { cmd.discard(); fail ModelError.Metal { err: me } },
         }
 
         // 4. MoE + Shared Expert block (concurrent GPU || ANE SharedExpert on BOTH prefill and decode!).
-        let has_ane_se: bool = if ane_prefill_active {
+        let has_ane_se: bool = if ane_prefill_active && !mlp_last_only {
             match m.ane {
                 .Some(a) => li < a.layer_se.len() && a.layer_se[li].is_some(),
                 .None => false,
@@ -2092,7 +2130,7 @@ priv fn stage_run_layers(
         } else {
             false
         }
-        let has_ane_se_decode: bool = if ane_decode_active {
+        let has_ane_se_decode: bool = if ane_decode_active && !mlp_last_only {
             match m.ane {
                 .Some(a) => li < a.layer_se_lut4.len() && a.layer_se_lut4[li].is_some(),
                 .None => false,
@@ -2104,8 +2142,8 @@ priv fn stage_run_layers(
         cmd.phase("moe")
         let moe_ef: u32 = m.moe_exp.flags_for_layer(lw.layer_idx)
         let moe_stat_slot: Option<qwen4_metal.BufferRef> = if m.moe_exp.stats
-            && total_rows <= OXIL_MOE_MAX_TOKENS
-            && (moe_ef != 0u32 || total_rows >= 8u32)
+            && mlp_rows <= OXIL_MOE_MAX_TOKENS
+            && (moe_ef != 0u32 || mlp_rows >= 8u32)
             && m.moe_stats_pending < 64u64
         {
             match m.moe_stats_buf {
@@ -2193,7 +2231,7 @@ priv fn stage_run_layers(
             }
         } else {
             if (try encode_moe_forward(
-                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, persistent_branch, total_rows, .None, moe_ef, moe_stat_slot,
+                mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, mlp_branch, mlp_rows, .None, moe_ef, moe_stat_slot,
             )) is .Err(me) {
                 cmd.discard(); fail ModelError.Metal { err: me }
             }
@@ -2202,20 +2240,21 @@ priv fn stage_run_layers(
         // 5. Defer MLP residual write into next layer (or flush if last layer and !leave_deferred).
         if is_last && !leave_deferred {
             if inj_m is .Some(im) {
-                if (try encode_hc_write_only(mut cmd, m.ctx, h_buf, persistent_branch, im, total_rows)) is .Err(me) {
+                if (try encode_hc_write_only(mut cmd, m.ctx, mlp_h_buf, mlp_branch, im, mlp_rows)) is .Err(me) {
                     cmd.discard(); fail ModelError.Metal { err: me }
                 }
             }
             pending_branch = .None
             pending_inj = .None
         } else {
-            pending_branch = .Some(persistent_branch)
+            pending_branch = .Some(mlp_branch)
             if rewind_per_layer && !ane_decode_active {
                 if inj_m is .Some(im) {
-                    if (try cmd.blit_copy(im, persistent_inj, rows_u64 * hc_cnt * 2u64)) is .Err(me) {
+                    let inj_bytes: u64 = mlp_rows.to_u64() * hc_cnt * 2u64
+                    if (try cmd.blit_copy(im, persistent_inj, inj_bytes)) is .Err(me) {
                         cmd.discard(); fail ModelError.Metal { err: me }
                     }
-                    pending_inj = .Some(persistent_inj)
+                    pending_inj = .Some(persistent_inj.slice(0u64, inj_bytes))
                 } else {
                     pending_inj = .None
                 }
@@ -2512,19 +2551,48 @@ pub fn StageModel.forward_coda_sampled(
     if m.trace_ops { cmd0.start_trace(m.ctx) }
     let coda_start: u64 = m.weights.manifest.prelude.len()
     let coda_end: u64 = m.weights.layers.len()
+    let last_mlp_mode: LastMlpMode = if !need_raw_hidden && coda_start < coda_end {
+        if skip_head { .Skip }
+        else if last_only_logits && batch == 1u32 && seq_len > 1u32 { .LastRowOnly }
+        else { .AllRows }
+    } else { .AllRows }
     let (cmd, pending_branch, pending_inj, prior_ms, early_cb_in, ane_chain) = stage_run_layers(
         mut m, mut caches, move cmd0, h_buf, pos_ids_buf, .None,
-        batch, seq_len, is_verify, true, coda_start, coda_end,
+        batch, seq_len, is_verify, true, coda_start, coda_end, true, last_mlp_mode,
     )?
     let early_cb = early_cb_in
     defer stage_drain_early_cb_quiet(early_cb)
 
+    if skip_head && !need_raw_hidden {
+        let tail_ms: f64 = stage_complete_with_ane_chain(
+            move cmd, m.trace_ops, mut m.timings, mut m.ane, m.ctx.shared_event, move ane_chain,
+        )?
+        m.collect_moe_stats()
+        let ecb = early_cb
+        early_cb = .None
+        let early_ms: f64 = stage_wait_early_cb(ecb)?
+        stage_finalize_layers(m.ctx, mut caches, coda_start, coda_end, seq_len, is_verify)?
+        return CodaOutput {
+            logits_bf16: [],
+            raw_hidden_bf16: [],
+            batch,
+            seq_len,
+            logits_rows: 0u32,
+            gpu_ms: prior_ms + early_ms + tail_ms,
+        }
+    }
+
     // Final hyper_connection_mixer fuses the last Coda layer's deferred residual write into
-    // `h_buf` (yielding exact `raw_hidden` for MTP) and produces `mixed [B * L, 2048]`.
+    // `h_buf` (yielding exact `raw_hidden` for MTP) and produces `mixed [rows, 2048]`.
+    let final_last_only: bool = last_mlp_mode is .LastRowOnly
+    let final_h_buf = if final_last_only {
+        h_buf.slice((seq_len.to_u64() - 1u64) * stream_w * 2u64, stream_w * 2u64)
+    } else { h_buf }
+    let final_rows: u32 = if final_last_only { 1u32 } else { total_rows }
     cmd.phase("hc.final")
     let mix_res = try encode_hc_forward_ex(
-        mut cmd, m.ctx, mut m.scratch, final_mixer, h_buf,
-        pending_branch, pending_inj, total_rows, ones_centered,
+        mut cmd, m.ctx, mut m.scratch, final_mixer, final_h_buf,
+        pending_branch, pending_inj, final_rows, ones_centered,
     )
     let (mixed_all, _) = match mix_res {
         .Ok(pair) => pair,
@@ -2561,7 +2629,9 @@ pub fn StageModel.forward_coda_sampled(
 
     // Select last token per batch sequence if `last_only_logits && seq_len > 1`.
     let logits_rows: u32 = if last_only_logits { batch } else { total_rows }
-    let head_in: qwen4_metal.BufferRef = if last_only_logits && seq_len > 1u32 {
+    let head_in: qwen4_metal.BufferRef = if final_last_only {
+        mixed_all
+    } else if last_only_logits && seq_len > 1u32 {
         let row_bytes: u64 = h_dim * 2u64
         if batch == 1u32 {
             mixed_all.slice((seq_len.to_u64() - 1u64) * row_bytes, row_bytes)
@@ -4736,6 +4806,15 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + commit_speculative + 
         )?
         assert coda_out.logits_rows == 1u32 && coda_out.logits_bf16.len() == 64u64
         assert coda_out.raw_hidden_bf16.len() == 2u64 * 8192u64 && caches_coda[0u64].offset == 2u32
+
+        // Exact last-row-only final-layer prefill skip must match full-row logits 0-ULP!
+        let caches_last_only: Vec<SequenceCache> = [m.make_cache()?]
+        defer for c in move caches_last_only { c.free_all() }
+        let coda_lo = m.forward_coda_sampled(
+            mut caches_last_only.view_of_mut(), pre_out.hidden_bf16.view_of(), 1u32, 2u32, true, false, false, false, false,
+        )?
+        assert coda_lo.logits_rows == 1u32 && coda_lo.raw_hidden_bf16.is_empty()
+        assert coda_lo.logits_bf16 == coda_out.logits_bf16 && caches_last_only[0u64].offset == 2u32
 
         let mtp_out = m.forward_mtp(
             mut caches_coda.view_of_mut(), toks2, coda_out.raw_hidden_bf16.view_of(),
