@@ -19,9 +19,13 @@
 //        Emits per-tier indirect dispatch args (18 uints = 72 B) and tier bases
 //        in num_active_experts[0..3] with zero extra GPU sync.
 //   2. `qwen4_oxil_gu_pack256_{m3,c2,c1}`:
-//        0 B SRAM, 0 barriers, TG=(32, 2, 1), indirect grid (1, 128, tier_cnt).
+//        Per-tier Apple7 occupancy-tuned 0-SRAM, 0-barrier Q4 GU kernels:
+//          - `c1`: 2-row/SG split Wg-then-Wu (`maxTG=1024`, 2 DRAM streams/pass), TG=(32,2,1)
+//          - `c2`/`m3`: 2-row/SG fused 4-way FMA (`X` loaded once/4 weights), TG=(32,2,1)
 //   3. `qwen4_oxil_down_pack256_{m3,c2,c1}`:
-//        0 B SRAM, 0 barriers, TG=(32, 2, 1), indirect grid (128, tier_cnt, 1).
+//        Per-tier Apple7 occupancy-tuned 0-SRAM, 0-barrier Q4 Down kernels:
+//          - `c1`: 4 rows/SG (`RPS=4`, 16 rows/TG, `maxTG=1024`), TG=(32,4,1)
+//          - `c2`/`m3`: 8 rows/SG (`RPS=8`, 16 rows/TG, 4-way FMA reuse), TG=(32,2,1)
 //   4. `qwen4_oxil_reduce_bf16`:
 //        Vectorized float4 8-expert binary-tree weighted sum + optional shared_y add.
 //
@@ -71,6 +75,26 @@ static inline void ox_unpack8_half(uint32_t w, thread half4& q0, thread half4& q
     q1 = half4(h04.y, h15.y, h26.y, h37.y);
 }
 
+// 2-way interleaved 8-element SWAR dot (0-ULP sequential order, 8 live unpack regs).
+static inline void ox_dot8_2way(
+    uint32_t wa, uint32_t wb, float4 x0, float4 x1,
+    thread float& s0, thread float& s1
+) {
+    half4 a0, a1, b0, b1;
+    ox_unpack8_half(wa, a0, a1);
+    ox_unpack8_half(wb, b0, b1);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float x = x0[i];
+        s0 = fma(float(a0[i]), x, s0); s1 = fma(float(b0[i]), x, s1);
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float x = x1[i];
+        s0 = fma(float(a1[i]), x, s0); s1 = fma(float(b1[i]), x, s1);
+    }
+}
+
 // 4-way interleaved 8-element SWAR dot (0-ULP sequential order, 16 live unpack regs).
 static inline void ox_dot8_4way(
     half4 a0, half4 a1, half4 b0, half4 b1, half4 c0, half4 c1, half4 d0, half4 d1,
@@ -91,9 +115,85 @@ static inline void ox_dot8_4way(
     }
 }
 
-// 2-row x MAX_C-token Q4 GU chunk: unpacks Wg0/Wu0/Wg1/Wu1 once across all tokens in chunk,
-// shares every X load across all 4 weights, 4-way interleaved FMAs, coalesced bf16x2 store.
-// Defers metadata loads until the 2nd half to keep 8 float metadata registers dead during the 1st half.
+// Singleton (cnt == 1) 2-row/SG Q4 GU: split Wg-pass then Wu-pass cuts active DRAM streams
+// from 4 -> 2 and live registers into maxTG=1024 on Apple7 while staying 0-ULP exact.
+static inline void ox_gu_c1_gthenu(
+    const device bfloat* X,
+    const device uint2*  Wg2,
+    Q4Affine             gate_meta,
+    const device uint2*  Wu2,
+    Q4Affine             up_meta,
+    const device uint32_t* sorted_slots,
+    device bfloat*       H,
+    ulong base_r0,
+    uint  row0,
+    uint  pos_base,
+    uint  lane
+) {
+    constexpr uint K = Q4_HIDDEN_SIZE;
+    constexpr uint M = Q4_MOE_INTER;
+    constexpr uint GROUPS = 32u;
+
+    const uint tok = sorted_slots[pos_base] >> 3u;
+    const uint x_off = tok * K + lane * 16u;
+    const ulong s0_base = base_r0 * GROUPS + (lane >> 2u);
+
+    float g0 = 0.0f, g1 = 0.0f;
+    {
+        const device uint2* wg_p = Wg2 + base_r0 * 128ul + lane;
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            const uint k32 = kb * 32u;
+            const uint2 w0 = wg_p[k32], w1 = wg_p[128u + k32];
+            const uint k_off = kb * 512u;
+            float4 x0, x1;
+            ox_ld_bf16x8(X + (x_off + k_off), x0, x1);
+            float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            float q0 = 0.0f, q1 = 0.0f;
+            ox_dot8_2way(w0.x, w1.x, x0, x1, q0, q1);
+            const ulong so0 = s0_base + kb * 8u;
+            const float2 sb0 = gate_meta.load(so0), sb1 = gate_meta.load(so0 + GROUPS);
+            float4 x2, x3;
+            ox_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
+            sx += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
+            g0 += fma(sb0.x, q0, sb0.y * sx);
+            g1 += fma(sb1.x, q1, sb1.y * sx);
+        }
+    }
+    const float vg0 = simd_sum(g0), vg1 = simd_sum(g1);
+
+    float u0 = 0.0f, u1 = 0.0f;
+    {
+        const device uint2* wu_p = Wu2 + base_r0 * 128ul + lane;
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            const uint k32 = kb * 32u;
+            const uint2 w0 = wu_p[k32], w1 = wu_p[128u + k32];
+            const uint k_off = kb * 512u;
+            float4 x0, x1;
+            ox_ld_bf16x8(X + (x_off + k_off), x0, x1);
+            float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            float q0 = 0.0f, q1 = 0.0f;
+            ox_dot8_2way(w0.x, w1.x, x0, x1, q0, q1);
+            const ulong so0 = s0_base + kb * 8u;
+            const float2 sb0 = up_meta.load(so0), sb1 = up_meta.load(so0 + GROUPS);
+            float4 x2, x3;
+            ox_ld_bf16x8(X + (x_off + k_off + 8u), x2, x3);
+            sx += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            ox_dot8_2way(w0.y, w1.y, x2, x3, q0, q1);
+            u0 += fma(sb0.x, q0, sb0.y * sx);
+            u1 += fma(sb1.x, q1, sb1.y * sx);
+        }
+    }
+    const float vu0 = simd_sum(u0), vu1 = simd_sum(u1);
+
+    if (lane == 0u) {
+        *reinterpret_cast<device vec<bfloat, 2>*>(H + ulong(pos_base) * M + row0) = vec<bfloat, 2>(
+            ox_bf16_swiglu(vg0, vu0), ox_bf16_swiglu(vg1, vu1)
+        );
+    }
+}
+
+// 2-row x MAX_C-token Q4 GU chunk for `c2` and `m3` (4-way interleaved FMA, 1x X loads, bf16x2 stores).
 template <uint MAX_C, bool EXACT = true>
 static inline void ox_gu_2rows(
     const device bfloat*   X,
@@ -509,8 +609,7 @@ kernel void qwen4_oxil_route_pack_256(
 
 // ============================================================================
 // 2. Count-Specialized Zero-SRAM Q4 g64 Gate + Up + SwiGLU (`c1`, `c2`, `m3`)
-//    Dispatch (Indirect): indirect_args[{48,24,0}B], TG = (32, 2, 1)
-//    TIER: 1 = singleton (cnt==1), 2 = pair (cnt==2), 0 = multi (cnt>=3)
+//    Dispatch (Indirect): indirect_args[{48,24,0}B], TG = (32, 2, 1) (2 rows/SG, 4 rows/TG)
 // ============================================================================
 template <uint TIER>
 static inline void ox_gu_entry(
@@ -543,7 +642,7 @@ static inline void ox_gu_entry(
     const ulong base_r0 = ulong(exp_id) * M + row0;
 
     if (TIER == 1u) {
-        ox_gu_2rows<1u, true>(X, Wg2, gate_meta, Wu2, up_meta, sorted_slots, H, base_r0, row0, start, 1u, lane);
+        ox_gu_c1_gthenu(X, Wg2, gate_meta, Wu2, up_meta, sorted_slots, H, base_r0, row0, start, lane);
     } else if (TIER == 2u) {
         ox_gu_2rows<2u, true>(X, Wg2, gate_meta, Wu2, up_meta, sorted_slots, H, base_r0, row0, start, 2u, lane);
     } else {
@@ -589,8 +688,9 @@ OX_GU_KERNEL(qwen4_oxil_gu_pack256_m3, 0u)
 
 // ============================================================================
 // 3. Count-Specialized Zero-SRAM Q4 g64 Down Projection (`c1`, `c2`, `m3`)
-//    Dispatch (Indirect): indirect_args[{60,36,12}B], TG = (32, 2, 1)
-//    0 B SRAM, 0 barriers, 8 rows/SG (16 rows/TG).
+//    Dispatch (Indirect): indirect_args[{60,36,12}B]
+//      c1   : TG = (32, 4, 1) (4 rows/SG, 16 rows/TG)
+//      c2/m3: TG = (32, 2, 1) (8 rows/SG, 16 rows/TG)
 // ============================================================================
 template <uint TIER>
 static inline void ox_down_entry(
@@ -610,7 +710,7 @@ static inline void ox_down_entry(
     constexpr uint K = Q4_MOE_INTER;
     constexpr uint N = Q4_HIDDEN_SIZE;
     constexpr uint GROUPS = 8u;
-    constexpr uint RPS = 8u;
+    constexpr uint RPS = (TIER == 1u) ? 4u : 8u;
 
     const uint ae_base = (TIER == 0u) ? 0u : ((TIER == 2u) ? num_active_experts[1] : num_active_experts[2]);
     const uint ae = ae_base + tgpig.y;
@@ -623,33 +723,28 @@ static inline void ox_down_entry(
 
     if (TIER == 1u) {
         const uint ts0 = sorted_slots[start];
+        const uint2 w0 = wd_p[0u], w1 = wd_p[32u], w2 = wd_p[64u], w3 = wd_p[96u];
         float4 xt0[4];
         const float sx0 = ox_load16_swar(H + ulong(start) * K + lane * 16u, xt0);
-        device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
-        for (uint r = 0u; r < RPS; r += 4u) {
-            const uint ro = r * 32u;
-            const uint2 w0 = wd_p[ro + 0u], w1 = wd_p[ro + 32u], w2 = wd_p[ro + 64u], w3 = wd_p[ro + 96u];
-            half4 a0, a1, b0, b1, c0, c1, d0, d1;
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            ox_unpack8_half(w0.x, a0, a1); ox_unpack8_half(w1.x, b0, b1);
-            ox_unpack8_half(w2.x, c0, c1); ox_unpack8_half(w3.x, d0, d1);
-            ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[0], xt0[1], s0, s1, s2, s3);
+        half4 a0, a1, b0, b1, c0, c1, d0, d1;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        ox_unpack8_half(w0.x, a0, a1); ox_unpack8_half(w1.x, b0, b1);
+        ox_unpack8_half(w2.x, c0, c1); ox_unpack8_half(w3.x, d0, d1);
+        ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[0], xt0[1], s0, s1, s2, s3);
 
-            const ulong sb_r = s0_base + r * GROUPS;
-            const float2 sb0 = down_meta.load(sb_r +  0ul), sb1 = down_meta.load(sb_r +  8ul);
-            const float2 sb2 = down_meta.load(sb_r + 16ul), sb3 = down_meta.load(sb_r + 24ul);
+        const float2 sb0 = down_meta.load(s0_base +  0ul), sb1 = down_meta.load(s0_base +  8ul);
+        const float2 sb2 = down_meta.load(s0_base + 16ul), sb3 = down_meta.load(s0_base + 24ul);
 
-            ox_unpack8_half(w0.y, a0, a1); ox_unpack8_half(w1.y, b0, b1);
-            ox_unpack8_half(w2.y, c0, c1); ox_unpack8_half(w3.y, d0, d1);
-            ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[2], xt0[3], s0, s1, s2, s3);
+        ox_unpack8_half(w0.y, a0, a1); ox_unpack8_half(w1.y, b0, b1);
+        ox_unpack8_half(w2.y, c0, c1); ox_unpack8_half(w3.y, d0, d1);
+        ox_dot8_4way(a0, a1, b0, b1, c0, c1, d0, d1, xt0[2], xt0[3], s0, s1, s2, s3);
 
-            const float v0 = simd_sum(fma(sb0.x, s0, sb0.y * sx0));
-            const float v1 = simd_sum(fma(sb1.x, s1, sb1.y * sx0));
-            const float v2 = simd_sum(fma(sb2.x, s2, sb2.y * sx0));
-            const float v3 = simd_sum(fma(sb3.x, s3, sb3.y * sx0));
-            if (lane == 0u) {
-                q4_st_bf16x4(dst0 + r, float4(v0, v1, v2, v3));
-            }
+        const float v0 = simd_sum(fma(sb0.x, s0, sb0.y * sx0));
+        const float v1 = simd_sum(fma(sb1.x, s1, sb1.y * sx0));
+        const float v2 = simd_sum(fma(sb2.x, s2, sb2.y * sx0));
+        const float v3 = simd_sum(fma(sb3.x, s3, sb3.y * sx0));
+        if (lane == 0u) {
+            q4_st_bf16x4(D_part + ulong(ts0) * N + row0, float4(v0, v1, v2, v3));
         }
     } else if (TIER == 2u) {
         const uint ts0 = sorted_slots[start];

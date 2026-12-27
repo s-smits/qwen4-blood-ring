@@ -1,9 +1,10 @@
 namespace qwen4_model
 
-/// KV cache quantization modes matching `shaders/common.h` (`Q4_KV_MODE_*`).
+/// KV cache quantization modes matching `shaders/common.h` (`Q4_KV_MODE_*`) plus OXIL `TQ4` (`44`).
 pub const KV_MODE_BF16: u32 = 0u32
 pub const KV_MODE_Q4: u32 = 4u32
 pub const KV_MODE_Q8: u32 = 8u32
+pub const KV_MODE_TQ4: u32 = 44u32
 pub const KV_MODE_Q84: u32 = 84u32
 
 pub const KV_GROUP_SIZE: u32 = 64u32
@@ -41,7 +42,7 @@ pub fn effective_kv_mode(layer_idx: u32, num_layers: u32, stage_kv_bits: u32) ->
 
 pub fn decode_kv_bits(kv_mode: u32) -> (u32, u32) fails { CacheError } {
     if kv_mode == KV_MODE_BF16 { (0u32, 0u32) }
-    else if kv_mode == KV_MODE_Q4 { (4u32, 4u32) }
+    else if kv_mode == KV_MODE_Q4 || kv_mode == KV_MODE_TQ4 { (4u32, 4u32) }
     else if kv_mode == KV_MODE_Q8 { (8u32, 8u32) }
     else if kv_mode == KV_MODE_Q84 { (8u32, 4u32) }
     else { fail .InvalidKvMode { kv_bits: kv_mode } }
@@ -460,6 +461,9 @@ pub fn RingTailQsaCache.new(
 }
 
 pub fn RingTailQsaCache.is_quantized(cache: RingTailQsaCache) -> bool { cache.kv_mode != KV_MODE_BF16 }
+pub fn RingTailQsaCache.has_bias(cache: RingTailQsaCache) -> bool {
+    cache.kv_mode != KV_MODE_BF16 && cache.kv_mode != KV_MODE_TQ4
+}
 
 priv fn kv_payload_row_bytes(kv_mode: u32, head_dim: u32, bits: u32) -> u64 {
     if kv_mode == KV_MODE_BF16 { head_dim.to_u64() * 2u64 } else { ((head_dim.to_u64() * bits.to_u64()) / 32u64) * 4u64 }
@@ -499,18 +503,22 @@ pub fn RingTailQsaCache.reserve_kv_capacity(mut cache: RingTailQsaCache, ctx: qw
             grown = 2u32
             grow_kv_slab(ctx, mut cache.k_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
             grown = 3u32
-            grow_kv_slab(ctx, mut cache.k_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            if cache.has_bias() {
+                grow_kv_slab(ctx, mut cache.k_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            }
             grown = 4u32
             grow_kv_slab(ctx, mut cache.v_s, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
             grown = 5u32
-            grow_kv_slab(ctx, mut cache.v_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            if cache.has_bias() {
+                grow_kv_slab(ctx, mut cache.v_b, cache.hkv, old_cap, new_cap, cache.offset, sb_rb)?
+            }
         }
     }
     if result is .Err(err) {
         if grown >= 1u32 { restore_kv_stride(mut cache.k_w, cache.hkv, old_cap, new_cap, k_rb) }
         if grown >= 2u32 { restore_kv_stride(mut cache.v_w, cache.hkv, old_cap, new_cap, v_rb) }
         if grown >= 3u32 { restore_kv_stride(mut cache.k_s, cache.hkv, old_cap, new_cap, sb_rb) }
-        if grown >= 4u32 { restore_kv_stride(mut cache.k_b, cache.hkv, old_cap, new_cap, sb_rb) }
+        if grown >= 4u32 && cache.has_bias() { restore_kv_stride(mut cache.k_b, cache.hkv, old_cap, new_cap, sb_rb) }
         if grown >= 5u32 { restore_kv_stride(mut cache.v_s, cache.hkv, old_cap, new_cap, sb_rb) }
         fail err
     }
@@ -754,6 +762,7 @@ pub fn RingTailQsaCache.snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapsho
     let rt = cache.snapshot_ring_tail_only()?
     let sb_rb = cache.sb_row_bytes()
     let q = cache.is_quantized()
+    let has_b = cache.has_bias()
     let pooled_k_bytes = if rt.pooled_blocks > 0u32 {
         read_buf_u8(cache.pooled_index_keys, 0u64, rt.pooled_blocks.to_u64() * cache.idx_head_dim.to_u64() * 2u64)?
     } else { [] }
@@ -764,10 +773,10 @@ pub fn RingTailQsaCache.snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapsho
         kv_mode: cache.kv_mode, hkv: cache.hkv,
         k_w_bytes: cache.read_slab(cache.k_w, cache.k_row_bytes())?,
         k_s_bytes: if q { cache.read_slab(cache.k_s, sb_rb)? } else { [] },
-        k_b_bytes: if q { cache.read_slab(cache.k_b, sb_rb)? } else { [] },
+        k_b_bytes: if has_b { cache.read_slab(cache.k_b, sb_rb)? } else { [] },
         v_w_bytes: cache.read_slab(cache.v_w, cache.v_row_bytes())?,
         v_s_bytes: if q { cache.read_slab(cache.v_s, sb_rb)? } else { [] },
-        v_b_bytes: if q { cache.read_slab(cache.v_b, sb_rb)? } else { [] },
+        v_b_bytes: if has_b { cache.read_slab(cache.v_b, sb_rb)? } else { [] },
         pooled_k_bytes: move pooled_k_bytes,
     }
 }
@@ -851,9 +860,9 @@ pub fn RingTailQsaCache.restore_from_prefix(mut cache: RingTailQsaCache, ctx: qw
     cache.write_slab(cache.v_w, snap.offset, cache.v_row_bytes(), snap.v_w_bytes.view_of())?
     if cache.is_quantized() {
         cache.write_slab(cache.k_s, snap.offset, sb_rb, snap.k_s_bytes.view_of())?
-        cache.write_slab(cache.k_b, snap.offset, sb_rb, snap.k_b_bytes.view_of())?
+        if cache.has_bias() { cache.write_slab(cache.k_b, snap.offset, sb_rb, snap.k_b_bytes.view_of())? }
         cache.write_slab(cache.v_s, snap.offset, sb_rb, snap.v_s_bytes.view_of())?
-        cache.write_slab(cache.v_b, snap.offset, sb_rb, snap.v_b_bytes.view_of())?
+        if cache.has_bias() { cache.write_slab(cache.v_b, snap.offset, sb_rb, snap.v_b_bytes.view_of())? }
     }
     if snap.pooled_blocks > 0u32 {
         if snap.pooled_k_bytes.len() != snap.pooled_blocks.to_u64() * cache.idx_head_dim.to_u64() * 2u64 {
@@ -1675,5 +1684,53 @@ test "RingTailQsaCache Quest-RoPE page_bounds lazy alloc, growth, trim, snapshot
         assert c2.pooled_blocks == 4096u32 && c2.page_bounds.is_some() && c2.page_bounds_blocks == 0u32
         c.reset()
         assert c.page_bounds_blocks == 0u32
+    }
+}
+
+test "RingTailQsaCache OXIL TQ4 (kv_bits=44) 544 B/tok zero-bias slabs, -34.6% vs Q84, and prefix restore" {
+    provide { std.Unsafe, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+
+        assert decode_kv_bits(KV_MODE_TQ4)? == (4u32, 4u32)
+        assert effective_kv_mode(35u32, 40u32, KV_MODE_TQ4) == KV_MODE_TQ4
+        assert effective_kv_mode(39u32, 40u32, KV_MODE_TQ4) == KV_MODE_BF16
+
+        let tq = RingTailQsaCache.new(ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
+        let q84 = RingTailQsaCache.new(ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
+        defer { tq.free(); q84.free() }
+
+        assert tq.is_quantized() && !tq.has_bias() && q84.has_bias()
+        assert tq.k_row_bytes() == 128u64 && tq.v_row_bytes() == 128u64 && tq.sb_row_bytes() == 8u64
+
+        tq.reserve_kv_capacity(ctx, 2048u32)?
+        q84.reserve_kv_capacity(ctx, 2048u32)?
+        assert tq.k_w.is_some() && tq.v_w.is_some() && tq.k_s.is_some() && tq.v_s.is_some()
+        assert tq.k_b.is_none() && tq.v_b.is_none()
+
+        let tq_kv_bytes = opt_buf_len(tq.k_w) + opt_buf_len(tq.k_s) + opt_buf_len(tq.v_w) + opt_buf_len(tq.v_s)
+        let q84_kv_bytes = opt_buf_len(q84.k_w) + opt_buf_len(q84.k_s) + opt_buf_len(q84.k_b)
+            + opt_buf_len(q84.v_w) + opt_buf_len(q84.v_s) + opt_buf_len(q84.v_b)
+        assert tq_kv_bytes == 2048u64 * 544u64
+        assert q84_kv_bytes == 2048u64 * 832u64
+
+        // Verify sentinel preservation across growth and prefix snapshot/restore with empty bias vectors.
+        let sentinel: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+        if tq.k_w is .Some(kw) { qwen4_metal.write_u8_slice(kw, 0u64, sentinel)? }
+        if tq.k_s is .Some(ks) { qwen4_metal.write_u8_slice(ks, 0u64, sentinel)? }
+        tq.advance(8u32, 2u32)
+        let snap = tq.snapshot_meta()?
+        assert snap.kv_mode == KV_MODE_TQ4 && snap.k_b_bytes.is_empty() && snap.v_b_bytes.is_empty()
+        assert snap.k_w_bytes.len() == 2u64 * 8u64 * 128u64 && snap.k_s_bytes.len() == 2u64 * 8u64 * 8u64
+
+        let restored = RingTailQsaCache.new(ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
+        defer restored.free()
+        restored.restore_from_prefix(ctx, snap)?
+        assert restored.offset == 8u32 && restored.k_b.is_none() && restored.v_b.is_none()
+        let got: [u8; 4] = [0u8; 4]
+        if restored.k_w is .Some(kw2) { qwen4_metal.read_u8_slice(kw2, 0u64, mut got)? }
+        assert got == sentinel
+        if restored.k_s is .Some(ks2) { qwen4_metal.read_u8_slice(ks2, 0u64, mut got)? }
+        assert got == sentinel
     }
 }
