@@ -884,14 +884,34 @@ priv fn qsa_encode_views_core(
         qsa_encode_prep_qk_fused(mut cmd, ctx, w, views, q_proj, k_raw, idx_qk, pos_ids, q_out, k_out, iq_opt, seq_len, cfg)?
 
     let kv_b = l * w.k_proj.n.to_u64() * 2u64; let idx_seq_b = l * w.index_qk_proj.n.to_u64() * 2u64; let pos_seq_b = l * 4u64
-    if b <= 4u64 && same_mode { qsa_encode_kv_append_views(mut cmd, ctx, views, k_out, v_raw, seq_len, cfg)? }
-    else { for i in 0u64..b { qsa_encode_kv_append_views(mut cmd, ctx, [views[i]], k_out.slice(i * kv_b, kv_b), v_raw.slice(i * kv_b, kv_b), seq_len, cfg)? } }
-    if b <= 4u64 { qsa_encode_pool_idx_k_views(mut cmd, ctx, w, mut views, seq_len, cfg, mut out_blocks, mut out_pb_blocks)? }
-    else {
+    if b <= 4u64 && same_mode {
+        let meta: [u8; 64] = [0u8; 64]; let n0 = 0u32; let d0 = 0u32; let r0 = 0u32; let c0 = 0u32; let max_new = 0u32
         for i in 0u64..b {
-            let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [views[i]]
-            qsa_encode_indexer_update_views(mut cmd, ctx, w, mut v1, idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b), seq_len, cfg, mut blks, mut pb_blks)?
-            views[i] = v1[0u64]; out_blocks[i] = blks[0u64]; out_pb_blocks[i] = pb_blks[0u64]
+            let vi = views[i]; let tot_b = (vi.index_offset + seq_len) / cfg.compress_ratio; out_blocks[i] = tot_b
+            if tot_b > vi.pooled_blocks {
+                let n = tot_b - vi.pooled_blocks; let rs = vi.pooled_blocks * cfg.compress_ratio
+                qsa_store_pool_lane(mut meta, i, n, vi.pooled_blocks, rs, vi.raw_cap)
+                if i == 0u64 { n0 = n; d0 = vi.pooled_blocks; r0 = rs; c0 = vi.raw_cap }
+                if n > max_new { max_new = n }
+            }
+        }
+        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+        let kvp_res = try {
+            qsa_encode_kv_append_views(mut cmd, ctx, views, k_out, v_raw, seq_len, cfg)?
+            qsa_dispatch_pool_kernel(mut cmd, ctx, w, views, false, n0, d0, r0, c0, max_new, meta, cfg)?
+        }
+        cmd.end_concurrent_group()
+        kvp_res?
+        qsa_encode_sync_page_bounds_views(mut cmd, ctx, w, mut views, out_blocks, cfg, mut out_pb_blocks)?
+    } else {
+        for i in 0u64..b { qsa_encode_kv_append_views(mut cmd, ctx, [views[i]], k_out.slice(i * kv_b, kv_b), v_raw.slice(i * kv_b, kv_b), seq_len, cfg)? }
+        if b <= 4u64 { qsa_encode_pool_idx_k_views(mut cmd, ctx, w, mut views, seq_len, cfg, mut out_blocks, mut out_pb_blocks)? }
+        else {
+            for i in 0u64..b {
+                let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [views[i]]
+                qsa_encode_indexer_update_views(mut cmd, ctx, w, mut v1, idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b), seq_len, cfg, mut blks, mut pb_blks)?
+                views[i] = v1[0u64]; out_blocks[i] = blks[0u64]; out_pb_blocks[i] = pb_blks[0u64]
+            }
         }
     }
     let batched = b >= 2u64 && b <= 4u64 && same_mode && (all_dense || (all_sparse && any_sparse))
@@ -930,11 +950,15 @@ priv fn qsa_encode_mtp_view_last(
         let dummy_q = qsa_alloc_scratch(mut scratch, l * cfg.head_dim.to_u64() * 2u64)?
         let q_out_last = qsa_alloc_scratch(mut scratch, cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64)?
         let kp = qsa_make_params(cfg, seq_len, v.offset, 1u32, 0u32, v.kv_capacity, 1u32, v.kv_mode, qsa_norm_flag(cfg))
-        qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [k_raw_b, k_raw_b, w.q_norm, w.k_norm, pos_ids_b, dummy_q, k_out], kp, [], [], [], (1u32 + cfg.hkv).to_u64(), l, 1u64, 64u64)?
-
         let last_off = l - 1u64; let pos_last = pos_ids_b.slice(last_off * 4u64, 4u64); let idx_last = idx_qk_b.slice(last_off * idx_dim * 2u64, idx_dim * 2u64)
         let qp = qsa_make_params(cfg, 1u32, v.offset + seq_len - 1u32, cfg.hq, 0u32, v.kv_capacity, 1u32, v.kv_mode, qsa_norm_flag(cfg) | QSA_FLAG_Q_INTERLEAVED_GATE)
-        qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [q_proj_last_b, k_raw_b, w.q_norm, w.k_norm, pos_last, q_out_last, k_out], qp, [], [], [], cfg.hq.to_u64(), 1u64, 1u64, 64u64)?
+        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+        let qk_res = try {
+            qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [k_raw_b, k_raw_b, w.q_norm, w.k_norm, pos_ids_b, dummy_q, k_out], kp, [], [], [], (1u32 + cfg.hkv).to_u64(), l, 1u64, 64u64)?
+            qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [q_proj_last_b, k_raw_b, w.q_norm, w.k_norm, pos_last, q_out_last, k_out], qp, [], [], [], cfg.hq.to_u64(), 1u64, 1u64, 64u64)?
+        }
+        cmd.end_concurrent_group()
+        qk_res?
 
         qsa_encode_kv_append_views(mut cmd, ctx, [v], k_out, v_raw_b, seq_len, cfg)?
         let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [v]
@@ -1046,12 +1070,22 @@ priv fn qsa_mtp_encode_views(
     }
     let saved = scratch.offset
     let res = try {
-        let row_b = w.q_proj.k.to_u64() * 2u64
+        let row_elems = w.q_proj.k
+        let row_b = row_elems.to_u64() * 2u64
         let last_x = if b == 1u64 { x.slice((m_tot - 1u64) * row_b, row_b) } else {
             let dst = qsa_alloc_scratch(mut scratch, b * row_b)?
-            for i in 0u64..b {
-                let end = if stride != 0u32 { (i + 1u64) * stride.to_u64() } else { row_offs[i].to_u64() + seq_lens[i].to_u64() }
-                try { cmd.blit_copy(x.slice((end - 1u64) * row_b, row_b), dst.slice(i * row_b, row_b), row_b)? } catch { err => fail ModelError.Metal { err } }
+            if (try ctx.get_pso("qwen4_gather_last_rows")).is_ok() {
+                let idxs = Vec.with_capacity<u32>(b)
+                for i in 0u64..b {
+                    let end = if stride != 0u32 { (i + 1u64) * stride.to_u64() } else { row_offs[i].to_u64() + seq_lens[i].to_u64() }
+                    idxs.push((end - 1u64).to_u32())
+                }
+                try { encode_gather_last_rows(mut cmd, ctx, x, dst, row_elems, idxs.view_of())? } catch { err => fail ModelError.Metal { err } }
+            } else {
+                for i in 0u64..b {
+                    let end = if stride != 0u32 { (i + 1u64) * stride.to_u64() } else { row_offs[i].to_u64() + seq_lens[i].to_u64() }
+                    try { cmd.blit_copy(x.slice((end - 1u64) * row_b, row_b), dst.slice(i * row_b, row_b), row_b)? } catch { err => fail ModelError.Metal { err } }
+                }
             }
             dst
         }
@@ -1061,8 +1095,13 @@ priv fn qsa_mtp_encode_views(
         let idx_qk = qsa_alloc_scratch(mut scratch, m_tot * ib)?; let q_last = qsa_alloc_scratch(mut scratch, b * qb)?
         let a_last = qsa_alloc_scratch(mut scratch, b * ab)?
 
-        qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, m_tot.to_u32())?
-        qsa_qlinear(mut cmd, ctx, w.q_proj, last_x, q_last, b.to_u32())?
+        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+        let proj_res = try {
+            qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, m_tot.to_u32())?
+            qsa_qlinear(mut cmd, ctx, w.q_proj, last_x, q_last, b.to_u32())?
+        }
+        cmd.end_concurrent_group()
+        proj_res?
         for i in 0u64..b {
             let off = if stride == 0u32 { row_offs[i].to_u64() } else { i * stride.to_u64() }
             let sl = if stride == 0u32 { seq_lens[i] } else { stride }; let sl_u = sl.to_u64()

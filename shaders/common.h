@@ -124,6 +124,13 @@ static inline bfloat q4_silu_bf16(bfloat x) {
     return bfloat(float(x) * float(q4_sigmoid_bf16(x)));
 }
 
+static inline bfloat q4_bf16_swiglu(float g, float u) {
+    #pragma clang fp contract(off)
+    const float gr = float(bfloat(g));
+    const float ur = float(bfloat(u));
+    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
+}
+
 // Fast-math sigmoid for bandwidth-bound epilogues where fast::exp suffices.
 static inline float q4_sigmoid_fast(float x) {
     return 1.0f / (1.0f + fast::exp(-x));
@@ -147,23 +154,6 @@ static inline float4 q4_q8_unpack_swar(uint word) {
 // Fast 4-element Q8 dequant helper (used by Zinc shared-expert router gate).
 static inline float4 q4_dequant_q8_x4(uint32_t w, float sc, float bi) {
     return fma(float4(as_type<uchar4>(w)), sc, bi);
-}
-
-// Pre-scale 16 BF16 activations by exact powers of two (1, 1/16, 1/256, 1/4096) for
-// shift-free Q4 nibble masking; returns sum(x[0..15]) for the affine bias term.
-static inline float q4_q4_load16(const device bfloat* x, thread float* xt) {
-    #pragma clang fp reassociate(off)
-    float s = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const float4 v = q4_ld_bf16x4(x + 4u * i);
-        s += (v.x + v.y) + (v.z + v.w);
-        xt[4u * i + 0u] = v.x;
-        xt[4u * i + 1u] = v.y * 0.0625f;
-        xt[4u * i + 2u] = v.z * 0.00390625f;
-        xt[4u * i + 3u] = v.w * 0.000244140625f;
-    }
-    return s;
 }
 
 // Each routed projection can independently retain BF16 scales/biases or
@@ -193,24 +183,26 @@ struct Q4Affine {
     }
 };
 
-// Plain 16-element BF16 -> float4 load + sum for zero-I2F half2 SWAR Q4 dot products.
+// Plain 16-element 128-bit BF16 -> float4 load + left-associative sum for zero-I2F half2 SWAR Q4 dots.
 static inline float q4_q4_load16_swar(const device bfloat* x, thread float4* xv) {
     #pragma clang fp reassociate(off)
-    float s = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const float4 v = q4_ld_bf16x4(x + 4u * i);
-        xv[i] = v;
-        s += (v.x + v.y) + (v.z + v.w);
-    }
+    q4_ld_bf16x8(x + 0u, xv[0], xv[1]);
+    q4_ld_bf16x8(x + 8u, xv[2], xv[3]);
+    float s = (xv[0].x + xv[0].y) + (xv[0].z + xv[0].w);
+    s += (xv[1].x + xv[1].y) + (xv[1].z + xv[1].w);
+    s += (xv[2].x + xv[2].y) + (xv[2].z + xv[2].w);
+    s += (xv[3].x + xv[3].y) + (xv[3].z + xv[3].w);
     return s;
 }
 
+// 1-shift zero-I2F Apple7 half2 SWAR unpack of 8 Q4 nibbles into 2 half4 vectors (0-ULP exact).
+// Uses `fma((w & 0x00F000F0u) | 0x64006400u, 0.0625h, -64.0h)` to eliminate 2 integer shifts per word.
 static inline void q4_q4_unpack8_swar(uint w, thread half4& q0, thread half4& q1) {
-    const half2 p04 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p15 = as_type<half2>(((w >>  4u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p26 = as_type<half2>(((w >>  8u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-    const half2 p37 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const uint w8 = w >> 8u;
+    const half2 p04 = as_type<half2>((w  & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const half2 p15 = fma(as_type<half2>((w  & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h);
+    const half2 p26 = as_type<half2>((w8 & 0x000F000Fu) | 0x64006400u) - 1024.0h;
+    const half2 p37 = fma(as_type<half2>((w8 & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h);
     q0 = half4(p04.x, p15.x, p26.x, p37.x);
     q1 = half4(p04.y, p15.y, p26.y, p37.y);
 }
@@ -218,6 +210,24 @@ static inline void q4_q4_unpack8_swar(uint w, thread half4& q0, thread half4& q1
 static inline void q4_q4_unpack16_swar(uint2 p, thread half4& q0, thread half4& q1, thread half4& q2, thread half4& q3) {
     q4_q4_unpack8_swar(p.x, q0, q1);
     q4_q4_unpack8_swar(p.y, q2, q3);
+}
+
+// Zero-I2F half4 SWAR unpack of 16 packed Q6 weights (3 uint32 words, 0-ULP exact).
+static inline void q4_q6_unpack16_h4(
+    uint w0, uint w1, uint w2,
+    thread half4& o0, thread half4& o1, thread half4& o2, thread half4& o3
+) {
+    const ushort s0 = ushort(w0), s1 = ushort(w0 >> 16u);
+    const ushort s2 = ushort(w1), s3 = ushort(w1 >> 16u);
+    const ushort s4 = ushort(w2), s5 = ushort(w2 >> 16u);
+    const ushort4 u0 = ushort4(s0, s0 >> 6u, (s0 >> 12u) | (s1 << 4u), s1 >> 2u) & 63u;
+    const ushort4 u1 = ushort4(s1 >> 8u, (s1 >> 14u) | (s2 << 2u), s2 >> 4u, s2 >> 10u) & 63u;
+    const ushort4 u2 = ushort4(s3, s3 >> 6u, (s3 >> 12u) | (s4 << 4u), s4 >> 2u) & 63u;
+    const ushort4 u3 = ushort4(s4 >> 8u, (s4 >> 14u) | (s5 << 2u), s5 >> 4u, s5 >> 10u) & 63u;
+    o0 = as_type<half4>(u0 | 0x6400u) - 1024.0h;
+    o1 = as_type<half4>(u1 | 0x6400u) - 1024.0h;
+    o2 = as_type<half4>(u2 | 0x6400u) - 1024.0h;
+    o3 = as_type<half4>(u3 | 0x6400u) - 1024.0h;
 }
 
 // Single-token zero-I2F half2 SWAR Q4 dot16: sc * dot(q, x) + bi * sx.
@@ -329,8 +339,8 @@ static inline void q4_q8_rows4(
         float sx[ROWS];
         #pragma unroll
         for (uint t = 0u; t < ROWS; ++t) {
-            const device ushort4* xt = reinterpret_cast<const device ushort4*>(x + ulong(t) * K + k);
-            const ushort4 h0 = xt[0], h1 = xt[1];
+            const uint4 xq = *reinterpret_cast<const device uint4*>(x + ulong(t) * K + k);
+            const ushort4 h0 = as_type<ushort4>(xq.xy), h1 = as_type<ushort4>(xq.zw);
             h0_r[t] = h0;
             h1_r[t] = h1;
             const float4 v0 = q4_u16x4_to_f4(h0), v1 = q4_u16x4_to_f4(h1);
@@ -344,9 +354,9 @@ static inline void q4_q8_rows4(
             const ulong row = ulong(out_row + r);
             const ulong off = row * Kg + ulong(k >> GS_SH);
             const uint2 c = *reinterpret_cast<const device uint2*>(w + row * Kw + (k >> 2u));
+            const float sc = float(scales[off]), bi = float(biases[off]);
             const float4 flo = q4_q8_unpack_swar(c.x);
             const float4 fhi = q4_q8_unpack_swar(c.y);
-            const float sc = float(scales[off]), bi = float(biases[off]);
             float dq[ROWS] = {};
             #pragma unroll
             for (uint t = 0u; t < ROWS; ++t) {
@@ -405,18 +415,19 @@ static inline void q4_shared_dual(
         const uint i = k >> 2u, j = k >> 7u;
         const uint2 pa = *reinterpret_cast<const device uint2*>(wa + i);
         const uint2 pb = *reinterpret_cast<const device uint2*>(wb + i);
-        const float4 qa[2] = { q4_q8_unpack_swar(pa.x), q4_q8_unpack_swar(pa.y) };
-        const float4 qb[2] = { q4_q8_unpack_swar(pb.x), q4_q8_unpack_swar(pb.y) };
         const float saj = float(sa[j]), baj = float(ba[j]);
         const float sbj = float(sb[j]), bbj = float(bb[j]);
+        const float4 qa[2] = { q4_q8_unpack_swar(pa.x), q4_q8_unpack_swar(pa.y) };
+        const float4 qb[2] = { q4_q8_unpack_swar(pb.x), q4_q8_unpack_swar(pb.y) };
         #pragma unroll
         for (uint t = 0u; t < ROWS; ++t) {
             if (t >= rows) continue;
-            const device bfloat* xt = x + ulong(t) * K + k;
+            float4 x2[2];
+            q4_ld_bf16x8(x + ulong(t) * K + k, x2[0], x2[1]);
             float sx = 0.0f, da = 0.0f, db = 0.0f;
             #pragma unroll
             for (uint h = 0u; h < 2u; ++h) {
-                const float4 xv = q4_ld_bf16x4(xt + h * 4u);
+                const float4 xv = x2[h];
                 sx += xv.x;
                 da = fma(xv.x, qa[h].x, da);
                 db = fma(xv.x, qb[h].x, db);

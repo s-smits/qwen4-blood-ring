@@ -124,6 +124,7 @@ pub linear struct StageModel {
     pub weights_dir: str,
     pub is_8gb_host: bool,
     pub scratch_bytes: u64,
+    priv initial_scratch_bytes: u64 = 0u64,
     pub head_msb: Option<qwen4_metal.GpuBuffer> = .None,
     pub disable_head_msb: bool = false,
     pub gdn_ssm_mode: u32 = GDN_SSM_MODE_FP16,
@@ -856,7 +857,7 @@ priv fn stage_init_ple(weights: StageWeights, weights_dir: str, rank: u32) -> Op
 
 pub const MTP_SHORTLIST_FAST_STATIC_LEN: u32 = 24_576u32
 pub const MTP_SHORTLIST_FULL_STATIC_LEN: u32 = MTP_SHORTLIST_STATIC_LEN
-pub const MTP_SHORTLIST_COOLDOWN_EPOCHS: u32 = 16u32
+pub const MTP_SHORTLIST_COOLDOWN_EPOCHS: u32 = 128u32
 
 priv const SHORTLIST_HT_SIZE: u64 = 8_192u64
 priv const SHORTLIST_HT_MASK: u32 = 8_191u32
@@ -908,20 +909,22 @@ priv fn stage_shortlist_ht_contains(ht_key: [u32], ht_gen: [u32], gen: u32, u: u
     false
 }
 
-priv fn stage_init_shortlist(ctx: qwen4_metal.MetalContext, weights: StageWeights) -> (Option<qwen4_metal.GpuBuffer>, u32, u32)
+priv fn stage_init_shortlist(ctx: qwen4_metal.MetalContext, weights: StageWeights, start_full: bool) -> (Option<qwen4_metal.GpuBuffer>, u32, u32, u32)
     needs { std.Unsafe, qwen4_metal.MetalSys }
 {
-    if !weights.manifest.has_mtp { return (.None, 0u32, 0u32) }
-    let .Some(head) = weights.lm_head else { return (.None, 0u32, 0u32) }
+    if !weights.manifest.has_mtp { return (.None, 0u32, 0u32, 0u32) }
+    let .Some(head) = weights.lm_head else { return (.None, 0u32, 0u32, 0u32) }
     if head.bits != 6u32 || head.gs != 64u32 || (head.k & 63u32) != 0u32 || head.n <= MTP_SHORTLIST_STATIC_LEN {
-        return (.None, 0u32, 0u32)
+        return (.None, 0u32, 0u32, 0u32)
     }
-    let .Ok(buf) = try ctx.alloc_shared(MTP_SHORTLIST_MAX_LEN.to_u64() * 4u64) else { return (.None, 0u32, 0u32) }
+    let .Ok(buf) = try ctx.alloc_shared(MTP_SHORTLIST_MAX_LEN.to_u64() * 4u64) else { return (.None, 0u32, 0u32, 0u32) }
     let dst = std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw())
-    let fast_len = stage_shortlist_fill_static_range(dst, 0u32, MTP_SHORTLIST_FAST_STATIC_LEN, head.n)
     let core1_end = if MTP_SHORTLIST_CORE1_END < head.n { MTP_SHORTLIST_CORE1_END } else { head.n }
     let full_len = MTP_SHORTLIST_CORE0_END + if core1_end > MTP_SHORTLIST_CORE1_START { core1_end - MTP_SHORTLIST_CORE1_START } else { 0u32 }
-    (.Some(move buf), fast_len, full_len)
+    let fast_len = if MTP_SHORTLIST_FAST_STATIC_LEN < head.n { MTP_SHORTLIST_FAST_STATIC_LEN } else { head.n }
+    let init_target = if start_full { full_len } else { fast_len }
+    let init_len = stage_shortlist_fill_static_range(dst, 0u32, init_target, head.n)
+    (.Some(move buf), init_len, fast_len, full_len)
 }
 
 /// Pins the static MTP shortlist tier to `static_len` (e.g. `24576` fast or `49152` full via
@@ -1041,6 +1044,29 @@ priv fn stage_mtp_shortlist_ref(m: StageModel, head: QLinearWeights, read_logits
 // StageModel Lifecycle (`load`, `make_cache`, `close`)
 // ============================================================================
 
+priv fn stage_compile_shaders_for_weights(
+    mut ctx: qwen4_metal.MetalContext, shader_dir: str, weights: StageWeights, ane_mode: str, is_8gb_host: bool,
+) needs { std.sys.Fs, qwen4_metal.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let preamble = expert_preamble(weights)
+    let man = weights.manifest
+    let pure_worker_8gb = is_8gb_host && !man.has_embed && !man.has_ple && !man.has_mtp && !man.has_head
+        && stage_is_off_mode(ane_mode.trim().lower())
+    if !pure_worker_8gb {
+        compile_all_qwen4_shaders(mut ctx, shader_dir, preamble)?
+        return
+    }
+    // 8 GB pure-worker stages (R2/R3 with --ane off) skip embed_ple_mtp.metal (17 unused kernels)
+    // and any unused attention family, cutting Metal compiler RAM & permanent PSO footprint.
+    let (has_gdn, has_qsa) = (false, false)
+    for lw in weights.layers { if lw.is_linear { has_gdn = true } else { has_qsa = true } }
+    let files: Vec<str> = ["qlinear.metal", "hc_kernels.metal", "zinc_moe.metal", "oxil_moe_pack256.metal"]
+    let klists: Vec<Vec<str>> = [qlinear_kernel_names(), hc_kernel_names(), zinc_moe_kernel_names(), oxil_moe_kernel_names()]
+    if has_gdn { files.push("gdn_kernels.metal"); klists.push(gdn_kernel_names()) }
+    if has_qsa { files.push("qsa_kernels.metal"); klists.push(mdl_qsa_shader_kernels()) }
+    try { ctx.load_shader_dir(shader_dir, files.view_of(), klists.view_of(), preamble)? }
+        catch { err => fail ModelError.Metal { err } }
+}
+
 pub fn StageModel.load(
     weights_dir: str, shader_dir: str, rank: u32, kv_bits: u32, ane_mode: str, scratch_mb: u64,
     disable_head_msb: bool = false, ane_decode_mode: str = "",
@@ -1059,7 +1085,7 @@ pub fn StageModel.load(
     }
     let is_8gb_host = ctx.recommended_working_set < EIGHT_GIB_BYTES
     if !is_8gb_host && (try ctx.pin_weight_chunks()).is_ok() { ctx.request_residency() }
-    if (try compile_all_qwen4_shaders(mut ctx, shader_dir, expert_preamble(weights))) is .Err(err) {
+    if (try stage_compile_shaders_for_weights(mut ctx, shader_dir, weights, ane_mode, is_8gb_host)) is .Err(err) {
         weights.free(mut ctx); ctx.destroy(); fail err
     }
 
@@ -1074,7 +1100,8 @@ pub fn StageModel.load(
             && cfg.num_attention_heads == 16u32 && cfg.num_key_value_heads == 2u32
             && cfg.indexer_compress_ratio == 4u32 && cfg.indexer_budget == 2048u32
         {
-            (if weights.manifest.has_embed || weights.manifest.has_ple { 32u64 } else { 25u64 }) * 1_048_576u64
+            // <=16 MiB activates per-layer rewind for total_rows>4 while keeping B=1..4 blit-free!
+            (if weights.manifest.has_embed || weights.manifest.has_ple { 16u64 } else { 12u64 }) * 1_048_576u64
         } else { scratch_bytes / 2u64 }
     } else { scratch_bytes }
     let scratch = match (try qwen4_metal.ScratchArena.new(ctx, initial_bytes)) {
@@ -1088,14 +1115,27 @@ pub fn StageModel.load(
     let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host && !disable_head_msb {
         stage_head_msb(ctx, weights.lm_head)
     } else { .None }
-    let (shortlist_buf, shortlist_fast_len, shortlist_full_len) = stage_init_shortlist(ctx, weights)
+    let (shortlist_buf, shortlist_init_len, shortlist_fast_len, shortlist_full_len) = stage_init_shortlist(ctx, weights, !is_8gb_host)
 
     StageModel {
         head_msb: move head_msb, disable_head_msb, ctx: move ctx, weights: move weights, scratch: move scratch,
         ple_store: move ple_store, ane: move ane, rank, topology: move topology, kv_bits,
         ane_mode: ane_mode.clone(), weights_dir: weights_dir.clone(), is_8gb_host, scratch_bytes,
-        shortlist_buf: move shortlist_buf, shortlist_static_len: shortlist_fast_len,
-        shortlist_fast_len, shortlist_full_len, shortlist_len: shortlist_fast_len,
+        initial_scratch_bytes: initial_bytes,
+        shortlist_buf: move shortlist_buf, shortlist_static_len: shortlist_init_len,
+        shortlist_fast_len, shortlist_full_len, shortlist_len: shortlist_init_len,
+    }
+}
+
+priv fn stage_maybe_shrink_8gb_scratch(mut m: StageModel) needs { qwen4_metal.MetalSys } {
+    if !m.is_8gb_host || m.initial_scratch_bytes == 0u64 || m.scratch.buf.len <= m.initial_scratch_bytes
+        || m.bank_busy[0u64] || m.bank_busy[1u64]
+    {
+        return
+    }
+    if (try qwen4_metal.ScratchArena.new(m.ctx, m.initial_scratch_bytes)) is .Ok(compact) {
+        compact.peak_offset = m.scratch.peak_offset
+        std.mem.replace(mut m.scratch, move compact).free()
     }
 }
 
@@ -1375,14 +1415,16 @@ priv fn stage_run_layers(
     if layer_start >= end_clamped { return (move cmd, .None, .None, 0.0f64, [], []) }
 
     let persistent_branch = stage_alloc_scratch(mut m.scratch, rows_u64 * h_dim * 2u64)?
-    let persistent_inj = stage_alloc_scratch(mut m.scratch, rows_u64 * hc_cnt * 2u64)?
     let loop_mark = m.scratch.offset
-    let rewind_per_layer = total_rows > 16u32 || (m.scratch.buf.len <= 16u64 * 1_048_576u64 && total_rows > 4u32)
     let ane_prefill_active = !m.trace_ops && match m.ane { .Some(a) => a.active_for_prefill(batch, seq_len), .None => false }
     let ane_decode_active = !ane_prefill_active && !m.trace_ops && match m.ane { .Some(a) => a.active_for_decode(total_rows), .None => false }
     // Zero-copy DIRECT ANE decode operates on IOSurface-backed MTLBuffers and waits before layer li+1,
-    // so only CPU-fallback ANE decode (reading/writing m.scratch.buf) must suppress per-layer rewind.
+    // so only CPU-fallback ANE decode (reading/writing m.scratch.buf) must suppress scratch rewind.
     let ane_decode_uses_scratch = ane_decode_active && match m.ane { .Some(a) => !a.has_s32_layout_pso, .None => false }
+    // Prefill (total_rows > 16) flushes HC residual via pure-Compute encode_hc_write_only so scratch rewinds to loop_mark
+    // every layer with ZERO Compute<->Blit encoder breaks; decode (total_rows <= 16) keeps 100% fused HC across layers
+    // while rewinding GDN/QSA/MoE temp scratch to after_attn_hc / after_mlp_hc (fits in 8 MiB bank1 & 12 MiB 8 GB scratch).
+    let flush_hc_per_layer = total_rows > 16u32 && !ane_decode_uses_scratch
     let do_early_kickoff = !ane_prefill_active && !ane_decode_active && !m.trace_ops && (end_clamped - layer_start) >= 4u64 && total_rows <= 16u32
     let (kickoff_layer, pending_branch, pending_inj): (u64, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = (layer_start + 1u64, .None, .None)
     let (gdn_views, replay_keeps) = (Vec.with_capacity<GdnStateView>(batch.to_u64()), Vec.with_capacity<u32>(batch.to_u64()))
@@ -1393,7 +1435,7 @@ priv fn stage_run_layers(
                 stage_split_cmd_batch(mut cmd, m.ctx, mut early_cbs, stage_wants_concurrent(total_rows), indep_rows)?
             }
             let (lw, is_last) = (m.weights.layers[li], (li + 1u64) == end_clamped)
-            if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
+            if flush_hc_per_layer { m.scratch.offset = loop_mark }
 
             if run_ple && lw.ple is .Some(ple_w) {
                 let .Some(pe_buf) = ple_emb_opt else { fail ModelError.MissingComponent { what: "PLE embeddings required for PLE layer $li" } }
@@ -1468,12 +1510,13 @@ priv fn stage_run_layers(
                 match inj_a { .Some(ia) => .Some(ia.slice(last_row_idx * hc_cnt * 2u64, hc_cnt * 2u64)), .None => .None }
             } else { inj_a }
 
-            if ane_prefill_active && !mlp_last_only { m.scratch.offset = if lw.mlp_hc.inject.is_some() { loop_mark } else { after_attn_hc } }
+            if !ane_decode_uses_scratch { m.scratch.offset = after_attn_hc }
 
             // 3. MLP Hyper-Connection (fuses attention/GDN branch residual write into h_buf).
             cmd.phase("hc.moe")
             let (mixed_m, inj_m) = try { encode_hc_forward_ex(mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, mlp_h_buf, .Some(mlp_branch), mlp_inj_a, mlp_rows, ones_centered)? }
                 catch { err => fail ModelError.Metal { err } }
+            let after_mlp_hc = m.scratch.offset
 
             // 4. MoE + Shared Expert block (concurrent GPU || ANE SharedExpert on prefill & decode).
             let has_ane_se = ane_prefill_active && !mlp_last_only
@@ -1513,27 +1556,22 @@ priv fn stage_run_layers(
                 try { encode_moe_forward(mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, mlp_branch, mlp_rows, .None)? } catch { err => fail ModelError.Metal { err } }
             }
 
-            // 5. Defer MLP residual write into next layer (or flush if last layer and !leave_deferred).
-            if is_last && !leave_deferred {
+            if !ane_decode_uses_scratch { m.scratch.offset = after_mlp_hc }
+
+            // 5. Defer MLP residual write into next layer (or flush via pure Compute — zero Blit encoder break).
+            if (!is_last && flush_hc_per_layer) || (is_last && !leave_deferred) {
                 if inj_m is .Some(im) {
                     try { encode_hc_write_only(mut cmd, m.ctx, mlp_h_buf, mlp_branch, im, mlp_rows)? } catch { err => fail ModelError.Metal { err } }
                 }
                 pending_branch = .None; pending_inj = .None
             } else {
-                pending_branch = .Some(mlp_branch)
-                if rewind_per_layer && !ane_decode_uses_scratch {
-                    if inj_m is .Some(im) {
-                        let inj_bytes = mlp_rows.to_u64() * hc_cnt * 2u64
-                        try { cmd.blit_copy(im, persistent_inj, inj_bytes)? } catch { err => fail ModelError.Metal { err } }
-                        pending_inj = .Some(persistent_inj.slice(0u64, inj_bytes))
-                    } else { pending_inj = .None }
-                } else { pending_inj = inj_m }
+                pending_branch = .Some(mlp_branch); pending_inj = inj_m
             }
         }
     }
     if loop_res is .Err(e) { cmd.discard(); fail e }
 
-    if rewind_per_layer && !ane_decode_uses_scratch { m.scratch.offset = loop_mark }
+    if flush_hc_per_layer && pending_inj.is_none() { m.scratch.offset = loop_mark }
     for b in 0u64..batch.to_u64() { caches[b].offset += seq_len }
 
     let early_out = std.mem.replace(mut early_cbs, [])
@@ -1573,10 +1611,10 @@ pub fn StageModel.scratch_bank1_bytes(m: StageModel) -> u64 {
     match m.scratch_bank1 { .Some(b1) => b1.buf.len, .None => 0u64 }
 }
 
-/// Lazily allocates the Bank-1 decode scratch arena (`16 MiB` on 8 GB hosts, `32 MiB` on 16 GB hosts).
+/// Lazily allocates the Bank-1 decode scratch arena (`8 MiB` on 8 GB hosts, `32 MiB` on 16 GB hosts).
 pub fn StageModel.try_ensure_scratch_bank1(mut m: StageModel) -> bool needs { qwen4_metal.MetalSys } {
     if m.scratch_bank1.is_some() { return true }
-    let cap = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+    let cap = if m.is_8gb_host { 8u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
     match (try qwen4_metal.ScratchArena.new(m.ctx, cap)) {
         .Ok(sa) => { m.scratch_bank1 = .Some(move sa); true },
         .Err(_) => false,
@@ -1649,7 +1687,9 @@ pub fn StageModel.forward_worker(
         mut m, mut caches, tokens_opt, h_in_opt, ple_emb_opt, batch, seq_len, is_verify, raw, slot, m.trace_ops,
     )?
     let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd_done, move early_cbs, move ane_chain, 0u64, prelude_end, seq_len, is_verify, m.trace_ops)?
-    StageOutput { hidden_bf16: if slot.is_some() { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }, batch, seq_len, gpu_ms: prior_ms + fin_ms }
+    let hidden_out: Vec<u16> = if slot.is_some() { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }
+    if batch.to_u64() * seq_len.to_u64() > 16u64 { stage_maybe_shrink_8gb_scratch(mut m) }
+    StageOutput { hidden_bf16: move hidden_out, batch, seq_len, gpu_ms: prior_ms + fin_ms }
 }
 
 /// Submits a worker stage forward pass asynchronously into Bank 0 or lazily-allocated Bank 1
@@ -1689,7 +1729,7 @@ pub fn StageModel.forward_worker_submit(
         else if !m.bank_busy[1u64] { 1u8 }
         else { fail ModelError.InvalidInput { msg: "both decode scratch banks are already in flight" } }
     if target_bank == 1u8 && !m.try_ensure_scratch_bank1() {
-        let req_bytes = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+        let req_bytes = if m.is_8gb_host { 8u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
         fail ModelError.Metal { err: qwen4_metal.MetalError.BufferAllocFailed { bytes: req_bytes } }
     }
 
@@ -1807,6 +1847,7 @@ pub fn StageModel.forward_coda_sampled(
     mut m: StageModel, mut caches: [SequenceCache], h_in: [u16],
     batch: u32, seq_len: u32, last_only_logits: bool, is_verify: bool,
     skip_head: bool, greedy: bool, need_raw_hidden: bool = true, retain_hidden_gpu: bool = false,
+    h_in_raw: Option<[u8]> = .None,
 ) -> CodaOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     if batch == 0u32 || seq_len == 0u32 { return CodaOutput { logits_bf16: [], raw_hidden_bf16: [], batch, seq_len, logits_rows: 0u32, gpu_ms: 0.0f64 } }
     if caches.len() != batch.to_u64() { fail ModelError.InvalidInput { msg: "caches.len() (${caches.len()}) != batch ($batch)" } }
@@ -1816,19 +1857,28 @@ pub fn StageModel.forward_coda_sampled(
     let (total_rows, rows_u64, h_dim) = (batch * seq_len, (batch * seq_len).to_u64(), m.weights.config.hidden_size.to_u64())
     let stream_w = m.weights.config.hc_count.to_u64() * h_dim
     let h_elems = rows_u64 * stream_w
-    if h_in.len() < h_elems { fail ModelError.InvalidInput { msg: "forward_coda h_in length ${h_in.len()} < $h_elems" } }
+    let h_bytes = h_elems * 2u64
+    let raw_bytes: [u8] = match h_in_raw { .Some(rb) => rb, .None => [] }
+    let use_raw = !raw_bytes.is_empty()
+    if use_raw {
+        if raw_bytes.len() < h_bytes { fail ModelError.InvalidInput { msg: "forward_coda h_in_raw length ${raw_bytes.len()} < $h_bytes" } }
+    } else if h_in.len() < h_elems {
+        fail ModelError.InvalidInput { msg: "forward_coda h_in length ${h_in.len()} < $h_elems" }
+    }
 
     stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify, m.is_8gb_host)?
     m.coda_hidden_rows = 0u64
     m.scratch.reset()
     let keep_gpu_h = retain_hidden_gpu && need_raw_hidden
     let h_buf = if keep_gpu_h {
-        let cbuf = stage_ensure_coda_hidden_buf(mut m, h_elems * 2u64)?
-        stage_write_u16(cbuf, 0u64, h_in[0u64..h_elems])?
-        cbuf.slice(0u64, h_elems * 2u64)
+        let cbuf = stage_ensure_coda_hidden_buf(mut m, h_bytes)?
+        if use_raw { try { cbuf.write_u8_slice(0u64, raw_bytes[0u64..h_bytes])? } catch { err => fail ModelError.Metal { err } } }
+        else { stage_write_u16(cbuf, 0u64, h_in[0u64..h_elems])? }
+        cbuf.slice(0u64, h_bytes)
     } else {
-        let sb = stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?
-        stage_write_u16(m.scratch.buf, sb.offset, h_in[0u64..h_elems])?
+        let sb = stage_alloc_scratch(mut m.scratch, h_bytes)?
+        if use_raw { try { m.scratch.buf.write_u8_slice(sb.offset, raw_bytes[0u64..h_bytes])? } catch { err => fail ModelError.Metal { err } } }
+        else { stage_write_u16(m.scratch.buf, sb.offset, h_in[0u64..h_elems])? }
         sb
     }
     let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, [], rows_u64, false)?
@@ -3329,7 +3379,7 @@ test "live metal GPU: StageModel depth-2 forward_worker_submit/finish 0-ULP pari
             for c in move pip_a { c.free_all() }; for c in move pip_b { c.free_all() }
         }
 
-        let exp_bank1 = if m.is_8gb_host { 16u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+        let exp_bank1 = if m.is_8gb_host { 8u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
         for step in 0u64..3u64 {
             let ha = stage_test_make_h(10u64 + step * 2u64, 1u64)
             let hb = stage_test_make_h(11u64 + step * 2u64, 1u64)
@@ -3603,6 +3653,47 @@ test "live metal GPU: adaptive two-tier MTP shortlist (24k fast default, auto-pr
         assert m.shortlist_static_len == 48u32
         m.set_mtp_shortlist_static(0u32)
         assert m.use_full_mtp_vocab && m.shortlist_pinned
+        m.close()
+    }
+}
+
+test "zero-copy raw BF16 forward_coda_sampled parity (0-ULP) and 8 GB post-prefill scratch shrink" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let sdir = model_test_shader_dir("embed_ple_mtp.metal")
+        let td = std.r#test.TempDir.with_prefix("qwen4_stage_w18_raw_8gb_")?; defer std.r#test.TempDir.close_quiet(move td)
+        let cfg_json = stage_test_cfg_json(2u32, "\"linear_attention\",\"qwen_sparse_attention\"", "")
+        let manifest_json = "{\"rank\":0,\"topology\":\"F\",\"prelude\":[],\"coda\":[0,1],\"has_embed\":false,\"has_head\":true,\"has_mtp\":false,\"has_ple\":false,\"rmsnorm_ones_centered\":false}"
+        let w = StageTestWeights { header: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), size: 0u64 }; w.header.push_byte('{')
+        stage_test_append_hc(mut w, "language_model.model.hyper_connection_mixer", false)
+        stage_test_append_varied_q6_head(mut w, "language_model.lm_head", 64u32, 2048u32)
+        let (l0, l1) = ("language_model.model.layers.0", "language_model.model.layers.1")
+        stage_test_append_hc(mut w, "$l0.attn_hyper_connection", true); stage_test_append_hc(mut w, "$l0.mlp_hyper_connection", true)
+        stage_test_append_gdn(mut w, "$l0.linear_attn"); stage_test_append_moe(mut w, "$l0.mlp")
+        stage_test_append_hc(mut w, "$l1.attn_hyper_connection", true); stage_test_append_hc(mut w, "$l1.mlp_hyper_connection", true)
+        stage_test_append_qsa(mut w, "$l1.self_attn"); stage_test_append_moe(mut w, "$l1.mlp")
+        stage_test_write_dir(td, cfg_json, manifest_json, mut w)?
+
+        let m = StageModel.load(td.path(), sdir, 0u32, KV_MODE_Q8, "off", 32u64)?
+        errdefer { StageModel.close(move m) }
+        assert MTP_SHORTLIST_COOLDOWN_EPOCHS == 128u32
+
+        let h_u16 = stage_test_make_h(77u64, 4u64)
+        let raw_b = Vec.with_capacity<u8>(h_u16.len() * 2u64)
+        for u in h_u16 { raw_b.push((u & 0xFFu16).to_u8()); raw_b.push(((u >> 8u16) & 0xFFu16).to_u8()) }
+        let c_ref: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]
+        let c_raw: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]
+        defer { for c in move c_ref { c.free_all() }; for c in move c_raw { c.free_all() } }
+        let o_ref = m.forward_coda_sampled(mut c_ref.view_of_mut(), h_u16.view_of(), 2u32, 2u32, false, true, false, false, true, false)?
+        let o_raw = m.forward_coda_sampled(mut c_raw.view_of_mut(), [], 2u32, 2u32, false, true, false, false, true, false, .Some(raw_b.view_of()))?
+        assert o_raw.logits_bf16 == o_ref.logits_bf16 && o_raw.raw_hidden_bf16 == o_ref.raw_hidden_bf16
+
+        // 8 GB post-prefill scratch shrink restores compact initial_scratch_bytes cleanly.
+        m.is_8gb_host = true
+        m.initial_scratch_bytes = 12u64 * 1_048_576u64
+        m.scratch_bytes = 32u64 * 1_048_576u64
+        assert m.scratch.buf.len == 32u64 * 1_048_576u64
+        stage_maybe_shrink_8gb_scratch(mut m)
+        assert m.scratch.buf.len == 12u64 * 1_048_576u64
         m.close()
     }
 }

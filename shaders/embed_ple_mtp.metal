@@ -1,7 +1,7 @@
 // Standalone Metal 3.2 glue kernels for Qwen4-35B-A3B-oQ4e-mtp (zero MLX dependency):
 //   qwen4_ane_layout, qwen4_embed_q8_g64_tile4, qwen4_rmsnorm_bf16,
 //   qwen4_ple_gate_and_gv, qwen4_ple_depthwise_conv1d, qwen4_mtp_fuse_add,
-//   qwen4_argmax_bf16_248k{_stage1,_stage2}.
+//   qwen4_gather_last_rows, qwen4_argmax_bf16_248k{_stage1,_stage2}.
 
 #include "common.h"
 
@@ -558,6 +558,13 @@ kernel void qwen4_ple_depthwise_conv1d(
     const device bfloat*     conv_cache_in  [[buffer(4)]],
     device bfloat*           conv_cache_out [[buffer(5)]],
     constant EpmPleConvParams& p            [[buffer(6)]],
+    device bfloat*           cache1         [[buffer(7)]],
+    device bfloat*           cache2         [[buffer(8)]],
+    device bfloat*           cache3         [[buffer(9)]],
+    device bfloat*           sci0           [[buffer(10)]],
+    device bfloat*           sci1           [[buffer(11)]],
+    device bfloat*           sci2           [[buffer(12)]],
+    device bfloat*           sci3           [[buffer(13)]],
     uint3 gid                               [[thread_position_in_grid]]
 ) {
     const uint c = gid.x, t = gid.y, b = gid.z;
@@ -565,13 +572,49 @@ kernel void qwen4_ple_depthwise_conv1d(
     if (c >= C || t >= L || b >= p.batch) return;
 
     const size_t Cs = size_t(C);
-    const size_t cache_b_base = size_t(b) * size_t(S) * Cs + size_t(c);
-    const size_t norm_b_base  = size_t(b) * size_t(L) * Cs + size_t(c);
-    const device ushort* cin1  = reinterpret_cast<const device ushort*>(conv_cache_in);
-    device ushort*       cout1 = reinterpret_cast<device ushort*>(conv_cache_out);
+    const size_t norm_b_base = size_t(b) * size_t(L) * Cs + size_t(c);
     const device ushort* norm1 = reinterpret_cast<const device ushort*>(normed);
 
-    // Single-pass fused register-staged cache shift for decode (K=4, L=1, DIL=3).
+    // Zero-blit in-place register-staged multi-step fast path for decode/verify (K=4, DIL=3, L<=8, B<=4):
+    // bit 4 of has_cache selects direct per-lane caches (cache0=conv_cache_out, cache1..3),
+    // bits 0..3 = per-lane has_conv_state, bits 8..11 = per-lane capture_spec into sci0..3.
+    if ((p.has_cache & 0x10u) != 0u && K == 4u && DIL == 3u && L <= 8u && b < 4u) {
+        if (t != 0u) return;
+        const bool has_c = ((p.has_cache >> b) & 1u) != 0u;
+        const bool cap_s = ((p.has_cache >> (8u + b)) & 1u) != 0u;
+        device ushort* cache_p = reinterpret_cast<device ushort*>(
+            (b == 0u) ? conv_cache_out : ((b == 1u) ? cache1 : ((b == 2u) ? cache2 : cache3))) + size_t(c);
+        device ushort* sci_p = cap_s ? (reinterpret_cast<device ushort*>(
+            (b == 0u) ? sci0 : ((b == 1u) ? sci1 : ((b == 2u) ? sci2 : sci3))) + size_t(c)) : nullptr;
+
+        const float4 w = q4_ld_bf16x4(conv_w + size_t(c) * 4ul);
+        ushort st[9];
+        #pragma unroll
+        for (uint j = 0u; j < 9u; ++j) st[j] = has_c ? cache_p[size_t(j) * Cs] : 0u;
+
+        for (uint ti = 0u; ti < L; ++ti) {
+            const size_t n_idx = norm_b_base + size_t(ti) * Cs;
+            const ushort nt = norm1[n_idx];
+            if (cap_s) sci_p[size_t(ti) * Cs] = nt;
+            const float acc = q4_bf16_to_f32(st[0]) * w.x + q4_bf16_to_f32(st[3]) * w.y
+                            + q4_bf16_to_f32(st[6]) * w.z + q4_bf16_to_f32(nt)    * w.w;
+            epm_ple_conv_store(h, gv, n_idx, acc, p.mode);
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) st[j] = st[j + 1u];
+            st[8] = nt;
+        }
+        if (p.update_cache != 0u) {
+            #pragma unroll
+            for (uint j = 0u; j < 9u; ++j) cache_p[size_t(j) * Cs] = st[j];
+        }
+        return;
+    }
+
+    const size_t cache_b_base = size_t(b) * size_t(S) * Cs + size_t(c);
+    const device ushort* cin1  = reinterpret_cast<const device ushort*>(conv_cache_in);
+    device ushort*       cout1 = reinterpret_cast<device ushort*>(conv_cache_out);
+
+    // Single-pass fused register-staged cache shift for legacy single-step decode (K=4, L=1, DIL=3).
     if (K == 4u && L == 1u && DIL == 3u && p.update_cache != 0u) {
         const float4 w = q4_ld_bf16x4(conv_w + size_t(c) * 4ul);
         const ushort n0 = norm1[norm_b_base];
@@ -628,16 +671,13 @@ kernel void qwen4_mtp_fuse_add(
     const device bfloat*     proj_h [[buffer(1)]],
     device bfloat*           h_mtp  [[buffer(2)]],
     constant EpmMtpFuseParams& p    [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]],
-    uint2 tg_dim [[threads_per_threadgroup]]
+    uint2 gid [[thread_position_in_grid]]
 ) {
     const uint n = gid.y, D = p.hidden_size, HC = p.hc_count;
     if (n >= p.n_tokens) return;
 
-    const uint base_x = gid.x - lid.x;
-    if ((D & 7u) == 0u && (base_x & 1u) == 0u && (tg_dim.x & 1u) == 0u && HC == 4u) {
-        if (lid.x >= (tg_dim.x >> 1u)) return;
-        const uint d0 = (base_x + (lid.x << 1u)) << 2u;
+    if ((D & 7u) == 0u && HC == 4u) {
+        const uint d0 = gid.x << 3u;
         if (d0 >= D) return;
         const size_t e_base = size_t(n) * size_t(D) + size_t(d0);
         const size_t h_base = size_t(n) * 4ul * size_t(D) + size_t(d0);
@@ -669,6 +709,46 @@ kernel void qwen4_mtp_fuse_add(
             const size_t off = h_row + size_t(s) * size_t(D);
             for (uint k = 0u; k < rem; ++k) h_mtp[off + k] = bfloat(ev[k] + float(proj_h[off + k]));
         }
+    }
+}
+
+// ============================================================================
+// 5b. qwen4_gather_last_rows (zero-blit 128-bit compute row gather, B <= 4)
+// ============================================================================
+
+struct EpmGatherRowsParams {
+    uint32_t batch;
+    uint32_t row_elems;
+    uint32_t src_idx[4];
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+kernel void qwen4_gather_last_rows(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       dst [[buffer(1)]],
+    constant EpmGatherRowsParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint b = gid.y;
+    if (b >= p.batch || b >= 4u) return;
+    const size_t cols = size_t(p.row_elems);
+    const size_t src_base = size_t(p.src_idx[b]) * cols;
+    const size_t dst_base = size_t(b) * cols;
+    if ((p.row_elems & 7u) == 0u) {
+        const uint q = gid.x;
+        if (q >= (p.row_elems >> 3u)) return;
+        reinterpret_cast<device uint4*>(dst + dst_base)[q] =
+            reinterpret_cast<const device uint4*>(src + src_base)[q];
+    } else if ((p.row_elems & 3u) == 0u) {
+        const uint q = gid.x;
+        if (q >= (p.row_elems >> 2u)) return;
+        reinterpret_cast<device ushort4*>(dst + dst_base)[q] =
+            reinterpret_cast<const device ushort4*>(src + src_base)[q];
+    } else {
+        const uint c = gid.x;
+        if (c >= p.row_elems) return;
+        dst[dst_base + c] = src[src_base + c];
     }
 }
 
@@ -835,24 +915,6 @@ kernel void qwen4_argmax_bf16_248k(
 // 7. Shortlist Fused Greedy (Q6_g64 & MSB-4 Midpoint, M = 1..4)
 // ============================================================================
 
-static inline void epm_unpack16_q6_h4(
-    const device uint32_t* w,
-    thread half4& o0, thread half4& o1, thread half4& o2, thread half4& o3
-) {
-    const uint w0 = w[0], w1 = w[1], w2 = w[2];
-    const ushort s0 = ushort(w0), s1 = ushort(w0 >> 16u);
-    const ushort s2 = ushort(w1), s3 = ushort(w1 >> 16u);
-    const ushort s4 = ushort(w2), s5 = ushort(w2 >> 16u);
-    const ushort4 u0 = ushort4(s0, s0 >> 6u, (s0 >> 12u) | (s1 << 4u), s1 >> 2u) & 63u;
-    const ushort4 u1 = ushort4(s1 >> 8u, (s1 >> 14u) | (s2 << 2u), s2 >> 4u, s2 >> 10u) & 63u;
-    const ushort4 u2 = ushort4(s3, s3 >> 6u, (s3 >> 12u) | (s4 << 4u), s4 >> 2u) & 63u;
-    const ushort4 u3 = ushort4(s4 >> 8u, (s4 >> 14u) | (s5 << 2u), s5 >> 4u, s5 >> 10u) & 63u;
-    o0 = as_type<half4>(u0 | 0x6400u) - 1024.0h;
-    o1 = as_type<half4>(u1 | 0x6400u) - 1024.0h;
-    o2 = as_type<half4>(u2 | 0x6400u) - 1024.0h;
-    o3 = as_type<half4>(u3 | 0x6400u) - 1024.0h;
-}
-
 static inline void epm_shortlist_update(float v, int idx, thread float& best_v, thread int& best_i) {
     if (!epm_isnan(v) && (best_i < 0 || v > best_v || (v == best_v && idx < best_i))) {
         best_v = v;
@@ -931,6 +993,16 @@ kernel void qwen4_shortlist_greedy(
             if (k + lk >= p.K) break;
             const uint g   = (k + lk) >> 6u;
             const ulong kw = ulong(k >> 4u) * WORDS;
+            // Issue both weight rows + affine metadata loads together before SWAR unpack (2x MLP).
+            uint2 pwa4, pwc4;
+            uint qa0, qa1, qa2, qc0, qc1, qc2;
+            if (BITS == 4u) {
+                pwa4 = *reinterpret_cast<const device uint2*>(wa_base + kw);
+                pwc4 = *reinterpret_cast<const device uint2*>(wc_base + kw);
+            } else {
+                qa0 = wa_base[kw]; qa1 = wa_base[kw + 1ul]; qa2 = wa_base[kw + 2ul];
+                qc0 = wc_base[kw]; qc1 = wc_base[kw + 1ul]; qc2 = wc_base[kw + 2ul];
+            }
             const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
             const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
             const float sa = (BITS == 4u) ? (4.0f * sa_raw) : sa_raw;
@@ -939,18 +1011,20 @@ kernel void qwen4_shortlist_greedy(
             const float bc = (BITS == 4u) ? fma(1.5f, sc_raw, bc_raw) : bc_raw;
             half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
             if (BITS == 4u) {
-                q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wa_base + kw), wa0, wa1, wa2, wa3);
-                q4_q4_unpack16_swar(*reinterpret_cast<const device uint2*>(wc_base + kw), wc0, wc1, wc2, wc3);
+                q4_q4_unpack16_swar(pwa4, wa0, wa1, wa2, wa3);
+                q4_q4_unpack16_swar(pwc4, wc0, wc1, wc2, wc3);
             } else {
-                epm_unpack16_q6_h4(wa_base + kw, wa0, wa1, wa2, wa3);
-                epm_unpack16_q6_h4(wc_base + kw, wc0, wc1, wc2, wc3);
+                q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3);
+                q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3);
             }
 
             const device bfloat* xk = x + k + lk;
             #pragma unroll
             for (uint r = 0u; r < M; ++r) {
-                const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(xk + ulong(r) * ulong(p.K));
-                const float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+                float4 x0, x1, x2, x3;
+                const device bfloat* xr = xk + ulong(r) * ulong(p.K);
+                q4_ld_bf16x8(xr,      x0, x1);
+                q4_ld_bf16x8(xr + 8u, x2, x3);
                 const float4 xs = (x0 + x1) + (x2 + x3);
                 const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
                 const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));

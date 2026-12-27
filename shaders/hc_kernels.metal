@@ -166,13 +166,13 @@ kernel void qwen4_hc_write_only(
 // ============================================================================
 // 4. qwen4_hc_down_v5_q8 & qwen4_hc_down_mma_q8
 // ============================================================================
-template <uint ROWS, bool EXACT = true>
+template <uint ROWS>
 static inline void hc_down_v5_rps2(
     const device bfloat*   xn,
     const device uint32_t* down_w, const device bfloat* down_s, const device bfloat* down_b,
     const device uint32_t* inject_w, const device bfloat* inject_s, const device bfloat* inject_b,
     device bfloat* act, device bfloat* inj, threadgroup float* part,
-    uint active_rows, bool has_inject, uint tg, uint sg, uint lane
+    bool has_inject, uint tg, uint sg, uint lane
 ) {
     #pragma clang fp reassociate(off)
     constexpr uint K = HC_K, R_LOW = HC_LOWRANK, HC = HC_S;
@@ -209,23 +209,18 @@ static inline void hc_down_v5_rps2(
 
         #pragma unroll
         for (uint m = 0u; m < ROWS; ++m) {
-            if (EXACT || m < active_rows) {
-                const device bfloat* xp = xn + m * K + lane_x + k;
-                const float4 x0 = q4_ld_bf16x4(xp);
-                const float4 x1 = q4_ld_bf16x4(xp + 4u);
-                acc0[m] += dot(w0a, x0) + dot(w0b, x1);
-                acc1[m] += dot(w1a, x0) + dot(w1b, x1);
-            }
+            float4 x0, x1;
+            q4_ld_bf16x8(xn + m * K + lane_x + k, x0, x1);
+            acc0[m] += dot(w0a, x0) + dot(w0b, x1);
+            acc1[m] += dot(w1a, x0) + dot(w1b, x1);
         }
     }
     #pragma unroll
     for (uint m = 0u; m < ROWS; ++m) {
-        if (EXACT || m < active_rows) {
-            const float v0 = simd_sum(acc0[m]), v1 = simd_sum(acc1[m]);
-            if (lane == 0u) {
-                part[(ks * ROWS_PER_TG + rg * 2u + 0u) * ROWS + m] = v0;
-                part[(ks * ROWS_PER_TG + rg * 2u + 1u) * ROWS + m] = v1;
-            }
+        const float v0 = simd_sum(acc0[m]), v1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            part[(ks * ROWS_PER_TG + rg * 2u + 0u) * ROWS + m] = v0;
+            part[(ks * ROWS_PER_TG + rg * 2u + 1u) * ROWS + m] = v1;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -233,18 +228,16 @@ static inline void hc_down_v5_rps2(
     const uint tid = sg * 32u + lane;
     if (tid < ROWS_PER_TG * ROWS) {
         const uint r_loc = tid / ROWS, m = tid - r_loc * ROWS;
-        if (EXACT || m < active_rows) {
-            const float p0 = part[(0u * ROWS_PER_TG + r_loc) * ROWS + m];
-            const float p1 = part[(1u * ROWS_PER_TG + r_loc) * ROWS + m];
-            const float p2 = part[(2u * ROWS_PER_TG + r_loc) * ROWS + m];
-            const float p3 = part[(3u * ROWS_PER_TG + r_loc) * ROWS + m];
-            const float v = ((p0 + p1) + (p2 + p3)) * 0.25f;
-            if (is_down) {
-                act[m * R_LOW + tg * ROWS_PER_TG + r_loc] = bfloat(precise::divide(v, 1.0f + fast::exp(-v)));
-            } else {
-                const uint ir = (tg - N_DOWN_TGS) * ROWS_PER_TG + r_loc;
-                if (ir < HC) inj[m * HC + ir] = bfloat(precise::divide(2.0f, 1.0f + fast::exp(-v)));
-            }
+        const float p0 = part[(0u * ROWS_PER_TG + r_loc) * ROWS + m];
+        const float p1 = part[(1u * ROWS_PER_TG + r_loc) * ROWS + m];
+        const float p2 = part[(2u * ROWS_PER_TG + r_loc) * ROWS + m];
+        const float p3 = part[(3u * ROWS_PER_TG + r_loc) * ROWS + m];
+        const float v = ((p0 + p1) + (p2 + p3)) * 0.25f;
+        if (is_down) {
+            act[m * R_LOW + tg * ROWS_PER_TG + r_loc] = bfloat(precise::divide(v, 1.0f + fast::exp(-v)));
+        } else {
+            const uint ir = (tg - N_DOWN_TGS) * ROWS_PER_TG + r_loc;
+            if (ir < HC) inj[m * HC + ir] = bfloat(precise::divide(2.0f, 1.0f + fast::exp(-v)));
         }
     }
 }
@@ -269,10 +262,10 @@ kernel void qwen4_hc_down_v5_q8(
     threadgroup float tg_buf[64];
     const bool has_inject = (params.has_inject != 0u);
     const uint tg = tg_pos.y + tg_pos.x;
-    if (rows == 1u)      hc_down_v5_rps2<1u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, 1u, has_inject, tg, sg, lane);
-    else if (rows == 2u) hc_down_v5_rps2<2u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, 2u, has_inject, tg, sg, lane);
-    else if (rows == 3u) hc_down_v5_rps2<3u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, 3u, has_inject, tg, sg, lane);
-    else                 hc_down_v5_rps2<4u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, 4u, has_inject, tg, sg, lane);
+    if (rows == 1u)      hc_down_v5_rps2<1u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, has_inject, tg, sg, lane);
+    else if (rows == 2u) hc_down_v5_rps2<2u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, has_inject, tg, sg, lane);
+    else if (rows == 3u) hc_down_v5_rps2<3u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, has_inject, tg, sg, lane);
+    else                 hc_down_v5_rps2<4u>(xn, down_w, down_s, down_b, inject_w, inject_s, inject_b, act, inj, tg_buf, has_inject, tg, sg, lane);
 }
 
 // Split-K (K_SPLIT=16) BN=32 BK=64 half8x8 MMA down projection:

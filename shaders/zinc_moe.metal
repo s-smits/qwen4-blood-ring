@@ -19,12 +19,6 @@ constant constexpr uint ZN_FLAG_SKIP_SHGATE     = 1u << 4u;
 // File-Local Helpers (all prefixed zn_)
 // ============================================================================
 
-static inline bfloat zn_bf16_swiglu(float g, float u) {
-    const float gr = float(bfloat(g));
-    const float ur = float(bfloat(u));
-    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
-}
-
 static inline bfloat zn_prefill_swiglu(float g, float u) {
     return bfloat(float(q4_silu_bf16(bfloat(g))) * float(bfloat(u)));
 }
@@ -163,18 +157,6 @@ static inline void zn_rtr_dispatch_t(
     }
 }
 
-static inline float zn_load16_swar_u4(const device bfloat* x, thread float4* xv) {
-    #pragma clang fp reassociate(off)
-    const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
-    const uint4 r0 = x8[0], r1 = x8[1];
-    q4_uint4_to_f32x2(r0, xv[0], xv[1]);
-    q4_uint4_to_f32x2(r1, xv[2], xv[3]);
-    float s = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) s += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
-    return s;
-}
-
 static inline float zn_load16_packed_u4(const device bfloat* x, thread ushort4* h) {
     #pragma clang fp reassociate(off)
     const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
@@ -190,18 +172,6 @@ static inline float zn_load16_packed_u4(const device bfloat* x, thread ushort4* 
         s += (v.x + v.y) + (v.z + v.w);
     }
     return s;
-}
-
-static inline float zn_dot16_from_q(const thread half4* q, const thread float4* xv, float2 sb, float sx) {
-    float acc = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        acc = fma(float(q[i].x), xv[i].x, acc);
-        acc = fma(float(q[i].y), xv[i].y, acc);
-        acc = fma(float(q[i].z), xv[i].z, acc);
-        acc = fma(float(q[i].w), xv[i].w, acc);
-    }
-    return fma(sb.x, acc, sb.y * sx);
 }
 
 // 2x-rate Apple7 FP16-pipe Q4x32 dequant (sc*64 keeps small Q4 scales out of FP16 subnormals).
@@ -375,17 +345,6 @@ static inline void zn_grouped_mma_run(
         else                 zn_grouped_mma_tile<4u, K_STEPS, IS_GU>(smem, X_in, sorted_ts, w4_ptr, meta, first_group, out_buf, pos, cnt_tile, row_base, sg, tid);
         if (pos + 32u < end) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-}
-
-static inline float zn_prefill_dot16(uint2 p, const thread float* xt, float2 sb, float sx) {
-    const ushort4 codes = as_type<ushort4>(p);
-    float d = 0.0f;
-    #pragma unroll
-    for (uint j = 0u; j < 4u; ++j) {
-        d += xt[4u * j] * (codes[j] & 15u) + xt[4u * j + 1u] * (codes[j] & 240u)
-           + xt[4u * j + 2u] * (codes[j] & 3840u) + xt[4u * j + 3u] * (codes[j] & 61440u);
-    }
-    return fma(sb.x, d, sx * sb.y);
 }
 
 // ============================================================================
@@ -791,8 +750,8 @@ static inline void zn_gu_pairs_2rows(
         const float2 sbg0 = gate_meta.load(so0), sbu0 = up_meta.load(so0);
         const float2 sbg1 = gate_meta.load(so1), sbu1 = up_meta.load(so1);
         float4 xt0[4], xt1[4];
-        const float s0 = zn_load16_swar_u4(x0p + kb * 512u, xt0);
-        const float s1 = PAIRED ? zn_load16_swar_u4(x1p + kb * 512u, xt1) : 0.0f;
+        const float s0 = q4_q4_load16_swar(x0p + kb * 512u, xt0);
+        const float s1 = PAIRED ? q4_q4_load16_swar(x1p + kb * 512u, xt1) : 0.0f;
         if (PAIRED) {
             q4_q4_dot16_x2_swar(wg0, xt0, s0, xt1, s1, sbg0, g0_0, g0_1);
             q4_q4_dot16_x2_swar(wu0, xt0, s0, xt1, s1, sbu0, u0_0, u0_1);
@@ -811,12 +770,12 @@ static inline void zn_gu_pairs_2rows(
     }
     if (lane == 0u) {
         const ulong ob0 = ulong(ts) * Q4_MOE_INTER + row0;
-        H[ob0] = zn_bf16_swiglu(g0_0, u0_0);
-        H[ob0 + 1u] = zn_bf16_swiglu(g1_0, u1_0);
+        H[ob0] = q4_bf16_swiglu(g0_0, u0_0);
+        H[ob0 + 1u] = q4_bf16_swiglu(g1_0, u1_0);
         if (PAIRED) {
             const ulong ob1 = ulong(ts + 8u) * Q4_MOE_INTER + row0;
-            H[ob1] = zn_bf16_swiglu(g0_1, u0_1);
-            H[ob1 + 1u] = zn_bf16_swiglu(g1_1, u1_1);
+            H[ob1] = q4_bf16_swiglu(g0_1, u0_1);
+            H[ob1 + 1u] = q4_bf16_swiglu(g1_1, u1_1);
         }
     }
 }
@@ -886,7 +845,7 @@ kernel void qwen4_zinc_v3_down_pairs(
     threadgroup float part[2][8][RPS + 1u];
 
     float4 xt0[4];
-    const float sx0 = zn_load16_swar_u4(H + ulong(t0 * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt0);
+    const float sx0 = q4_q4_load16_swar(H + ulong(t0 * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt0);
     const float sc0 = scores[t0 * 8u + slot];
     const ulong base0 = ulong(inds[t0 * 8u + slot]) * Q4_HIDDEN_SIZE + row0;
 
@@ -894,7 +853,7 @@ kernel void qwen4_zinc_v3_down_pairs(
         zn_down_rows_single(Wd2, down_meta, base0, xt0, sx0, sc0, g, lane, part[0][slot]);
     } else {
         float4 xt1[4];
-        const float sx1 = zn_load16_swar_u4(H + ulong((t0 + 1u) * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt1);
+        const float sx1 = q4_q4_load16_swar(H + ulong((t0 + 1u) * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt1);
         const float sc1 = scores[(t0 + 1u) * 8u + slot];
         const uint mask = pair_masks[pair];
         const uint dst = (params.flags & Q4_INDEPENDENT_ROWS) ? (mask >> (8u + 3u * slot)) & 7u : slot;
@@ -1118,7 +1077,7 @@ static inline void zn_prefill_gu_block(
         }
         if (MAX_C == 1u) {
             float4 xt[4];
-            const float sx = zn_load16_swar_u4(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt);
+            const float sx = q4_q4_load16_swar(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt);
             #pragma unroll
             for (uint rr = 0u; rr < ROWS; ++rr) {
                 g[rr][0] += q4_q4_dot16_swar(wgv[rr], xt, sbg[rr], sx);
@@ -1126,8 +1085,8 @@ static inline void zn_prefill_gu_block(
             }
         } else if (MAX_C == 2u) {
             float4 xt0[4], xt1[4];
-            const float s0 = zn_load16_swar_u4(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt0);
-            const float s1 = zn_load16_swar_u4(X + ulong(ts[1] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt1);
+            const float s0 = q4_q4_load16_swar(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt0);
+            const float s1 = q4_q4_load16_swar(X + ulong(ts[1] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt1);
             #pragma unroll
             for (uint rr = 0u; rr < ROWS; ++rr) {
                 q4_q4_dot16_x2_swar(wgv[rr], xt0, s0, xt1, s1, sbg[rr], g[rr][0], g[rr][1]);
@@ -1187,78 +1146,24 @@ static inline void zn_prefill_gu_block(
     }
 }
 
-kernel void qwen4_moe_prefill_gu_q4(
-    const device bfloat* X [[buffer(0)]], const device uint32_t* inds [[buffer(1)]],
-    const device uint32_t* Wg [[buffer(2)]], const device bfloat* Sg [[buffer(3)]], const device bfloat* Bg [[buffer(4)]],
-    const device uint32_t* Wu [[buffer(5)]], const device bfloat* Su [[buffer(6)]], const device bfloat* Bu [[buffer(7)]],
-    device bfloat* H [[buffer(8)]], constant ZincParams& params [[buffer(9)]],
-    uint3 tgpig [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    const uint row0 = tgpig.x * 4u + sg * 2u, ts = tgpig.y;
-    if ((ts >> 3u) >= params.num_tokens || row0 >= Q4_MOE_INTER) return;
-    const uint ts_arr[1] = { ts };
-    zn_prefill_gu_block<2u, 1u>(
-        X, reinterpret_cast<const device uint2*>(Wg), reinterpret_cast<const device uint2*>(Wu),
-        Q4Affine{Sg, Bg, q4_packed(params.flags, Q4_GATE)}, Q4Affine{Su, Bu, q4_packed(params.flags, Q4_UP)},
-        H, inds[ts], row0, ts_arr, 1u, lane);
-}
-
-kernel void qwen4_moe_prefill_down_q4(
-    const device bfloat* H [[buffer(0)]], const device uint32_t* inds [[buffer(1)]],
-    const device float* scores [[buffer(2)]],
-    const device uint32_t* Wd [[buffer(3)]], const device bfloat* Sd [[buffer(4)]], const device bfloat* Bd [[buffer(5)]],
-    const device bfloat* shared_y [[buffer(6)]], const device float* shgate [[buffer(7)]],
-    device bfloat* Y [[buffer(8)]], constant ZincParams& params [[buffer(9)]],
-    uint3 tgpig [[threadgroup_position_in_grid]], uint slot [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    constexpr uint RPS = 16u;
-    const uint row0 = tgpig.x * RPS, tok = tgpig.y;
-    if (tok >= params.num_tokens || row0 >= Q4_HIDDEN_SIZE) return;
-
-    const Q4Affine down_meta{Sd, Bd, q4_packed(params.flags, Q4_DOWN)};
-    const uint g = lane >> 2u, ts = tok * 8u + slot;
-    const device uint2* Wd2 = reinterpret_cast<const device uint2*>(Wd);
-    threadgroup float part[8][RPS];
-
-    float xt[16];
-    const float sx = q4_q4_load16(H + ulong(ts) * Q4_MOE_INTER + lane * 16u, xt);
-    const uint exp_id = inds[ts];
-    const float sc = scores[ts];
-    for (uint r = 0u; r < RPS; ++r) {
-        const ulong ri = ulong(exp_id) * Q4_HIDDEN_SIZE + (row0 + r);
-        const float d = simd_sum(zn_prefill_dot16(Wd2[ri * 32ul + lane], xt, down_meta.load(ri * 8ul + g), sx));
-        if (lane == 0u) part[slot][r] = float(bfloat(d)) * sc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (slot == 0u && lane < RPS) {
-        bfloat routed = bfloat(0.0f);
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) routed = bfloat(float(routed) + float(bfloat(part[j][lane])));
-        float tot = float(routed);
-        const ulong y_idx = ulong(tok) * Q4_HIDDEN_SIZE + row0 + lane;
-        if ((params.flags & ZN_FLAG_ADD_SHARED) != 0u) {
-            tot += ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u)
-                ? float(shared_y[y_idx])
-                : float(bfloat(shgate[tok] * float(shared_y[y_idx])));
-        }
-        Y[y_idx] = bfloat(tot);
-    }
-}
-
 kernel void qwen4_moe_add_shared_bf16(
     const device bfloat* Y_routed [[buffer(0)]], const device bfloat* shared_y [[buffer(1)]],
     const device float* shgate [[buffer(2)]], device bfloat* Y_out [[buffer(3)]],
     constant ZincParams& params [[buffer(4)]],
     uint3 tgpig [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    const uint tok = tgpig.y, col4 = tgpig.x * 256u + tid;
-    if (tok >= params.num_tokens || col4 >= 512u) return;
-    const ulong off = ulong(tok) * Q4_HIDDEN_SIZE + ulong(col4) * 4ul;
-    const float4 yr = q4_ld_bf16x4(Y_routed + off), sy = q4_ld_bf16x4(shared_y + off);
-    q4_st_bf16x4(Y_out + off, ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u) ? (yr + sy) : fma(shgate[tok], sy, yr));
+    const uint tok = tgpig.y, col8 = tgpig.x * 128u + tid;
+    if (tok >= params.num_tokens || col8 >= 256u) return;
+    const ulong off = ulong(tok) * Q4_HIDDEN_SIZE + ulong(col8) * 8ul;
+    float4 yr0, yr1, sy0, sy1;
+    q4_ld_bf16x8(Y_routed + off, yr0, yr1);
+    q4_ld_bf16x8(shared_y + off, sy0, sy1);
+    if ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u) {
+        q4_st_bf16x8(Y_out + off, yr0 + sy0, yr1 + sy1);
+    } else {
+        const float g = shgate[tok];
+        q4_st_bf16x8(Y_out + off, fma(g, sy0, yr0), fma(g, sy1, yr1));
+    }
 }
 
 // ============================================================================
@@ -1427,22 +1332,32 @@ kernel void qwen4_moe_prefill_reduce_bf16(
     device bfloat* Y [[buffer(4)]], constant ZincParams& params [[buffer(5)]],
     uint3 tgpig [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    const uint tok = tgpig.y, col4 = tgpig.x * 256u + tid;
-    if (tok >= params.num_tokens || col4 >= 512u) return;
-    const ulong col_off = ulong(col4) * 4ul, base_ts = ulong(tok) * 8ul;
-    bfloat4 routed = bfloat4(float4(0.0f));
+    const uint tok = tgpig.y, col8 = tgpig.x * 128u + tid;
+    if (tok >= params.num_tokens || col8 >= 256u) return;
+    const ulong col_off = ulong(col8) * 8ul, base_ts = ulong(tok) * 8ul;
+    bfloat4 r0 = bfloat4(float4(0.0f)), r1 = bfloat4(float4(0.0f));
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
-        const float4 y = q4_ld_bf16x4(D_part + (base_ts + j) * Q4_HIDDEN_SIZE + col_off);
-        routed = bfloat4(float4(routed) + float4(bfloat4(y * scores[tok * 8u + j])));
+        float4 y0, y1;
+        q4_ld_bf16x8(D_part + (base_ts + j) * Q4_HIDDEN_SIZE + col_off, y0, y1);
+        const float sc = scores[tok * 8u + j];
+        r0 = bfloat4(float4(r0) + float4(bfloat4(y0 * sc)));
+        r1 = bfloat4(float4(r1) + float4(bfloat4(y1 * sc)));
     }
-    float4 tot = float4(routed);
+    float4 t0 = float4(r0), t1 = float4(r1);
     const ulong y_off = ulong(tok) * Q4_HIDDEN_SIZE + col_off;
     if ((params.flags & ZN_FLAG_ADD_SHARED) != 0u) {
-        const float4 sy = q4_ld_bf16x4(shared_y + y_off);
-        tot += ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u) ? sy : float4(bfloat4(shgate[tok] * sy));
+        float4 sy0, sy1;
+        q4_ld_bf16x8(shared_y + y_off, sy0, sy1);
+        if ((params.flags & ZN_FLAG_SHARED_PREGATED) != 0u) {
+            t0 += sy0; t1 += sy1;
+        } else {
+            const float g = shgate[tok];
+            t0 += float4(bfloat4(g * sy0));
+            t1 += float4(bfloat4(g * sy1));
+        }
     }
-    q4_st_bf16x4(Y + y_off, tot);
+    q4_st_bf16x8(Y + y_off, t0, t1);
 }
 
 kernel void qwen4_moe_prefill_gu_qmv_q4(

@@ -4,7 +4,7 @@ namespace qwen4_model
 // Embed, PLE, MTP Input Fusion & 248k Argmax Dispatchers (`shaders/embed_ple_mtp.metal`)
 // ============================================================================
 
-/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (17 kernels).
+/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (18 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
     [
         "qwen4_ane_layout",
@@ -13,6 +13,7 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_ple_gate_and_gv",
         "qwen4_ple_depthwise_conv1d",
         "qwen4_mtp_fuse_add",
+        "qwen4_gather_last_rows",
         "qwen4_argmax_bf16_248k_stage1",
         "qwen4_argmax_bf16_248k_stage2",
         "qwen4_argmax_bf16_248k",
@@ -184,8 +185,16 @@ priv fn ple_encode_proj_and_gate(
     let key_raw = scratch.alloc(ch_bytes)?
     let values = scratch.alloc(n_u64 * hidden_size.to_u64() * 2u64)?
 
-    encode_qlinear(mut cmd, ctx, ple_w.key_proj, ple_emb_buf, key_raw, n_tokens)?
-    encode_qlinear(mut cmd, ctx, ple_w.value_proj, ple_emb_buf, values, n_tokens)?
+    if ple_w.key_proj.bits == 8u32 && ple_w.key_proj.gs == 64u32
+        && ple_w.value_proj.bits == 8u32 && ple_w.value_proj.gs == 64u32
+        && ple_w.key_proj.k == ple_w.value_proj.k && !ple_w.key_proj.affine24 && !ple_w.value_proj.affine24
+    {
+        let empty = QLinearWeights { n: 0u32, ..ple_w.key_proj }
+        encode_qlinear_fused4_split(mut cmd, ctx, ple_w.key_proj, ple_w.value_proj, empty, empty, ple_emb_buf, key_raw, values, values, values, n_tokens)?
+    } else {
+        encode_qlinear(mut cmd, ctx, ple_w.key_proj, ple_emb_buf, key_raw, n_tokens)?
+        encode_qlinear(mut cmd, ctx, ple_w.value_proj, ple_emb_buf, values, n_tokens)?
+    }
 
     epm_tg(
         mut cmd, ctx, "qwen4_ple_gate_and_gv",
@@ -210,6 +219,20 @@ priv fn ple_dispatch_conv(
         params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), if has_cache { 1u32 } else { 0u32 }, 1u32, 0u32]),
         channels.to_u64(), seq_len.to_u64(), batch.to_u64(),
     )?
+}
+
+priv fn ple_dispatch_conv_inplace_bufs(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, ple_w: PleLayerWeights,
+    h_buf: qwen4_metal.BufferRef, gv_buf: qwen4_metal.BufferRef, normed_buf: qwen4_metal.BufferRef,
+    cs: [qwen4_metal.BufferRef; 4], scis: [qwen4_metal.BufferRef; 4],
+    batch: u32, seq_len: u32, mask: u32,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let channels = ple_w.key_proj.n
+    cmd.set_pso(ctx, "qwen4_ple_depthwise_conv1d")?
+    cmd.set_bufs(0u64, [h_buf, gv_buf, normed_buf, ple_w.conv1d_w, cs[0u64], cs[0u64]])?
+    cmd.set_bytes(6u64, params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), mask, 1u32, 0u32]))?
+    cmd.set_bufs(7u64, [cs[1u64], cs[2u64], cs[3u64], scis[0u64], scis[1u64], scis[2u64], scis[3u64]])?
+    cmd.dispatch_threads(channels.to_u64(), 1u64, batch.to_u64(), min_u64(256u64, channels.to_u64()), 1u64, 1u64)?
 }
 
 priv fn ple_capture_spec_slice(
@@ -237,6 +260,20 @@ pub fn encode_ple_layer_ex(
     let (gv_buf, normed_buf) = ple_encode_proj_and_gate(
         mut cmd, ctx, mut scratch, ple_w, h_buf, ple_emb_buf, seq_len, ones_centered, eps,
     )?
+    if seq_len <= 8u32 && ple_cache.state_len == 9u32 && PLE_CONV_KERNEL == 4u64 && PLE_CONV_DILATION == 3u64 {
+        let c0 = ple_cache.conv_cache.as_ref()
+        let cs: [qwen4_metal.BufferRef; 4] = [c0; 4]
+        let scis: [qwen4_metal.BufferRef; 4] = [c0; 4]
+        let mask = 0x10u32 | if ple_cache.has_conv_state { 1u32 } else { 0u32 }
+        let seq_bytes = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
+        if capture_spec && seq_len > 1u32 && ple_cache.spec_conv_inputs is .Some(sci) && seq_bytes <= sci.len {
+            scis[0u64] = sci.as_ref()
+            mask = mask | 0x100u32
+        }
+        ple_dispatch_conv_inplace_bufs(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, cs, scis, 1u32, seq_len, mask)?
+        ple_cache.has_conv_state = true
+        return
+    }
     if capture_spec && seq_len > 1u32 {
         ple_capture_spec_slice(mut cmd, ple_cache, normed_buf, seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64)?
     }
@@ -268,6 +305,33 @@ pub fn encode_ple_layer_batched(
     let (gv_buf, normed_buf) = ple_encode_proj_and_gate(
         mut cmd, ctx, mut scratch, ple_w, h_buf, ple_emb_buf, batch * seq_len, ones_centered, eps,
     )?
+    if b_u64 <= 4u64 && seq_len <= 8u32 && ple_caches[0u64].state_len == 9u32 && PLE_CONV_KERNEL == 4u64 && PLE_CONV_DILATION == 3u64 {
+        let all_ok = true
+        for b in 0u64..b_u64 {
+            if ple_caches[b].state_len != 9u32 { all_ok = false }
+            for j in 0u64..b {
+                if ple_caches[b].conv_cache.handle == ple_caches[j].conv_cache.handle { all_ok = false }
+            }
+        }
+        if all_ok {
+            let seq_bytes = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
+            let c0 = ple_caches[0u64].conv_cache.as_ref()
+            let cs: [qwen4_metal.BufferRef; 4] = [c0; 4]
+            let scis: [qwen4_metal.BufferRef; 4] = [c0; 4]
+            let mask = 0x10u32
+            for b in 0u64..b_u64 {
+                cs[b] = ple_caches[b].conv_cache.as_ref()
+                if ple_caches[b].has_conv_state { mask = mask | (1u32 << b.to_u32()) }
+                if capture_spec && seq_len > 1u32 && ple_caches[b].spec_conv_inputs is .Some(sci) && seq_bytes <= sci.len {
+                    scis[b] = sci.as_ref()
+                    mask = mask | (1u32 << (8u32 + b.to_u32()))
+                }
+                ple_caches[b].has_conv_state = true
+            }
+            ple_dispatch_conv_inplace_bufs(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, cs, scis, batch, seq_len, mask)?
+            return
+        }
+    }
     if capture_spec && seq_len > 1u32 {
         let seq_bytes = seq_len.to_u64() * ple_w.key_proj.n.to_u64() * 2u64
         for b in 0u64..b_u64 {
@@ -310,15 +374,57 @@ pub fn encode_mtp_fuse_inputs_ex(
     let proj_e = scratch.alloc(rows_u64 * d_u64 * 2u64)?
     let norm_h = scratch.alloc(rows_u64 * stream_w.to_u64() * 2u64)?
 
-    encode_rmsnorm_bf16(mut cmd, ctx, embed_buf, mtp_w.pre_fc_norm_embed, norm_e, rows, d, 1u32, ones_centered, eps)?
-    encode_qlinear(mut cmd, ctx, mtp_w.fc_embed, norm_e, proj_e, rows)?
-    encode_rmsnorm_bf16(mut cmd, ctx, hidden_buf, mtp_w.pre_fc_norm_hidden, norm_h, rows, stream_w, 1u32, ones_centered, eps)?
-    encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp_out, rows * hc)?
+    cmd.begin_concurrent_group()?
+    let norm_res = try {
+        encode_rmsnorm_bf16(mut cmd, ctx, embed_buf, mtp_w.pre_fc_norm_embed, norm_e, rows, d, 1u32, ones_centered, eps)?
+        encode_rmsnorm_bf16(mut cmd, ctx, hidden_buf, mtp_w.pre_fc_norm_hidden, norm_h, rows, stream_w, 1u32, ones_centered, eps)?
+    }
+    cmd.end_concurrent_group()
+    norm_res?
 
+    cmd.begin_concurrent_group()?
+    let fc_res = try {
+        encode_qlinear(mut cmd, ctx, mtp_w.fc_embed, norm_e, proj_e, rows)?
+        encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp_out, rows * hc)?
+    }
+    cmd.end_concurrent_group()
+    fc_res?
+
+    let fuse_gx = if (d & 7u32) == 0u32 && hc == 4u32 { d_u64 / 8u64 } else { ceil_div_u64(d_u64, 4u64) }
     epm_threads(
         mut cmd, ctx, "qwen4_mtp_fuse_add", [proj_e, h_mtp_out, h_mtp_out],
-        params_16([rows, d, hc, 0u32]), ceil_div_u64(d_u64, 4u64), rows_u64, 1u64,
+        params_16([rows, d, hc, 0u32]), fuse_gx, rows_u64, 1u64,
     )?
+}
+
+/// Zero-blit 128-bit compute row gather: copies `src_rows.len()` rows of `row_elems` BF16 elements
+/// from `src[src_rows[i]]` into contiguous `dst[i]` inside the active compute encoder.
+pub fn encode_gather_last_rows(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    src: qwen4_metal.BufferRef, dst: qwen4_metal.BufferRef,
+    row_elems: u32, src_rows: [u32],
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let b_u64 = src_rows.len()
+    if b_u64 == 0u64 || row_elems == 0u32 { return }
+    let row_bytes = row_elems.to_u64() * 2u64
+    let gx = if (row_elems & 7u32) == 0u32 { (row_elems >> 3u32).to_u64() }
+        else if (row_elems & 3u32) == 0u32 { (row_elems >> 2u32).to_u64() }
+        else { row_elems.to_u64() }
+    let done = 0u64
+    while done < b_u64 {
+        let chunk = min_u64(4u64, b_u64 - done)
+        let s0 = src_rows[done]
+        let s1 = if chunk > 1u64 { src_rows[done + 1u64] } else { 0u32 }
+        let s2 = if chunk > 2u64 { src_rows[done + 2u64] } else { 0u32 }
+        let s3 = if chunk > 3u64 { src_rows[done + 3u64] } else { 0u32 }
+        epm_threads(
+            mut cmd, ctx, "qwen4_gather_last_rows",
+            [src, dst.slice(done * row_bytes, chunk * row_bytes)],
+            params_32([chunk.to_u32(), row_elems, s0, s1, s2, s3, 0u32, 0u32]),
+            gx, chunk, 1u64,
+        )?
+        done += chunk
+    }
 }
 
 // ============================================================================
@@ -1140,5 +1246,170 @@ test "live metal GPU: Wave-16 K=2048 MSB-4 uint4 & Q6 shortlist greedy parity (M
         let tout: [i32; 2] = [-1i32; 2]
         sl_ids.read_i32_slice(0u64, mut tout)?
         assert tout[0u64] == 25i32 && tout[1u64] == 25i32
+    }
+}
+
+test "live metal GPU: Wave-18 PLE fused key/value proj + zero-blit inplace batched conv1d parity (B=1,2,4 x L=4,5 + capture_spec)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+
+        let d = 128u32
+        let sw = 512u32
+        let sw_u64 = sw.to_u64()
+        let d_u64 = d.to_u64()
+        let kw = (d / 4u32).to_u64()
+        let kg = (d / 64u32).to_u64()
+        let kpw = ctx.alloc_shared(sw_u64 * kw * 4u64)?; let kps = ctx.alloc_shared(sw_u64 * kg * 2u64)?; let kpb = ctx.alloc_shared(sw_u64 * kg * 2u64)?
+        let vpw = ctx.alloc_shared(d_u64 * kw * 4u64)?; let vps = ctx.alloc_shared(d_u64 * kg * 2u64)?; let vpb = ctx.alloc_shared(d_u64 * kg * 2u64)?
+        let nq = ctx.alloc_shared(sw_u64 * 2u64)?; let nk = ctx.alloc_shared(sw_u64 * 2u64)?; let nc = ctx.alloc_shared(sw_u64 * 2u64)?
+        let cw = ctx.alloc_shared(sw_u64 * 4u64 * 2u64)?
+        defer {
+            kpw.free(); kps.free(); kpb.free(); vpw.free(); vps.free(); vpb.free()
+            nq.free(); nk.free(); nc.free(); cw.free()
+        }
+
+        let st = 0x18AB_CDEF_0123_4567u64
+        for r in 0u64..sw_u64 {
+            let rw = Vec.with_capacity<i32>(kw); for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
+            let rs = Vec.with_capacity<u16>(kg); let rb = Vec.with_capacity<u16>(kg)
+            for _ in 0u64..kg {
+                let v = epm_test_lcg(mut st)
+                rs.push(f32_to_bf16_rne((((v >> 40u64) & 31u64).to_f32() + 1.0f32) * 0.0002f32))
+                rb.push(f32_to_bf16_rne((((v >> 32u64) & 31u64).to_f32() - 16.0f32) * 0.002f32))
+            }
+            kpw.write_i32_slice(r * kw * 4u64, rw.view_of())?; kps.write_u16_slice(r * kg * 2u64, rs.view_of())?; kpb.write_u16_slice(r * kg * 2u64, rb.view_of())?
+            if r < d_u64 {
+                vpw.write_i32_slice(r * kw * 4u64, rw.view_of())?; vps.write_u16_slice(r * kg * 2u64, rs.view_of())?; vpb.write_u16_slice(r * kg * 2u64, rb.view_of())?
+            }
+        }
+        let n_h = Vec.with_capacity<u16>(sw_u64)
+        for _ in 0u64..sw_u64 { n_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.01f32)) }
+        nq.write_u16_slice(0u64, n_h.view_of())?; nk.write_u16_slice(0u64, n_h.view_of())?; nc.write_u16_slice(0u64, n_h.view_of())?
+        let cw_h = Vec.with_capacity<u16>(sw_u64 * 4u64)
+        for _ in 0u64..(sw_u64 * 4u64) { cw_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.02f32)) }
+        cw.write_u16_slice(0u64, cw_h.view_of())?
+
+        let ple_w = PleLayerWeights {
+            key_proj: QLinearWeights { w: kpw.as_ref(), s: kps.as_ref(), b: kpb.as_ref(), n: sw, k: d, bits: 8u32, gs: 64u32 },
+            value_proj: QLinearWeights { w: vpw.as_ref(), s: vps.as_ref(), b: vpb.as_ref(), n: d, k: d, bits: 8u32, gs: 64u32 },
+            norm_key: nk.as_ref(), norm_query: nq.as_ref(), norm_conv: nc.as_ref(), conv1d_w: cw.as_ref(),
+        }
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8u64 * 1024u64 * 1024u64)?; defer scratch.free()
+
+        let cases: [(u32, u32); 3] = [(1u32, 4u32), (2u32, 5u32), (4u32, 3u32)]
+        for (batch, seq_len) in cases {
+            let b_u64 = batch.to_u64(); let l_u64 = seq_len.to_u64(); let tot = b_u64 * l_u64
+            let h_ref = ctx.alloc_shared(tot * sw_u64 * 2u64)?; let h_got = ctx.alloc_shared(tot * sw_u64 * 2u64)?
+            let emb = ctx.alloc_shared(tot * d_u64 * 2u64)?
+            defer { h_ref.free(); h_got.free(); emb.free() }
+            let h_init = Vec.with_capacity<u16>(tot * sw_u64)
+            for _ in 0u64..(tot * sw_u64) { h_init.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 127u64).to_f32() - 64.0f32) * 0.015f32)) }
+            let e_init = Vec.with_capacity<u16>(tot * d_u64)
+            for _ in 0u64..(tot * d_u64) { e_init.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 127u64).to_f32() - 64.0f32) * 0.015f32)) }
+            h_ref.write_u16_slice(0u64, h_init.view_of())?; h_got.write_u16_slice(0u64, h_init.view_of())?
+            emb.write_u16_slice(0u64, e_init.view_of())?
+
+            let ref_cs = Vec.with_capacity<PleConvCache>(b_u64)
+            let got_cs = Vec.with_capacity<PleConvCache>(b_u64)
+            for b in 0u64..b_u64 {
+                let rc = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
+                let gc = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
+                gc.ensure_rollback_buffers(ctx)?
+                // Mix cold (has_conv_state=false on even lanes) and warm (has_conv_state=true on odd lanes) caches.
+                if (b & 1u64) == 1u64 {
+                    let seed_c = Vec.with_capacity<u16>(9u64 * sw_u64)
+                    for _ in 0u64..(9u64 * sw_u64) { seed_c.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.02f32)) }
+                    rc.conv_cache.write_u16_slice(0u64, seed_c.view_of())?; rc.has_conv_state = true
+                    gc.conv_cache.write_u16_slice(0u64, seed_c.view_of())?; gc.has_conv_state = true
+                }
+                ref_cs.push(move rc); got_cs.push(move gc)
+            }
+            defer { for c in move ref_cs { c.free() }; for c in move got_cs { c.free() } }
+
+            // Reference: exact same fused proj+gate followed by legacy L=1 step-by-step ple_dispatch_conv
+            // (verifies 0-ULP bit-exact parity of the zero-blit inplace multi-step conv1d kernel + spec capture).
+            let cr = ctx.begin_batch()?
+            let (gv_r, nrm_r) = ple_encode_proj_and_gate(mut cr, ctx, mut scratch, ple_w, h_ref.as_ref(), emb.as_ref(), (batch * seq_len), false, RMS_NORM_EPS)?
+            let row_bytes = sw_u64 * 2u64
+            for b in 0u64..b_u64 {
+                for t in 0u64..l_u64 {
+                    let row = b * l_u64 + t
+                    ple_dispatch_conv(
+                        mut cr, ctx, ple_w,
+                        h_ref.slice(row * row_bytes, row_bytes),
+                        gv_r.slice(row * row_bytes, row_bytes),
+                        nrm_r.slice(row * row_bytes, row_bytes),
+                        ref_cs[b].conv_cache.as_ref(), ref_cs[b].conv_cache.as_ref(),
+                        1u32, 1u32, ref_cs[b].has_conv_state,
+                    )?
+                    ref_cs[b].has_conv_state = true
+                }
+            }
+            let _ = cr.commit_and_wait()?
+            scratch.reset()
+
+            // Test: zero-blit inplace batched path on concurrent encoder with capture_spec=true
+            let cg = ctx.begin_batch_concurrent()?; cg.auto_barrier = true
+            encode_ple_layer_batched(mut cg, ctx, mut scratch, ple_w, mut got_cs.view_of_mut(), h_got.as_ref(), emb.as_ref(), seq_len, false, RMS_NORM_EPS, true)?
+            assert scratch.offset == 0u64
+            let _ = cg.commit_and_wait()?
+
+            let hr = Vec.filled<u16>(tot * sw_u64, 0u16); let hg = Vec.filled<u16>(tot * sw_u64, 0u16)
+            h_ref.read_u16_slice(0u64, mut hr)?; h_got.read_u16_slice(0u64, mut hg)?
+            assert hr == hg
+            for b in 0u64..b_u64 {
+                assert got_cs[b].has_conv_state
+                let cr_v = Vec.filled<u16>(9u64 * sw_u64, 0u16); let cg_v = Vec.filled<u16>(9u64 * sw_u64, 0u16)
+                ref_cs[b].conv_cache.read_u16_slice(0u64, mut cr_v)?; got_cs[b].conv_cache.read_u16_slice(0u64, mut cg_v)?
+                assert cr_v == cg_v
+                // Verify captured spec_conv_inputs matches the tail L rows of conv_cache bit-for-bit!
+                if got_cs[b].spec_conv_inputs is .Some(sci) {
+                    let sci_v = Vec.filled<u16>(l_u64 * sw_u64, 0u16)
+                    sci.read_u16_slice(0u64, mut sci_v)?
+                    let tail_start = (9u64 - l_u64) * sw_u64
+                    for i in 0u64..(l_u64 * sw_u64) {
+                        assert sci_v[i] == cg_v[tail_start + i]
+                    }
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "live metal GPU: Wave-18b qwen4_gather_last_rows (uint4, ushort4, scalar, B=1..4 ragged)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [embed_ple_mtp_kernel_names()])?
+
+        let cases: [u32; 3] = [2048u32, 4u32, 10u32]
+        let src_rows: [u32; 4] = [3u32, 0u32, 7u32, 5u32]
+        for cols in cases {
+            let c_u64 = cols.to_u64()
+            let src = ctx.alloc_shared(8u64 * c_u64 * 2u64)?
+            let dst = ctx.alloc_shared(4u64 * c_u64 * 2u64)?
+            defer { src.free(); dst.free() }
+            let sh = Vec.with_capacity<u16>(8u64 * c_u64)
+            for r in 0u64..8u64 {
+                for c in 0u64..c_u64 { sh.push(((r * 1024u64 + c + 17u64) & 0xFFFFu64).to_u16()) }
+            }
+            src.write_u16_slice(0u64, sh.view_of())?
+            dst.zero_cpu()
+
+            let cmd = ctx.begin_batch_concurrent()?; cmd.auto_barrier = true
+            encode_gather_last_rows(mut cmd, ctx, src.as_ref(), dst.as_ref(), cols, src_rows)?
+            let _ = cmd.commit_and_wait()?
+
+            let got = Vec.filled<u16>(4u64 * c_u64, 0u16)
+            dst.read_u16_slice(0u64, mut got)?
+            for b in 0u64..4u64 {
+                let sr = src_rows[b].to_u64()
+                for c in 0u64..c_u64 {
+                    assert got[b * c_u64 + c] == sh[sr * c_u64 + c]
+                }
+            }
+        }
     }
 }
