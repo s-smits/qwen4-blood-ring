@@ -1215,8 +1215,10 @@ static inline void qsa_sdpa_mma64_impl(
 }
 
 // ============================================================================
-// 6b. Pure-FP32 Direct Split-K P1 with Multi-Row KV Reuse (R = 1, 2, 3, 4)
+// 6b. Pure-FP32 Direct Split-K P1 with Multi-Row KV Reuse (R = 1, 2)
 //     Static 16 KiB tg_mem[4096] (2 TGs/core on Apple7); BF16/Q8/Q4/Q84/TQ4.
+//     Capped at R <= 2 so o_frag[R][4] + s_acc[R] stays register-clean with
+//     zero stack spills and zero global Q reloads across KV tiles.
 // ============================================================================
 
 template <uint R, uint K_BITS, uint V_BITS, bool IS_TQ4 = false>
@@ -1227,8 +1229,7 @@ static inline void qsa_direct_sdpa_p1_impl(
 ) {
     #pragma clang fp contract(off)
     constexpr uint D = Q4_QSA_D, GQA = Q4_QSA_GQA, TILE_T = 64u;
-    constexpr bool TILED_Q = (R >= 3u);
-    constexpr uint Q_STRIDE = TILED_Q ? 64u : D, P_COLS_EFF = (R == 1u) ? 68u : 64u;
+    constexpr uint P_COLS_EFF = (R == 1u) ? 68u : 64u;
     constexpr uint SG_OFF = (R == 2u) ? 2048u : 1024u, P_OFF = (R == 2u) ? 3072u : 2048u;
     constexpr uint AD_OFF = (R == 1u) ? 2592u : SG_OFF, RS_OFF = (R == 1u) ? 2656u : (SG_OFF + R * 64u);
 
@@ -1239,31 +1240,25 @@ static inline void qsa_direct_sdpa_p1_impl(
 
     const uint hq = hkv * GQA;
     const float sc_q = ((p.attn_scale > 0.0f) ? p.attn_scale : 0.0625f) * Q4_LOG2E;
-    threadgroup half  (*q_sh)[8][Q_STRIDE]  = reinterpret_cast<threadgroup half  (*)[8][Q_STRIDE]>(&tg_mem[0]);
+    threadgroup half  (*q_sh)[8][D]         = reinterpret_cast<threadgroup half  (*)[8][D]>(&tg_mem[0]);
     threadgroup float (*sg_f)[8][16]        = reinterpret_cast<threadgroup float (*)[8][16]>(&tg_mem[SG_OFF]);
     threadgroup float (*p_f)[8][P_COLS_EFF] = reinterpret_cast<threadgroup float (*)[8][P_COLS_EFF]>(&tg_mem[P_OFF]);
     threadgroup float (*a_diag)[8][8]       = reinterpret_cast<threadgroup float (*)[8][8]>(&tg_mem[AD_OFF]);
     threadgroup uint  (*rescale_sh)[8]      = reinterpret_cast<threadgroup uint  (*)[8]>(&tg_mem[RS_OFF]);
 
-    if (!TILED_Q) {
-        const uint qh = tid >> 5u, col = (tid & 31u) << 3u;
-        #pragma unroll
-        for (uint r = 0u; r < R; ++r) {
-            if (r < r_valid) {
-                if (IS_TQ4) {
-                    qsa_tq4_rot_q_row<true>(Q + (size_t(q_row_off + l_base + r) * hq + h_kv * GQA + sg) * D, q_sh[r][sg], 1.0f, 0u, 4u, lane);
-                } else {
-                    const device bfloat* qp = Q + (size_t(q_row_off + l_base + r) * hq + h_kv * GQA + qh) * D + col;
-                    *reinterpret_cast<threadgroup ushort4*>(&q_sh[r][qh][col])      = *reinterpret_cast<const device ushort4*>(qp);
-                    *reinterpret_cast<threadgroup ushort4*>(&q_sh[r][qh][col + 4u]) = *reinterpret_cast<const device ushort4*>(qp + 4u);
-                }
+    const uint qh = tid >> 5u, col = (tid & 31u) << 3u;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) {
+        if (r < r_valid) {
+            if (IS_TQ4) {
+                qsa_tq4_rot_q_row<true>(Q + (size_t(q_row_off + l_base + r) * hq + h_kv * GQA + sg) * D, q_sh[r][sg], 1.0f, 0u, 4u, lane);
+            } else {
+                const device bfloat* qp = Q + (size_t(q_row_off + l_base + r) * hq + h_kv * GQA + qh) * D + col;
+                *reinterpret_cast<threadgroup ushort4*>(&q_sh[r][qh][col])      = *reinterpret_cast<const device ushort4*>(qp);
+                *reinterpret_cast<threadgroup ushort4*>(&q_sh[r][qh][col + 4u]) = *reinterpret_cast<const device ushort4*>(qp + 4u);
             }
         }
     }
-
-    const uint qt_r = tid >> 6u, qt_h = (tid >> 3u) & 7u, qt_col = (tid & 7u) << 3u;
-    const device bfloat* qt_ptr = (TILED_Q && !IS_TQ4 && qt_r < r_valid)
-        ? (Q + (size_t(q_row_off + l_base + qt_r) * hq + h_kv * GQA + qt_h) * D + qt_col) : nullptr;
 
     simdgroup_float8x8 o_frag[R][4];
     float m_i[R], l_i[R];
@@ -1304,19 +1299,6 @@ static inline void qsa_direct_sdpa_p1_impl(
 
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
-            if (TILED_Q) {
-                if (IS_TQ4) {
-                    #pragma unroll
-                    for (uint r = 0u; r < R; ++r) {
-                        if (r < r_valid)
-                            qsa_tq4_rot_q_row<true>(Q + (size_t(q_row_off + l_base + r) * hq + h_kv * GQA + sg) * D, q_sh[r][sg], 1.0f, g, 1u, lane);
-                    }
-                } else if (qt_r < r_valid) {
-                    const device bfloat* qp = qt_ptr + g * 64u;
-                    *reinterpret_cast<threadgroup ushort4*>(&q_sh[qt_r][qt_h][qt_col])      = *reinterpret_cast<const device ushort4*>(qp);
-                    *reinterpret_cast<threadgroup ushort4*>(&q_sh[qt_r][qt_h][qt_col + 4u]) = *reinterpret_cast<const device ushort4*>(qp + 4u);
-                }
-            }
             const float sc = ks[g], bi = kb[g];
             #pragma unroll
             for (uint sub = 0u; sub < 4u; ++sub) {
@@ -1326,11 +1308,11 @@ static inline void qsa_direct_sdpa_p1_impl(
                 #pragma unroll
                 for (uint j = 0u; j < 2u; ++j) {
                     simdgroup_float8x8 kf; simdgroup_load(kf, &sg_f[sg][0][j * 8u], 16ul, ulong2(0ul, 0ul), true);
-                    const uint q_c = TILED_Q ? (sub * 16u + j * 8u) : (dk + j * 8u);
+                    const uint q_c = dk + j * 8u;
                     #pragma unroll
                     for (uint r = 0u; r < R; ++r) {
                         if (r < r_valid) {
-                            simdgroup_half8x8 qh; simdgroup_load(qh, &q_sh[r][0][q_c], Q_STRIDE);
+                            simdgroup_half8x8 qh; simdgroup_load(qh, &q_sh[r][0][q_c], D);
                             simdgroup_multiply_accumulate(s_acc[r], qsa_hfrag_to_f32<false>(qh), kf, s_acc[r]);
                         }
                     }
@@ -1425,10 +1407,8 @@ static inline void qsa_direct_dispatch_r(
 ) {
     const uint n_tiles = tg_cnt.y / hkv;
     const uint r_eff = (n_tiles > 0u) ? ((seq_l + n_tiles - 1u) / n_tiles) : 1u;
-    if (r_eff >= 4u)      qsa_direct_sdpa_p1_impl<4u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
-    else if (r_eff == 3u) qsa_direct_sdpa_p1_impl<3u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
-    else if (r_eff == 2u) qsa_direct_sdpa_p1_impl<2u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
-    else                  qsa_direct_sdpa_p1_impl<1u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
+    if (r_eff >= 2u) qsa_direct_sdpa_p1_impl<2u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
+    else             qsa_direct_sdpa_p1_impl<1u, KB, VB, IS_TQ4>(Q, kv, O_part, M_part, L_part, p, q_row_off, seq_l, past, cap, tg_mem, tid, sg, lane, tg_pos, tg_cnt);
 }
 
 template <bool DENSE, bool IS_P1, uint KB, uint VB>
