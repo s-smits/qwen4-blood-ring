@@ -70,42 +70,32 @@ static inline void hc_norm_impl(
     if (row >= params.rows || s >= HC_S) return;
 
     const size_t base = (size_t)row * HC_K + (size_t)s * HC_H;
-    const device bfloat* xp = h + base;
-    const device bfloat* bp = WITH_WRITE ? (branch + (size_t)row * HC_H) : nullptr;
-    const float          g  = WITH_WRITE ? float(prev_inj[(size_t)row * HC_S + s]) : 0.0f;
-    const device bfloat* wp = w + (size_t)s * HC_H;
-
-    float v[HC_NORM_PER];
-    float ss = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < HC_NORM_PER; ++i) {
-        const uint k = t + i * 256u;
-        const float y = WITH_WRITE
-            ? q4_round_bf16(float(xp[k]) + q4_round_bf16(float(bp[k]) * g))
-            : float(xp[k]);
-        v[i] = y;
-        ss += y * y;
+    const uint k8 = t << 3u; // 256 threads * 8 elems = 2048 (single 128-bit uint4 load/store)
+    float4 v0, v1;
+    q4_ld_bf16x8(h + base + k8, v0, v1);
+    if (WITH_WRITE) {
+        const float g = float(prev_inj[(size_t)row * HC_S + s]);
+        float4 b0, b1;
+        q4_ld_bf16x8(branch + (size_t)row * HC_H + k8, b0, b1);
+        v0 = q4_round_bf16x4(v0 + q4_round_bf16x4(b0 * g));
+        v1 = q4_round_bf16x4(v1 + q4_round_bf16x4(b1 * g));
     }
-    ss = simd_sum(ss);
+
+    float ss = simd_sum(dot(v0, v0) + dot(v1, v1));
     if (lane == 0u) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float tot = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) tot += part[i];
-
+    const float tot = ((part[0] + part[1]) + (part[2] + part[3]))
+                    + ((part[4] + part[5]) + (part[6] + part[7]));
     const float inv = hc_inv_rms(tot, params);
     const bool zero_centered = (params.flags & HC_FLAG_ZERO_CENTERED) != 0u;
-    device bfloat* op_h = WITH_WRITE ? (h_out + base) : nullptr;
-    device bfloat* op_x = xn + base;
 
-    #pragma unroll
-    for (uint i = 0u; i < HC_NORM_PER; ++i) {
-        const uint k = t + i * 256u;
-        const float sc = zero_centered ? (1.0f + float(wp[k])) : float(wp[k]);
-        if (WITH_WRITE) op_h[k] = bfloat(v[i]);
-        op_x[k] = bfloat(v[i] * inv * sc);
-    }
+    float4 w0, w1;
+    q4_ld_bf16x8(w + (size_t)s * HC_H + k8, w0, w1);
+    if (zero_centered) { w0 += 1.0f; w1 += 1.0f; }
+
+    if (WITH_WRITE) q4_st_bf16x8(h_out + base + k8, v0, v1);
+    q4_st_bf16x8(xn + base + k8, (v0 * inv) * w0, (v1 * inv) * w1);
 }
 
 kernel void qwen4_hc_fused_norm(
@@ -155,18 +145,12 @@ kernel void qwen4_hc_write_only(
     if (row >= params.rows || s >= HC_S) return;
 
     const size_t base = (size_t)row * HC_K + (size_t)s * HC_H;
-    const device bfloat* xp = h + base;
-    const device bfloat* bp = branch + (size_t)row * HC_H;
-    device bfloat*       op = h_out + base;
-    const float          g  = float(prev_inj[(size_t)row * HC_S + s]);
-
-    #pragma unroll
-    for (uint i = 0u; i < 2u; ++i) {
-        const uint k = t * 4u + i * 1024u;
-        const float4 hv = q4_ld_bf16x4(xp + k);
-        const float4 bv = q4_ld_bf16x4(bp + k);
-        q4_st_bf16x4(op + k, hv + q4_round_bf16x4(bv * g));
-    }
+    const uint k8 = t << 3u;
+    const float g = float(prev_inj[(size_t)row * HC_S + s]);
+    float4 h0, h1, b0, b1;
+    q4_ld_bf16x8(h + base + k8, h0, h1);
+    q4_ld_bf16x8(branch + (size_t)row * HC_H + k8, b0, b1);
+    q4_st_bf16x8(h_out + base + k8, h0 + q4_round_bf16x4(b0 * g), h1 + q4_round_bf16x4(b1 * g));
 }
 
 // ============================================================================
@@ -454,22 +438,25 @@ kernel void qwen4_hc_down_reduce(
     const device float4* p4 = reinterpret_cast<const device float4*>(partials);
     const ulong split_stride4 = ulong(params.rows) * PART_N4;
     const ulong off4 = ulong(m) * PART_N4 + tid;
-    float4 tot = float4(0.0f);
+    float4 t0 = float4(0.0f), t1 = float4(0.0f);
     #pragma clang loop unroll(full)
-    for (uint k = 0u; k < 16u; ++k) tot += p4[ulong(k) * split_stride4 + off4];
-    const float4 v = tot * 0.00390625f;
+    for (uint k = 0u; k < 16u; k += 2u) {
+        t0 += p4[ulong(k) * split_stride4 + off4];
+        t1 += p4[ulong(k + 1u) * split_stride4 + off4];
+    }
+    const float4 v = (t0 + t1) * 0.00390625f;
     if (tid < 64u) {
         q4_st_bf16x4(act + ulong(m) * HC_LOWRANK + (tid << 2u), float4(
-            precise::divide(v.x, 1.0f + fast::exp(-v.x)),
-            precise::divide(v.y, 1.0f + fast::exp(-v.y)),
-            precise::divide(v.z, 1.0f + fast::exp(-v.z)),
-            precise::divide(v.w, 1.0f + fast::exp(-v.w))));
+            v.x * q4_sigmoid_fast(v.x),
+            v.y * q4_sigmoid_fast(v.y),
+            v.z * q4_sigmoid_fast(v.z),
+            v.w * q4_sigmoid_fast(v.w)));
     } else {
         q4_st_bf16x4(inj + ulong(m) * HC_S, float4(
-            precise::divide(2.0f, 1.0f + fast::exp(-v.x)),
-            precise::divide(2.0f, 1.0f + fast::exp(-v.y)),
-            precise::divide(2.0f, 1.0f + fast::exp(-v.z)),
-            precise::divide(2.0f, 1.0f + fast::exp(-v.w))));
+            2.0f * q4_sigmoid_fast(v.x),
+            2.0f * q4_sigmoid_fast(v.y),
+            2.0f * q4_sigmoid_fast(v.z),
+            2.0f * q4_sigmoid_fast(v.w)));
     }
 }
 
