@@ -614,9 +614,9 @@ static inline constexpr uint ql_half_smem_floats() {
     return (BM + BN) * ((ql_half_bk<BITS, BM, BN>() + 8u) / 2u);
 }
 
-// Native Apple7 simdgroup_half8x8 tile for BM=8/16/32.
-// Fully branchless clamped+masked K-loop, 128-bit uint4 X/Q8 loads, software-prefetched weights,
-// exact FP32-pipe dequant (avoids Apple7 sc*64 half-pipe regression), and in-register overflow detection.
+// Native Apple7 simdgroup_half8x8 tile for BM=8/16.
+// Fully branchless clamped+masked K-loop, vectorized uint4 Q8 loads, software-prefetched weights,
+// and zero-overhead post-loop FP16 overflow/NaN/Inf detection via accumulator exponent bitmask.
 template <uint BITS, uint GS, uint BM, uint BN, bool FUSED = false>
 static inline bool ql_qmm_compute_tile_half(
     const device bfloat* x, const device uint32_t* w,
@@ -646,8 +646,7 @@ static inline bool ql_qmm_compute_tile_half(
     threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc);
     threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
     const uint gm = y_row + xr, gn = y_col + wr;
-    const uint xm32 = (gm < M) ? 0xFFFFFFFFu : 0u;
-    const ushort wm = (gn < N) ? ushort(0xFFFFu) : ushort(0u);
+    const uint xw_mask = ((gm < M) ? 0x0000FFFFu : 0u) | ((gn < N) ? 0xFFFF0000u : 0u);
     const uint gm_s = min(gm, M - 1u), gn_s = min(gn, N - 1u);
 
     constexpr uint SG_ROWS = BM == 32u ? 2u : 1u;
@@ -675,6 +674,7 @@ static inline bool ql_qmm_compute_tile_half(
     ushort2 pf_sb;
     {
         const uint g0 = wc >> GS_SH;
+        const ushort wm = ushort(xw_mask >> 16u);
         pf_sb = ushort2(s_row[g0], b_row[g0]) & wm;
         const device uint32_t* wp0 = w_row + ulong(wc >> 4) * WORDS;
         if (BITS == 6u && W_CHUNKS == 2u) {
@@ -686,20 +686,14 @@ static inline bool ql_qmm_compute_tile_half(
         }
     }
 
+    const uint k_last = (K >= BK) ? (K - BK) : 0u;
     for (uint k = 0u; k < K; k += BK) {
-        if (X_PER_LANE >= 8u) {
-            const device uint4* xsrc8 = reinterpret_cast<const device uint4*>(x_row + k);
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < X_PER_LANE / 8u; ++j) {
-                const uint4 raw = xsrc8[j] & xm32;
-                float4 f0, f1;
-                q4_uint4_to_f32x2(raw, f0, f1);
-                xdst[j * 2u + 0u] = half4(f0);
-                xdst[j * 2u + 1u] = half4(f1);
-            }
-        } else {
-            const device ushort4* xsrc = reinterpret_cast<const device ushort4*>(x_row + k);
-            xdst[0] = half4(q4_u16x4_to_f4(xsrc[0] & ushort(xm32)));
+        const device ushort4* xsrc = reinterpret_cast<const device ushort4*>(x_row + k);
+        const ushort xm = ushort(xw_mask);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < X_PER_LANE / 4u; ++j) {
+            const ushort4 raw = xsrc[j] & xm;
+            xdst[j] = half4(q4_u16x4_to_f4(raw));
         }
 
         const float2 sbf = as_type<float2>(uint2(pf_sb) << 16u);
@@ -723,10 +717,12 @@ static inline bool ql_qmm_compute_tile_half(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint nk = k + BK;
-        if (nk < K) {
-            const uint ng = (nk + wc) >> GS_SH;
+        const uint nk_s = min(nk, k_last);
+        {
+            const uint ng = (nk_s + wc) >> GS_SH;
+            const ushort wm = ushort(xw_mask >> 16u);
             pf_sb = ushort2(s_row[ng], b_row[ng]) & wm;
-            const device uint32_t* wpn = w_row + ulong((nk + wc) >> 4) * WORDS;
+            const device uint32_t* wpn = w_row + ulong((nk_s + wc) >> 4) * WORDS;
             if (BITS == 6u && W_CHUNKS == 2u) {
                 ql_load_w32_q6_words(wpn, pf_w);
             } else {
@@ -738,28 +734,17 @@ static inline bool ql_qmm_compute_tile_half(
 
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < BK; kk += 8u) {
-            if (TN == 1u) {
+            simdgroup_half8x8 a[TM];
+            #pragma clang loop unroll(full)
+            for (uint tm = 0u; tm < TM; ++tm)
+                simdgroup_load(a[tm], Xs + (sg_m + tm * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), false);
+            #pragma clang loop unroll(full)
+            for (uint tn = 0u; tn < TN; ++tn) {
                 simdgroup_half8x8 b;
-                simdgroup_load(b, Ws + sg_n * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
-                #pragma clang loop unroll(full)
-                for (uint tm = 0u; tm < TM; ++tm) {
-                    simdgroup_half8x8 a;
-                    simdgroup_load(a, Xs + (sg_m + tm * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), false);
-                    simdgroup_multiply_accumulate(acc[tm][0], a, b, acc[tm][0]);
-                }
-            } else {
-                simdgroup_half8x8 a[TM];
+                simdgroup_load(b, Ws + (sg_n + tn * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
                 #pragma clang loop unroll(full)
                 for (uint tm = 0u; tm < TM; ++tm)
-                    simdgroup_load(a[tm], Xs + (sg_m + tm * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), false);
-                #pragma clang loop unroll(full)
-                for (uint tn = 0u; tn < TN; ++tn) {
-                    simdgroup_half8x8 b;
-                    simdgroup_load(b, Ws + (sg_n + tn * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
-                    #pragma clang loop unroll(full)
-                    for (uint tm = 0u; tm < TM; ++tm)
-                        simdgroup_multiply_accumulate(acc[tm][tn], a[tm], b, acc[tm][tn]);
-                }
+                    simdgroup_multiply_accumulate(acc[tm][tn], a[tm], b, acc[tm][tn]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -777,19 +762,23 @@ static inline bool ql_qmm_compute_tile_half(
         }
     }
 
-    // Check raw IEEE-754 exponent bits in registers (immune to MTLMathModeFast nnan/ninf)
-    // so one barrier covers both smem and overflow flags.
-    uint local_ovf = 0u;
+    // Store accumulators first, then inspect raw IEEE-754 exponent bits in TG memory (immune to
+    // MTLMathModeFast nnan/ninf SSA constant-folding) with zero hot-loop ALU or register overhead.
     #pragma clang loop unroll(full)
     for (uint tm = 0u; tm < TM; ++tm)
         #pragma clang loop unroll(full)
-        for (uint tn = 0u; tn < TN; ++tn) {
-            thread auto& frag = acc[tm][tn].thread_elements();
-            local_ovf |= uint((as_type<uint>(frag[0]) & 0x7F800000u) == 0x7F800000u)
-                       | uint((as_type<uint>(frag[1]) & 0x7F800000u) == 0x7F800000u);
+        for (uint tn = 0u; tn < TN; ++tn)
             simdgroup_store(acc[tm][tn], smem + (sg_m + tm * 8u) * STAGE_LD + sg_n + tn * 8u,
                             STAGE_LD, ulong2(0, 0), false);
-        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const threadgroup uint* smem_u = reinterpret_cast<const threadgroup uint*>(smem);
+    uint local_ovf = 0u;
+    #pragma clang loop unroll(full)
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        const uint r = idx / BN, c = idx % BN;
+        local_ovf |= uint((smem_u[r * STAGE_LD + c] & 0x7F800000u) == 0x7F800000u);
+    }
     threadgroup uint* tg_ovf_arr = reinterpret_cast<threadgroup uint*>(smem + BM * STAGE_LD);
     const uint sg_ovf = simd_any(local_ovf != 0u) ? 1u : 0u;
     if (simd_lid == 0u) tg_ovf_arr[simd_gid] = sg_ovf;
