@@ -8,28 +8,32 @@ All measurements below ran on idle Apple M1 MacBook Airs (`R0` 16 GB, layers 30�
 
 | Shape (M1 Air) | Prior Pure-Blood (`0c15cc7`) | Prior Metal 3.1 (`fcaaeae`) | Current Metal 3.2 (`HEAD`) | Delta vs `fcaaeae` | Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `R0 B=1, L=1` | — | `19.25 ms` | **`18.62 ms`** (`17.91 ms` GPU) | `-3.3%` | `53.7 tok/s/rank` (`-14.5%` vs MLX `21.79 ms`) |
-| `R0 B=4, L=1` (`K=0`) | `33.96 ms` | `33.59 ms` | **`31.32 ms`** (`30.62 ms` GPU) | **`-2.27 ms` (`+7.2%`)** | `127.7 tok/s/rank` |
-| `R0 B=4, L=2` (`K=1`) | `51.41 ms` | `43.57 ms` | **`38.48 ms`** (`37.76 ms` GPU) | **`-5.09 ms` (`+13.2%`)** | **`207.9 tok/s/rank`** (`QWEN4_GDN_SSM_FP16=1`; `38.79 ms` `INT16`, `39.56 ms` @ `ctx=4096`) |
-| `R0 B=4, L=3` (`K=2`) | `70.18 ms` | `63.41 ms` | **`55.16 ms`** (`54.38 ms` GPU) | **`-8.25 ms` (`+15.0%`)** | **`217.5 tok/s/rank`** (`M=16` HC + `zinc_route_gu_mma16` + concurrent OXIL + FP16 GDN SSM) |
-| `R0 B=4, L=4` (`K=3`) | `79.89 ms` | `73.32 ms` | **`62.73 ms`** (`61.88 ms` GPU) | **`-10.59 ms` (`+16.9%`)** | **`255.1 tok/s/rank`** |
-| `R0 Prefill B=1, L=256` (GPU-only) | — | `560.9 ms` | **`455.1 ms`** (`451.5 ms` GPU) | **`-105.8 ms` (`+23.2%`)** | **`562.5 tok/s/rank`** (`BM=64 SW=4` `half8x8` + `LastMlpMode` exact skip; beats prior ANE+Metal `488.9 ms`) |
-| `R0 Prefill B=1, L=512` (GPU-only) | — | `949.2 ms` | **`781.0 ms`** (`774.8 ms` GPU) | **`-168.2 ms` (`+21.5%`)** | **`655.6 tok/s/rank`** (beats prior ANE+Metal `783.6 ms`) |
-| `R0 MTP B=4, L=2` | — | `13.44 ms` | **`12.02 ms`** (`11.38 ms` GPU) | **`-1.42 ms` (`+11.8%`)** | **`332.9 tok/s/rank`** (`Q4` skinny `half8x8` `draft_lm_head` `1.65×` faster) |
-| `R3 B=1, L=1` (8 GB, `affine24`) | — | `11.79 ms` | **`11.55 ms`** (`11.04 ms` GPU) | `-2.0%` | `86.6 tok/s/rank`, `4.16 GiB` Metal, `+0.0 MiB` swap |
-| `R3 B=4, L=1` (8 GB, `affine24`) | `21.35 ms` | `21.05 ms` | **`20.54 ms`** (`19.97 ms` GPU) | `-2.4%` | `194.7 tok/s/rank`, `4.12 GiB` Metal, `+0.0 MiB` swap |
-| `R3 B=4, L=2` (8 GB, `affine24`) | `35.02 ms` | `30.23 ms` | **`26.88 ms`** (`26.06 ms` GPU) | **`-3.35 ms` (`+12.5%`)** | **`297.6 tok/s/rank`** (`FP16` GDN SSM; `27.04 ms` `INT16`, `27.82 ms` @ `ctx=4096`) |
-| `R3 B=4, L=3` (8 GB, `affine24`) | — | `43.68 ms` | **`38.13 ms`** (`37.51 ms` GPU) | **`-5.55 ms` (`+14.6%`)** | **`314.7 tok/s/rank`**, `4.12 GiB` Metal, `+0.0 MiB` swap |
-| `R3 B=4, L=4` (8 GB, `affine24`) | — | `51.99 ms` | **`44.35 ms`** (`43.54 ms` GPU) | **`-7.64 ms` (`+17.2%`)** | **`360.8 tok/s/rank`**, `4.12 GiB` Metal, `+0.0 MiB` swap |
-| `R3 Prefill B=1, L=512` (8 GB, GPU-only) | — | — | **`791.7 ms`** (`786.0 ms` GPU) | — | **`646.7 tok/s/rank`**, `4.16 GiB` Metal, `+0.0 MiB` swap |
+| `R0 cold_load` (16 GB, `--ane off`) | — | `2,615 ms` | **`165.4 ms`** | **`15.8×` faster** | `MAP_SHARED` + 2-stage parallel shader/PSO compile (`+0.0 MiB` swap) |
+| `R0 B=1, L=1` | — | `19.25 ms` | **`17.77 ms`** (`17.30 ms` GPU) | **`-7.7%`** | `56.3 tok/s/rank` (`-18.4%` vs MLX `21.79 ms`, `5,5,4,4` `head_msb`) |
+| `R0 B=4, L=1` (`K=0`) | `33.96 ms` | `33.59 ms` | **`29.91 ms`** (`29.26 ms` GPU) | **`-3.68 ms` (`+12.3%`)** | `133.7 tok/s/rank` (first time `< 30 ms`) |
+| `R0 B=4, L=2` (`K=1`) | `51.41 ms` | `43.57 ms` | **`37.85 ms`** (`37.14 ms` GPU) | **`-5.72 ms` (`+15.1%`)** | **`211.4 tok/s/rank`** (`B=2 L=4`: **`37.78 ms` / `211.7`**, `ctx=4096`: **`39.18 ms`**) |
+| `R0 B=4, L=3` (`K=2`) | `70.18 ms` | `63.41 ms` | **`53.33 ms`** (`52.55 ms` GPU) | **`-10.08 ms` (`+18.9%`)** | **`225.0 tok/s/rank`** (`B=2 L=6`: **`52.91 ms` / `226.8`**) |
+| `R0 B=4, L=4` (`K=3`) | `79.89 ms` | `73.32 ms` | **`60.15 ms`** (`59.37 ms` GPU) | **`-13.17 ms` (`+21.9%`)** | **`266.0 tok/s/rank`** |
+| `R0 Prefill B=1, L=256` (GPU-only) | — | `560.9 ms` | **`404.0 ms`** (`400.0 ms` GPU) | **`-156.9 ms` (`+38.8%`)** | **`633.7 tok/s/rank`** (`BM=64` QLinear + `BK=64` grouped MoE MMA + fast GDN WY) |
+| `R0 Prefill B=1, L=512` (GPU-only) | — | `949.2 ms` | **`713.1 ms`** (`707.0 ms` GPU) | **`-236.1 ms` (`+33.1%`)** | **`718.0 tok/s/rank`** |
+| `R0 Prefill B=1, L=256` (`--ane auto`) | — | `488.9 ms` | **`321.8 ms`** (`319.4 ms` GPU) | **`-167.1 ms` (`+51.9%`)** | **`795.5 tok/s/rank`** (`wall - gpu = 2.4 ms`, dual-bank async `MTLSharedEvent`) |
+| `R0 Prefill B=1, L=512` (`--ane auto`) | — | `783.6 ms` | **`550.9 ms`** (`547.5 ms` GPU) | **`-232.7 ms` (`+42.3%`)** | **`929.5 tok/s/rank`** (`wall - gpu = 3.4 ms`, `+0.0 MiB` swap) |
+| `R0 MTP B=1, L=1 / B=4, L=2` | — | `7.50 / 13.44 ms` | **`7.21 / 11.86 ms`** | **`-1.58 ms` (`+13.3%`)** | **`138.6 / 337.3 tok/s/rank`** |
+| `R3 B=1, L=1` (8 GB, `affine24`) | — | `11.79 ms` | **`11.38 ms`** (`10.86 ms` GPU) | `-3.5%` | `87.9 tok/s/rank`, `4.16 GiB` Metal, `+0.0 MiB` swap |
+| `R3 B=4, L=1` (8 GB, `affine24`) | `21.35 ms` | `21.05 ms` | **`19.35 ms`** (`18.80 ms` GPU) | **`-1.70 ms` (`+8.8%`)** | **`206.8 tok/s/rank`**, `4.12 GiB` Metal, `+0.0 MiB` swap |
+| `R3 B=4, L=2` (8 GB, `affine24`, `kv=84`) | `35.02 ms` | `30.23 ms` | **`25.68 ms`** (`25.09 ms` GPU) | **`-4.55 ms` (`+17.7%`)** | **`311.5 tok/s/rank`** (`TQ4` `kv=44`: **`25.98 ms` / `308.0`**, `B=2 L=4`: `26.38 ms`) |
+| `R3 B=4, L=3` (8 GB, `affine24`) | — | `43.68 ms` | **`36.56 ms`** (`35.96 ms` GPU) | **`-7.12 ms` (`+19.5%`)** | **`328.2 tok/s/rank`** (`B=2 L=6`: `36.60 ms`), `+0.0 MiB` swap |
+| `R3 B=4, L=4` (8 GB, `affine24`) | — | `51.99 ms` | **`42.51 ms`** (`41.86 ms` GPU) | **`-9.48 ms` (`+22.3%`)** | **`376.4 tok/s/rank`**, `4.12 GiB` Metal, `+0.0 MiB` swap |
+| `R3 Prefill B=1, L=512` (8 GB, GPU-only) | — | — | **`718.8 ms`** (`712.9 ms` GPU) | — | **`712.2 tok/s/rank`**, `4.16 GiB` Metal, `+0.0 MiB` swap |
 | 10L QSA `Quest-RoPE` (`128K B=4 L=2`) | — | `10.17–11.48 ms` | **`3.33–3.54 ms`** | **`3.05×–3.25×`** | `4.17×–4.41×` at `128K B=1 L=1`; `0 B` `< 16K`, `99.76%` top-512 recall, `0.00000` golden diff |
 
-**Additional Wave-7..9 wins & honest negatives:**
-- **4-stream `H4` wire compression (`crates/wire/codecs.blood`):** NEON self-inverse `H4` butterfly (`[T, 4, 2048]`, `80.8%` mHC energy in stream 0) gives `h4_6444` (`4,864 B/tok`, `3.37×` vs BF16, `-24%` vs `wht6`, `+0.50 dB` over `wht5` at `-512 B/tok` fewer bytes, `11.05 µs/tok` enc+dec) and `h4_8444` (`5,376 B/tok`, `+1.45 dB` over `wht5` at equal bytes, `10.03 µs/tok`).
-- **Honest negative (pruned cleanly):** Forensic evaluation on real Qwen4-35B-A3B weights proved all lossy MoE expert pruning/skip/MSB2/HALF methods fail the quality gate (flat top-8 weights `w_7 ≈ 0.10–0.12`, orthogonal equal-norm experts, `0.0000–0.0039` rank7/rank8 router gaps, Gaussian SwiGLU gates with no ReLU tail); all experimental lossy MoE code was removed, keeping MoE 100% exact Q4.
-- **Codebase consolidation:** Over `23,500` net lines removed across Waves 4–9 (`~52.6k` LOC total pure Blood + Metal 3.2, `0` `.py`/`.c`/`.m` files).
+**Additional Wave-7..10 wins & honest negatives:**
+- **OXIL `TQ4` Hadamard-rotated 4-bit KV (`kv_bits=44`):** Zero-SRAM FWHT-64 + balanced Rademacher mask + 16-centroid Lloyd-Max 256-entry byte-pair LUT (`544 B/tok` vs `Q84` `832 B/tok`, `-34.6%` / `-295 MiB` per 8 GB Air at 512K, `cos=0.9727` vs `Q4 0.9254` on 14× outliers).
+- **4-stream `H4` wire compression (`crates/wire/codecs.blood`):** Specialized NEON self-inverse `H4` butterfly (`h4_6444`: `4,864 B/tok`, `-24%` vs `wht6`, **`10.21 µs/tok`** enc+dec; `h4_8444`: `5,376 B/tok`, **`9.38 µs/tok`**).
+- **Zero-bubble CPU pipeline (`crates/runtime/coordinator.blood`, `crates/server/`, `crates/ple/`):** `coordinator.blood` cut from `5,362 → 3,725` LOC (`-1,637` LOC), `1.34 µs/step` scheduling, `2.53×` faster zero-alloc SSE formatting, `1.31×` faster PLE warm hits, wired `K=4..5` unlocked on `B <= 2`.
+- **Honest negatives (reverted/pruned on real M1):** Lossy MoE pruning/skip/MSB2/HALF failed quality gate (pruned); `head_coarse_mma8` (`M=4..8`) and `BN=64` `skinny8_q6_greedy` spilled registers on Apple7 M1 despite winning on M3 Pro (gated `5,5,4,4` `head_msb` to `M=1` and kept `BN=32` for `skinny8_q6_greedy` + `BN=64` for `skinny16_q6_greedy`); `MTLBinaryArchive` regressed warm 8 GB `cold_load` vs Metal's built-in parallel OS cache (`3.9 ms`, reverted).
 
-Parity gate on real M1 weights: **39/39** `verify-golden` checks pass (`0/16,384` verify mismatches, `r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`), **21/21** pass with `QWEN4_GDN_SSM_FP16=1` (`--only coda,l30`), 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity passes (`0-ULP` FP32, `cos >= 0.999995` INT16/FP16), plus **198/198** uncached `blood test --release` tests.
+Parity gate on real M1 weights: **39/39** `verify-golden` checks pass (`0/16,384` verify mismatches, `r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`), **21/21** pass with `QWEN4_GDN_SSM_FP16=1` (`--only coda,l30`), 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity passes (`0-ULP` FP32, `cos >= 0.999995` INT16/FP16), plus **210/210** uncached `blood test --release` tests.
 
 ## 1. Strict 4-Metric Quality & Perplexity Gate (`1,024` Teacher-Forced Tokens, Historical 4-Air MLX Baseline)
 

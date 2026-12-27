@@ -36,19 +36,20 @@ All measurements ran on idle M1 MacBook Airs with real weights and `+0.0 MiB` ad
 
 | Metric (M1 Air) | Baseline (`87a489d`) | Current Pure-Blood (Metal 3.2) | Notes |
 | --- | ---: | ---: | --- |
-| Matched R0 `B1 L1` vs MLX 0.32.5 | `21.79 ms` (MLX) | **`18.62 ms`** (`17.91 ms` GPU) | `-14.5%` lower wall latency (`+17.0%` stage throughput), ANE off |
-| R0 `B1 / B2 L2 / B4 L1` (`ctx=256`) | `22.78 / — / —` | **`18.62 / 29.74 / 31.32 ms`** | `B4 L1`: `30.62 ms` GPU (`127.7 tok/s/rank`); exact solo-vs-batch greedy consistency |
-| R0 `B4 L2` (`K=1`, ctx=256) wall (`gpu`) | `67.90 ms` | **`38.48 ms`** (`37.76 ms` GPU) | **`-43.3%`** vs baseline (`-11.7%` vs prior `43.57 ms`); **`207.9 tok/s/rank`** (`QWEN4_GDN_SSM_FP16=1`, `38.79 ms` with `INT16`, `39.56 ms` @ `ctx=4096`) |
-| R0 `B4 L3` (`K=2`, ctx=256) wall (`gpu`) | — | **`55.16 ms`** (`54.38 ms` GPU) | **`217.5 tok/s/rank`**; `-8.25 ms` vs prior `63.41 ms` via `M=16` HC + `zinc_route_gu_mma16` + concurrent OXIL + FP16 GDN SSM |
-| R0 `B4 L4` (`K=3`, ctx=256) wall (`gpu`) | — | **`62.73 ms`** (`61.88 ms` GPU) | **`255.1 tok/s/rank`**; `-10.57 ms` vs prior `73.30 ms` |
-| R0 lossless MTP `B1 L1 / B4 L2` | — | **`7.57 / 12.02 ms`** | `6.95 / 11.38 ms` GPU (**`332.9 tok/s/rank`** at `B4 L2`, `1.65×` faster `Q4` `draft_lm_head`) |
-| R3 `B1 L1 / B4 L1` (8 GB Air, `affine24`) | `13.67 / —` | **`11.55 / 20.54 ms`** | Packed `affine24` saves `108 MiB`/worker (`0` BF16 diffs; `194.7 tok/s/rank` at `B4 L1`) |
-| R3 `B4 L2` (8 GB Air, `affine24`, `kv=84`) | `43.68 ms` | **`26.88 ms`** (`26.06 ms` GPU) | **`297.6 tok/s/rank`** (`QWEN4_GDN_SSM_FP16=1`; `27.04 ms` `INT16`, `27.82 ms` @ `ctx=4096`, `4.12 GiB` Metal, `+0.0 MiB` swap) |
-| R3 `B4 L3 / L4` (8 GB Air, `affine24`) | — | **`38.13 / 44.35 ms`** | `37.51 / 43.54 ms` GPU (**`314.7 / 360.8 tok/s/rank`**, `4.12 GiB` Metal, `+0.0 MiB` swap) |
-| R0 Pure-Metal prefill `L=256 / 512` (ANE off) | `560.9 / 949.2 ms` (GPU) | **`455.1 / 781.0 ms`** | **`562.5 / 655.6 tok/s/rank`** (`-18.9% / -17.7%` pure-GPU via `BM=64 SW=4` `half8x8` + `LastMlpMode` exact skip; beats prior ANE+Metal `488.9 / 783.6 ms`) |
+| Matched R0 `B1 L1` vs MLX 0.32.5 | `21.79 ms` (MLX) | **`17.77 ms`** (`17.30 ms` GPU) | **`-18.4%`** lower wall latency (`+22.6%` stage throughput), `5,5,4,4` `head_msb` (`M=1`), ANE off |
+| R0 `B1 L1 / B2 L2 / B4 L1` (`ctx=256`) | `22.78 / — / —` | **`17.77 / 29.40 / 29.91 ms`** | `B4 L1`: `29.26 ms` GPU (`133.7 tok/s/rank`); `cold_load = 165 ms` (`15.8×` faster) |
+| R0 `B4 L2` (`K=1`, ctx=256) wall (`gpu`) | `67.90 ms` | **`37.85 ms`** (`37.14 ms` GPU) | **`-44.3%`** vs baseline; **`211.4 tok/s/rank`** (`B=2 L=4`: **`37.78 ms` / `211.7`**, `ctx=4096`: **`39.18 ms`**, `FP16` GDN SSM) |
+| R0 `B4 L3` (`K=2`, ctx=256) wall (`gpu`) | — | **`53.33 ms`** (`52.55 ms` GPU) | **`225.0 tok/s/rank`** (`B=2 L=6`: **`52.91 ms` / `226.8`**) via `BN=64` `skinny16`, split-16 HC, fast GDN `S=5..6` |
+| R0 `B4 L4` (`K=3`, ctx=256) wall (`gpu`) | — | **`60.15 ms`** (`59.37 ms` GPU) | **`266.0 tok/s/rank`** (`-13.15 ms` vs `73.30 ms`) |
+| R0 lossless MTP `B1 L1 / B4 L2` | — | **`7.21 / 11.86 ms`** | `6.74 / 11.18 ms` GPU (**`337.3 tok/s/rank`** at `B4 L2`, batched `setBuffers:offsets:withRange:`) |
+| R3 `B1 L1 / B4 L1` (8 GB Air, `affine24`) | `13.67 / —` | **`11.38 / 19.35 ms`** | Packed `affine24` saves `108 MiB`/worker (`0` BF16 diffs; **`206.8 tok/s/rank`** at `B4 L1`) |
+| R3 `B4 L2` (8 GB Air, `affine24`, `kv=84` / `TQ4`) | `43.68 ms` | **`25.68 ms`** (`25.09 ms` GPU) | **`311.5 tok/s/rank`** (`TQ4` `kv=44`: **`25.98 ms` / `308.0`**, `544 B/tok`, `-35%` KV RAM; `4.12 GiB` Metal, `+0.0 MiB` swap) |
+| R3 `B4 L3 / L4` (8 GB Air, `affine24`) | — | **`36.56 / 42.51 ms`** | `35.96 / 41.86 ms` GPU (**`328.2 / 376.4 tok/s/rank`**, `B=2 L=6`: `36.60 ms`, `4.12 GiB` Metal, `+0.0 MiB` swap) |
+| R0 Pure-Metal prefill `L=256 / 512` (ANE off) | `560.9 / 949.2 ms` (GPU) | **`404.0 / 713.1 ms`** | **`633.7 / 718.0 tok/s/rank`** (`-28.0% / -24.9%` pure GPU via `BM=64` QLinear + `BK=64` grouped MoE MMA + fast GDN WY) |
+| R0 ANE + Metal prefill `L=256 / 512` (`--ane auto`) | `547.8 / 849.9 ms` | **`321.8 / 550.9 ms`** | **`795.5 / 929.5 tok/s/rank`** (`wall - gpu = 2.4 / 3.4 ms` via dual-bank async `MTLSharedEvent` IOSurfaces, `+0.0 MiB` swap) |
 | 10-layer QSA `Quest-RoPE` indexer (`128K`, M1) | `10.17–11.48 ms` | **`3.33–3.54 ms`** (`B=4 L=2`) | **`3.05×–3.25×`** at `B=4 L=2` (`4.17×–4.41×` at `B=1 L=1`; `0 B` `< 16K`, `99.76%` top-512 recall, `0.00000` golden diff) |
 
-**Exact MLX parity:** Across the real-weight R0 golden suites, the Metal 3.2 kernels passed **39/39** (`standard` `r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`, `0/16,384` verify mismatches), **21/21** with `QWEN4_GDN_SSM_FP16=1` (`--only coda,l30`, `0/16,384` mismatches, `cos = 1.000000`), plus **3/3 + 3/3 + 3/3** (`prompt`, `prompt64`, `continuation`: **200 of 200** advancing greedy next-token IDs across 64- and 256-token real prompts from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt) with **0 of 1,638,400** BF16 hidden mismatches), solo-vs-batch joined-pair parity, 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity, and **198/198** uncached Blood release tests.
+**Exact MLX parity:** Across the real-weight R0 golden suites, the Metal 3.2 kernels passed **39/39** (`standard` `r0_l30/l31_prefill64 cos = 1.000000`, `r0_coda_prefill64 logits_cos = 0.999999 / h_cos = 1.000000`, `0/16,384` verify mismatches), **21/21** with `QWEN4_GDN_SSM_FP16=1` (`--only coda,l30`, `0/16,384` mismatches, `cos = 1.000000`), plus **3/3 + 3/3 + 3/3** (`prompt`, `prompt64`, `continuation`: **200 of 200** advancing greedy next-token IDs across 64- and 256-token real prompts from [benchmarks/eight_prompts.txt](benchmarks/eight_prompts.txt) with **0 of 1,638,400** BF16 hidden mismatches), solo-vs-batch joined-pair parity, 3-mode (`FP32`/`INT16`/`FP16`) forced-rejection fused GDN rollback-prologue GPU parity, and **210/210** uncached Blood release tests.
 
 ### Full 524k 8 GB memory soak & optional lossless `affine24` packing
 
