@@ -1,20 +1,13 @@
 namespace qwen4_model
 
-// ============================================================================
-// Qwen Sparse Attention (QSA) & MTP `last_only` Pure-Blood Metal GPU Dispatchers
-//
-// Zero MLX dependencies. Covers all 4 KV modes (BF16/Q8/Q4/Q84), decode/verify
-// (L=1..8), prefill (L>8), single & B=2..4 heterogeneous batches, ANE q_proj
-// offload, O(1) Ring-Tail indexer, Direct Split-K w/ R=1/2/4 KV reuse, and
-// Sparse 3-pass Radix Top-512. Scratch allocations rewind to entry watermark.
-// ============================================================================
+// Qwen Sparse Attention (QSA) & MTP `last_only` Pure-Blood Metal GPU Dispatchers.
+// Covers BF16/Q8/Q4/Q84/TQ4, decode/verify (L=1..8), prefill (L>8), B=1..4 batches,
+// ANE q_proj offload, Ring-Tail + Quest-RoPE indexer, and Direct Split-K R=1/2/3/4.
 
-/// QSA dense/sparse threshold, ring-tail, and sparse prefill query-tile constants extending `lib.blood`.
 pub const QSA_MAX_SEL: u32 = 2051u32
 pub const QSA_KEEP_RAW_TAIL: u32 = 64u32
-/// Query-row tile size for sparse prefill (`seq_len > 64`), capping `order_keys` at `8.00 MiB` at 128k ctx.
 pub const QSA_SPARSE_Q_TILE: u32 = 64u32
-
+pub const QSA_QUEST_K_PAGES: u32 = 128u32
 priv const QSA_DEFAULT_HQ: u32 = 16u32
 priv const QSA_DEFAULT_HKV: u32 = 2u32
 priv const QSA_DEFAULT_HEAD_DIM: u32 = 256u32
@@ -34,99 +27,56 @@ priv const QSA_FLAG_QUEST_SCORE_CAND: u32 = 4096u32
 priv const QSA_FLAG_QUEST_PAGE_TOPK: u32 = 8192u32
 priv const QSA_FLAG_QUEST_CAND_TOPK: u32 = 16384u32
 priv const QSA_POOL_FLAG_BUILD_PAGE_BOUNDS: u32 = 256u32
-pub const QSA_QUEST_K_PAGES: u32 = 128u32
 
 @derive(Copy)
 priv struct QsaCacheView {
-    kv_mode: u32, k_bits: u32, v_bits: u32,
-    offset: u32, index_offset: u32, pooled_blocks: u32, kv_capacity: u32, raw_cap: u32,
+    kv_mode: u32, k_bits: u32, v_bits: u32, offset: u32, index_offset: u32, pooled_blocks: u32, kv_capacity: u32, raw_cap: u32,
     k_w: qwen4_metal.BufferRef, k_s: qwen4_metal.BufferRef, k_b: qwen4_metal.BufferRef,
     v_w: qwen4_metal.BufferRef, v_s: qwen4_metal.BufferRef, v_b: qwen4_metal.BufferRef,
     raw_tail_k: qwen4_metal.BufferRef, raw_tail_pos: qwen4_metal.BufferRef,
-    pooled_index_keys: qwen4_metal.BufferRef,
-    page_bounds: qwen4_metal.BufferRef,
-    has_page_bounds: bool,
-    page_bounds_blocks: u32,
+    pooled_index_keys: qwen4_metal.BufferRef, page_bounds: qwen4_metal.BufferRef,
+    has_page_bounds: bool, page_bounds_blocks: u32,
 }
 
-/// Canonical list of all 27 GPU-verified kernels in `shaders/qsa_kernels.metal`.
 pub fn qsa_kernel_names() -> Vec<str> { mdl_qsa_shader_kernels() }
 
-/// QSA layer geometry and normalization configuration.
 @derive(Copy, Show)
 pub struct QsaConfig {
-    pub hq: u32,
-    pub hkv: u32,
-    pub head_dim: u32,
-    pub rot_dim: u32,
-    pub idx_hq: u32,
-    pub idx_head_dim: u32,
-    pub compress_ratio: u32,
-    pub block_topk: u32,
-    pub rms_eps: f32,
-    pub rope_theta: f32,
-    pub rmsnorm_ones_centered: bool,
+    pub hq: u32, pub hkv: u32, pub head_dim: u32, pub rot_dim: u32,
+    pub idx_hq: u32, pub idx_head_dim: u32, pub compress_ratio: u32, pub block_topk: u32,
+    pub rms_eps: f32, pub rope_theta: f32, pub rmsnorm_ones_centered: bool,
 }
 
-/// Default Qwen4-35B-A3B QSA geometry (HQ=16, HKV=2, D=256, ROT=64, idx 4x128, topk=512x4).
 pub fn QsaConfig.default_qwen4() -> QsaConfig {
-    QsaConfig {
-        hq: QSA_DEFAULT_HQ, hkv: QSA_DEFAULT_HKV, head_dim: QSA_DEFAULT_HEAD_DIM,
-        rot_dim: QSA_DEFAULT_ROT_DIM, idx_hq: QSA_DEFAULT_IDX_HQ,
-        idx_head_dim: QSA_INDEXER_HEAD_DIM, compress_ratio: QSA_DEFAULT_COMPRESS_RATIO,
-        block_topk: QSA_DEFAULT_BLOCK_TOPK, rms_eps: RMS_NORM_EPS,
-        rope_theta: QSA_DEFAULT_ROPE_THETA, rmsnorm_ones_centered: false,
-    }
+    QsaConfig { hq: QSA_DEFAULT_HQ, hkv: QSA_DEFAULT_HKV, head_dim: QSA_DEFAULT_HEAD_DIM, rot_dim: QSA_DEFAULT_ROT_DIM,
+        idx_hq: QSA_DEFAULT_IDX_HQ, idx_head_dim: QSA_INDEXER_HEAD_DIM, compress_ratio: QSA_DEFAULT_COMPRESS_RATIO,
+        block_topk: QSA_DEFAULT_BLOCK_TOPK, rms_eps: RMS_NORM_EPS, rope_theta: QSA_DEFAULT_ROPE_THETA, rmsnorm_ones_centered: false }
 }
 
-/// Constructs a `QsaConfig` from a parsed checkpoint `ModelTextConfig` and norm-centering flag.
-pub fn QsaConfig.from_model_config(
-    mc: qwen4_safetensors.ModelTextConfig, rmsnorm_ones_centered: bool,
-) -> QsaConfig {
+pub fn QsaConfig.from_model_config(mc: qwen4_safetensors.ModelTextConfig, rmsnorm_ones_centered: bool) -> QsaConfig {
     let ratio = if mc.indexer_compress_ratio > 0u32 { mc.indexer_compress_ratio } else { QSA_DEFAULT_COMPRESS_RATIO }
     let topk = if mc.indexer_budget > 0u32 { mc.indexer_budget / ratio } else { QSA_DEFAULT_BLOCK_TOPK }
-    QsaConfig {
-        hq: mc.num_attention_heads, hkv: mc.num_key_value_heads, head_dim: mc.head_dim,
-        rot_dim: QSA_DEFAULT_ROT_DIM, idx_hq: QSA_DEFAULT_IDX_HQ,
-        idx_head_dim: QSA_INDEXER_HEAD_DIM, compress_ratio: ratio, block_topk: topk,
-        rms_eps: mc.rms_norm_eps, rope_theta: mc.rope_theta, rmsnorm_ones_centered,
-    }
+    QsaConfig { hq: mc.num_attention_heads, hkv: mc.num_key_value_heads, head_dim: mc.head_dim, rot_dim: QSA_DEFAULT_ROT_DIM,
+        idx_hq: QSA_DEFAULT_IDX_HQ, idx_head_dim: QSA_INDEXER_HEAD_DIM, compress_ratio: ratio, block_topk: topk,
+        rms_eps: mc.rms_norm_eps, rope_theta: mc.rope_theta, rmsnorm_ones_centered }
 }
 
-/// Constructs a `QsaConfig` directly from loaded `StageWeights`.
-pub fn QsaConfig.from_stage_weights(sw: StageWeights) -> QsaConfig {
-    QsaConfig.from_model_config(sw.config, sw.rmsnorm_ones_centered())
-}
-
-/// Maximum sparse selection width (`block_topk * compress_ratio + compress_ratio - 1`, 2051 for Qwen4).
+pub fn QsaConfig.from_stage_weights(sw: StageWeights) -> QsaConfig { QsaConfig.from_model_config(sw.config, sw.rmsnorm_ones_centered()) }
 pub fn QsaConfig.max_sel(cfg: QsaConfig) -> u32 { cfg.block_topk * cfg.compress_ratio + cfg.compress_ratio - 1u32 }
-
-/// Attention scale `1 / sqrt(head_dim)` (`0.0625f32` for `head_dim == 256`).
-pub fn QsaConfig.attn_scale(cfg: QsaConfig) -> f32 {
-    if cfg.head_dim == 256u32 { QSA_DEFAULT_SCALE } else { 1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32()) }
-}
-
-/// Indexer score divisor `sqrt(idx_head_dim)` (`11.313708498984761f32` for `idx_head_dim == 128`).
-pub fn QsaConfig.idx_divisor(cfg: QsaConfig) -> f32 {
-    if cfg.idx_head_dim == 128u32 { 11.313708498984761f32 } else { std.f32.sqrt(cfg.idx_head_dim.to_f32()) }
-}
+pub fn QsaConfig.attn_scale(cfg: QsaConfig) -> f32 { if cfg.head_dim == 256u32 { QSA_DEFAULT_SCALE } else { 1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32()) } }
+pub fn QsaConfig.idx_divisor(cfg: QsaConfig) -> f32 { if cfg.idx_head_dim == 128u32 { 11.313708498984761f32 } else { std.f32.sqrt(cfg.idx_head_dim.to_f32()) } }
 
 // ============================================================================
-// Internal Helpers
+// Internal Helpers & Dispatchers
 // ============================================================================
 
 @inline
 @overflow(wrap)
-priv fn qsa_ceil_div_u64(a: u64, b: u64) -> u64 requires b > 0u64 {
-    if a == 0u64 { 0u64 } else { (a + b - 1u64) / b }
-}
+priv fn qsa_ceil_div_u64(a: u64, b: u64) -> u64 requires b > 0u64 { if a == 0u64 { 0u64 } else { (a + b - 1u64) / b } }
 
 @inline
 priv fn qsa_is_q8_g64(w: QLinearWeights) -> bool { w.bits == 8u32 && w.gs == 64u32 }
-
-priv fn qsa_norm_flag(cfg: QsaConfig) -> u32 {
-    if cfg.rmsnorm_ones_centered { QSA_FLAG_NORM_ONES_CENTERED } else { 0u32 }
-}
+priv fn qsa_norm_flag(cfg: QsaConfig) -> u32 { if cfg.rmsnorm_ones_centered { QSA_FLAG_NORM_ONES_CENTERED } else { 0u32 } }
 
 priv fn qsa_kv_kernel(prefix: str, kv_mode: u32) -> str {
     if kv_mode == KV_MODE_BF16 { "${prefix}_bf16" }
@@ -136,15 +86,13 @@ priv fn qsa_kv_kernel(prefix: str, kv_mode: u32) -> str {
 }
 
 priv fn qsa_pad4_views(views: [QsaCacheView]) -> (QsaCacheView, QsaCacheView, QsaCacheView, QsaCacheView) {
-    let b = views.len()
-    let v0 = views[0u64]
+    let b = views.len(); let v0 = views[0u64]
     (v0, if b > 1u64 { views[1u64] } else { v0 }, if b > 2u64 { views[2u64] } else { v0 }, if b > 3u64 { views[3u64] } else { v0 })
 }
 
 priv fn qsa_pack_batch_meta(batch: u32, seq_len: u32, past_lens: [u32; 4], kv_caps: [u32; 4]) -> [u8; 48] {
     let out: [u8; 48] = [0u8; 48]
-    std.bytes.store_u32_le_slice(mut out, 0u64, batch)
-    std.bytes.store_u32_le_slice(mut out, 4u64, seq_len)
+    std.bytes.store_u32_le_slice(mut out, 0u64, batch); std.bytes.store_u32_le_slice(mut out, 4u64, seq_len)
     for i in 0u64..4u64 {
         std.bytes.store_u32_le_slice(mut out, 8u64 + i * 4u64, past_lens[i])
         std.bytes.store_u32_le_slice(mut out, 24u64 + i * 4u64, kv_caps[i])
@@ -154,10 +102,8 @@ priv fn qsa_pack_batch_meta(batch: u32, seq_len: u32, past_lens: [u32; 4], kv_ca
 
 priv fn qsa_pack_views_meta(views: [QsaCacheView], seq_len: u32, for_idx: bool) -> [u8; 48] {
     let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let offs = if for_idx { [v0.index_offset, v1.index_offset, v2.index_offset, v3.index_offset] }
-        else { [v0.offset, v1.offset, v2.offset, v3.offset] }
-    let caps = if for_idx { [v0.raw_cap, v1.raw_cap, v2.raw_cap, v3.raw_cap] }
-        else { [v0.kv_capacity, v1.kv_capacity, v2.kv_capacity, v3.kv_capacity] }
+    let offs = if for_idx { [v0.index_offset, v1.index_offset, v2.index_offset, v3.index_offset] } else { [v0.offset, v1.offset, v2.offset, v3.offset] }
+    let caps = if for_idx { [v0.raw_cap, v1.raw_cap, v2.raw_cap, v3.raw_cap] } else { [v0.kv_capacity, v1.kv_capacity, v2.kv_capacity, v3.kv_capacity] }
     qsa_pack_batch_meta(views.len().to_u32(), seq_len, offs, caps)
 }
 
@@ -169,10 +115,8 @@ priv fn qsa_select_direct_splits(seq_len: u32, total_len: u32, bf16: bool) -> u3
 
 test "direct attention split counts at vector and quantised boundaries" {
     for n in [1u32, 2u32] {
-        assert qsa_select_direct_splits(n, 512u32, false) == 8u32
-        assert qsa_select_direct_splits(n, 513u32, false) == 16u32
-        assert qsa_select_direct_splits(n, 1023u32, true) == 32u32
-        assert qsa_select_direct_splits(n, 1024u32, true) == 16u32
+        assert qsa_select_direct_splits(n, 512u32, false) == 8u32 && qsa_select_direct_splits(n, 513u32, false) == 16u32
+        assert qsa_select_direct_splits(n, 1023u32, true) == 32u32 && qsa_select_direct_splits(n, 1024u32, true) == 16u32
     }
     assert qsa_select_direct_splits(4u32, 16u32, true) == 4u32
 }
@@ -184,15 +128,10 @@ priv fn qsa_select_sparse_splits(seq_len: u32) -> u32 {
 priv fn qsa_validate_config(cfg: QsaConfig, w: QsaLayerWeights) fails { ModelError } {
     if cfg.head_dim != 256u32 || cfg.hkv == 0u32 || cfg.hq != cfg.hkv * 8u32
         || cfg.idx_hq != 4u32 || cfg.idx_head_dim != 128u32 || cfg.compress_ratio == 0u32 || cfg.block_topk == 0u32
-    {
-        fail ModelError.InvalidConfig { msg: "QSA geometry invalid (hq=${cfg.hq}, hkv=${cfg.hkv}, d=${cfg.head_dim})" }
-    }
+    { fail ModelError.InvalidConfig { msg: "QSA geometry invalid (hq=${cfg.hq}, hkv=${cfg.hkv}, d=${cfg.head_dim})" } }
     if w.q_proj.n != 2u32 * cfg.hq * cfg.head_dim || w.k_proj.n != cfg.hkv * cfg.head_dim
-        || w.v_proj.n != cfg.hkv * cfg.head_dim || w.index_qk_proj.n != (cfg.idx_hq + 1u32) * cfg.idx_head_dim
-        || w.o_proj.k != cfg.hq * cfg.head_dim
-    {
-        fail ModelError.InvalidConfig { msg: "QsaLayerWeights dims mismatch" }
-    }
+        || w.v_proj.n != cfg.hkv * cfg.head_dim || w.index_qk_proj.n != (cfg.idx_hq + 1u32) * cfg.idx_head_dim || w.o_proj.k != cfg.hq * cfg.head_dim
+    { fail ModelError.InvalidConfig { msg: "QsaLayerWeights dims mismatch" } }
 }
 
 priv fn qsa_require_slab(opt: Option<qwen4_metal.GpuBuffer>, label: str) -> qwen4_metal.BufferRef fails { ModelError } {
@@ -201,30 +140,16 @@ priv fn qsa_require_slab(opt: Option<qwen4_metal.GpuBuffer>, label: str) -> qwen
 }
 
 priv fn qsa_cache_view(cfg: QsaConfig, cache: RingTailQsaCache) -> QsaCacheView fails { ModelError } {
-    if cache.hkv != cfg.hkv || cache.head_dim != cfg.head_dim
-        || cache.idx_head_dim != cfg.idx_head_dim || cache.compress_ratio != cfg.compress_ratio
-    {
+    if cache.hkv != cfg.hkv || cache.head_dim != cfg.head_dim || cache.idx_head_dim != cfg.idx_head_dim || cache.compress_ratio != cfg.compress_ratio {
         fail ModelError.InvalidConfig { msg: "RingTailQsaCache geometry != QsaConfig" }
     }
-    if cache.kv_mode != KV_MODE_BF16 && cache.kv_mode != KV_MODE_Q8
-        && cache.kv_mode != KV_MODE_Q4 && cache.kv_mode != KV_MODE_TQ4 && cache.kv_mode != KV_MODE_Q84
-    {
+    if cache.kv_mode != KV_MODE_BF16 && cache.kv_mode != KV_MODE_Q8 && cache.kv_mode != KV_MODE_Q4 && cache.kv_mode != KV_MODE_TQ4 && cache.kv_mode != KV_MODE_Q84 {
         fail ModelError.Cache { err: CacheError.InvalidKvMode { kv_bits: cache.kv_mode } }
     }
-    let k_w = qsa_require_slab(cache.k_w, "k_w")?
-    let v_w = qsa_require_slab(cache.v_w, "v_w")?
-    let (k_s, k_b, v_s, v_b) = if cache.kv_mode == KV_MODE_BF16 {
-        (k_w, k_w, v_w, v_w)
-    } else if cache.kv_mode == KV_MODE_TQ4 {
-        let ks = qsa_require_slab(cache.k_s, "k_s")?
-        let vs = qsa_require_slab(cache.v_s, "v_s")?
-        (ks, ks, vs, vs)
-    } else {
-        (
-            qsa_require_slab(cache.k_s, "k_s")?, qsa_require_slab(cache.k_b, "k_b")?,
-            qsa_require_slab(cache.v_s, "v_s")?, qsa_require_slab(cache.v_b, "v_b")?,
-        )
-    }
+    let k_w = qsa_require_slab(cache.k_w, "k_w")?; let v_w = qsa_require_slab(cache.v_w, "v_w")?
+    let (k_s, k_b, v_s, v_b) = if cache.kv_mode == KV_MODE_BF16 { (k_w, k_w, v_w, v_w) }
+        else if cache.kv_mode == KV_MODE_TQ4 { let ks = qsa_require_slab(cache.k_s, "k_s")?; let vs = qsa_require_slab(cache.v_s, "v_s")?; (ks, ks, vs, vs) }
+        else { (qsa_require_slab(cache.k_s, "k_s")?, qsa_require_slab(cache.k_b, "k_b")?, qsa_require_slab(cache.v_s, "v_s")?, qsa_require_slab(cache.v_b, "v_b")?) }
     let (page_bounds, has_page_bounds, page_bounds_blocks) = match cache.page_bounds {
         .Some(pb) => (pb.as_ref(), true, cache.page_bounds_blocks),
         .None => (cache.pooled_index_keys.as_ref(), false, 0u32),
@@ -233,10 +158,8 @@ priv fn qsa_cache_view(cfg: QsaConfig, cache: RingTailQsaCache) -> QsaCacheView 
         kv_mode: cache.kv_mode, k_bits: cache.k_bits, v_bits: cache.v_bits,
         offset: cache.offset, index_offset: cache.index_offset, pooled_blocks: cache.pooled_blocks,
         kv_capacity: cache.kv_capacity, raw_cap: cache.shader_raw_capacity(),
-        k_w, k_s, k_b, v_w, v_s, v_b,
-        raw_tail_k: cache.raw_tail_k.as_ref(), raw_tail_pos: cache.raw_tail_pos.as_ref(),
-        pooled_index_keys: cache.pooled_index_keys.as_ref(),
-        page_bounds, has_page_bounds, page_bounds_blocks,
+        k_w, k_s, k_b, v_w, v_s, v_b, raw_tail_k: cache.raw_tail_k.as_ref(), raw_tail_pos: cache.raw_tail_pos.as_ref(),
+        pooled_index_keys: cache.pooled_index_keys.as_ref(), page_bounds, has_page_bounds, page_bounds_blocks,
     }
 }
 
@@ -245,9 +168,8 @@ priv fn qsa_check_buf_len(buf: qwen4_metal.BufferRef, needed: u64, what: str) fa
 }
 
 priv fn qsa_validate_io(
-    cfg: QsaConfig, w: QsaLayerWeights,
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef,
-    x_tokens: u64, y_tokens: u64, label: str,
+    cfg: QsaConfig, w: QsaLayerWeights, x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef, x_tokens: u64, y_tokens: u64, label: str,
 ) fails { ModelError } {
     qsa_validate_config(cfg, w)?
     qsa_check_buf_len(x, x_tokens * w.q_proj.k.to_u64() * 2u64, "$label x")?
@@ -262,71 +184,55 @@ priv fn qsa_alloc_scratch(mut scratch: qwen4_metal.ScratchArena, bytes: u64) -> 
 priv fn qsa_alloc_split_parts(
     mut scratch: qwen4_metal.ScratchArena, total_rows: u64, cfg: QsaConfig, n_splits: u32,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef) fails { ModelError } {
-    let lhq_sp = total_rows * cfg.hq.to_u64() * n_splits.to_u64()
-    (
-        qsa_alloc_scratch(mut scratch, lhq_sp * cfg.head_dim.to_u64() * 4u64)?,
-        qsa_alloc_scratch(mut scratch, lhq_sp * 4u64)?,
-        qsa_alloc_scratch(mut scratch, lhq_sp * 4u64)?,
-    )
+    let n = total_rows * cfg.hq.to_u64() * n_splits.to_u64()
+    (qsa_alloc_scratch(mut scratch, n * cfg.head_dim.to_u64() * 4u64)?, qsa_alloc_scratch(mut scratch, n * 4u64)?, qsa_alloc_scratch(mut scratch, n * 4u64)?)
 }
 
-priv fn qsa_qlinear(
-    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
-    w: QLinearWeights, x: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef, m: u32,
-) needs { qwen4_metal.MetalSys } fails { ModelError } {
+priv fn qsa_qlinear(mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QLinearWeights, x: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef, m: u32) needs { qwen4_metal.MetalSys } fails { ModelError } {
     try { encode_qlinear(mut cmd, ctx, w, x, y, m)? } catch { err => fail ModelError.Metal { err } }
 }
 
 priv fn qsa_qlinear_fused4(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
     w0: QLinearWeights, w1: QLinearWeights, w2: QLinearWeights, w3: QLinearWeights,
-    x: qwen4_metal.BufferRef, y0: qwen4_metal.BufferRef, y1: qwen4_metal.BufferRef,
-    y2: qwen4_metal.BufferRef, y3: qwen4_metal.BufferRef, m: u32,
+    x: qwen4_metal.BufferRef, y0: qwen4_metal.BufferRef, y1: qwen4_metal.BufferRef, y2: qwen4_metal.BufferRef, y3: qwen4_metal.BufferRef, m: u32,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    try { encode_qlinear_fused4_split(mut cmd, ctx, w0, w1, w2, w3, x, y0, y1, y2, y3, m)? }
-    catch { err => fail ModelError.Metal { err } }
+    try { encode_qlinear_fused4_split(mut cmd, ctx, w0, w1, w2, w3, x, y0, y1, y2, y3, m)? } catch { err => fail ModelError.Metal { err } }
+}
+
+priv fn qsa_make_params_k(
+    cfg: QsaConfig, seq_len: u32, past_len: u32, hq: u32, block_topk: u32, max_blocks: u32,
+    max_sel: u32, kv_capacity: u32, n_splits: u32, kv_mode: u32, flags: u32,
+) -> [u8; 80] {
+    pack_qsa_params(seq_len, past_len, hq, cfg.hkv, cfg.head_dim, cfg.rot_dim, cfg.idx_hq, cfg.idx_head_dim,
+        cfg.compress_ratio, block_topk, max_blocks, max_sel, kv_capacity, n_splits, kv_mode, flags,
+        cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta)
 }
 
 priv fn qsa_make_params(
     cfg: QsaConfig, seq_len: u32, past_len: u32, hq: u32, max_blocks: u32,
     kv_capacity: u32, n_splits: u32, kv_mode: u32, flags: u32,
 ) -> [u8; 80] {
-    pack_qsa_params(
-        seq_len, past_len, hq, cfg.hkv, cfg.head_dim, cfg.rot_dim, cfg.idx_hq, cfg.idx_head_dim,
-        cfg.compress_ratio, cfg.block_topk, max_blocks, cfg.max_sel(), kv_capacity, n_splits,
-        kv_mode, flags, cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta,
-    )
+    qsa_make_params_k(cfg, seq_len, past_len, hq, cfg.block_topk, max_blocks, cfg.max_sel(), kv_capacity, n_splits, kv_mode, flags)
 }
 
-/// Unified compute dispatch binding `bufs0`, `params`, optional `bufs1`, `meta`, and `bufs2`.
 priv fn qsa_dispatch(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, kernel: str,
-    bufs0: [qwen4_metal.BufferRef], params: [u8],
-    bufs1: [qwen4_metal.BufferRef], meta: [u8], bufs2: [qwen4_metal.BufferRef],
-    gx: u64, gy: u64, gz: u64, tx: u64,
+    bufs0: [qwen4_metal.BufferRef], params: [u8], bufs1: [qwen4_metal.BufferRef], meta: [u8],
+    bufs2: [qwen4_metal.BufferRef], gx: u64, gy: u64, gz: u64, tx: u64,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
     try {
         cmd.set_pso(ctx, kernel)?
         cmd.set_bufs(0u64, bufs0)?
         let slot = bufs0.len()
-        cmd.set_bytes(slot, params)?
-        slot = slot + 1u64
-        if !bufs1.is_empty() {
-            cmd.set_bufs(slot, bufs1)?
-            slot = slot + bufs1.len()
-        }
-        if !meta.is_empty() {
-            cmd.set_bytes(slot, meta)?
-            slot = slot + 1u64
-        }
+        cmd.set_bytes(slot, params)?; slot += 1u64
+        if !bufs1.is_empty() { cmd.set_bufs(slot, bufs1)?; slot += bufs1.len() }
+        if !meta.is_empty() { cmd.set_bytes(slot, meta)?; slot += 1u64 }
         if !bufs2.is_empty() { cmd.set_bufs(slot, bufs2)? }
         cmd.dispatch_tg(gx, gy, gz, tx, 1u64, 1u64)?
-    } catch {
-        err => fail ModelError.Metal { err },
-    }
+    } catch { err => fail ModelError.Metal { err } }
 }
 
-/// Dispatches any of the 4 BF16/Q8/Q4/Q84 SDPA kernel families with unified slot layout.
 priv fn qsa_dispatch_sdpa_kv(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, prefix: str,
     v0: QsaCacheView, q: qwen4_metal.BufferRef, tail: [qwen4_metal.BufferRef], params: [u8],
@@ -334,41 +240,24 @@ priv fn qsa_dispatch_sdpa_kv(
     gx: u64, gy: u64, gz: u64,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let bf16 = v0.kv_mode == KV_MODE_BF16
-    let b0: Vec<qwen4_metal.BufferRef> = if bf16 { [q, v0.k_w, v0.v_w] }
-        else { [q, v0.k_w, v0.k_s, v0.k_b, v0.v_w, v0.v_s, v0.v_b] }
+    let b0: Vec<qwen4_metal.BufferRef> = if bf16 { [q, v0.k_w, v0.v_w] } else { [q, v0.k_w, v0.k_s, v0.k_b, v0.v_w, v0.v_s, v0.v_b] }
     for t in tail { b0.push(t) }
-    let b1: Vec<qwen4_metal.BufferRef> = if !with_extra {
-        []
-    } else if bf16 {
-        [v1.k_w, v1.v_w, v2.k_w, v2.v_w, v3.k_w, v3.v_w]
-    } else {
-        [
-            v1.k_w, v1.k_s, v1.k_b, v1.v_w, v1.v_s, v1.v_b,
-            v2.k_w, v2.k_s, v2.k_b, v2.v_w, v2.v_s, v2.v_b,
-            v3.k_w, v3.k_s, v3.k_b, v3.v_w, v3.v_s, v3.v_b,
-        ]
-    }
+    let b1: Vec<qwen4_metal.BufferRef> = if !with_extra { [] }
+        else if bf16 { [v1.k_w, v1.v_w, v2.k_w, v2.v_w, v3.k_w, v3.v_w] }
+        else { [v1.k_w, v1.k_s, v1.k_b, v1.v_w, v1.v_s, v1.v_b, v2.k_w, v2.k_s, v2.k_b, v2.v_w, v2.v_s, v2.v_b, v3.k_w, v3.k_s, v3.k_b, v3.v_w, v3.v_s, v3.v_b] }
     qsa_dispatch(mut cmd, ctx, qsa_kv_kernel(prefix, v0.kv_mode), b0.view_of(), params, b1.view_of(), meta, [], gx, gy, gz, 256u64)?
 }
 
 // ============================================================================
-// Pre-Batch Cache Growth Helpers (call BEFORE `ctx.begin_batch()` when batching)
+// Pre-Batch Cache Growth Helpers
 // ============================================================================
 
-/// Pre-grows KV slabs, raw indexer buffers, and pooled indexer slabs across `caches`.
-pub fn prepare_qsa_caches(
-    ctx: qwen4_metal.MetalContext, mut caches: [RingTailQsaCache], seq_len: u32,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+pub fn prepare_qsa_caches(ctx: qwen4_metal.MetalContext, mut caches: [RingTailQsaCache], seq_len: u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seq_len == 0u32 { return }
-    for i in 0u64..caches.len() {
-        try { caches[i].prepare_append(ctx, seq_len)? } catch { err => fail ModelError.Cache { err } }
-    }
+    for i in 0u64..caches.len() { try { caches[i].prepare_append(ctx, seq_len)? } catch { err => fail ModelError.Cache { err } } }
 }
 
-/// Pre-grows `seqs[i].qsa_caches[qsa_slot]` across a micro-batch before `begin_batch`.
-pub fn prepare_qsa_layer_seqs(
-    ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], qsa_slot: u64, seq_len: u32,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+pub fn prepare_qsa_layer_seqs(ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], qsa_slot: u64, seq_len: u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seq_len == 0u32 { return }
     for i in 0u64..seqs.len() {
         if qsa_slot >= seqs[i].qsa_caches.len() { fail ModelError.InvalidInput { msg: "qsa_slot $qsa_slot OOB" } }
@@ -376,47 +265,33 @@ pub fn prepare_qsa_layer_seqs(
     }
 }
 
-priv fn prepare_mtp_qsa_lane(ctx: qwen4_metal.MetalContext, mut seq: SequenceCache, lane: u64, len: u32)
-    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
-{
+priv fn prepare_mtp_qsa_lane(ctx: qwen4_metal.MetalContext, mut seq: SequenceCache, lane: u64, len: u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if len == 0u32 { return }
-    let .Some(c) = std.mem.replace(mut seq.mtp_qsa_cache, .None) else {
-        fail ModelError.MissingComponent { what: "SequenceCache[$lane].mtp_qsa_cache" }
-    }
+    let .Some(c) = std.mem.replace(mut seq.mtp_qsa_cache, .None) else { fail ModelError.MissingComponent { what: "SequenceCache[$lane].mtp_qsa_cache" } }
     let res = try c.prepare_append(ctx, len)
     seq.mtp_qsa_cache = .Some(move c)
     if res is .Err(err) { fail ModelError.Cache { err } }
 }
 
-/// Pre-grows `mtp_qsa_cache` across every `SequenceCache` in a micro-batch before `begin_batch`.
-pub fn prepare_mtp_qsa_seqs(
-    ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], seq_len: u32,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+pub fn prepare_mtp_qsa_seqs(ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], seq_len: u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     for i in 0u64..seqs.len() { prepare_mtp_qsa_lane(ctx, mut seqs[i], i, seq_len)? }
 }
 
-/// Pre-grows `mtp_qsa_cache` for each sequence `i` by its own `seq_lens[i]` before `begin_batch`.
-pub fn prepare_mtp_qsa_seqs_ragged(
-    ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], seq_lens: [u32],
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+pub fn prepare_mtp_qsa_seqs_ragged(ctx: qwen4_metal.MetalContext, mut seqs: [SequenceCache], seq_lens: [u32]) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seqs.len() != seq_lens.len() { fail ModelError.InvalidInput { msg: "prepare_mtp_qsa_seqs_ragged: length mismatch" } }
     for i in 0u64..seqs.len() { prepare_mtp_qsa_lane(ctx, mut seqs[i], i, seq_lens[i])? }
 }
 
 // ============================================================================
-// Internal Stage Encoders (Projections, Fused Prep/KV/Indexer, Dense & Sparse SDPA)
+// Stage Encoders: Projections, Fused Prep/KV/Indexer, Dense & Sparse SDPA
 // ============================================================================
 
 priv fn qsa_encode_kvi_projections(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
-    x: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef, v_raw: qwen4_metal.BufferRef,
-    idx_qk: qwen4_metal.BufferRef, m: u32,
+    x: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef, v_raw: qwen4_metal.BufferRef, idx_qk: qwen4_metal.BufferRef, m: u32,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
     if qsa_is_q8_g64(w.k_proj) && qsa_is_q8_g64(w.v_proj) && qsa_is_q8_g64(w.index_qk_proj) {
-        let empty = QLinearWeights {
-            w: w.k_proj.w, s: w.k_proj.s, b: w.k_proj.b,
-            n: 0u32, k: w.k_proj.k, bits: w.k_proj.bits, gs: w.k_proj.gs,
-        }
+        let empty = QLinearWeights { n: 0u32, ..w.k_proj }
         qsa_qlinear_fused4(mut cmd, ctx, w.k_proj, w.v_proj, w.index_qk_proj, empty, x, k_raw, v_raw, idx_qk, idx_qk, m)?
     } else {
         qsa_qlinear(mut cmd, ctx, w.k_proj, x, k_raw, m)?
@@ -426,12 +301,9 @@ priv fn qsa_encode_kvi_projections(
 }
 
 priv fn qsa_encode_qkvi_projections(
-    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
-    mut scratch: qwen4_metal.ScratchArena, w: QsaLayerWeights,
-    x: qwen4_metal.BufferRef, ane_q_proj: Option<qwen4_metal.BufferRef>, total_tokens: u32,
-) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef)
-    needs { qwen4_metal.MetalSys } fails { ModelError }
-{
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    w: QsaLayerWeights, x: qwen4_metal.BufferRef, ane_q_proj: Option<qwen4_metal.BufferRef>, total_tokens: u32,
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let t = total_tokens.to_u64()
     let k_raw = qsa_alloc_scratch(mut scratch, t * w.k_proj.n.to_u64() * 2u64)?
     let v_raw = qsa_alloc_scratch(mut scratch, t * w.v_proj.n.to_u64() * 2u64)?
@@ -442,9 +314,7 @@ priv fn qsa_encode_qkvi_projections(
         return (q_ext, k_raw, v_raw, idx_qk)
     }
     let q_proj = qsa_alloc_scratch(mut scratch, t * w.q_proj.n.to_u64() * 2u64)?
-    if qsa_is_q8_g64(w.q_proj) && qsa_is_q8_g64(w.k_proj)
-        && qsa_is_q8_g64(w.v_proj) && qsa_is_q8_g64(w.index_qk_proj)
-    {
+    if qsa_is_q8_g64(w.q_proj) && qsa_is_q8_g64(w.k_proj) && qsa_is_q8_g64(w.v_proj) && qsa_is_q8_g64(w.index_qk_proj) {
         qsa_qlinear_fused4(mut cmd, ctx, w.q_proj, w.k_proj, w.v_proj, w.index_qk_proj, x, q_proj, k_raw, v_raw, idx_qk, total_tokens)?
     } else {
         qsa_qlinear(mut cmd, ctx, w.q_proj, x, q_proj, total_tokens)?
@@ -453,319 +323,176 @@ priv fn qsa_encode_qkvi_projections(
     (q_proj, k_raw, v_raw, idx_qk)
 }
 
-/// Fused K+V append for `B = 1..4` sequences sharing `kv_mode` in 1 GPU launch (all 4 KV modes).
 priv fn qsa_encode_kv_append_views(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
-    views: [QsaCacheView], k_in: qwen4_metal.BufferRef, v_in: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    views: [QsaCacheView], k_in: qwen4_metal.BufferRef, v_in: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views)
     let mf = if b > 1u64 { QSA_FLAG_BATCH_MULTI } else { 0u32 }
     let bm = qsa_pack_views_meta(views, seq_len, false)
-    let gx = cfg.hkv.to_u64()
-    let gy = seq_len.to_u64()
+    let gx = cfg.hkv.to_u64(); let gy = seq_len.to_u64()
     if v0.kv_mode == KV_MODE_BF16 {
         let p = qsa_make_params(cfg, seq_len, v0.offset, cfg.hq, 0u32, v0.kv_capacity, 1u32, v0.kv_mode, mf)
-        qsa_dispatch(
-            mut cmd, ctx, "qwen4_kv_write_bf16", [k_in, v_in, v0.k_w, v0.v_w], p,
-            [v1.k_w, v1.v_w, v2.k_w, v2.v_w, v3.k_w, v3.v_w], bm, [], gx, gy, b, 256u64,
-        )?
+        qsa_dispatch(mut cmd, ctx, "qwen4_kv_write_bf16", [k_in, v_in, v0.k_w, v0.v_w], p,
+            [v1.k_w, v1.v_w, v2.k_w, v2.v_w, v3.k_w, v3.v_w], bm, [], gx, gy, b, 256u64)?
         return
     }
     let p = qsa_make_params(cfg, seq_len, v0.offset, cfg.hq, 0u32, v0.kv_capacity, 1u32, v0.kv_mode, mf | QSA_FLAG_FUSE_KV)
     let kn = if v0.k_bits == 8u32 { "qwen4_kv_quantize_g64_q8" } else { "qwen4_kv_quantize_g64_q4" }
-    qsa_dispatch(
-        mut cmd, ctx, kn, [k_in, v0.k_w, v0.k_s, v0.k_b], p,
+    qsa_dispatch(mut cmd, ctx, kn, [k_in, v0.k_w, v0.k_s, v0.k_b], p,
         [v1.k_w, v1.k_s, v1.k_b, v2.k_w, v2.k_s, v2.k_b, v3.k_w, v3.k_s, v3.k_b], bm,
         [v_in, v0.v_w, v0.v_s, v0.v_b, v1.v_w, v1.v_s, v1.v_b, v2.v_w, v2.v_s, v2.v_b, v3.v_w, v3.v_s, v3.v_b],
-        gx * 2u64, gy, b, 128u64,
-    )?
+        gx * 2u64, gy, b, 128u64)?
 }
 
-/// Incrementally updates Quest-RoPE super-page bounds (`[mn(128), mx(128), rmax(32)]`) for any
-/// view with `out_blocks[i] >= QSA_QUEST_MIN_BLOCKS` whose `page_bounds_blocks` lags `out_blocks[i]`.
+priv fn qsa_dispatch_pool_kernel(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
+    views: [QsaCacheView], page_mode: bool, n0: u32, d0: u32, r0: u32, c0: u32,
+    max_work: u32, meta: [u8; 64], cfg: QsaConfig,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    if max_work == 0u32 { return }
+    let b = views.len(); let multi = b > 1u64; let (v0, v1, v2, v3) = qsa_pad4_views(views)
+    let ratio = if page_mode { QSA_QUEST_PAGE_BLOCKS } else { cfg.compress_ratio }
+    let base_f = if page_mode { QSA_POOL_FLAG_BUILD_PAGE_BOUNDS } else { qsa_norm_flag(cfg) }
+    let pp = pack_qsa_pool_idx_k_params(n0, d0, r0, c0, ratio, cfg.idx_head_dim, cfg.rot_dim,
+        base_f | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }), cfg.rms_eps, cfg.rope_theta)
+    if multi { std.bytes.store_u32_le_slice(mut pp, 40u64, b.to_u32()) }
+    let b0: [qwen4_metal.BufferRef; 4] = if page_mode { [v0.pooled_index_keys, v0.pooled_index_keys, w.idx_k_norm, v0.page_bounds] }
+        else { [v0.raw_tail_k, v0.raw_tail_pos, w.idx_k_norm, v0.pooled_index_keys] }
+    let b1: Vec<qwen4_metal.BufferRef> = if !multi { [] }
+        else if page_mode { [v1.pooled_index_keys, v1.pooled_index_keys, v1.page_bounds, v2.pooled_index_keys, v2.pooled_index_keys, v2.page_bounds, v3.pooled_index_keys, v3.pooled_index_keys, v3.page_bounds] }
+        else { [v1.raw_tail_k, v1.raw_tail_pos, v1.pooled_index_keys, v2.raw_tail_k, v2.raw_tail_pos, v2.pooled_index_keys, v3.raw_tail_k, v3.raw_tail_pos, v3.pooled_index_keys] }
+    let meta_s: [u8] = if multi { meta } else { [] }
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_pool_idx_k", b0, pp, b1.view_of(), meta_s, [], max_work.to_u64(), b, 1u64, 32u64)?
+}
+
+priv fn qsa_store_pool_lane(mut meta: [u8; 64], i: u64, a: u32, b: u32, c: u32, d: u32) {
+    std.bytes.store_u32_le_slice(mut meta, i * 4u64, a); std.bytes.store_u32_le_slice(mut meta, 16u64 + i * 4u64, b)
+    std.bytes.store_u32_le_slice(mut meta, 32u64 + i * 4u64, c); std.bytes.store_u32_le_slice(mut meta, 48u64 + i * 4u64, d)
+}
+
 priv fn qsa_encode_sync_page_bounds_views(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
     mut views: [QsaCacheView], out_blocks: [u32], cfg: QsaConfig, mut out_pb_blocks: [u32],
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let meta: [u8; 64] = [0u8; 64]
-    let n0 = 0u32
-    let s0 = 0u32
-    let t0 = 0u32
-    let max_pg = 0u32
-    for i in 0u64..b {
-        let vi = views[i]
-        let tot = out_blocks[i]
-        out_pb_blocks[i] = vi.page_bounds_blocks
+    let meta: [u8; 64] = [0u8; 64]; let n0 = 0u32; let s0 = 0u32; let t0 = 0u32; let max_pg = 0u32
+    for i in 0u64..views.len() {
+        let vi = views[i]; let tot = out_blocks[i]; out_pb_blocks[i] = vi.page_bounds_blocks
         if tot >= QSA_QUEST_MIN_BLOCKS && vi.has_page_bounds && vi.page_bounds_blocks < tot {
-            let start_pg = vi.page_bounds_blocks / QSA_QUEST_PAGE_BLOCKS
-            let end_pg = qsa_ceil_div_u64(tot.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32()
-            let num_pg = end_pg - start_pg
-            if num_pg > 0u32 {
-                std.bytes.store_u32_le_slice(mut meta, i * 4u64, num_pg)
-                std.bytes.store_u32_le_slice(mut meta, 16u64 + i * 4u64, start_pg)
-                std.bytes.store_u32_le_slice(mut meta, 32u64 + i * 4u64, tot)
-                if i == 0u64 {
-                    n0 = num_pg
-                    s0 = start_pg
-                    t0 = tot
-                }
-                if num_pg > max_pg { max_pg = num_pg }
-                out_pb_blocks[i] = tot
-                views[i].page_bounds_blocks = tot
+            let spg = vi.page_bounds_blocks / QSA_QUEST_PAGE_BLOCKS
+            let npg = qsa_ceil_div_u64(tot.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32() - spg
+            if npg > 0u32 {
+                qsa_store_pool_lane(mut meta, i, npg, spg, tot, 0u32)
+                if i == 0u64 { n0 = npg; s0 = spg; t0 = tot }
+                if npg > max_pg { max_pg = npg }
+                out_pb_blocks[i] = tot; views[i].page_bounds_blocks = tot
             }
         }
     }
-    if max_pg == 0u32 { return }
-
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let multi = b > 1u64
-    let pp = pack_qsa_pool_idx_k_params(
-        n0, s0, t0, 0u32, QSA_QUEST_PAGE_BLOCKS, cfg.idx_head_dim, cfg.rot_dim,
-        QSA_POOL_FLAG_BUILD_PAGE_BOUNDS | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }),
-        cfg.rms_eps, cfg.rope_theta,
-    )
-    let b1: Vec<qwen4_metal.BufferRef> = if multi {
-        std.bytes.store_u32_le_slice(mut pp, 40u64, b.to_u32())
-        [
-            v1.pooled_index_keys, v1.pooled_index_keys, v1.page_bounds,
-            v2.pooled_index_keys, v2.pooled_index_keys, v2.page_bounds,
-            v3.pooled_index_keys, v3.pooled_index_keys, v3.page_bounds,
-        ]
-    } else {
-        []
-    }
-    let meta_s: [u8] = if multi { meta } else { [] }
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_pool_idx_k",
-        [v0.pooled_index_keys, v0.pooled_index_keys, w.idx_k_norm, v0.page_bounds], pp,
-        b1.view_of(), meta_s, [], max_pg.to_u64(), b, 1u64, 32u64,
-    )?
+    qsa_dispatch_pool_kernel(mut cmd, ctx, w, views, true, n0, s0, t0, 0u32, max_pg, meta, cfg)?
 }
 
-/// Batched RingTail block pooling (`B = 1..4` in 1 GPU launch) after raw indexer keys are appended,
-/// followed by incremental Quest-RoPE super-page bounds sync when `pooled_blocks >= 4096`.
 priv fn qsa_encode_pool_idx_k_views(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
     mut views: [QsaCacheView], seq_len: u32, cfg: QsaConfig, mut out_blocks: [u32], mut out_pb_blocks: [u32],
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let meta: [u8; 64] = [0u8; 64]
-    let n0 = 0u32
-    let d0 = 0u32
-    let r0 = 0u32
-    let c0 = 0u32
-    let max_new = 0u32
-    for i in 0u64..b {
-        let vi = views[i]
-        let tot = (vi.index_offset + seq_len) / cfg.compress_ratio
-        out_blocks[i] = tot
+    let meta: [u8; 64] = [0u8; 64]; let n0 = 0u32; let d0 = 0u32; let r0 = 0u32; let c0 = 0u32; let max_new = 0u32
+    for i in 0u64..views.len() {
+        let vi = views[i]; let tot = (vi.index_offset + seq_len) / cfg.compress_ratio; out_blocks[i] = tot
         if tot > vi.pooled_blocks {
-            let n = tot - vi.pooled_blocks
-            let rs = vi.pooled_blocks * cfg.compress_ratio
-            std.bytes.store_u32_le_slice(mut meta, i * 4u64, n)
-            std.bytes.store_u32_le_slice(mut meta, 16u64 + i * 4u64, vi.pooled_blocks)
-            std.bytes.store_u32_le_slice(mut meta, 32u64 + i * 4u64, rs)
-            std.bytes.store_u32_le_slice(mut meta, 48u64 + i * 4u64, vi.raw_cap)
-            if i == 0u64 {
-                n0 = n
-                d0 = vi.pooled_blocks
-                r0 = rs
-                c0 = vi.raw_cap
-            }
+            let n = tot - vi.pooled_blocks; let rs = vi.pooled_blocks * cfg.compress_ratio
+            qsa_store_pool_lane(mut meta, i, n, vi.pooled_blocks, rs, vi.raw_cap)
+            if i == 0u64 { n0 = n; d0 = vi.pooled_blocks; r0 = rs; c0 = vi.raw_cap }
             if n > max_new { max_new = n }
         }
     }
-    if max_new > 0u32 {
-        let (v0, v1, v2, v3) = qsa_pad4_views(views)
-        let multi = b > 1u64
-        let pp = pack_qsa_pool_idx_k_params(
-            n0, d0, r0, c0, cfg.compress_ratio, cfg.idx_head_dim, cfg.rot_dim,
-            qsa_norm_flag(cfg) | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }), cfg.rms_eps, cfg.rope_theta,
-        )
-        let b1: Vec<qwen4_metal.BufferRef> = if multi {
-            std.bytes.store_u32_le_slice(mut pp, 40u64, b.to_u32())
-            [v1.raw_tail_k, v1.raw_tail_pos, v1.pooled_index_keys, v2.raw_tail_k, v2.raw_tail_pos, v2.pooled_index_keys, v3.raw_tail_k, v3.raw_tail_pos, v3.pooled_index_keys]
-        } else {
-            []
-        }
-        let meta_s: [u8] = if multi { meta } else { [] }
-        qsa_dispatch(
-            mut cmd, ctx, "qwen4_qsa_pool_idx_k",
-            [v0.raw_tail_k, v0.raw_tail_pos, w.idx_k_norm, v0.pooled_index_keys], pp,
-            b1.view_of(), meta_s, [], max_new.to_u64(), b, 1u64, 32u64,
-        )?
-    }
+    qsa_dispatch_pool_kernel(mut cmd, ctx, w, views, false, n0, d0, r0, c0, max_new, meta, cfg)?
     qsa_encode_sync_page_bounds_views(mut cmd, ctx, w, mut views, out_blocks, cfg, mut out_pb_blocks)?
 }
 
-/// Standalone batched raw indexer append + block pooling (used by MTP `last_only` and `B > 4`).
 priv fn qsa_encode_indexer_update_views(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
     mut views: [QsaCacheView], idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
     seq_len: u32, cfg: QsaConfig, mut out_blocks: [u32], mut out_pb_blocks: [u32],
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views)
     let flags = QSA_FLAG_IDX_PACKED_QK | (if b > 1u64 { QSA_FLAG_BATCH_MULTI } else { 0u32 })
     let p = qsa_make_params(cfg, seq_len, v0.index_offset, cfg.hq, 0u32, v0.raw_cap, 1u32, v0.kv_mode, flags)
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_append_idx_k", [idx_qk, pos_ids, v0.raw_tail_k, v0.raw_tail_pos], p,
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_append_idx_k", [idx_qk, pos_ids, v0.raw_tail_k, v0.raw_tail_pos], p,
         [v1.raw_tail_k, v1.raw_tail_pos, v2.raw_tail_k, v2.raw_tail_pos, v3.raw_tail_k, v3.raw_tail_pos],
-        qsa_pack_views_meta(views, seq_len, true), [],
-        qsa_ceil_div_u64(seq_len.to_u64() * cfg.idx_head_dim.to_u64(), 256u64), b, 1u64, 256u64,
-    )?
+        qsa_pack_views_meta(views, seq_len, true), [], qsa_ceil_div_u64(seq_len.to_u64() * cfg.idx_head_dim.to_u64(), 256u64), b, 1u64, 256u64)?
     qsa_encode_pool_idx_k_views(mut cmd, ctx, w, mut views, seq_len, cfg, mut out_blocks, mut out_pb_blocks)?
 }
 
-/// Fused Q/K RMSNorm + partial MRoPE + `append_idx_k` (+ optional `prep_idx_q` when sparse) in 1 launch.
 priv fn qsa_encode_prep_qk_fused(
-    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights,
-    views: [QsaCacheView], q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef,
-    idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
-    q_out: qwen4_metal.BufferRef, k_out: qwen4_metal.BufferRef,
-    iq_opt: Option<qwen4_metal.BufferRef>, seq_len: u32, cfg: QsaConfig,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, w: QsaLayerWeights, views: [QsaCacheView],
+    q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef, idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    q_out: qwen4_metal.BufferRef, k_out: qwen4_metal.BufferRef, iq_opt: Option<qwen4_metal.BufferRef>, seq_len: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let tot = (b * seq_len.to_u64()).to_u32()
-    let fuse = b <= 4u64
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let fuse_iq = fuse && (iq_opt is .Some(_))
+    let b = views.len(); let tot = (b * seq_len.to_u64()).to_u32(); let fuse = b <= 4u64
+    let (v0, v1, v2, v3) = qsa_pad4_views(views); let fuse_iq = fuse && (iq_opt is .Some(_))
     let flags = qsa_norm_flag(cfg) | QSA_FLAG_Q_INTERLEAVED_GATE
         | (if fuse { QSA_FLAG_IDX_PACKED_QK | QSA_FLAG_FUSE_APPEND_IDX_K } else { 0u32 })
         | (if fuse && b > 1u64 { QSA_FLAG_BATCH_MULTI } else { 0u32 })
         | (if fuse_iq { QSA_FLAG_FUSE_PREP_IDX_Q } else { 0u32 })
     let p = qsa_make_params(cfg, tot, v0.index_offset, cfg.hq, 0u32, v0.raw_cap, 1u32, v0.kv_mode, flags)
     let bm = qsa_pack_views_meta(views, seq_len, true)
-    let b1: Vec<qwen4_metal.BufferRef> = if fuse {
-        [idx_qk, v0.raw_tail_k, v0.raw_tail_pos, v1.raw_tail_k, v1.raw_tail_pos, v2.raw_tail_k, v2.raw_tail_pos, v3.raw_tail_k, v3.raw_tail_pos]
-    } else {
-        []
-    }
+    let b1: Vec<qwen4_metal.BufferRef> = if fuse { [idx_qk, v0.raw_tail_k, v0.raw_tail_pos, v1.raw_tail_k, v1.raw_tail_pos, v2.raw_tail_k, v2.raw_tail_pos, v3.raw_tail_k, v3.raw_tail_pos] } else { [] }
     let meta_s: [u8] = if fuse { bm } else { [] }
-    let b2: Vec<qwen4_metal.BufferRef> = if fuse_iq {
-        if iq_opt is .Some(iq) { [w.idx_q_norm, iq] } else { [] }
-    } else {
-        []
-    }
-    let extra_tg = (if fuse { 1u32 } else { 0u32 }) + (if fuse_iq { cfg.idx_hq } else { 0u32 })
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_attn_prep_qk",
-        [q_proj, k_raw, w.q_norm, w.k_norm, pos_ids, q_out, k_out], p,
-        b1.view_of(), meta_s, b2.view_of(), (cfg.hq + cfg.hkv + extra_tg).to_u64(), tot.to_u64(), 1u64, 64u64,
-    )?
+    let b2: Vec<qwen4_metal.BufferRef> = if fuse_iq && iq_opt is .Some(iq) { [w.idx_q_norm, iq] } else { [] }
+    let extra = (if fuse { 1u32 } else { 0u32 }) + (if fuse_iq { cfg.idx_hq } else { 0u32 })
+    qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [q_proj, k_raw, w.q_norm, w.k_norm, pos_ids, q_out, k_out],
+        p, b1.view_of(), meta_s, b2.view_of(), (cfg.hq + cfg.hkv + extra).to_u64(), tot.to_u64(), 1u64, 64u64)?
 }
 
 priv fn qsa_ensure_iq(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
-    precomputed_iq: Option<qwen4_metal.BufferRef>,
+    w: QsaLayerWeights, idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, precomputed_iq: Option<qwen4_metal.BufferRef>,
     total_rows: u32, past_len: u32, max_nb: u32, kv_cap: u32, kv_mode: u32, cfg: QsaConfig,
 ) -> qwen4_metal.BufferRef needs { qwen4_metal.MetalSys } fails { ModelError } {
     if precomputed_iq is .Some(buf) { return buf }
     let iq = qsa_alloc_scratch(mut scratch, total_rows.to_u64() * cfg.idx_hq.to_u64() * cfg.idx_head_dim.to_u64() * 2u64)?
     let p = qsa_make_params(cfg, total_rows, past_len, cfg.hq, max_nb, kv_cap, 1u32, kv_mode, qsa_norm_flag(cfg) | QSA_FLAG_IDX_PACKED_QK)
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_prep_idx_q", [idx_qk, w.idx_q_norm, pos_ids, iq], p, [], [], [],
-        cfg.idx_hq.to_u64(), total_rows.to_u64(), 1u64, 32u64,
-    )?
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_prep_idx_q", [idx_qk, w.idx_q_norm, pos_ids, iq], p, [], [], [], cfg.idx_hq.to_u64(), total_rows.to_u64(), 1u64, 32u64)?
     iq
 }
 
 priv fn qsa_can_use_quest(views: [QsaCacheView], cfg: QsaConfig, need_blocks: [u32; 4]) -> bool {
-    if cfg.block_topk != 512u32 || cfg.compress_ratio != 4u32 || cfg.idx_head_dim != 128u32 {
-        return false
-    }
+    if cfg.block_topk != 512u32 || cfg.compress_ratio != 4u32 || cfg.idx_head_dim != 128u32 { return false }
     for i in 0u64..views.len() {
-        let vi = views[i]
-        let min_row_blks = (vi.offset + 1u32) / cfg.compress_ratio
-        let nb_i = need_blocks[i]
-        if min_row_blks < QSA_QUEST_MIN_BLOCKS || nb_i < QSA_QUEST_MIN_BLOCKS
-            || !vi.has_page_bounds || vi.page_bounds_blocks < nb_i
-        {
-            return false
-        }
+        let vi = views[i]; let nb_i = need_blocks[i]
+        if (vi.offset + 1u32) / cfg.compress_ratio < QSA_QUEST_MIN_BLOCKS || nb_i < QSA_QUEST_MIN_BLOCKS || !vi.has_page_bounds || vi.page_bounds_blocks < nb_i { return false }
     }
     true
 }
 
-/// 2-Level Quest-RoPE sparse indexer (`score_pages` -> top-128 pages -> `score_cand` on 2048
-/// blocks -> `radix_keys` top-512), activated automatically when `num_blocks >= 4096` (`ctx >= 16K`).
 priv fn qsa_encode_quest_score_and_radix(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    views: [QsaCacheView], iq: qwen4_metal.BufferRef, q_seq_len: u32, max_nb: u32,
-    bm_score: [u8; 48], cfg: QsaConfig,
+    views: [QsaCacheView], iq: qwen4_metal.BufferRef, q_seq_len: u32, max_nb: u32, bm_score: [u8; 48], cfg: QsaConfig,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let multi = b > 1u64
-    let mf = if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }
-    let total_rows = b * q_seq_len.to_u64()
-    let max_np = qsa_ceil_div_u64(max_nb.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32()
-    let k_pages = QSA_QUEST_K_PAGES
-    let n_cand = k_pages * QSA_QUEST_PAGE_BLOCKS
-
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views); let multi = b > 1u64
+    let base_f = QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 })
+    let total_rows = b * q_seq_len.to_u64(); let max_np = qsa_ceil_div_u64(max_nb.to_u64(), QSA_QUEST_PAGE_BLOCKS.to_u64()).to_u32()
+    let k_pages = QSA_QUEST_K_PAGES; let n_cand = k_pages * QSA_QUEST_PAGE_BLOCKS
     let page_keys = qsa_alloc_scratch(mut scratch, total_rows * max_np.to_u64() * 4u64)?
     let page_ids = qsa_alloc_scratch(mut scratch, total_rows * k_pages.to_u64() * 4u64)?
     let cand_keys = qsa_alloc_scratch(mut scratch, total_rows * n_cand.to_u64() * 4u64)?
     let tokens = qsa_alloc_scratch(mut scratch, total_rows * cfg.max_sel().to_u64() * 4u64)?
     let row_lens = qsa_alloc_scratch(mut scratch, total_rows * 4u64)?
-
-    // Stage 1a: Exact RoPE-aware super-page upper-bound scoring.
-    let p_pg = qsa_make_params(
-        cfg, q_seq_len, v0.offset, cfg.hq, max_np, v0.kv_capacity, 1u32, v0.kv_mode,
-        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf | QSA_FLAG_QUEST_SCORE_PAGES,
-    )
-    let gy_pg = if multi { b } else { qsa_ceil_div_u64(q_seq_len.to_u64(), 4u64) }
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.page_bounds, page_keys], p_pg,
-        [v1.page_bounds, v2.page_bounds, v3.page_bounds], bm_score, [],
-        qsa_ceil_div_u64(max_np.to_u64(), 4u64), gy_pg, 1u64, 128u64,
-    )?
-
-    // Stage 1b: 3-pass radix top-k_pages (128) super-page selection.
-    let p_ptop = pack_qsa_params(
-        q_seq_len, v0.offset, cfg.hq, cfg.hkv, cfg.head_dim, cfg.rot_dim, cfg.idx_hq, cfg.idx_head_dim,
-        cfg.compress_ratio, k_pages, max_np, k_pages, v0.kv_capacity, 1u32, v0.kv_mode,
-        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf | QSA_FLAG_QUEST_PAGE_TOPK,
-        cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta,
-    )
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_radix_keys", [page_keys, page_ids, row_lens], p_ptop,
-        [], bm_score, [], 1u64, total_rows, 1u64, 1024u64,
-    )?
-
-    // Stage 2a: Exact dot scoring over k_pages * 16 (2,048) candidate blocks.
-    let p_cand = pack_qsa_params(
-        q_seq_len, v0.offset, cfg.hq, cfg.hkv, cfg.head_dim, cfg.rot_dim, cfg.idx_hq, cfg.idx_head_dim,
-        cfg.compress_ratio, k_pages, n_cand, cfg.max_sel(), v0.kv_capacity, 1u32, v0.kv_mode,
-        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf | QSA_FLAG_QUEST_SCORE_CAND,
-        cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta,
-    )
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.pooled_index_keys, cand_keys], p_cand,
-        [v1.pooled_index_keys, v2.pooled_index_keys, v3.pooled_index_keys], bm_score, [page_ids],
-        qsa_ceil_div_u64(n_cand.to_u64(), 16u64), total_rows, 1u64, 128u64,
-    )?
-
-    // Stage 2b: 3-pass radix top-512 over 2,048 candidates -> global token indices + causal tail.
-    let bm_cand = bm_score
-    std.bytes.store_u32_le_slice(mut bm_cand, 40u64, k_pages)
-    let p_ctop = qsa_make_params(
-        cfg, q_seq_len, v0.offset, cfg.hq, n_cand, v0.kv_capacity, 1u32, v0.kv_mode,
-        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf | QSA_FLAG_QUEST_CAND_TOPK,
-    )
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_radix_keys", [cand_keys, tokens, row_lens], p_ctop,
-        [], bm_cand, [page_ids], 1u64, total_rows, 1u64, 1024u64,
-    )?
+    let p_pg = qsa_make_params(cfg, q_seq_len, v0.offset, cfg.hq, max_np, v0.kv_capacity, 1u32, v0.kv_mode, base_f | QSA_FLAG_QUEST_SCORE_PAGES)
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.page_bounds, page_keys], p_pg,
+        [v1.page_bounds, v2.page_bounds, v3.page_bounds], bm_score, [], qsa_ceil_div_u64(max_np.to_u64(), 4u64), if multi { b } else { qsa_ceil_div_u64(q_seq_len.to_u64(), 4u64) }, 1u64, 128u64)?
+    let p_ptop = qsa_make_params_k(cfg, q_seq_len, v0.offset, cfg.hq, k_pages, max_np, k_pages, v0.kv_capacity, 1u32, v0.kv_mode, base_f | QSA_FLAG_QUEST_PAGE_TOPK)
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_radix_keys", [page_keys, page_ids, row_lens], p_ptop, [], bm_score, [], 1u64, total_rows, 1u64, 1024u64)?
+    let p_cand = qsa_make_params_k(cfg, q_seq_len, v0.offset, cfg.hq, k_pages, n_cand, cfg.max_sel(), v0.kv_capacity, 1u32, v0.kv_mode, base_f | QSA_FLAG_QUEST_SCORE_CAND)
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.pooled_index_keys, cand_keys], p_cand,
+        [v1.pooled_index_keys, v2.pooled_index_keys, v3.pooled_index_keys], bm_score, [page_ids], qsa_ceil_div_u64(n_cand.to_u64(), 16u64), total_rows, 1u64, 128u64)?
+    let bm_cand = bm_score; std.bytes.store_u32_le_slice(mut bm_cand, 40u64, k_pages)
+    let p_ctop = qsa_make_params(cfg, q_seq_len, v0.offset, cfg.hq, n_cand, v0.kv_capacity, 1u32, v0.kv_mode, base_f | QSA_FLAG_QUEST_CAND_TOPK)
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_radix_keys", [cand_keys, tokens, row_lens], p_ctop, [], bm_cand, [page_ids], 1u64, total_rows, 1u64, 1024u64)?
     (tokens, row_lens)
 }
 
-/// Shared indexer score matmul + 3-pass radix top-512 selection (`small_l` for L<=4, tiled for L>4;
-/// automatically switches to 2-Level Quest-RoPE when `num_blocks >= 4096` / `ctx >= 16K`).
 priv fn qsa_encode_score_and_radix(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     views: [QsaCacheView], iq: qwen4_metal.BufferRef, q_seq_len: u32, max_nb: u32,
@@ -774,22 +501,15 @@ priv fn qsa_encode_score_and_radix(
     if qsa_can_use_quest(views, cfg, need_blocks) {
         return qsa_encode_quest_score_and_radix(mut cmd, ctx, mut scratch, views, iq, q_seq_len, max_nb, bm_score, cfg)?
     }
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let total_rows = b * q_seq_len.to_u64()
-    let nb = max_nb.to_u64()
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views)
+    let total_rows = b * q_seq_len.to_u64(); let nb = max_nb.to_u64()
     let order_keys = qsa_alloc_scratch(mut scratch, total_rows * nb * 4u64)?
     if q_seq_len <= 4u32 {
-        qsa_dispatch(
-            mut cmd, ctx, "qwen4_qsa_score_small_l", [iq, v0.pooled_index_keys, order_keys], sp,
-            [v1.pooled_index_keys, v2.pooled_index_keys, v3.pooled_index_keys], bm_score, [],
-            qsa_ceil_div_u64(nb, 256u64), b, 1u64, 256u64,
-        )?
+        qsa_dispatch(mut cmd, ctx, "qwen4_qsa_score_small_l", [iq, v0.pooled_index_keys, order_keys], sp,
+            [v1.pooled_index_keys, v2.pooled_index_keys, v3.pooled_index_keys], bm_score, [], qsa_ceil_div_u64(nb, 256u64), b, 1u64, 256u64)?
     } else {
-        qsa_dispatch(
-            mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.pooled_index_keys, order_keys], sp, [], [], [],
-            qsa_ceil_div_u64(nb, 32u64), qsa_ceil_div_u64(total_rows, 8u64), 1u64, 128u64,
-        )?
+        qsa_dispatch(mut cmd, ctx, "qwen4_qsa_tiled_score_matmul", [iq, v0.pooled_index_keys, order_keys], sp, [], [], [],
+            qsa_ceil_div_u64(nb, 32u64), qsa_ceil_div_u64(total_rows, 8u64), 1u64, 128u64)?
     }
     let tokens = qsa_alloc_scratch(mut scratch, total_rows * cfg.max_sel().to_u64() * 4u64)?
     let row_lens = qsa_alloc_scratch(mut scratch, total_rows * 4u64)?
@@ -797,54 +517,34 @@ priv fn qsa_encode_score_and_radix(
     (tokens, row_lens)
 }
 
-/// Split-K P2 combine + sigmoid gate (`TG=64 float4` for MMA64, `TG=256` for 32-chain BF16).
 priv fn qsa_encode_sdpa_p2_gated(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
     o_part: qwen4_metal.BufferRef, m_part: qwen4_metal.BufferRef, l_part: qwen4_metal.BufferRef,
     gate_interleaved: qwen4_metal.BufferRef, attn_out: qwen4_metal.BufferRef,
     total_rows: u32, per_seq_len: u32, n_splits: u32, kv_mode: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let gate_flag = if per_seq_len <= 2u32 { QSA_FLAG_DECODE_GATE } else { 0u32 }
-    let p2 = qsa_make_params(cfg, total_rows, 0u32, cfg.hq, 0u32, 0u32, n_splits, kv_mode, QSA_FLAG_Q_INTERLEAVED_GATE | gate_flag)
+    let flags = QSA_FLAG_Q_INTERLEAVED_GATE | (if per_seq_len <= 2u32 { QSA_FLAG_DECODE_GATE } else { 0u32 })
+    let p2 = qsa_make_params(cfg, total_rows, 0u32, cfg.hq, 0u32, 0u32, n_splits, kv_mode, flags)
     let tg_x = if kv_mode == KV_MODE_BF16 && n_splits == 32u32 { 256u64 } else { 64u64 }
-    qsa_dispatch(
-        mut cmd, ctx, "qwen4_qsa_fused_sdpa_p2_gated",
-        [o_part, m_part, l_part, gate_interleaved, attn_out], p2, [], [], [],
-        1u64, total_rows.to_u64() * cfg.hq.to_u64(), 1u64, tg_x,
-    )?
+    qsa_dispatch(mut cmd, ctx, "qwen4_qsa_fused_sdpa_p2_gated", [o_part, m_part, l_part, gate_interleaved, attn_out],
+        p2, [], [], [], 1u64, total_rows.to_u64() * cfg.hq.to_u64(), 1u64, tg_x)?
 }
 
-/// Batched Direct Split-K P1 (R=4 / R=2 / R=1 multi-row KV reuse) + P2 (`B = 1..4`, `seq_len <= 8`).
 priv fn qsa_encode_sdpa_direct_batch(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     views: [QsaCacheView], q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
     attn_out: qwen4_metal.BufferRef, q_seq_len: u32, n_splits: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let multi = b > 1u64
-    let bf16 = v0.kv_mode == KV_MODE_BF16
-    // Batched B>=2 L=2 quantized: 6 splits gives 3 exact waves on Apple7 (48 TGs), avoids
-    // 64k+1 tile spill across ctx=256..2040, and cuts O_part traffic & P2 reduction work.
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views); let multi = b > 1u64; let bf16 = v0.kv_mode == KV_MODE_BF16
     let eff_sp = if multi && q_seq_len == 2u32 && !bf16 { 6u32 } else { n_splits }
     let total_rows = b * q_seq_len.to_u64()
     let (o_part, m_part, l_part) = qsa_alloc_split_parts(mut scratch, total_rows, cfg, eff_sp)?
-
-    let p1 = qsa_make_params(
-        cfg, q_seq_len, v0.offset, cfg.hq, 0u32, v0.kv_capacity, eff_sp, v0.kv_mode,
-        QSA_FLAG_CAUSAL | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }),
-    )
+    let p1 = qsa_make_params(cfg, q_seq_len, v0.offset, cfg.hq, 0u32, v0.kv_capacity, eff_sp, v0.kv_mode, QSA_FLAG_CAUSAL | (if multi { QSA_FLAG_BATCH_MULTI } else { 0u32 }))
     let r_fuse = if bf16 && eff_sp == 32u32 { if q_seq_len == 2u32 { 2u32 } else { 1u32 } }
-        else if q_seq_len % 4u32 == 0u32 { 4u32 }
-        else if q_seq_len == 3u32 { 3u32 }
-        else if q_seq_len % 2u32 == 0u32 { 2u32 }
-        else { 1u32 }
-    let gy_direct = ((q_seq_len + r_fuse - 1u32) / r_fuse).to_u64() * cfg.hkv.to_u64()
-    qsa_dispatch_sdpa_kv(
-        mut cmd, ctx, "qwen4_qsa_direct_sdpa_p1", v0, q_out, [o_part, m_part, l_part], p1,
-        v1, v2, v3, true, qsa_pack_views_meta(views, q_seq_len, false),
-        eff_sp.to_u64(), gy_direct, b,
-    )?
+        else if q_seq_len % 4u32 == 0u32 { 4u32 } else if q_seq_len == 3u32 { 3u32 } else if q_seq_len % 2u32 == 0u32 { 2u32 } else { 1u32 }
+    let gy = ((q_seq_len + r_fuse - 1u32) / r_fuse).to_u64() * cfg.hkv.to_u64()
+    qsa_dispatch_sdpa_kv(mut cmd, ctx, "qwen4_qsa_direct_sdpa_p1", v0, q_out, [o_part, m_part, l_part], p1,
+        v1, v2, v3, true, qsa_pack_views_meta(views, q_seq_len, false), eff_sp.to_u64(), gy, b)?
     qsa_encode_sdpa_p2_gated(mut cmd, ctx, o_part, m_part, l_part, q_proj_gate, attn_out, total_rows.to_u32(), q_seq_len, eff_sp, v0.kv_mode, cfg)?
 }
 
@@ -853,8 +553,7 @@ priv fn qsa_encode_sdpa_dense_view(
     v: QsaCacheView, q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
     attn_out: qwen4_metal.BufferRef, q_seq_len: u32, q_past_len: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let vv = v
-    vv.offset = q_past_len
+    let vv = v; vv.offset = q_past_len
     if q_seq_len <= 8u32 {
         let n_sp = qsa_select_direct_splits(q_seq_len, q_past_len + q_seq_len, vv.kv_mode == KV_MODE_BF16)
         qsa_encode_sdpa_direct_batch(mut cmd, ctx, mut scratch, [vv], q_out, q_proj_gate, attn_out, q_seq_len, n_sp, cfg)?
@@ -864,17 +563,13 @@ priv fn qsa_encode_sdpa_dense_view(
     qsa_dispatch_sdpa_kv(mut cmd, ctx, "qwen4_qsa_dense_prefill_sdpa", v, q_out, [q_proj_gate, attn_out], sp, v, v, v, false, [], q_seq_len.to_u64(), cfg.hkv.to_u64(), 1u64)?
 }
 
-/// Batched Sparse Split-K pipeline (`B = 1..4`, `q_seq_len <= 15` for B=1 or `<= 4` for B=2..4).
 priv fn qsa_encode_sdpa_sparse_batch(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, views: [QsaCacheView],
-    q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
+    w: QsaLayerWeights, views: [QsaCacheView], q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
     idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, attn_out: qwen4_metal.BufferRef,
     precomputed_iq: Option<qwen4_metal.BufferRef>, q_seq_len: u32, need_blocks: [u32; 4], cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let (v0, v1, v2, v3) = qsa_pad4_views(views)
-    let multi = b > 1u64
+    let b = views.len(); let (v0, v1, v2, v3) = qsa_pad4_views(views); let multi = b > 1u64
     let max_nb = need_blocks[0u64]
     for i in 1u64..b { if need_blocks[i] > max_nb { max_nb = need_blocks[i] } }
     if max_nb == 0u32 { fail ModelError.InvalidConfig { msg: "sparse QSA requires need_blocks > 0" } }
@@ -888,35 +583,24 @@ priv fn qsa_encode_sdpa_sparse_batch(
 
     let n_sp = qsa_select_sparse_splits(q_seq_len)
     let (o_part, m_part, l_part) = qsa_alloc_split_parts(mut scratch, total_rows, cfg, n_sp)?
-    let p1 = pack_qsa_params(
-        q_seq_len, v0.offset, cfg.hq, cfg.hkv, cfg.head_dim,
-        if multi { v0.kv_capacity } else { cfg.rot_dim },
-        if multi { v1.kv_capacity } else { cfg.idx_hq },
-        if multi { v2.kv_capacity } else { cfg.idx_head_dim },
-        if multi { v3.kv_capacity } else { cfg.compress_ratio },
-        if multi { b.to_u32() } else { cfg.block_topk },
-        max_nb, cfg.max_sel(), v0.kv_capacity, n_sp, v0.kv_mode,
-        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf, cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta,
-    )
-    qsa_dispatch_sdpa_kv(
-        mut cmd, ctx, "qwen4_qsa_fused_sdpa_p1", v0, q_out, [tokens, row_lens, o_part, m_part, l_part], p1,
-        v1, v2, v3, true, [], n_sp.to_u64(), q_seq_len.to_u64() * cfg.hkv.to_u64(), b,
-    )?
+    let p1 = pack_qsa_params(q_seq_len, v0.offset, cfg.hq, cfg.hkv, cfg.head_dim,
+        if multi { v0.kv_capacity } else { cfg.rot_dim }, if multi { v1.kv_capacity } else { cfg.idx_hq },
+        if multi { v2.kv_capacity } else { cfg.idx_head_dim }, if multi { v3.kv_capacity } else { cfg.compress_ratio },
+        if multi { b.to_u32() } else { cfg.block_topk }, max_nb, cfg.max_sel(), v0.kv_capacity, n_sp, v0.kv_mode,
+        QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | mf, cfg.attn_scale(), cfg.idx_divisor(), cfg.rms_eps, cfg.rope_theta)
+    qsa_dispatch_sdpa_kv(mut cmd, ctx, "qwen4_qsa_fused_sdpa_p1", v0, q_out, [tokens, row_lens, o_part, m_part, l_part], p1,
+        v1, v2, v3, true, [], n_sp.to_u64(), q_seq_len.to_u64() * cfg.hkv.to_u64(), b)?
     qsa_encode_sdpa_p2_gated(mut cmd, ctx, o_part, m_part, l_part, q_proj_gate, attn_out, total_rows.to_u32(), q_seq_len, n_sp, v0.kv_mode, cfg)?
 }
 
-/// Sparse regime on a `QsaCacheView` (`< 16` -> Split-K; `>= 16` -> `Q_TILE=64` single-pass tiled loop).
 priv fn qsa_encode_sdpa_sparse_view(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, v: QsaCacheView,
-    q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
+    w: QsaLayerWeights, v: QsaCacheView, q_out: qwen4_metal.BufferRef, q_proj_gate: qwen4_metal.BufferRef,
     idx_qk_q: qwen4_metal.BufferRef, pos_ids_q: qwen4_metal.BufferRef, attn_out: qwen4_metal.BufferRef,
-    precomputed_iq: Option<qwen4_metal.BufferRef>,
-    q_seq_len: u32, q_past_len: u32, need_blocks: u32, cfg: QsaConfig, q_tile: u32,
+    precomputed_iq: Option<qwen4_metal.BufferRef>, q_seq_len: u32, q_past_len: u32, need_blocks: u32, cfg: QsaConfig, q_tile: u32,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
     if need_blocks == 0u32 { fail ModelError.InvalidConfig { msg: "sparse QSA requires need_blocks > 0" } }
-    let vv = v
-    vv.offset = q_past_len
+    let vv = v; vv.offset = q_past_len
     if q_seq_len < 16u32 {
         qsa_encode_sdpa_sparse_batch(mut cmd, ctx, mut scratch, w, [vv], q_out, q_proj_gate, idx_qk_q, pos_ids_q, attn_out, precomputed_iq, q_seq_len, [need_blocks, 0u32, 0u32, 0u32], cfg)?
         return
@@ -925,56 +609,38 @@ priv fn qsa_encode_sdpa_sparse_view(
     let eff_tile = if q_tile == 0u32 { QSA_SPARSE_Q_TILE } else { q_tile }
     let idx_row_b = cfg.idx_hq.to_u64() * cfg.idx_head_dim.to_u64() * 2u64
     let q_row_b = cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64
-    let zero_bm: [u8; 48] = [0u8; 48]
-    let tile_mark = scratch.offset
-
+    let zero_bm: [u8; 48] = [0u8; 48]; let tile_mark = scratch.offset
     let q0 = 0u32
     while q0 < q_seq_len {
         let tile_l = if q_seq_len - q0 > eff_tile { eff_tile } else { q_seq_len - q0 }
-        let tl = tile_l.to_u64()
-        let q0_u = q0.to_u64()
-        let t_past = q_past_len + q0
+        let tl = tile_l.to_u64(); let q0_u = q0.to_u64(); let t_past = q_past_len + q0
         let nb_raw = (t_past + tile_l) / cfg.compress_ratio
         let t_nb = if nb_raw == 0u32 { 1u32 } else if nb_raw > need_blocks { need_blocks } else { nb_raw }
-
         let tile_res = try {
-            let v_tile = v
-            v_tile.offset = t_past
+            let v_tile = v; v_tile.offset = t_past
             let sc_p = qsa_make_params(cfg, tile_l, t_past, cfg.hq, t_nb, v.kv_capacity, 1u32, v.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL)
             let (toks, rlens) = qsa_encode_score_and_radix(mut cmd, ctx, mut scratch, [v_tile], iq.slice(q0_u * idx_row_b, tl * idx_row_b), tile_l, t_nb, [t_nb, 0u32, 0u32, 0u32], zero_bm, sc_p, cfg)?
             let sp_p = qsa_make_params(cfg, tile_l, t_past, cfg.hq, t_nb, v.kv_capacity, 1u32, v.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | QSA_FLAG_Q_INTERLEAVED_GATE)
-            qsa_dispatch_sdpa_kv(
-                mut cmd, ctx, "qwen4_qsa_fused_sdpa_sp", v, q_out.slice(q0_u * q_row_b, tl * q_row_b),
+            qsa_dispatch_sdpa_kv(mut cmd, ctx, "qwen4_qsa_fused_sdpa_sp", v, q_out.slice(q0_u * q_row_b, tl * q_row_b),
                 [toks, rlens, q_proj_gate.slice(q0_u * 2u64 * q_row_b, tl * 2u64 * q_row_b), attn_out.slice(q0_u * q_row_b, tl * q_row_b)],
-                sp_p, v, v, v, false, [], tl, cfg.hkv.to_u64(), 1u64,
-            )?
+                sp_p, v, v, v, false, [], tl, cfg.hkv.to_u64(), 1u64)?
         }
-        scratch.offset = tile_mark
-        tile_res?
-        q0 = q0 + tile_l
+        scratch.offset = tile_mark; tile_res?; q0 += tile_l
     }
 }
 
 priv fn qsa_encode_seq_sdpa_only(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, v: QsaCacheView,
-    q_out_b: qwen4_metal.BufferRef, q_proj_b: qwen4_metal.BufferRef,
+    w: QsaLayerWeights, v: QsaCacheView, q_out_b: qwen4_metal.BufferRef, q_proj_b: qwen4_metal.BufferRef,
     idx_qk_b: qwen4_metal.BufferRef, pos_ids_b: qwen4_metal.BufferRef, attn_out_b: qwen4_metal.BufferRef,
     precomputed_iq: Option<qwen4_metal.BufferRef>, seq_len: u32, total_blocks: u32, cfg: QsaConfig,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let past = v.offset
-    let total = past + seq_len
-    let bf16 = v.kv_mode == KV_MODE_BF16
-    if seq_len == 2u32 && total <= cfg.max_sel()
-        && qsa_select_direct_splits(1u32, past + 1u32, bf16) != qsa_select_direct_splits(1u32, total, bf16)
-    {
+    let past = v.offset; let total = past + seq_len; let bf16 = v.kv_mode == KV_MODE_BF16
+    if seq_len == 2u32 && total <= cfg.max_sel() && qsa_select_direct_splits(1u32, past + 1u32, bf16) != qsa_select_direct_splits(1u32, total, bf16) {
         let bytes = cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64
         for i in 0u64..2u64 {
-            qsa_encode_sdpa_dense_view(
-                mut cmd, ctx, mut scratch, v, q_out_b.slice(i * bytes, bytes),
-                q_proj_b.slice(i * bytes * 2u64, bytes * 2u64), attn_out_b.slice(i * bytes, bytes),
-                1u32, past + i.to_u32(), cfg,
-            )?
+            qsa_encode_sdpa_dense_view(mut cmd, ctx, mut scratch, v, q_out_b.slice(i * bytes, bytes),
+                q_proj_b.slice(i * bytes * 2u64, bytes * 2u64), attn_out_b.slice(i * bytes, bytes), 1u32, past + i.to_u32(), cfg)?
         }
     } else if total <= cfg.max_sel() {
         qsa_encode_sdpa_dense_view(mut cmd, ctx, mut scratch, v, q_out_b, q_proj_b, attn_out_b, seq_len, past, cfg)?
@@ -985,157 +651,98 @@ priv fn qsa_encode_seq_sdpa_only(
     }
 }
 
-/// Core batched QSA pre-SDPA (fused prep_qk+append_idx_k[+prep_idx_q], fused K+V append, batched pool_idx_k)
-/// plus fast batched SDPA for homogeneous `B = 1..4`.
 priv fn qsa_encode_views_core(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut views: [QsaCacheView],
-    q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef, v_raw: qwen4_metal.BufferRef,
-    idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, attn_out: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig, mut out_blocks: [u32], mut out_pb_blocks: [u32],
+    w: QsaLayerWeights, mut views: [QsaCacheView], q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef,
+    v_raw: qwen4_metal.BufferRef, idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    attn_out: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig, mut out_blocks: [u32], mut out_pb_blocks: [u32],
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let b = views.len()
-    let l = seq_len.to_u64()
-    let tot = b * l
-    let q_out_cols = cfg.hq.to_u64() * cfg.head_dim.to_u64()
-    let prep_mark = scratch.offset
-
+    let b = views.len(); let l = seq_len.to_u64(); let tot = b * l
+    let q_out_cols = cfg.hq.to_u64() * cfg.head_dim.to_u64(); let prep_mark = scratch.offset
     let res = try {
         let q_out = qsa_alloc_scratch(mut scratch, tot * q_out_cols * 2u64)?
         let k_out = qsa_alloc_scratch(mut scratch, tot * cfg.hkv.to_u64() * cfg.head_dim.to_u64() * 2u64)?
-
-        let same_mode = true
-        let mode0 = views[0u64].kv_mode
-        let bf16 = mode0 == KV_MODE_BF16
-        let all_dense = seq_len <= 8u32
-        let all_sparse = b == 1u64 || seq_len <= 4u32
+        let mode0 = views[0u64].kv_mode; let bf16 = mode0 == KV_MODE_BF16
+        let same_mode = true; let all_dense = seq_len <= 8u32; let all_sparse = b == 1u64 || seq_len <= 4u32; let any_sparse = false
         let first_sp = qsa_select_direct_splits(seq_len, views[0u64].offset + seq_len, bf16)
         let need_blocks: [u32; 4] = [0u32; 4]
-        let any_sparse = false
         for i in 0u64..b {
             if views[i].kv_mode != mode0 { same_mode = false }
-            let past_i = views[i].offset
-            let tot_i = past_i + seq_len
+            let past_i = views[i].offset; let tot_i = past_i + seq_len
             if tot_i <= cfg.max_sel() {
                 all_sparse = false
                 if qsa_select_direct_splits(seq_len, tot_i, bf16) != first_sp
                     || (seq_len == 2u32 && qsa_select_direct_splits(1u32, past_i + 1u32, bf16) != qsa_select_direct_splits(1u32, tot_i, bf16))
-                {
-                    all_dense = false
-                }
-            } else {
-                any_sparse = true
-                all_dense = false
-                if i < 4u64 { need_blocks[i] = tot_i / cfg.compress_ratio }
-            }
+                { all_dense = false }
+            } else { any_sparse = true; all_dense = false; if i < 4u64 { need_blocks[i] = tot_i / cfg.compress_ratio } }
         }
 
         let iq_opt: Option<qwen4_metal.BufferRef> = if b <= 4u64 && all_sparse && any_sparse {
             .Some(qsa_alloc_scratch(mut scratch, tot * cfg.idx_hq.to_u64() * cfg.idx_head_dim.to_u64() * 2u64)?)
-        } else {
-            .None
-        }
+        } else { .None }
         qsa_encode_prep_qk_fused(mut cmd, ctx, w, views, q_proj, k_raw, idx_qk, pos_ids, q_out, k_out, iq_opt, seq_len, cfg)?
 
-        let idx_seq_b = l * w.index_qk_proj.n.to_u64() * 2u64
-        let pos_seq_b = l * 4u64
-        if b <= 4u64 && same_mode {
-            qsa_encode_kv_append_views(mut cmd, ctx, views, k_out, v_raw, seq_len, cfg)?
-        } else {
-            let kb = l * w.k_proj.n.to_u64() * 2u64
-            let vb = l * w.v_proj.n.to_u64() * 2u64
-            for i in 0u64..b {
-                qsa_encode_kv_append_views(mut cmd, ctx, [views[i]], k_out.slice(i * kb, kb), v_raw.slice(i * vb, vb), seq_len, cfg)?
-            }
-        }
-        if b <= 4u64 {
-            qsa_encode_pool_idx_k_views(mut cmd, ctx, w, mut views, seq_len, cfg, mut out_blocks, mut out_pb_blocks)?
-        } else {
-            for i in 0u64..b {
-                let blks: [u32; 1] = [0u32]
-                let pb_blks: [u32; 1] = [0u32]
-                let v1: [QsaCacheView; 1] = [views[i]]
-                qsa_encode_indexer_update_views(mut cmd, ctx, w, mut v1, idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b), seq_len, cfg, mut blks, mut pb_blks)?
-                views[i] = v1[0u64]
-                out_blocks[i] = blks[0u64]
-                out_pb_blocks[i] = pb_blks[0u64]
-            }
-        }
-
-        let batched = b >= 2u64 && b <= 4u64 && same_mode && (all_dense || (all_sparse && any_sparse))
-        if batched && all_dense {
-            qsa_encode_sdpa_direct_batch(mut cmd, ctx, mut scratch, views, q_out, q_proj, attn_out, seq_len, first_sp, cfg)?
-        } else if batched {
-            for i in 0u64..b {
-                if need_blocks[i] > out_blocks[i] {
-                    fail ModelError.InvalidConfig { msg: "QSA indexer pooled blocks (${out_blocks[i]}) < needed (${need_blocks[i]})" }
-                }
-            }
-            qsa_encode_sdpa_sparse_batch(mut cmd, ctx, mut scratch, w, views, q_out, q_proj, idx_qk, pos_ids, attn_out, iq_opt, seq_len, need_blocks, cfg)?
-        } else {
-            let q_out_b = l * q_out_cols * 2u64
-            let q_proj_b = l * w.q_proj.n.to_u64() * 2u64
-            let sdpa_mark = scratch.offset
-            for i in 0u64..b {
-                let iq_b: Option<qwen4_metal.BufferRef> = if b == 1u64 { iq_opt } else { .None }
-                qsa_encode_seq_sdpa_only(
-                    mut cmd, ctx, mut scratch, w, views[i],
-                    q_out.slice(i * q_out_b, q_out_b), q_proj.slice(i * q_proj_b, q_proj_b),
-                    idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b),
-                    attn_out.slice(i * q_out_b, q_out_b), iq_b, seq_len, out_blocks[i], cfg,
-                )?
-                scratch.offset = sdpa_mark
-            }
+    let kv_b = l * w.k_proj.n.to_u64() * 2u64; let idx_seq_b = l * w.index_qk_proj.n.to_u64() * 2u64; let pos_seq_b = l * 4u64
+    if b <= 4u64 && same_mode { qsa_encode_kv_append_views(mut cmd, ctx, views, k_out, v_raw, seq_len, cfg)? }
+    else { for i in 0u64..b { qsa_encode_kv_append_views(mut cmd, ctx, [views[i]], k_out.slice(i * kv_b, kv_b), v_raw.slice(i * kv_b, kv_b), seq_len, cfg)? } }
+    if b <= 4u64 { qsa_encode_pool_idx_k_views(mut cmd, ctx, w, mut views, seq_len, cfg, mut out_blocks, mut out_pb_blocks)? }
+    else {
+        for i in 0u64..b {
+            let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [views[i]]
+            qsa_encode_indexer_update_views(mut cmd, ctx, w, mut v1, idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b), seq_len, cfg, mut blks, mut pb_blks)?
+            views[i] = v1[0u64]; out_blocks[i] = blks[0u64]; out_pb_blocks[i] = pb_blks[0u64]
         }
     }
-    scratch.offset = prep_mark
-    res?
+    let batched = b >= 2u64 && b <= 4u64 && same_mode && (all_dense || (all_sparse && any_sparse))
+    if batched && all_dense { qsa_encode_sdpa_direct_batch(mut cmd, ctx, mut scratch, views, q_out, q_proj, attn_out, seq_len, first_sp, cfg)? }
+    else if batched {
+        for i in 0u64..b { if need_blocks[i] > out_blocks[i] { fail ModelError.InvalidConfig { msg: "QSA indexer pooled blocks (${out_blocks[i]}) < needed (${need_blocks[i]})" } } }
+        qsa_encode_sdpa_sparse_batch(mut cmd, ctx, mut scratch, w, views, q_out, q_proj, idx_qk, pos_ids, attn_out, iq_opt, seq_len, need_blocks, cfg)?
+    } else {
+        let q_out_b = l * q_out_cols * 2u64; let q_proj_b = l * w.q_proj.n.to_u64() * 2u64; let sdpa_mark = scratch.offset
+        for i in 0u64..b {
+            qsa_encode_seq_sdpa_only(mut cmd, ctx, mut scratch, w, views[i], q_out.slice(i * q_out_b, q_out_b), q_proj.slice(i * q_proj_b, q_proj_b),
+                idx_qk.slice(i * idx_seq_b, idx_seq_b), pos_ids.slice(i * pos_seq_b, pos_seq_b), attn_out.slice(i * q_out_b, q_out_b),
+                if b == 1u64 { iq_opt } else { .None }, seq_len, out_blocks[i], cfg)?
+            scratch.offset = sdpa_mark
+        }
+    }
+    }
+    scratch.offset = prep_mark; res?
 }
 
-/// Per-sequence MTP `last_only` pipeline: updates K/V/Idx for all `L` tokens, Q/SDPA ONLY for last token.
 priv fn qsa_encode_mtp_view_last(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, v: QsaCacheView,
-    q_proj_last_b: qwen4_metal.BufferRef, k_raw_b: qwen4_metal.BufferRef, v_raw_b: qwen4_metal.BufferRef,
-    idx_qk_b: qwen4_metal.BufferRef, pos_ids_b: qwen4_metal.BufferRef, attn_out_last_b: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    w: QsaLayerWeights, v: QsaCacheView, q_proj_last_b: qwen4_metal.BufferRef, k_raw_b: qwen4_metal.BufferRef,
+    v_raw_b: qwen4_metal.BufferRef, idx_qk_b: qwen4_metal.BufferRef, pos_ids_b: qwen4_metal.BufferRef,
+    attn_out_last_b: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) -> (u32, u32) needs { qwen4_metal.MetalSys } fails { ModelError } {
     if seq_len == 1u32 {
-        let blks: [u32; 1] = [0u32]
-        let pb_blks: [u32; 1] = [0u32]
-        let v1: [QsaCacheView; 1] = [v]
+        let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [v]
         qsa_encode_views_core(mut cmd, ctx, mut scratch, w, mut v1, q_proj_last_b, k_raw_b, v_raw_b, idx_qk_b, pos_ids_b, attn_out_last_b, 1u32, cfg, mut blks, mut pb_blks)?
         return (blks[0u64], pb_blks[0u64])
     }
-    let seq_mark = scratch.offset
-    let l = seq_len.to_u64()
+    let seq_mark = scratch.offset; let l = seq_len.to_u64()
     let idx_dim = (cfg.idx_hq + 1u32).to_u64() * cfg.idx_head_dim.to_u64()
     let res = try {
         let k_out = qsa_alloc_scratch(mut scratch, l * cfg.hkv.to_u64() * cfg.head_dim.to_u64() * 2u64)?
         let dummy_q = qsa_alloc_scratch(mut scratch, l * cfg.head_dim.to_u64() * 2u64)?
         let q_out_last = qsa_alloc_scratch(mut scratch, cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64)?
-
         let kp = qsa_make_params(cfg, seq_len, v.offset, 1u32, 0u32, v.kv_capacity, 1u32, v.kv_mode, qsa_norm_flag(cfg))
         qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [k_raw_b, k_raw_b, w.q_norm, w.k_norm, pos_ids_b, dummy_q, k_out], kp, [], [], [], (1u32 + cfg.hkv).to_u64(), l, 1u64, 64u64)?
 
-        let last_off = l - 1u64
-        let pos_last = pos_ids_b.slice(last_off * 4u64, 4u64)
-        let idx_last = idx_qk_b.slice(last_off * idx_dim * 2u64, idx_dim * 2u64)
+        let last_off = l - 1u64; let pos_last = pos_ids_b.slice(last_off * 4u64, 4u64); let idx_last = idx_qk_b.slice(last_off * idx_dim * 2u64, idx_dim * 2u64)
         let qp = qsa_make_params(cfg, 1u32, v.offset + seq_len - 1u32, cfg.hq, 0u32, v.kv_capacity, 1u32, v.kv_mode, qsa_norm_flag(cfg) | QSA_FLAG_Q_INTERLEAVED_GATE)
         qsa_dispatch(mut cmd, ctx, "qwen4_attn_prep_qk", [q_proj_last_b, k_raw_b, w.q_norm, w.k_norm, pos_last, q_out_last, k_out], qp, [], [], [], cfg.hq.to_u64(), 1u64, 1u64, 64u64)?
 
         qsa_encode_kv_append_views(mut cmd, ctx, [v], k_out, v_raw_b, seq_len, cfg)?
-        let blks: [u32; 1] = [0u32]
-        let pb_blks: [u32; 1] = [0u32]
-        let v1: [QsaCacheView; 1] = [v]
+        let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [v]
         qsa_encode_indexer_update_views(mut cmd, ctx, w, mut v1, idx_qk_b, pos_ids_b, seq_len, cfg, mut blks, mut pb_blks)?
-        let v_last = v1[0u64]
-        v_last.offset = v.offset + seq_len - 1u32
+        let v_last = v1[0u64]; v_last.offset = v.offset + seq_len - 1u32
         qsa_encode_seq_sdpa_only(mut cmd, ctx, mut scratch, w, v_last, q_out_last, q_proj_last_b, idx_last, pos_last, attn_out_last_b, .None, 1u32, blks[0u64], cfg)?
         (blks[0u64], pb_blks[0u64])
     }
-    scratch.offset = seq_mark
-    res?
+    scratch.offset = seq_mark; res?
 }
 
 // ============================================================================
@@ -1148,17 +755,18 @@ priv fn qsa_encode_layer_views(
     y: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
     mut out_blocks: [u32], mut out_pb_blocks: [u32],
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    let tot_u64 = views.len() * seq_len.to_u64()
-    let tot = tot_u64.to_u32()
-    let saved = scratch.offset
+    let tot_u64 = views.len() * seq_len.to_u64(); let tot = tot_u64.to_u32(); let saved = scratch.offset
     let res = try {
         let (q_proj, k_raw, v_raw, idx_qk) = qsa_encode_qkvi_projections(mut cmd, ctx, mut scratch, w, x, ane_q_proj, tot)?
         let attn = qsa_alloc_scratch(mut scratch, tot_u64 * cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64)?
         qsa_encode_views_core(mut cmd, ctx, mut scratch, w, mut views, q_proj, k_raw, v_raw, idx_qk, pos_ids, attn, seq_len, cfg, mut out_blocks, mut out_pb_blocks)?
         qsa_qlinear(mut cmd, ctx, w.o_proj, attn, y, tot)?
     }
-    scratch.offset = saved
-    res?
+    scratch.offset = saved; res?
+}
+
+priv fn qsa_advance_cache(mut cache: RingTailQsaCache, seq_len: u32, blk: u32, pb_blk: u32) {
+    cache.advance(seq_len, blk); cache.set_page_bounds_blocks(pb_blk)
 }
 
 priv fn qsa_views_of_caches(cfg: QsaConfig, caches: [RingTailQsaCache]) -> Vec<QsaCacheView> fails { ModelError } {
@@ -1167,91 +775,60 @@ priv fn qsa_views_of_caches(cfg: QsaConfig, caches: [RingTailQsaCache]) -> Vec<Q
     views
 }
 
-/// Encodes a complete QSA layer for `B = caches.len()` sequences and `seq_len` tokens per sequence.
 pub fn encode_qsa_layer(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut caches: [RingTailQsaCache],
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
+    w: QsaLayerWeights, mut caches: [RingTailQsaCache], x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    let b = caches.len()
-    if b == 0u64 || seq_len == 0u32 { return }
-    let tot = b * seq_len.to_u64()
-    qsa_validate_io(cfg, w, x, pos_ids, y, tot, tot, "QSA")?
-    prepare_qsa_caches(ctx, mut caches, seq_len)?
-    let views = qsa_views_of_caches(cfg, caches)?
-    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
-    let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
+    let b = caches.len(); if b == 0u64 || seq_len == 0u32 { return }
+    let tot = b * seq_len.to_u64(); qsa_validate_io(cfg, w, x, pos_ids, y, tot, tot, "QSA")?
+    prepare_qsa_caches(ctx, mut caches, seq_len)?; let views = qsa_views_of_caches(cfg, caches)?
+    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32); let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
     qsa_encode_layer_views(mut cmd, ctx, mut scratch, w, mut views, x, pos_ids, y, seq_len, cfg, ane_q_proj, mut blks, mut pb_blks)?
-    for i in 0u64..b {
-        caches[i].advance(seq_len, blks[i])
-        caches[i].set_page_bounds_blocks(pb_blks[i])
-    }
+    for i in 0u64..b { qsa_advance_cache(mut caches[i], seq_len, blks[i], pb_blks[i]) }
 }
 
-/// Zero-boilerplate `B = 1` QSA layer entry point operating directly on a single `RingTailQsaCache`.
 pub fn encode_qsa_layer_single(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut cache: RingTailQsaCache,
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
+    w: QsaLayerWeights, mut cache: RingTailQsaCache, x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seq_len == 0u32 { return }
-    let l = seq_len.to_u64()
-    qsa_validate_io(cfg, w, x, pos_ids, y, l, l, "QSA")?
+    qsa_validate_io(cfg, w, x, pos_ids, y, seq_len.to_u64(), seq_len.to_u64(), "QSA")?
     try { cache.prepare_append(ctx, seq_len)? } catch { err => fail ModelError.Cache { err } }
-    let blks: [u32; 1] = [0u32]
-    let pb_blks: [u32; 1] = [0u32]
-    let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]
+    let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]
     qsa_encode_layer_views(mut cmd, ctx, mut scratch, w, mut v1, x, pos_ids, y, seq_len, cfg, ane_q_proj, mut blks, mut pb_blks)?
-    cache.advance(seq_len, blks[0u64])
-    cache.set_page_bounds_blocks(pb_blks[0u64])
+    qsa_advance_cache(mut cache, seq_len, blks[0u64], pb_blks[0u64])
 }
 
-/// Attention and output path for pre-projected Q/K/V/Idx (used by `stage.blood` ANE overlap).
 priv fn qsa_encode_projected_single(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut cache: RingTailQsaCache,
-    q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef, v_raw: qwen4_metal.BufferRef,
-    idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    w: QsaLayerWeights, mut cache: RingTailQsaCache, q_proj: qwen4_metal.BufferRef, k_raw: qwen4_metal.BufferRef,
+    v_raw: qwen4_metal.BufferRef, idx_qk: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]
-    let blks: [u32; 1] = [0u32]
-    let pb_blks: [u32; 1] = [0u32]
-    let saved = scratch.offset
+    let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]; let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let saved = scratch.offset
     let res = try {
         let attn = qsa_alloc_scratch(mut scratch, seq_len.to_u64() * cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64)?
         qsa_encode_views_core(mut cmd, ctx, mut scratch, w, mut v1, q_proj, k_raw, v_raw, idx_qk, pos_ids, attn, seq_len, cfg, mut blks, mut pb_blks)?
         qsa_qlinear(mut cmd, ctx, w.o_proj, attn, y, seq_len)?
     }
-    scratch.offset = saved
-    res?
-    cache.advance(seq_len, blks[0u64])
-    cache.set_page_bounds_blocks(pb_blks[0u64])
+    scratch.offset = saved; res?; qsa_advance_cache(mut cache, seq_len, blks[0u64], pb_blks[0u64])
 }
 
-/// Batched QSA layer entry point operating directly on `seqs[b].qsa_caches[qsa_slot]`.
 pub fn encode_qsa_layer_seqs(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut seqs: [SequenceCache], qsa_slot: u64,
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
+    w: QsaLayerWeights, mut seqs: [SequenceCache], qsa_slot: u64, x: qwen4_metal.BufferRef,
+    pos_ids: qwen4_metal.BufferRef, y: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig, ane_q_proj: Option<qwen4_metal.BufferRef>,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    let b = seqs.len()
-    if b == 0u64 || seq_len == 0u32 { return }
-    let tot = b * seq_len.to_u64()
-    qsa_validate_io(cfg, w, x, pos_ids, y, tot, tot, "QSA")?
+    let b = seqs.len(); if b == 0u64 || seq_len == 0u32 { return }
+    let tot = b * seq_len.to_u64(); qsa_validate_io(cfg, w, x, pos_ids, y, tot, tot, "QSA")?
     prepare_qsa_layer_seqs(ctx, mut seqs, qsa_slot, seq_len)?
     let views: Vec<QsaCacheView> = Vec.with_capacity<QsaCacheView>(b)
     for i in 0u64..b { views.push(qsa_cache_view(cfg, seqs[i].qsa_caches[qsa_slot])?) }
-    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
-    let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
+    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32); let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
     qsa_encode_layer_views(mut cmd, ctx, mut scratch, w, mut views, x, pos_ids, y, seq_len, cfg, ane_q_proj, mut blks, mut pb_blks)?
-    for i in 0u64..b {
-        seqs[i].qsa_caches[qsa_slot].advance(seq_len, blks[i])
-        seqs[i].qsa_caches[qsa_slot].set_page_bounds_blocks(pb_blks[i])
-    }
+    for i in 0u64..b { qsa_advance_cache(mut seqs[i].qsa_caches[qsa_slot], seq_len, blks[i], pb_blks[i]) }
 }
 
 priv fn qsa_mtp_encode_views(
@@ -1269,55 +846,39 @@ priv fn qsa_mtp_encode_views(
     let saved = scratch.offset
     let res = try {
         let row_b = w.q_proj.k.to_u64() * 2u64
-        let last_x = if b == 1u64 {
-            x.slice((m_tot - 1u64) * row_b, row_b)
-        } else {
+        let last_x = if b == 1u64 { x.slice((m_tot - 1u64) * row_b, row_b) } else {
             let dst = qsa_alloc_scratch(mut scratch, b * row_b)?
             for i in 0u64..b {
                 let end = if stride != 0u32 { (i + 1u64) * stride.to_u64() } else { row_offs[i].to_u64() + seq_lens[i].to_u64() }
-                try { cmd.blit_copy(x.slice((end - 1u64) * row_b, row_b), dst.slice(i * row_b, row_b), row_b)? }
-                catch { err => fail ModelError.Metal { err } }
+                try { cmd.blit_copy(x.slice((end - 1u64) * row_b, row_b), dst.slice(i * row_b, row_b), row_b)? } catch { err => fail ModelError.Metal { err } }
             }
             dst
         }
-        let kb = w.k_proj.n.to_u64() * 2u64
-        let vb = w.v_proj.n.to_u64() * 2u64
-        let ib = w.index_qk_proj.n.to_u64() * 2u64
-        let qb = w.q_proj.n.to_u64() * 2u64
-        let ab = cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64
-        let k_raw = qsa_alloc_scratch(mut scratch, m_tot * kb)?
-        let v_raw = qsa_alloc_scratch(mut scratch, m_tot * vb)?
-        let idx_qk = qsa_alloc_scratch(mut scratch, m_tot * ib)?
-        let q_last = qsa_alloc_scratch(mut scratch, b * qb)?
+        let kb = w.k_proj.n.to_u64() * 2u64; let vb = w.v_proj.n.to_u64() * 2u64; let ib = w.index_qk_proj.n.to_u64() * 2u64
+        let qb = w.q_proj.n.to_u64() * 2u64; let ab = cfg.hq.to_u64() * cfg.head_dim.to_u64() * 2u64
+        let k_raw = qsa_alloc_scratch(mut scratch, m_tot * kb)?; let v_raw = qsa_alloc_scratch(mut scratch, m_tot * vb)?
+        let idx_qk = qsa_alloc_scratch(mut scratch, m_tot * ib)?; let q_last = qsa_alloc_scratch(mut scratch, b * qb)?
         let a_last = qsa_alloc_scratch(mut scratch, b * ab)?
 
         qsa_encode_kvi_projections(mut cmd, ctx, w, x, k_raw, v_raw, idx_qk, m_tot.to_u32())?
         qsa_qlinear(mut cmd, ctx, w.q_proj, last_x, q_last, b.to_u32())?
         for i in 0u64..b {
             let off = if stride == 0u32 { row_offs[i].to_u64() } else { i * stride.to_u64() }
-            let sl = if stride == 0u32 { seq_lens[i] } else { stride }
-            let sl_u = sl.to_u64()
-            let (nb_i, pb_i) = qsa_encode_mtp_view_last(
-                mut cmd, ctx, mut scratch, w, views[i], q_last.slice(i * qb, qb),
-                k_raw.slice(off * kb, sl_u * kb), v_raw.slice(off * vb, sl_u * vb),
-                idx_qk.slice(off * ib, sl_u * ib), pos_ids.slice(off * 4u64, sl_u * 4u64),
-                a_last.slice(i * ab, ab), sl, cfg,
-            )?
-            out_blocks[i] = nb_i
-            out_pb_blocks[i] = pb_i
+            let sl = if stride == 0u32 { seq_lens[i] } else { stride }; let sl_u = sl.to_u64()
+            let (nb_i, pb_i) = qsa_encode_mtp_view_last(mut cmd, ctx, mut scratch, w, views[i], q_last.slice(i * qb, qb),
+                k_raw.slice(off * kb, sl_u * kb), v_raw.slice(off * vb, sl_u * vb), idx_qk.slice(off * ib, sl_u * ib),
+                pos_ids.slice(off * 4u64, sl_u * 4u64), a_last.slice(i * ab, ab), sl, cfg)?
+            out_blocks[i] = nb_i; out_pb_blocks[i] = pb_i
         }
         qsa_qlinear(mut cmd, ctx, w.o_proj, a_last, y_last, b.to_u32())?
     }
-    scratch.offset = saved
-    res?
+    scratch.offset = saved; res?
 }
 
-/// Encodes Rank-0 MTP's `last_only` QSA optimization across `B = caches.len()` sequences.
 pub fn encode_mtp_qsa_slice_last(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut caches: [RingTailQsaCache],
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y_last: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    w: QsaLayerWeights, mut caches: [RingTailQsaCache], x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y_last: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let b = caches.len()
     if b == 0u64 || seq_len == 0u32 { return }
@@ -1325,32 +886,22 @@ pub fn encode_mtp_qsa_slice_last(
     qsa_validate_io(cfg, w, x, pos_ids, y_last, tot, b, "MTP QSA")?
     prepare_qsa_caches(ctx, mut caches, seq_len)?
     let views = qsa_views_of_caches(cfg, caches)?
-    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
-    let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
+    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32); let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
     qsa_mtp_encode_views(mut cmd, ctx, mut scratch, w, mut views, x, pos_ids, y_last, tot, seq_len, [], [], cfg, mut blks, mut pb_blks)?
-    for i in 0u64..b {
-        caches[i].advance(seq_len, blks[i])
-        caches[i].set_page_bounds_blocks(pb_blks[i])
-    }
+    for i in 0u64..b { qsa_advance_cache(mut caches[i], seq_len, blks[i], pb_blks[i]) }
 }
 
-/// Zero-boilerplate `B = 1` MTP `last_only` QSA entry point operating on a single `RingTailQsaCache`.
 pub fn encode_mtp_qsa_slice_last_single(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut cache: RingTailQsaCache,
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y_last: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    w: QsaLayerWeights, mut cache: RingTailQsaCache, x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y_last: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seq_len == 0u32 { return }
-    let l = seq_len.to_u64()
-    qsa_validate_io(cfg, w, x, pos_ids, y_last, l, 1u64, "MTP QSA")?
+    qsa_validate_io(cfg, w, x, pos_ids, y_last, seq_len.to_u64(), 1u64, "MTP QSA")?
     try { cache.prepare_append(ctx, seq_len)? } catch { err => fail ModelError.Cache { err } }
-    let blks: [u32; 1] = [0u32]
-    let pb_blks: [u32; 1] = [0u32]
-    let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]
-    qsa_mtp_encode_views(mut cmd, ctx, mut scratch, w, mut v1, x, pos_ids, y_last, l, seq_len, [], [], cfg, mut blks, mut pb_blks)?
-    cache.advance(seq_len, blks[0u64])
-    cache.set_page_bounds_blocks(pb_blks[0u64])
+    let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v1: [QsaCacheView; 1] = [qsa_cache_view(cfg, cache)?]
+    qsa_mtp_encode_views(mut cmd, ctx, mut scratch, w, mut v1, x, pos_ids, y_last, seq_len.to_u64(), seq_len, [], [], cfg, mut blks, mut pb_blks)?
+    qsa_advance_cache(mut cache, seq_len, blks[0u64], pb_blks[0u64])
 }
 
 priv fn qsa_mtp_encode_seqs_impl(
@@ -1360,51 +911,41 @@ priv fn qsa_mtp_encode_seqs_impl(
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let b = seqs.len()
     qsa_validate_io(cfg, w, x, pos_ids, y_last, m_tot, b, "MTP QSA")?
-    if stride == 0u32 { prepare_mtp_qsa_seqs_ragged(ctx, mut seqs, seq_lens)? }
-    else { prepare_mtp_qsa_seqs(ctx, mut seqs, stride)? }
+    if stride == 0u32 { prepare_mtp_qsa_seqs_ragged(ctx, mut seqs, seq_lens)? } else { prepare_mtp_qsa_seqs(ctx, mut seqs, stride)? }
     let views: Vec<QsaCacheView> = Vec.with_capacity<QsaCacheView>(b)
     for i in 0u64..b {
         let .Some(c) = seqs[i].mtp_qsa_cache else { fail ModelError.MissingComponent { what: "SequenceCache[$i].mtp_qsa_cache" } }
         views.push(qsa_cache_view(cfg, c)?)
     }
-    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
-    let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
+    let blks: Vec<u32> = Vec.filled<u32>(b, 0u32); let pb_blks: Vec<u32> = Vec.filled<u32>(b, 0u32)
     qsa_mtp_encode_views(mut cmd, ctx, mut scratch, w, mut views, x, pos_ids, y_last, m_tot, stride, row_offs, seq_lens, cfg, mut blks, mut pb_blks)?
     for i in 0u64..b {
         let sl = if stride == 0u32 { seq_lens[i] } else { stride }
         let .Some(c) = std.mem.replace(mut seqs[i].mtp_qsa_cache, .None) else { fail ModelError.MissingComponent { what: "mtp_qsa_cache" } }
-        c.advance(sl, blks[i])
-        c.set_page_bounds_blocks(pb_blks[i])
-        seqs[i].mtp_qsa_cache = .Some(move c)
+        qsa_advance_cache(mut c, sl, blks[i], pb_blks[i]); seqs[i].mtp_qsa_cache = .Some(move c)
     }
 }
 
-/// Batched MTP `last_only` QSA entry point operating directly on `seqs[b].mtp_qsa_cache`.
 pub fn encode_mtp_qsa_slice_last_seqs(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut seqs: [SequenceCache],
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y_last: qwen4_metal.BufferRef,
-    seq_len: u32, cfg: QsaConfig,
+    w: QsaLayerWeights, mut seqs: [SequenceCache], x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y_last: qwen4_metal.BufferRef, seq_len: u32, cfg: QsaConfig,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if seqs.len() == 0u64 || seq_len == 0u32 { return }
     qsa_mtp_encode_seqs_impl(mut cmd, ctx, mut scratch, w, mut seqs, x, pos_ids, y_last, seqs.len() * seq_len.to_u64(), seq_len, [], [], cfg)?
 }
 
-/// Batched ragged MTP `last_only` QSA entry point when lanes accept differing draft counts.
 pub fn encode_mtp_qsa_slice_last_ragged(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
-    w: QsaLayerWeights, mut seqs: [SequenceCache],
-    x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef, y_last: qwen4_metal.BufferRef,
-    row_offs: [u32], seq_lens: [u32], cfg: QsaConfig,
+    w: QsaLayerWeights, mut seqs: [SequenceCache], x: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    y_last: qwen4_metal.BufferRef, row_offs: [u32], seq_lens: [u32], cfg: QsaConfig,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let b = seqs.len()
     if row_offs.len() != b || seq_lens.len() != b { fail ModelError.InvalidInput { msg: "MTP QSA ragged slice length mismatch" } }
     if b == 0u64 { return }
-    let m_tot = 0u64
-    let ones = true
+    let m_tot = 0u64; let ones = true
     for i in 0u64..b {
-        let sl = seq_lens[i]
-        if sl == 0u32 { fail ModelError.InvalidInput { msg: "MTP QSA ragged seq_lens[$i] == 0" } }
+        let sl = seq_lens[i]; if sl == 0u32 { fail ModelError.InvalidInput { msg: "MTP QSA ragged seq_lens[$i] == 0" } }
         let off = row_offs[i].to_u64()
         if off + sl.to_u64() > m_tot { m_tot = off + sl.to_u64() }
         if sl != 1u32 || off != i { ones = false }
@@ -1413,95 +954,54 @@ pub fn encode_mtp_qsa_slice_last_ragged(
 }
 
 // ============================================================================
-// Live Metal GPU Tests (All 27 QSA Kernels, All 4 KV Modes, Dense + Sparse,
-// Batched B=4 Homogeneous & Heterogeneous, ANE q_proj Offload, MTP Parity)
+// Live Metal GPU Tests (All 27 QSA Kernels, BF16/Q8/Q4/Q84/TQ4, Quest-RoPE)
 // ============================================================================
 
 @overflow(wrap)
-priv fn qsa_test_f32_to_bf16(v: f32) -> u16 {
-    let bits = std.f32.to_bits(v)
-    ((bits + 0x7FFFu32 + ((bits >> 16u32) & 1u32)) >> 16u32).to_u16()
-}
-
+priv fn qsa_test_f32_to_bf16(v: f32) -> u16 { let b = std.f32.to_bits(v); ((b + 0x7FFFu32 + ((b >> 16u32) & 1u32)) >> 16u32).to_u16() }
 @overflow(wrap)
 priv fn qsa_test_bf16_to_f32(h: u16) -> f32 { std.f32.from_bits(h.to_u32() << 16u32) }
 priv fn qsa_test_abs_f32(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
 priv fn qsa_test_is_finite(v: f32) -> bool { (std.f32.to_bits(v) & 0x7F800000u32) != 0x7F800000u32 }
+@overflow(wrap)
+priv fn qsa_test_lcg_f32(mut st: u32) -> f32 { st = st * 1664525u32 + 1013904223u32; ((st >> 16u32).to_i32() - 32768i32).to_f32() / 32768.0f32 }
+priv fn qsa_test_cache(ctx: qwen4_metal.MetalContext, mode: u32, grow: bool) -> RingTailQsaCache needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    RingTailQsaCache.new(ctx, mode, 2u32, 256u32, 128u32, 4u32, grow)?
+}
 
 priv fn qsa_test_find_shader_dir() -> str needs { std.sys.Fs } {
     for c in ["shaders", "../../shaders", "../shaders"] {
-        let ok = try { std.sys.Fs.exists(std.path.join(c, "qsa_kernels.metal"))? }
-            catch { std.sys.IoError { .. } => false }
-        if ok { return c.clone() }
+        if (try { std.sys.Fs.exists(std.path.join(c, "qsa_kernels.metal"))? } catch { std.sys.IoError { .. } => false }) { return c.clone() }
     }
     "shaders"
 }
 
-@overflow(wrap)
 priv fn qsa_test_add_q8_weight(
-    ctx: qwen4_metal.MetalContext, mut bufs: Vec<qwen4_metal.GpuBuffer>,
-    n: u32, k: u32, seed: u32, scale_f: f32, bias_f: f32,
+    ctx: qwen4_metal.MetalContext, mut bufs: Vec<qwen4_metal.GpuBuffer>, n: u32, k: u32, seed: u32, scale_f: f32, bias_f: f32,
 ) -> QLinearWeights needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let kw = (k / 4u32).to_u64()
-    let kg = (k / 64u32).to_u64()
-    let nu = n.to_u64()
-    let w_buf = ctx.alloc_shared(nu * kw * 4u64)?
-    let s_buf = ctx.alloc_shared(nu * kg * 2u64)?
-    let b_buf = ctx.alloc_shared(nu * kg * 2u64)?
+    let kw = (k / 4u32).to_u64(); let kg = (k / 64u32).to_u64(); let nu = n.to_u64()
+    let w_buf = ctx.alloc_shared(nu * kw * 4u64)?; let s_buf = ctx.alloc_shared(nu * kg * 2u64)?; let b_buf = ctx.alloc_shared(nu * kg * 2u64)?
     let wp = std.ffi.MutPtr.from_raw<u32>(w_buf.ptr.raw())
-    for r in 0u64..nu {
-        let r32 = r.to_u32()
-        for c in 0u64..kw {
-            let c32 = c.to_u32()
-            let b0 = ((r32 * 13u32 + c32 * 7u32 + seed) & 0x3Fu32) + 96u32
-            let b1 = ((r32 * 17u32 + c32 * 11u32 + seed + 3u32) & 0x3Fu32) + 96u32
-            let b2 = ((r32 * 19u32 + c32 * 5u32 + seed + 7u32) & 0x3Fu32) + 96u32
-            let b3 = ((r32 * 23u32 + c32 * 3u32 + seed + 11u32) & 0x3Fu32) + 96u32
-            wp.write_at(r * kw + c, b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
-        }
-    }
-    let s_bf = qsa_test_f32_to_bf16(scale_f)
-    let b_bf = qsa_test_f32_to_bf16(bias_f)
-    let sp = std.ffi.MutPtr.from_raw<u16>(s_buf.ptr.raw())
-    let bp = std.ffi.MutPtr.from_raw<u16>(b_buf.ptr.raw())
-    for i in 0u64..(nu * kg) {
-        sp.write_at(i, s_bf)
-        bp.write_at(i, b_bf)
-    }
+    for r in 0u64..nu { let r32 = r.to_u32(); for c in 0u64..kw { let c32 = c.to_u32()
+        wp.write_at(r * kw + c, (((r32 * 13u32 + c32 * 7u32 + seed) & 0x3Fu32) + 96u32) | ((((r32 * 17u32 + c32 * 11u32 + seed + 3u32) & 0x3Fu32) + 96u32) << 8u32)
+            | ((((r32 * 19u32 + c32 * 5u32 + seed + 7u32) & 0x3Fu32) + 96u32) << 16u32) | ((((r32 * 23u32 + c32 * 3u32 + seed + 11u32) & 0x3Fu32) + 96u32) << 24u32))
+    } }
+    let s_bf = qsa_test_f32_to_bf16(scale_f); let b_bf = qsa_test_f32_to_bf16(bias_f)
+    let sp = std.ffi.MutPtr.from_raw<u16>(s_buf.ptr.raw()); let bp = std.ffi.MutPtr.from_raw<u16>(b_buf.ptr.raw())
+    for i in 0u64..(nu * kg) { sp.write_at(i, s_bf); bp.write_at(i, b_bf) }
     let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n, k, bits: 8u32, gs: 64u32 }
-    bufs.push(move w_buf)
-    bufs.push(move s_buf)
-    bufs.push(move b_buf)
-    ql
+    bufs.push(move w_buf); bufs.push(move s_buf); bufs.push(move b_buf); ql
 }
 
-priv fn qsa_test_add_buf(
-    ctx: qwen4_metal.MetalContext, mut bufs: Vec<qwen4_metal.GpuBuffer>, bytes: u64, zero: bool,
-) -> qwen4_metal.BufferRef needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let b = ctx.alloc_shared(bytes)?
-    if zero { b.zero_cpu() }
-    let r = b.as_ref()
-    bufs.push(move b)
-    r
+priv fn qsa_test_add_buf(ctx: qwen4_metal.MetalContext, mut bufs: Vec<qwen4_metal.GpuBuffer>, bytes: u64, zero: bool) -> qwen4_metal.BufferRef needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let b = ctx.alloc_shared(bytes)?; if zero { b.zero_cpu() }; let r = b.as_ref(); bufs.push(move b); r
 }
 
-priv struct QsaTestEnv {
-    ctx: qwen4_metal.MetalContext,
-    w: QsaLayerWeights,
-    bufs: Vec<qwen4_metal.GpuBuffer>,
-    scratch: qwen4_metal.ScratchArena,
-    cfg: QsaConfig,
-    x: qwen4_metal.GpuBuffer,
-    pos: qwen4_metal.GpuBuffer,
-    y: qwen4_metal.GpuBuffer,
-}
+priv struct QsaTestEnv { ctx: qwen4_metal.MetalContext, w: QsaLayerWeights, bufs: Vec<qwen4_metal.GpuBuffer>, scratch: qwen4_metal.ScratchArena, cfg: QsaConfig, x: qwen4_metal.GpuBuffer, pos: qwen4_metal.GpuBuffer, y: qwen4_metal.GpuBuffer }
 
-priv fn qsa_test_env_new(scratch_mb: u64, max_rows: u64) -> QsaTestEnv
-    needs { std.Unsafe, qwen4_metal.MetalSys, std.sys.Fs, std.sys.Stdio } fails { qwen4_metal.MetalError }
-{
+priv fn qsa_test_env_new(scratch_mb: u64, max_rows: u64) -> QsaTestEnv needs { std.Unsafe, qwen4_metal.MetalSys, std.sys.Fs, std.sys.Stdio } fails { qwen4_metal.MetalError } {
     let ctx = qwen4_metal.MetalContext.init()?
-    let files: Vec<str> = ["qlinear.metal", "qsa_kernels.metal"]
-    let klists: Vec<Vec<str>> = [qlinear_kernel_names(), qsa_kernel_names()]
+    let files: Vec<str> = ["qlinear.metal", "qsa_kernels.metal"]; let klists: Vec<Vec<str>> = [qlinear_kernel_names(), qsa_kernel_names()]
     ctx.load_shader_dir(qsa_test_find_shader_dir(), files.view_of(), klists.view_of())?
     let bufs: Vec<qwen4_metal.GpuBuffer> = []
     let w = QsaLayerWeights {
@@ -1510,160 +1010,78 @@ priv fn qsa_test_env_new(scratch_mb: u64, max_rows: u64) -> QsaTestEnv
         v_proj: qsa_test_add_q8_weight(ctx, mut bufs, 512u32, 256u32, 31u32, 0.004f32, -0.5f32)?,
         index_qk_proj: qsa_test_add_q8_weight(ctx, mut bufs, 640u32, 256u32, 47u32, 0.004f32, -0.5f32)?,
         o_proj: qsa_test_add_q8_weight(ctx, mut bufs, 256u32, 4096u32, 61u32, 0.002f32, -0.25f32)?,
-        q_norm: qsa_test_add_buf(ctx, mut bufs, 512u64, true)?,
-        k_norm: qsa_test_add_buf(ctx, mut bufs, 512u64, true)?,
-        idx_q_norm: qsa_test_add_buf(ctx, mut bufs, 256u64, true)?,
-        idx_k_norm: qsa_test_add_buf(ctx, mut bufs, 256u64, true)?,
+        q_norm: qsa_test_add_buf(ctx, mut bufs, 512u64, true)?, k_norm: qsa_test_add_buf(ctx, mut bufs, 512u64, true)?,
+        idx_q_norm: qsa_test_add_buf(ctx, mut bufs, 256u64, true)?, idx_k_norm: qsa_test_add_buf(ctx, mut bufs, 256u64, true)?,
     }
     let scratch = qwen4_metal.ScratchArena.new(ctx, scratch_mb * 1_048_576u64)?
-    let x = ctx.alloc_shared(max_rows * 512u64)?
-    let pos = ctx.alloc_shared(max_rows * 4u64)?
-    let y = ctx.alloc_shared(max_rows * 512u64)?
+    let x = ctx.alloc_shared(max_rows * 512u64)?; let pos = ctx.alloc_shared(max_rows * 4u64)?; let y = ctx.alloc_shared(max_rows * 512u64)?
     QsaTestEnv { ctx, w, bufs: move bufs, scratch: move scratch, cfg: QsaConfig.default_qwen4(), x: move x, pos: move pos, y: move y }
 }
 
 priv fn qsa_test_env_free(move env: QsaTestEnv) needs { qwen4_metal.MetalSys } {
-    env.x.free()
-    env.pos.free()
-    env.y.free()
-    env.scratch.free()
-    for b in move env.bufs { b.free() }
-    env.ctx.destroy()
+    env.x.free(); env.pos.free(); env.y.free(); env.scratch.free(); for b in move env.bufs { b.free() }; env.ctx.destroy()
 }
 
 priv fn qsa_test_manifest_mc() -> (qwen4_safetensors.StageManifest, qwen4_safetensors.ModelTextConfig) {
-    let m = qwen4_safetensors.StageManifest {
-        rank: 0u32, topology: "F", prelude: [], coda: [39u32], has_embed: false,
-        has_head: true, has_mtp: true, has_ple: false, rmsnorm_ones_centered: false, layers: [0u32],
-    }
-    let mc = qwen4_safetensors.ModelTextConfig {
-        vocab_size: 32u32, hidden_size: 256u32, num_hidden_layers: 1u32, hc_count: 4u32, hc_lowrank: 64u32,
-        head_dim: 256u32, num_attention_heads: 16u32, num_key_value_heads: 2u32,
-        linear_num_key_heads: 16u32, linear_num_value_heads: 32u32, linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
-        num_experts: 4u32, num_experts_per_tok: 2u32, moe_intermediate_size: 128u32, shared_expert_intermediate_size: 128u32,
-        rms_norm_eps: 1e-6f32, rope_theta: 10_000_000.0f32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        layer_types: [false], linear_conv_kernel_dim: 4u32, ple_layer_ids: [], eos_token_id: [248044i32],
-    }
-    (move m, move mc)
+    (qwen4_safetensors.StageManifest { rank: 0u32, topology: "F", prelude: [], coda: [39u32], has_embed: false, has_head: true, has_mtp: true, has_ple: false, rmsnorm_ones_centered: false, layers: [0u32] },
+     qwen4_safetensors.ModelTextConfig { vocab_size: 32u32, hidden_size: 256u32, num_hidden_layers: 1u32, hc_count: 4u32, hc_lowrank: 64u32,
+        head_dim: 256u32, num_attention_heads: 16u32, num_key_value_heads: 2u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
+        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32, num_experts: 4u32, num_experts_per_tok: 2u32, moe_intermediate_size: 128u32,
+        shared_expert_intermediate_size: 128u32, rms_norm_eps: 1e-6f32, rope_theta: 10_000_000.0f32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
+        layer_types: [false], linear_conv_kernel_dim: 4u32, ple_layer_ids: [], eos_token_id: [248044i32] })
 }
 
 @overflow(wrap)
 priv fn qsa_test_fill_x(buf: qwen4_metal.GpuBuffer, rows: u64, seed: u32) needs { std.Unsafe } {
     let ptr = std.ffi.MutPtr.from_raw<u16>(buf.ptr.raw())
-    for r in 0u64..rows {
-        let r32 = r.to_u32()
-        for c in 0u64..256u64 {
-            let v = ((((r32 * 29u32 + c.to_u32() * 7u32 + seed) % 31u32).to_i32() - 15i32).to_f32()) * 0.0625f32
-            ptr.write_at(r * 256u64 + c, qsa_test_f32_to_bf16(v))
-        }
-    }
+    for r in 0u64..rows { let r32 = r.to_u32(); for c in 0u64..256u64 { ptr.write_at(r * 256u64 + c, qsa_test_f32_to_bf16(((((r32 * 29u32 + c.to_u32() * 7u32 + seed) % 31u32).to_i32() - 15i32).to_f32()) * 0.0625f32)) } }
 }
-
-priv fn qsa_test_fill_pos(buf: qwen4_metal.GpuBuffer, start_pos: i32, len: u64) needs { std.Unsafe } {
-    let ptr = std.ffi.MutPtr.from_raw<i32>(buf.ptr.raw())
-    for i in 0u64..len { ptr.write_at(i, start_pos + i.to_i32()) }
+priv fn qsa_test_fill_pos(buf: qwen4_metal.GpuBuffer, start_pos: i32, len: u64) needs { std.Unsafe } { let ptr = std.ffi.MutPtr.from_raw<i32>(buf.ptr.raw()); for i in 0u64..len { ptr.write_at(i, start_pos + i.to_i32()) } }
+priv fn qsa_test_fill_pos_batch(buf: qwen4_metal.GpuBuffer, pasts: [u32], sl: u64) needs { std.Unsafe } { let ptr = std.ffi.MutPtr.from_raw<i32>(buf.ptr.raw()); for b in 0u64..pasts.len() { for t in 0u64..sl { ptr.write_at(b * sl + t, pasts[b].to_i32() + t.to_i32()) } } }
+priv fn qsa_test_read_u16(buf: qwen4_metal.GpuBuffer, byte_off: u64, count: u64) -> Vec<u16> needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } { let host: Vec<u16> = Vec.filled<u16>(count, 0u16); buf.read_u16_slice(byte_off, mut host)?; host }
+priv fn qsa_test_check_finite_nz(buf: qwen4_metal.GpuBuffer, byte_off: u64, count: u64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let host = qsa_test_read_u16(buf, byte_off, count)?; let any_nz = false
+    for h in host { let vf = qsa_test_bf16_to_f32(h); assert qsa_test_is_finite(vf); if vf != 0.0f32 { any_nz = true } }; assert any_nz
 }
-
-priv fn qsa_test_fill_pos_batch(buf: qwen4_metal.GpuBuffer, pasts: [u32], sl: u64) needs { std.Unsafe } {
-    let ptr = std.ffi.MutPtr.from_raw<i32>(buf.ptr.raw())
-    for b in 0u64..pasts.len() {
-        for t in 0u64..sl { ptr.write_at(b * sl + t, pasts[b].to_i32() + t.to_i32()) }
-    }
-}
-
-priv fn qsa_test_read_u16(buf: qwen4_metal.GpuBuffer, byte_off: u64, count: u64) -> Vec<u16>
-    needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
-{
-    let host: Vec<u16> = Vec.filled<u16>(count, 0u16)
-    buf.read_u16_slice(byte_off, mut host)?
-    host
-}
-
-priv fn qsa_test_check_finite_nz(buf: qwen4_metal.GpuBuffer, byte_off: u64, count: u64)
-    needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError }
-{
-    let host = qsa_test_read_u16(buf, byte_off, count)?
-    let any_nz = false
+priv fn qsa_test_assert_close(a: qwen4_metal.GpuBuffer, off_a: u64, b: qwen4_metal.GpuBuffer, off_b: u64, count: u64, max_ulp: u16, tol: f32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let ha = qsa_test_read_u16(a, off_a, count)?; let hb = qsa_test_read_u16(b, off_b, count)?; let any_nz = false
     for i in 0u64..count {
-        let vf = qsa_test_bf16_to_f32(host[i])
-        assert qsa_test_is_finite(vf)
-        if vf != 0.0f32 { any_nz = true }
-    }
-    assert any_nz
-}
-
-priv fn qsa_test_assert_close(
-    a: qwen4_metal.GpuBuffer, off_a: u64, b: qwen4_metal.GpuBuffer, off_b: u64,
-    count: u64, max_ulp: u16, tol: f32,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let ha = qsa_test_read_u16(a, off_a, count)?
-    let hb = qsa_test_read_u16(b, off_b, count)?
-    let any_nz = false
-    for i in 0u64..count {
-        let va = qsa_test_bf16_to_f32(ha[i])
-        let vb = qsa_test_bf16_to_f32(hb[i])
-        assert qsa_test_is_finite(va) && qsa_test_is_finite(vb)
+        let va = qsa_test_bf16_to_f32(ha[i]); let vb = qsa_test_bf16_to_f32(hb[i]); assert qsa_test_is_finite(va) && qsa_test_is_finite(vb)
         if va != 0.0f32 { any_nz = true }
-        let ulp = if ha[i] >= hb[i] { ha[i] - hb[i] } else { hb[i] - ha[i] }
-        assert ulp <= max_ulp || qsa_test_abs_f32(va - vb) <= tol
+        assert (if ha[i] >= hb[i] { ha[i] - hb[i] } else { hb[i] - ha[i] }) <= max_ulp || qsa_test_abs_f32(va - vb) <= tol
     }
     assert any_nz
 }
-
-priv fn qsa_test_fill_u16(opt: Option<qwen4_metal.GpuBuffer>, val: u16) needs { std.Unsafe } {
-    if opt is .Some(b) {
-        let p = std.ffi.MutPtr.from_raw<u16>(b.ptr.raw())
-        for i in 0u64..(b.len / 2u64) { p.write_at(i, val) }
+priv fn qsa_test_cosine_bf16(a: qwen4_metal.GpuBuffer, b: qwen4_metal.GpuBuffer, count: u64) -> f64 needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let ha = qsa_test_read_u16(a, 0u64, count)?; let hb = qsa_test_read_u16(b, 0u64, count)?; let dot = 0.0f64; let na2 = 0.0f64; let nb2 = 0.0f64
+    for i in 0u64..count {
+        let fa = qsa_test_bf16_to_f32(ha[i]); let fb = qsa_test_bf16_to_f32(hb[i]); assert qsa_test_is_finite(fa) && qsa_test_is_finite(fb)
+        dot += fa.to_f64() * fb.to_f64(); na2 += fa.to_f64() * fa.to_f64(); nb2 += fb.to_f64() * fb.to_f64()
     }
+    if na2 == 0.0f64 || nb2 == 0.0f64 { 0.0f64 } else { dot / ((na2 * nb2).sqrt()) }
 }
-
+priv fn qsa_test_fill_u16(opt: Option<qwen4_metal.GpuBuffer>, val: u16) needs { std.Unsafe } { if opt is .Some(b) { let p = std.ffi.MutPtr.from_raw<u16>(b.ptr.raw()); for i in 0u64..(b.len / 2u64) { p.write_at(i, val) } } }
 priv fn qsa_test_fill_bf16_slab(opt: Option<qwen4_metal.GpuBuffer>, hkv: u32, cap: u32, past_len: u32, bf: u16) needs { std.Unsafe } {
-    if opt is .Some(slab) {
-        let ptr = std.ffi.MutPtr.from_raw<u16>(slab.ptr.raw())
-        for h in 0u64..hkv.to_u64() {
-            let h_off = h * cap.to_u64() * 256u64
-            for t in 0u64..past_len.to_u64() { ptr.write_at(h_off + t * 256u64, bf) }
-        }
-    }
+    if opt is .Some(slab) { let ptr = std.ffi.MutPtr.from_raw<u16>(slab.ptr.raw()); for h in 0u64..hkv.to_u64() { for t in 0u64..past_len.to_u64() { ptr.write_at((h * cap.to_u64() + t) * 256u64, bf) } } }
 }
-
 @overflow(wrap)
-priv fn qsa_test_seed_sparse_cache(
-    ctx: qwen4_metal.MetalContext, mut cache: RingTailQsaCache, past_len: u32,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    cache.prepare_append(ctx, past_len)?
-    let blocks = past_len / cache.compress_ratio
+priv fn qsa_test_seed_sparse_cache(ctx: qwen4_metal.MetalContext, mut cache: RingTailQsaCache, past_len: u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    cache.prepare_append(ctx, past_len)?; let blocks = past_len / cache.compress_ratio
     let pk_ptr = std.ffi.MutPtr.from_raw<u16>(cache.pooled_index_keys.ptr.raw())
-    for blk in 0u64..blocks.to_u64() {
-        let b32 = blk.to_u32()
-        for d in 0u64..128u64 {
-            let v = ((((b32 * 19u32 + d.to_u32() * 5u32) % 23u32).to_i32() - 11i32).to_f32()) * 0.05f32
-            pk_ptr.write_at(blk * 128u64 + d, qsa_test_f32_to_bf16(v))
-        }
-    }
+    for blk in 0u64..blocks.to_u64() { let b32 = blk.to_u32(); for d in 0u64..128u64 { pk_ptr.write_at(blk * 128u64 + d, qsa_test_f32_to_bf16(((((b32 * 19u32 + d.to_u32() * 5u32) % 23u32).to_i32() - 11i32).to_f32()) * 0.05f32)) } }
     if cache.kv_mode == KV_MODE_BF16 {
         qsa_test_fill_bf16_slab(cache.k_w, cache.hkv, cache.kv_capacity, past_len, qsa_test_f32_to_bf16(0.25f32))
         qsa_test_fill_bf16_slab(cache.v_w, cache.hkv, cache.kv_capacity, past_len, qsa_test_f32_to_bf16(0.5f32))
     } else {
-        let s_bf = qsa_test_f32_to_bf16(0.01f32)
-        let b_bf = qsa_test_f32_to_bf16(-0.1f32)
-        qsa_test_fill_u16(cache.k_s, s_bf)
-        qsa_test_fill_u16(cache.k_b, b_bf)
-        qsa_test_fill_u16(cache.v_s, s_bf)
-        qsa_test_fill_u16(cache.v_b, b_bf)
+        let s_bf = qsa_test_f32_to_bf16(0.01f32); let b_bf = qsa_test_f32_to_bf16(-0.1f32)
+        qsa_test_fill_u16(cache.k_s, s_bf); qsa_test_fill_u16(cache.k_b, b_bf); qsa_test_fill_u16(cache.v_s, s_bf); qsa_test_fill_u16(cache.v_b, b_bf)
     }
     cache.advance(past_len, blocks)
 }
 
-priv fn qsa_test_seeded_caches(
-    ctx: qwen4_metal.MetalContext, mode: u32, pasts: [u32], allow_grow: bool,
-) -> Vec<RingTailQsaCache> needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+priv fn qsa_test_seeded_caches(ctx: qwen4_metal.MetalContext, mode: u32, pasts: [u32], allow_grow: bool) -> Vec<RingTailQsaCache> needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
     let out: Vec<RingTailQsaCache> = []
-    for past in pasts {
-        let c = RingTailQsaCache.new(ctx, mode, 2u32, 256u32, 128u32, 4u32, allow_grow)?
-        qsa_test_seed_sparse_cache(ctx, mut c, past)?
-        out.push(move c)
-    }
+    for past in pasts { let c = qsa_test_cache(ctx, mode, allow_grow)?; qsa_test_seed_sparse_cache(ctx, mut c, past)?; out.push(move c) }
     out
 }
 
@@ -1674,127 +1092,101 @@ priv fn qsa_test_run_single(
     let lu = sl.to_u64()
     let cmd = try { env.ctx.begin_batch()? } catch { err => fail ModelError.Metal { err } }
     cmd.independent_rows = indep
-    encode_qsa_layer_single(
-        mut cmd, env.ctx, mut env.scratch, env.w, mut cache,
+    encode_qsa_layer_single(mut cmd, env.ctx, mut env.scratch, env.w, mut cache,
         env.x.slice(row_off * 512u64, lu * 512u64), env.pos.slice(row_off * 4u64, lu * 4u64),
-        y_dst.slice(row_off * 512u64, lu * 512u64), sl, env.cfg, ane_q,
-    )?
+        y_dst.slice(row_off * 512u64, lu * 512u64), sl, env.cfg, ane_q)?
     try { let _ = cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
     assert env.scratch.offset == 0u64
 }
 
-priv fn qsa_test_run_batch(
-    mut env: QsaTestEnv, mut caches: [RingTailQsaCache], sl: u32, indep: bool,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+priv fn qsa_test_run_batch(mut env: QsaTestEnv, mut caches: [RingTailQsaCache], sl: u32, indep: bool) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let tot = caches.len() * sl.to_u64()
     let cmd = try { env.ctx.begin_batch()? } catch { err => fail ModelError.Metal { err } }
     cmd.independent_rows = indep
-    encode_qsa_layer(
-        mut cmd, env.ctx, mut env.scratch, env.w, mut caches,
-        env.x.slice(0u64, tot * 512u64), env.pos.slice(0u64, tot * 4u64), env.y.slice(0u64, tot * 512u64), sl, env.cfg, .None,
-    )?
+    encode_qsa_layer(mut cmd, env.ctx, mut env.scratch, env.w, mut caches,
+        env.x.slice(0u64, tot * 512u64), env.pos.slice(0u64, tot * 4u64), env.y.slice(0u64, tot * 512u64), sl, env.cfg, .None)?
     try { let _ = cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
     assert env.scratch.offset == 0u64
 }
 
+priv fn qsa_test_check_batch4_parity(
+    mut env: QsaTestEnv, y_ref: qwen4_metal.GpuBuffer, mode: u32,
+    past_sets: [(u32, [u32; 4])], max_ulp_gt1: u16, tol: f32, check_cos: bool,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    for (sl, pasts) in past_sets {
+        let sl_u = sl.to_u64()
+        let c_bat = try { qsa_test_seeded_caches(env.ctx, mode, pasts, true)? } catch { err => fail ModelError.Cache { err } }
+        let c_ref = try { qsa_test_seeded_caches(env.ctx, mode, pasts, true)? } catch { err => fail ModelError.Cache { err } }
+        defer { for c in move c_bat { c.free() } }
+        defer { for c in move c_ref { c.free() } }
+        qsa_test_fill_pos_batch(env.pos, pasts, sl_u)
+        env.y.zero_cpu(); qsa_test_run_batch(mut env, mut c_bat, sl, true)?
+        y_ref.zero_cpu()
+        for b in 0u64..4u64 {
+            qsa_test_run_single(mut env, mut c_ref[b], y_ref, b * sl_u, sl, .None, true)?
+            assert c_bat[b].offset == c_ref[b].offset && c_bat[b].pooled_blocks == c_ref[b].pooled_blocks
+        }
+        let n = 4u64 * sl_u * 256u64
+        if check_cos { try { assert qsa_test_cosine_bf16(env.y, y_ref, n)? >= 0.99999f64 } catch { err => fail ModelError.Metal { err } } }
+        try { qsa_test_assert_close(env.y, 0u64, y_ref, 0u64, n, if sl == 1u32 { 0u16 } else { max_ulp_gt1 }, tol)? }
+        catch { err => fail ModelError.Metal { err } }
+    }
+}
+
 priv fn qsa_test_run_mtp_seq_single(
-    mut env: QsaTestEnv, mut seq: SequenceCache, y_dst: qwen4_metal.GpuBuffer,
-    in_off: u64, out_row: u64, sl: u32,
+    mut env: QsaTestEnv, mut seq: SequenceCache, y_dst: qwen4_metal.GpuBuffer, in_off: u64, out_row: u64, sl: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let .Some(c) = std.mem.replace(mut seq.mtp_qsa_cache, .None) else { fail ModelError.MissingComponent { what: "mtp_qsa_cache" } }
     let cmd = try { env.ctx.begin_batch()? } catch { err => fail ModelError.Metal { err } }
-    let r = try encode_mtp_qsa_slice_last_single(
-        mut cmd, env.ctx, mut env.scratch, env.w, mut c,
+    let r = try encode_mtp_qsa_slice_last_single(mut cmd, env.ctx, mut env.scratch, env.w, mut c,
         env.x.slice(in_off * 512u64, sl.to_u64() * 512u64), env.pos.slice(in_off * 4u64, sl.to_u64() * 4u64),
-        y_dst.slice(out_row * 512u64, 512u64), sl, env.cfg,
-    )
-    if r is .Ok(_) { try { let _ = cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } } }
-    else { cmd.discard() }
-    seq.mtp_qsa_cache = .Some(move c)
-    r?
-    assert env.scratch.offset == 0u64
+        y_dst.slice(out_row * 512u64, 512u64), sl, env.cfg)
+    if r is .Ok(_) { try { let _ = cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } } } else { cmd.discard() }
+    seq.mtp_qsa_cache = .Some(move c); r?; assert env.scratch.offset == 0u64
 }
 
 priv fn qsa_test_seed_mtp_seq(
-    ctx: qwen4_metal.MetalContext, manifest: qwen4_safetensors.StageManifest,
-    mc: qwen4_safetensors.ModelTextConfig, mode: u32, past: u32,
+    ctx: qwen4_metal.MetalContext, manifest: qwen4_safetensors.StageManifest, mc: qwen4_safetensors.ModelTextConfig, mode: u32, past: u32,
 ) -> SequenceCache needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
     let s = SequenceCache.new(ctx, manifest, mc, mode)?
     let .Some(c) = std.mem.replace(mut s.mtp_qsa_cache, .None) else { fail CacheError.InvalidKvMode { kv_bits: 0u32 } }
-    qsa_test_seed_sparse_cache(ctx, mut c, past)?
-    s.mtp_qsa_cache = .Some(move c)
-    s
+    qsa_test_seed_sparse_cache(ctx, mut c, past)?; s.mtp_qsa_cache = .Some(move c); s
 }
 
 test "live metal GPU: encode_qsa_layer all 4 KV modes (BF16/Q8/Q4/Q84) Dense + Sparse + ANE q_proj" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(32u64, 20u64)?
-        defer qsa_test_env_free(move env)
-        assert qsa_kernel_names().len() == 27u64
-        qsa_test_fill_x(env.x, 20u64, 7u32)
-        let modes: [u32; 4] = [KV_MODE_BF16, KV_MODE_Q8, KV_MODE_Q4, KV_MODE_Q84]
-
-        // 1. Dense regime across all 4 KV modes: L=1, L=4 (pool_idx_k), L=12 (dense_prefill_sdpa)
-        for mode in modes {
-            let cache = RingTailQsaCache.new(env.ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
-            defer cache.free()
-            for step in [(1u32, 0i32, 1u32, 0u32), (4u32, 1i32, 5u32, 1u32), (12u32, 5i32, 17u32, 4u32)] {
-                let (sl, p0, exp_off, exp_blk) = step
-                qsa_test_fill_pos(env.pos, p0, sl.to_u64())
-                env.y.zero_cpu()
-                qsa_test_run_single(mut env, mut cache, env.y, 0u64, sl, .None, false)?
-                assert cache.offset == exp_off && cache.pooled_blocks == exp_blk
+        let env = qsa_test_env_new(32u64, 20u64)?; defer qsa_test_env_free(move env)
+        assert qsa_kernel_names().len() == 27u64; qsa_test_fill_x(env.x, 20u64, 7u32)
+        for mode in [KV_MODE_BF16, KV_MODE_Q8, KV_MODE_Q4, KV_MODE_Q84] {
+            let cache = qsa_test_cache(env.ctx, mode, true)?; defer cache.free()
+            for (sl, p0, eo, eb) in [(1u32, 0i32, 1u32, 0u32), (4u32, 1i32, 5u32, 1u32), (12u32, 5i32, 17u32, 4u32)] {
+                qsa_test_fill_pos(env.pos, p0, sl.to_u64()); env.y.zero_cpu()
+                qsa_test_run_single(mut env, mut cache, env.y, 0u64, sl, .None, false)?; assert cache.offset == eo && cache.pooled_blocks == eb
             }
             qsa_test_check_finite_nz(env.y, 0u64, 12u64 * 256u64)?
-        }
-
-        // Split-count boundary parity: L=2 pair spanning boundary matches sequential L=1 decode bit-exact.
-        for mode in modes {
             let past = if mode == KV_MODE_BF16 { 1022u32 } else { 511u32 }
-            qsa_test_fill_pos(env.pos, past.to_i32(), 2u64)
-            let pair = Vec.filled<u16>(512u64, 0u16)
+            qsa_test_fill_pos(env.pos, past.to_i32(), 2u64); let pair = Vec.filled<u16>(512u64, 0u16)
             for n in [2u64, 1u64] {
-                let c = RingTailQsaCache.new(env.ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
-                defer c.free()
-                qsa_test_seed_sparse_cache(env.ctx, mut c, past)?
-                env.y.zero_cpu()
-                for i in 0u64..(2u64 / n) {
-                    qsa_test_run_single(mut env, mut c, env.y, i * n, n.to_u32(), .None, n == 2u64)?
-                }
-                assert c.offset == past + 2u32
-                let vals = qsa_test_read_u16(env.y, 0u64, 512u64)?
+                let c = qsa_test_cache(env.ctx, mode, true)?; defer c.free()
+                qsa_test_seed_sparse_cache(env.ctx, mut c, past)?; env.y.zero_cpu()
+                for i in 0u64..(2u64 / n) { qsa_test_run_single(mut env, mut c, env.y, i * n, n.to_u32(), .None, n == 2u64)? }
+                assert c.offset == past + 2u32; let vals = qsa_test_read_u16(env.y, 0u64, 512u64)?
                 if n == 2u64 { pair = move vals } else { assert pair == vals }
             }
-        }
-
-        // 2. Sparse regime (past_len = 2060 > 2051) across all 4 KV modes: L=1, L=6, L=16
-        for mode in modes {
-            let sc = RingTailQsaCache.new(env.ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
-            defer sc.free()
+            let sc = qsa_test_cache(env.ctx, mode, true)?; defer sc.free()
             qsa_test_seed_sparse_cache(env.ctx, mut sc, 2060u32)?
             assert sc.offset == 2060u32 && sc.pooled_blocks == 515u32 && sc.kv_capacity == 4096u32
             for l_cur in [1u32, 6u32, 16u32] {
-                qsa_test_fill_pos(env.pos, sc.offset.to_i32(), l_cur.to_u64())
-                env.y.zero_cpu()
-                qsa_test_run_single(mut env, mut sc, env.y, 0u64, l_cur, .None, false)?
-                qsa_test_check_finite_nz(env.y, 0u64, l_cur.to_u64() * 256u64)?
+                qsa_test_fill_pos(env.pos, sc.offset.to_i32(), l_cur.to_u64()); env.y.zero_cpu()
+                qsa_test_run_single(mut env, mut sc, env.y, 0u64, l_cur, .None, false)?; qsa_test_check_finite_nz(env.y, 0u64, l_cur.to_u64() * 256u64)?
             }
             assert sc.offset == 2083u32 && sc.pooled_blocks == 520u32
         }
-
-        // 3. ANE q_proj offload parity (bit-exact 0-ULP vs GPU fused-4 path)
-        let q_ext = env.ctx.alloc_shared(12u64 * 8192u64 * 2u64)?
-        let y_ane = env.ctx.alloc_shared(12u64 * 512u64)?
-        defer q_ext.free()
-        defer y_ane.free()
+        let q_ext = env.ctx.alloc_shared(12u64 * 8192u64 * 2u64)?; let y_ane = env.ctx.alloc_shared(12u64 * 512u64)?
+        let c_gpu = qsa_test_cache(env.ctx, KV_MODE_Q84, true)?; let c_ane = qsa_test_cache(env.ctx, KV_MODE_Q84, true)?
+        defer { q_ext.free(); y_ane.free(); c_gpu.free(); c_ane.free() }
         let cmd_q = env.ctx.begin_batch()?
-        encode_qlinear(mut cmd_q, env.ctx, env.w.q_proj, env.x.slice(0u64, 12u64 * 512u64), q_ext.as_ref(), 12u32)?
-        let _ = cmd_q.commit_and_wait()?
-
-        let c_gpu = RingTailQsaCache.new(env.ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
-        let c_ane = RingTailQsaCache.new(env.ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
-        defer c_gpu.free()
-        defer c_ane.free()
+        encode_qlinear(mut cmd_q, env.ctx, env.w.q_proj, env.x.slice(0u64, 12u64 * 512u64), q_ext.as_ref(), 12u32)?; let _ = cmd_q.commit_and_wait()?
         qsa_test_fill_pos(env.pos, 0i32, 12u64)
         qsa_test_run_single(mut env, mut c_gpu, env.y, 0u64, 12u32, .None, false)?
         qsa_test_run_single(mut env, mut c_ane, y_ane, 0u64, 12u32, .Some(q_ext.as_ref()), false)?
@@ -1804,117 +1196,64 @@ test "live metal GPU: encode_qsa_layer all 4 KV modes (BF16/Q8/Q4/Q84) Dense + S
 
 test "live metal GPU: batched B=2 heterogeneous Dense+Sparse QSA & MTP slice_last parity" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(32u64, 12u64)?
-        defer qsa_test_env_free(move env)
-        let y_last = env.ctx.alloc_shared(2u64 * 512u64)?
-        defer y_last.free()
-        qsa_test_fill_x(env.x, 12u64, 99u32)
-        qsa_test_fill_pos_batch(env.pos, [8u32, 2060u32], 6u64)
-
-        let caches_full = qsa_test_seeded_caches(env.ctx, KV_MODE_BF16, [8u32, 2060u32], false)?
-        let caches_last = qsa_test_seeded_caches(env.ctx, KV_MODE_BF16, [8u32, 2060u32], false)?
-        defer { for c in move caches_full { c.free() } }
-        defer { for c in move caches_last { c.free() } }
-
-        prepare_qsa_caches(env.ctx, mut caches_full, 6u32)?
-        qsa_test_run_batch(mut env, mut caches_full, 6u32, false)?
-        assert env.scratch.peak_offset > 0u64
-
-        prepare_qsa_caches(env.ctx, mut caches_last, 6u32)?
-        let cmd_l = env.ctx.begin_batch()?
-        encode_mtp_qsa_slice_last(mut cmd_l, env.ctx, mut env.scratch, env.w, mut caches_last, env.x.as_ref(), env.pos.as_ref(), y_last.as_ref(), 6u32, env.cfg)?
-        let _ = cmd_l.commit_and_wait()?
-        assert env.scratch.offset == 0u64
-
-        assert caches_full[0u64].offset == 14u32 && caches_last[0u64].offset == 14u32
-        assert caches_full[1u64].offset == 2066u32 && caches_last[1u64].offset == 2066u32
-        assert caches_full[0u64].pooled_blocks == caches_last[0u64].pooled_blocks
-        assert caches_full[1u64].pooled_blocks == caches_last[1u64].pooled_blocks
-        for b in 0u64..2u64 {
-            qsa_test_assert_close(env.y, (b * 6u64 + 5u64) * 512u64, y_last, b * 512u64, 256u64, 0u16, 0.05f32)?
-        }
-
-        // Follow-up L=1 decode proves KV & indexer states written during `last_only` are exact.
-        qsa_test_fill_x(env.x, 2u64, 203u32)
-        qsa_test_fill_pos_batch(env.pos, [14u32, 2066u32], 1u64)
-        qsa_test_run_batch(mut env, mut caches_full, 1u32, false)?
+        let env = qsa_test_env_new(32u64, 12u64)?; defer qsa_test_env_free(move env)
+        let y_last = env.ctx.alloc_shared(2u64 * 512u64)?; defer y_last.free()
+        qsa_test_fill_x(env.x, 12u64, 99u32); qsa_test_fill_pos_batch(env.pos, [8u32, 2060u32], 6u64)
+        let cf = qsa_test_seeded_caches(env.ctx, KV_MODE_BF16, [8u32, 2060u32], false)?
+        let cl = qsa_test_seeded_caches(env.ctx, KV_MODE_BF16, [8u32, 2060u32], false)?
+        defer { for c in move cf { c.free() } }; defer { for c in move cl { c.free() } }
+        prepare_qsa_caches(env.ctx, mut cf, 6u32)?; qsa_test_run_batch(mut env, mut cf, 6u32, false)?; assert env.scratch.peak_offset > 0u64
+        prepare_qsa_caches(env.ctx, mut cl, 6u32)?
+        let c1 = env.ctx.begin_batch()?
+        encode_mtp_qsa_slice_last(mut c1, env.ctx, mut env.scratch, env.w, mut cl, env.x.as_ref(), env.pos.as_ref(), y_last.as_ref(), 6u32, env.cfg)?
+        let _ = c1.commit_and_wait()?; assert env.scratch.offset == 0u64
+        assert cf[0u64].offset == 14u32 && cl[0u64].offset == 14u32 && cf[1u64].offset == 2066u32 && cl[1u64].offset == 2066u32
+        assert cf[0u64].pooled_blocks == cl[0u64].pooled_blocks && cf[1u64].pooled_blocks == cl[1u64].pooled_blocks
+        for b in 0u64..2u64 { qsa_test_assert_close(env.y, (b * 6u64 + 5u64) * 512u64, y_last, b * 512u64, 256u64, 0u16, 0.05f32)? }
+        qsa_test_fill_x(env.x, 2u64, 203u32); qsa_test_fill_pos_batch(env.pos, [14u32, 2066u32], 1u64); qsa_test_run_batch(mut env, mut cf, 1u32, false)?
         let c2 = env.ctx.begin_batch()?
-        encode_mtp_qsa_slice_last(mut c2, env.ctx, mut env.scratch, env.w, mut caches_last, env.x.slice(0u64, 1024u64), env.pos.slice(0u64, 8u64), y_last.as_ref(), 1u32, env.cfg)?
-        let _ = c2.commit_and_wait()?
-        qsa_test_assert_close(env.y, 0u64, y_last, 0u64, 512u64, 0u16, 0.05f32)?
+        encode_mtp_qsa_slice_last(mut c2, env.ctx, mut env.scratch, env.w, mut cl, env.x.slice(0u64, 1024u64), env.pos.slice(0u64, 8u64), y_last.as_ref(), 1u32, env.cfg)?
+        let _ = c2.commit_and_wait()?; qsa_test_assert_close(env.y, 0u64, y_last, 0u64, 512u64, 0u16, 0.05f32)?
     }
 }
 
 test "live metal GPU: QSA dense->sparse 2051 crossover, L=256 ANE prefill, and SequenceCache batch" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(48u64, 256u64)?
-        defer qsa_test_env_free(move env)
-
-        // 1. Mixed Dense->Sparse 2051 crossover + automatic 2048 -> 4096 slab growth
-        let cross = RingTailQsaCache.new(env.ctx, KV_MODE_Q8, 2u32, 256u32, 128u32, 4u32, true)?
-        defer cross.free()
+        let env = qsa_test_env_new(48u64, 256u64)?; defer qsa_test_env_free(move env)
+        let cross = qsa_test_cache(env.ctx, KV_MODE_Q8, true)?; defer cross.free()
         qsa_test_seed_sparse_cache(env.ctx, mut cross, 2046u32)?
         assert cross.offset == 2046u32 && cross.pooled_blocks == 511u32 && cross.kv_capacity == 2048u32
-
-        qsa_test_fill_x(env.x, 12u64, 55u32)
-        qsa_test_fill_pos(env.pos, 2046i32, 12u64)
+        qsa_test_fill_x(env.x, 12u64, 55u32); qsa_test_fill_pos(env.pos, 2046i32, 12u64)
         qsa_test_run_single(mut env, mut cross, env.y, 0u64, 12u32, .None, false)?
         assert cross.kv_capacity == 4096u32 && cross.offset == 2058u32 && cross.pooled_blocks == 514u32
         qsa_test_check_finite_nz(env.y, 0u64, 12u64 * 256u64)?
-
-        // 2. L = 256 prefill with ANE q_proj starting at unaligned past_len = 1
-        let pf = RingTailQsaCache.new(env.ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
-        defer pf.free()
-        qsa_test_seed_sparse_cache(env.ctx, mut pf, 1u32)?
-        let ane_q = env.ctx.alloc_shared(256u64 * 8192u64 * 2u64)?
-        defer ane_q.free()
-        qsa_test_fill_x(env.x, 256u64, 71u32)
-        qsa_test_fill_pos(env.pos, 1i32, 256u64)
-
+        let pf = qsa_test_cache(env.ctx, KV_MODE_Q84, true)?; let ane_q = env.ctx.alloc_shared(256u64 * 8192u64 * 2u64)?
+        defer { pf.free(); ane_q.free() }
+        qsa_test_seed_sparse_cache(env.ctx, mut pf, 1u32)?; qsa_test_fill_x(env.x, 256u64, 71u32); qsa_test_fill_pos(env.pos, 1i32, 256u64)
         let cmd_aq = env.ctx.begin_batch()?
-        encode_qlinear(mut cmd_aq, env.ctx, env.w.q_proj, env.x.as_ref(), ane_q.as_ref(), 256u32)?
-        let _ = cmd_aq.commit_and_wait()?
+        encode_qlinear(mut cmd_aq, env.ctx, env.w.q_proj, env.x.as_ref(), ane_q.as_ref(), 256u32)?; let _ = cmd_aq.commit_and_wait()?
         qsa_test_run_single(mut env, mut pf, env.y, 0u64, 256u32, .Some(ane_q.as_ref()), false)?
-        assert pf.offset == 257u32 && pf.pooled_blocks == 64u32
-        qsa_test_check_finite_nz(env.y, 255u64 * 512u64, 256u64)?
-
-        // 3. SequenceCache micro-batch helpers: encode_qsa_layer_seqs + encode_mtp_qsa_slice_last_seqs
+        assert pf.offset == 257u32 && pf.pooled_blocks == 64u32; qsa_test_check_finite_nz(env.y, 255u64 * 512u64, 256u64)?
         let (manifest, mc) = qsa_test_manifest_mc()
-        let seqs: Vec<SequenceCache> = [
-            SequenceCache.new(env.ctx, manifest, mc, KV_MODE_Q8)?,
-            SequenceCache.new(env.ctx, manifest, mc, KV_MODE_Q8)?,
-        ]
-        defer { for s in move seqs { s.free_all() } }
-
-        let y_mtp = env.ctx.alloc_shared(2u64 * 512u64)?
-        defer y_mtp.free()
-        qsa_test_fill_x(env.x, 8u64, 123u32)
-        qsa_test_fill_pos_batch(env.pos, [0u32, 0u32], 4u64)
-
-        prepare_qsa_layer_seqs(env.ctx, mut seqs, 0u64, 4u32)?
-        prepare_mtp_qsa_seqs(env.ctx, mut seqs, 4u32)?
+        let seqs: Vec<SequenceCache> = [SequenceCache.new(env.ctx, manifest, mc, KV_MODE_Q8)?, SequenceCache.new(env.ctx, manifest, mc, KV_MODE_Q8)?]
+        let y_mtp = env.ctx.alloc_shared(2u64 * 512u64)?; defer { for s in move seqs { s.free_all() }; y_mtp.free() }
+        qsa_test_fill_x(env.x, 8u64, 123u32); qsa_test_fill_pos_batch(env.pos, [0u32, 0u32], 4u64)
+        prepare_qsa_layer_seqs(env.ctx, mut seqs, 0u64, 4u32)?; prepare_mtp_qsa_seqs(env.ctx, mut seqs, 4u32)?
         let cmd_sq = env.ctx.begin_batch()?
         encode_qsa_layer_seqs(mut cmd_sq, env.ctx, mut env.scratch, env.w, mut seqs, 0u64, env.x.slice(0u64, 8u64 * 512u64), env.pos.slice(0u64, 32u64), env.y.slice(0u64, 8u64 * 512u64), 4u32, env.cfg, .None)?
         encode_mtp_qsa_slice_last_seqs(mut cmd_sq, env.ctx, mut env.scratch, env.w, mut seqs, env.x.slice(0u64, 8u64 * 512u64), env.pos.slice(0u64, 32u64), y_mtp.as_ref(), 4u32, env.cfg)?
         let _ = cmd_sq.commit_and_wait()?
-
-        assert seqs[0u64].qsa_caches[0u64].offset == 4u32 && seqs[1u64].qsa_caches[0u64].offset == 4u32
-        assert seqs[0u64].qsa_caches[0u64].pooled_blocks == 1u32
-        for b in 0u64..2u64 {
-            if seqs[b].mtp_qsa_cache is .Some(m) { assert m.offset == 4u32 && m.pooled_blocks == 1u32 } else { assert false }
-        }
+        assert seqs[0u64].qsa_caches[0u64].offset == 4u32 && seqs[1u64].qsa_caches[0u64].offset == 4u32 && seqs[0u64].qsa_caches[0u64].pooled_blocks == 1u32
+        for b in 0u64..2u64 { if seqs[b].mtp_qsa_cache is .Some(m) { assert m.offset == 4u32 && m.pooled_blocks == 1u32 } else { assert false } }
         assert env.scratch.offset == 0u64
     }
 }
 
 priv fn qsa_test_run_sparse_tile(
-    mut env: QsaTestEnv, view: QsaCacheView,
-    qo: qwen4_metal.BufferRef, qp: qwen4_metal.BufferRef, ix: qwen4_metal.BufferRef,
-    pos: qwen4_metal.BufferRef, out: qwen4_metal.GpuBuffer, l_cur: u32, past_len: u32, nb: u32, q_tile: u32,
+    mut env: QsaTestEnv, view: QsaCacheView, qo: qwen4_metal.BufferRef, qp: qwen4_metal.BufferRef,
+    ix: qwen4_metal.BufferRef, pos: qwen4_metal.BufferRef, out: qwen4_metal.GpuBuffer, l_cur: u32, past_len: u32, nb: u32, q_tile: u32,
 ) -> u64 needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    env.scratch.offset = 0u64
-    env.scratch.peak_offset = 0u64
-    out.zero_cpu()
+    env.scratch.offset = 0u64; env.scratch.peak_offset = 0u64; out.zero_cpu()
     let cmd = try { env.ctx.begin_batch()? } catch { err => fail ModelError.Metal { err } }
     qsa_encode_sdpa_sparse_view(mut cmd, env.ctx, mut env.scratch, env.w, view, qo, qp, ix, pos, out.as_ref(), .None, l_cur, past_len, nb, env.cfg, q_tile)?
     try { let _ = cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
@@ -1923,515 +1262,228 @@ priv fn qsa_test_run_sparse_tile(
 
 test "live metal GPU: QSA Q_TILE=64 sparse prefill 0-ULP parity + L=512 @ 128k 8GB scratch survival" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(48u64, 512u64)?
-        defer qsa_test_env_free(move env)
-        let q_dim = env.cfg.hq.to_u64() * env.cfg.head_dim.to_u64()
-        let kv_dim = env.cfg.hkv.to_u64() * env.cfg.head_dim.to_u64()
-
-        // Part 1: 0-ULP bit-exact parity of Q_TILE=64 vs untiled sparse prefill
-        let cases: [(u32, u32, u32); 3] = [
-            (KV_MODE_Q84, 2100u32, 128u32), (KV_MODE_BF16, 2030u32, 70u32), (KV_MODE_Q8, 2060u32, 67u32),
-        ]
+        let env = qsa_test_env_new(48u64, 512u64)?; defer qsa_test_env_free(move env)
+        let q_dim = env.cfg.hq.to_u64() * env.cfg.head_dim.to_u64(); let kv_dim = env.cfg.hkv.to_u64() * env.cfg.head_dim.to_u64()
+        let cases: [(u32, u32, u32); 3] = [(KV_MODE_Q84, 2100u32, 128u32), (KV_MODE_BF16, 2030u32, 70u32), (KV_MODE_Q8, 2060u32, 67u32)]
         for ci in 0u64..3u64 {
-            let (mode, past_len, l_cur) = cases[ci]
-            let lu = l_cur.to_u64()
-            let cache = RingTailQsaCache.new(env.ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
-            defer cache.free()
-            qsa_test_seed_sparse_cache(env.ctx, mut cache, past_len)?
-            cache.prepare_append(env.ctx, l_cur)?
+            let (mode, past_len, l_cur) = cases[ci]; let lu = l_cur.to_u64()
+            let cache = qsa_test_cache(env.ctx, mode, true)?; defer cache.free()
+            qsa_test_seed_sparse_cache(env.ctx, mut cache, past_len)?; cache.prepare_append(env.ctx, l_cur)?
             let view = qsa_cache_view(env.cfg, cache)?
-
-            let tmp: Vec<qwen4_metal.GpuBuffer> = []
-            defer { for b in move tmp { b.free() } }
-            let a_t = env.ctx.alloc_shared(lu * q_dim * 2u64)?
-            let a_u = env.ctx.alloc_shared(lu * q_dim * 2u64)?
-            defer a_t.free()
-            defer a_u.free()
+            let tmp: Vec<qwen4_metal.GpuBuffer> = []; let a_t = env.ctx.alloc_shared(lu * q_dim * 2u64)?; let a_u = env.ctx.alloc_shared(lu * q_dim * 2u64)?
+            defer { for b in move tmp { b.free() }; a_t.free(); a_u.free() }
             let qp_r = qsa_test_add_buf(env.ctx, mut tmp, lu * env.w.q_proj.n.to_u64() * 2u64, false)?
             let kr_r = qsa_test_add_buf(env.ctx, mut tmp, lu * env.w.k_proj.n.to_u64() * 2u64, false)?
             let vr_r = qsa_test_add_buf(env.ctx, mut tmp, lu * env.w.v_proj.n.to_u64() * 2u64, false)?
             let ix_r = qsa_test_add_buf(env.ctx, mut tmp, lu * env.w.index_qk_proj.n.to_u64() * 2u64, false)?
-            let qo_r = qsa_test_add_buf(env.ctx, mut tmp, lu * q_dim * 2u64, false)?
-            let ko_r = qsa_test_add_buf(env.ctx, mut tmp, lu * kv_dim * 2u64, false)?
-
-            qsa_test_fill_x(env.x, lu, 131u32 + ci.to_u32() * 19u32)
-            qsa_test_fill_pos(env.pos, past_len.to_i32(), lu)
-            let p_ref = env.pos.slice(0u64, lu * 4u64)
-
+            let qo_r = qsa_test_add_buf(env.ctx, mut tmp, lu * q_dim * 2u64, false)?; let ko_r = qsa_test_add_buf(env.ctx, mut tmp, lu * kv_dim * 2u64, false)?
+            qsa_test_fill_x(env.x, lu, 131u32 + ci.to_u32() * 19u32); qsa_test_fill_pos(env.pos, past_len.to_i32(), lu)
+            let p_ref = env.pos.slice(0u64, lu * 4u64); let blks: [u32; 1] = [0u32]; let pb_blks: [u32; 1] = [0u32]; let v_arr: [QsaCacheView; 1] = [view]
             let cmd_s = env.ctx.begin_batch()?
             encode_qlinear_fused4_split(mut cmd_s, env.ctx, env.w.q_proj, env.w.k_proj, env.w.v_proj, env.w.index_qk_proj, env.x.slice(0u64, lu * 512u64), qp_r, kr_r, vr_r, ix_r, l_cur)?
             qsa_encode_prep_qk_fused(mut cmd_s, env.ctx, env.w, [view], qp_r, kr_r, ix_r, p_ref, qo_r, ko_r, .None, l_cur, env.cfg)?
             qsa_encode_kv_append_views(mut cmd_s, env.ctx, [view], ko_r, vr_r, l_cur, env.cfg)?
-            let blks: [u32; 1] = [0u32]
-            let pb_blks: [u32; 1] = [0u32]
-            let v_arr: [QsaCacheView; 1] = [view]
-            qsa_encode_pool_idx_k_views(mut cmd_s, env.ctx, env.w, mut v_arr, l_cur, env.cfg, mut blks, mut pb_blks)?
-            let _ = cmd_s.commit_and_wait()?
-
-            let nb = (past_len + l_cur) / env.cfg.compress_ratio
-            assert nb <= blks[0u64]
-            let peak_t = qsa_test_run_sparse_tile(mut env, view, qo_r, qp_r, ix_r, p_ref, a_t, l_cur, past_len, nb, QSA_SPARSE_Q_TILE)?
-            let peak_u = qsa_test_run_sparse_tile(mut env, view, qo_r, qp_r, ix_r, p_ref, a_u, l_cur, past_len, nb, l_cur)?
-            assert peak_t < peak_u
-            assert qsa_test_read_u16(a_t, 0u64, lu * q_dim)? == qsa_test_read_u16(a_u, 0u64, lu * q_dim)?
+            qsa_encode_pool_idx_k_views(mut cmd_s, env.ctx, env.w, mut v_arr, l_cur, env.cfg, mut blks, mut pb_blks)?; let _ = cmd_s.commit_and_wait()?
+            let nb = (past_len + l_cur) / env.cfg.compress_ratio; assert nb <= blks[0u64]
+            let pt = qsa_test_run_sparse_tile(mut env, view, qo_r, qp_r, ix_r, p_ref, a_t, l_cur, past_len, nb, QSA_SPARSE_Q_TILE)?
+            let pu = qsa_test_run_sparse_tile(mut env, view, qo_r, qp_r, ix_r, p_ref, a_u, l_cur, past_len, nb, l_cur)?
+            assert pt < pu && qsa_test_read_u16(a_t, 0u64, lu * q_dim)? == qsa_test_read_u16(a_u, 0u64, lu * q_dim)?
             qsa_test_check_finite_nz(a_t, 0u64, lu * q_dim)?
         }
-
-        // Part 2: L=512 @ 128k ctx 8 GB scratch survival + small worker arena
-        let c128k = RingTailQsaCache.new(env.ctx, KV_MODE_Q4, 2u32, 256u32, 128u32, 4u32, true)?
-        defer c128k.free()
-        qsa_test_seed_sparse_cache(env.ctx, mut c128k, 130560u32)?
-        qsa_test_fill_x(env.x, 512u64, 241u32)
-        qsa_test_fill_pos(env.pos, 130560i32, 512u64)
-
-        env.scratch.offset = 0u64
-        env.scratch.peak_offset = 0u64
+        let c128k = qsa_test_cache(env.ctx, KV_MODE_Q4, true)?; defer c128k.free()
+        qsa_test_seed_sparse_cache(env.ctx, mut c128k, 130560u32)?; qsa_test_fill_x(env.x, 512u64, 241u32); qsa_test_fill_pos(env.pos, 130560i32, 512u64)
+        env.scratch.offset = 0u64; env.scratch.peak_offset = 0u64
         qsa_test_run_single(mut env, mut c128k, env.y, 0u64, 512u32, .None, false)?
-        assert c128k.offset == 131072u32 && c128k.pooled_blocks == 32768u32
-        assert env.scratch.peak_offset <= 32u64 * 1_048_576u64
-        qsa_test_check_finite_nz(env.y, 0u64, 256u64)?
-        qsa_test_check_finite_nz(env.y, 511u64 * 512u64, 256u64)?
-
-        let small = qwen4_metal.ScratchArena.new(env.ctx, 25u64 * 1_048_576u64)?
-        defer small.free()
+        assert c128k.offset == 131072u32 && c128k.pooled_blocks == 32768u32 && env.scratch.peak_offset <= 32u64 * 1_048_576u64
+        qsa_test_check_finite_nz(env.y, 0u64, 256u64)?; qsa_test_check_finite_nz(env.y, 511u64 * 512u64, 256u64)?
+        let small = qwen4_metal.ScratchArena.new(env.ctx, 25u64 * 1_048_576u64)?; defer small.free()
         let _ = small.alloc(256u64 * (16384u64 + 4u64 + 4096u64 + 8u64 + 4096u64 + 8u64))?
         for _chunk in 0u64..9u64 {
-            qsa_test_fill_pos(env.pos, c128k.offset.to_i32(), 256u64)
-            let cmd = env.ctx.begin_batch()?
+            qsa_test_fill_pos(env.pos, c128k.offset.to_i32(), 256u64); let cmd = env.ctx.begin_batch()?
             encode_qsa_layer_single(mut cmd, env.ctx, mut small, env.w, mut c128k, env.x.slice(0u64, 256u64 * 512u64), env.pos.slice(0u64, 1024u64), env.y.slice(0u64, 256u64 * 512u64), 256u32, env.cfg, .None)?
             let _ = cmd.commit_and_wait()?
         }
-        assert c128k.offset == 131072u32 + KV_GROW_STEP + 256u32
-        assert small.peak_offset <= 24u64 * 1_048_576u64
+        assert c128k.offset == 131072u32 + KV_GROW_STEP + 256u32 && small.peak_offset <= 24u64 * 1_048_576u64
     }
 }
 
 test "live metal GPU: encode_mtp_qsa_slice_last_ragged [2, 1, 2, 1] parity vs 4 single-seq calls" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(32u64, 6u64)?
-        defer qsa_test_env_free(move env)
+        let env = qsa_test_env_new(32u64, 6u64)?; defer qsa_test_env_free(move env)
         let (manifest, mc) = qsa_test_manifest_mc()
-        let seq_lens: [u32; 4] = [2u32, 1u32, 2u32, 1u32]
-        let row_offs: [u32; 4] = [0u32, 2u32, 3u32, 5u32]
-        let init_pasts: [u32; 4] = [8u32, 2060u32, 2064u32, 15u32]
-
-        let seqs_rag: Vec<SequenceCache> = []
-        let seqs_ref: Vec<SequenceCache> = []
-        for b in 0u64..4u64 {
-            seqs_rag.push(qsa_test_seed_mtp_seq(env.ctx, manifest, mc, KV_MODE_Q8, init_pasts[b])?)
-            seqs_ref.push(qsa_test_seed_mtp_seq(env.ctx, manifest, mc, KV_MODE_Q8, init_pasts[b])?)
-        }
-        defer { for s in move seqs_rag { s.free_all() } }
-        defer { for s in move seqs_ref { s.free_all() } }
-
-        let y_ref = env.ctx.alloc_shared(4u64 * 512u64)?
-        defer y_ref.free()
-        qsa_test_fill_x(env.x, 6u64, 313u32)
-        let pf = std.ffi.MutPtr.from_raw<i32>(env.pos.ptr.raw())
-        for b in 0u64..4u64 {
-            for t in 0u64..seq_lens[b].to_u64() { pf.write_at(row_offs[b].to_u64() + t, init_pasts[b].to_i32() + t.to_i32()) }
-        }
-
-        prepare_mtp_qsa_seqs_ragged(env.ctx, mut seqs_rag, seq_lens)?
-        env.y.zero_cpu()
+        let seq_lens: [u32; 4] = [2u32, 1u32, 2u32, 1u32]; let row_offs: [u32; 4] = [0u32, 2u32, 3u32, 5u32]; let init_pasts: [u32; 4] = [8u32, 2060u32, 2064u32, 15u32]
+        let seqs_rag: Vec<SequenceCache> = []; let seqs_ref: Vec<SequenceCache> = []; let y_ref = env.ctx.alloc_shared(4u64 * 512u64)?
+        for b in 0u64..4u64 { seqs_rag.push(qsa_test_seed_mtp_seq(env.ctx, manifest, mc, KV_MODE_Q8, init_pasts[b])?); seqs_ref.push(qsa_test_seed_mtp_seq(env.ctx, manifest, mc, KV_MODE_Q8, init_pasts[b])?) }
+        defer { for s in move seqs_rag { s.free_all() }; for s in move seqs_ref { s.free_all() }; y_ref.free() }
+        qsa_test_fill_x(env.x, 6u64, 313u32); let pf = std.ffi.MutPtr.from_raw<i32>(env.pos.ptr.raw())
+        for b in 0u64..4u64 { for t in 0u64..seq_lens[b].to_u64() { pf.write_at(row_offs[b].to_u64() + t, init_pasts[b].to_i32() + t.to_i32()) } }
+        prepare_mtp_qsa_seqs_ragged(env.ctx, mut seqs_rag, seq_lens)?; env.y.zero_cpu()
         let cmd_r = env.ctx.begin_batch()?
         encode_mtp_qsa_slice_last_ragged(mut cmd_r, env.ctx, mut env.scratch, env.w, mut seqs_rag, env.x.as_ref(), env.pos.as_ref(), env.y.slice(0u64, 4u64 * 512u64), row_offs, seq_lens, env.cfg)?
-        let _ = cmd_r.commit_and_wait()?
-        assert env.scratch.offset == 0u64
-
-        y_ref.zero_cpu()
+        let _ = cmd_r.commit_and_wait()?; assert env.scratch.offset == 0u64; y_ref.zero_cpu()
         for b in 0u64..4u64 {
             qsa_test_run_mtp_seq_single(mut env, mut seqs_ref[b], y_ref, row_offs[b].to_u64(), b, seq_lens[b])?
-            let exp_off = init_pasts[b] + seq_lens[b]
-            let exp_blk = exp_off / 4u32
+            let exp_off = init_pasts[b] + seq_lens[b]; let exp_blk = exp_off / 4u32
             if seqs_rag[b].mtp_qsa_cache is .Some(mr) { assert mr.offset == exp_off && mr.pooled_blocks == exp_blk } else { assert false }
             if seqs_ref[b].mtp_qsa_cache is .Some(mf) { assert mf.offset == exp_off && mf.pooled_blocks == exp_blk } else { assert false }
             qsa_test_assert_close(env.y, b * 512u64, y_ref, b * 512u64, 256u64, 1u16, 0.015f32)?
         }
-
-        // Follow-up packed [1, 1, 1, 1] step proves fast path + exact KV/indexer continuity
-        qsa_test_fill_x(env.x, 4u64, 409u32)
-        for b in 0u64..4u64 { pf.write_at(b, (init_pasts[b] + seq_lens[b]).to_i32()) }
-        env.y.zero_cpu()
+        qsa_test_fill_x(env.x, 4u64, 409u32); for b in 0u64..4u64 { pf.write_at(b, (init_pasts[b] + seq_lens[b]).to_i32()) }; env.y.zero_cpu()
         let cmd_nr = env.ctx.begin_batch()?
-        encode_mtp_qsa_slice_last_ragged(
-            mut cmd_nr, env.ctx, mut env.scratch, env.w, mut seqs_rag,
-            env.x.slice(0u64, 4u64 * 512u64), env.pos.slice(0u64, 16u64), env.y.slice(0u64, 4u64 * 512u64),
-            [0u32, 1u32, 2u32, 3u32], [1u32, 1u32, 1u32, 1u32], env.cfg,
-        )?
-        let _ = cmd_nr.commit_and_wait()?
-
-        y_ref.zero_cpu()
+        encode_mtp_qsa_slice_last_ragged(mut cmd_nr, env.ctx, mut env.scratch, env.w, mut seqs_rag, env.x.slice(0u64, 4u64 * 512u64), env.pos.slice(0u64, 16u64), env.y.slice(0u64, 4u64 * 512u64), [0u32, 1u32, 2u32, 3u32], [1u32, 1u32, 1u32, 1u32], env.cfg)?
+        let _ = cmd_nr.commit_and_wait()?; y_ref.zero_cpu()
         for b in 0u64..4u64 { qsa_test_run_mtp_seq_single(mut env, mut seqs_ref[b], y_ref, b, b, 1u32)? }
-
-        let rh = qsa_test_read_u16(env.y, 0u64, 1024u64)?
-        let fh = qsa_test_read_u16(y_ref, 0u64, 1024u64)?
-        let max_abs = 0.0f32
-        let dot = 0.0f64
-        let na2 = 0.0f64
-        let nb2 = 0.0f64
-        for i in 0u64..rh.len() {
-            let fa = qsa_test_bf16_to_f32(rh[i])
-            let fb = qsa_test_bf16_to_f32(fh[i])
-            let ad = qsa_test_abs_f32(fa - fb)
-            if ad > max_abs { max_abs = ad }
-            dot += fa.to_f64() * fb.to_f64()
-            na2 += fa.to_f64() * fa.to_f64()
-            nb2 += fb.to_f64() * fb.to_f64()
-        }
-        assert max_abs <= 0.015f32 && (dot / ((na2 * nb2).sqrt())) >= 0.9999f64
+        qsa_test_assert_close(env.y, 0u64, y_ref, 0u64, 1024u64, 0u16, 0.015f32)?; assert qsa_test_cosine_bf16(env.y, y_ref, 1024u64)? >= 0.9999f64
     }
 }
 
 test "live metal GPU: batched B=4 Dense+Sparse parity vs 4 single-seq calls across all 4 KV modes" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(48u64, 16u64)?
-        defer qsa_test_env_free(move env)
-        let y_ref = env.ctx.alloc_shared(16u64 * 512u64)?
-        defer y_ref.free()
+        let env = qsa_test_env_new(48u64, 16u64)?; defer qsa_test_env_free(move env)
+        let y_ref = env.ctx.alloc_shared(16u64 * 512u64)?; defer y_ref.free()
         qsa_test_fill_x(env.x, 16u64, 77u32)
-
-        // L=1 (0-ULP exact), L=2 dense (fused2 + sp6), L=4 dense (fused4), L=2 & L=4 sparse across all 4 KV modes
-        let modes: [u32; 4] = [KV_MODE_BF16, KV_MODE_Q8, KV_MODE_Q4, KV_MODE_Q84]
         let past_sets: [(u32, [u32; 4]); 6] = [
-            (1u32, [240u32, 248u32, 252u32, 256u32]),
-            (2u32, [240u32, 248u32, 252u32, 256u32]),
-            (2u32, [1100u32, 1140u32, 1180u32, 1200u32]),
-            (4u32, [240u32, 248u32, 252u32, 256u32]),
-            (2u32, [2060u32, 2072u32, 2088u32, 2104u32]),
-            (4u32, [2060u32, 2072u32, 2088u32, 2104u32]),
+            (1u32, [240u32, 248u32, 252u32, 256u32]), (2u32, [240u32, 248u32, 252u32, 256u32]),
+            (2u32, [1100u32, 1140u32, 1180u32, 1200u32]), (4u32, [240u32, 248u32, 252u32, 256u32]),
+            (2u32, [2060u32, 2072u32, 2088u32, 2104u32]), (4u32, [2060u32, 2072u32, 2088u32, 2104u32]),
         ]
-        for mode in modes {
-            for ps in past_sets {
-                let (sl, pasts) = ps
-                let sl_u = sl.to_u64()
-                let c_bat = qsa_test_seeded_caches(env.ctx, mode, pasts, true)?
-                let c_ref = qsa_test_seeded_caches(env.ctx, mode, pasts, true)?
-                defer { for c in move c_bat { c.free() } }
-                defer { for c in move c_ref { c.free() } }
-                qsa_test_fill_pos_batch(env.pos, pasts, sl_u)
-
-                env.y.zero_cpu()
-                qsa_test_run_batch(mut env, mut c_bat, sl, true)?
-                y_ref.zero_cpu()
-                for b in 0u64..4u64 {
-                    qsa_test_run_single(mut env, mut c_ref[b], y_ref, b * sl_u, sl, .None, true)?
-                    assert c_bat[b].offset == c_ref[b].offset && c_bat[b].pooled_blocks == c_ref[b].pooled_blocks
-                }
-                qsa_test_assert_close(env.y, 0u64, y_ref, 0u64, 4u64 * sl_u * 256u64, if sl == 1u32 { 0u16 } else { 1u16 }, 0.0f32)?
-            }
+        for mode in [KV_MODE_BF16, KV_MODE_Q8, KV_MODE_Q4, KV_MODE_Q84] {
+            qsa_test_check_batch4_parity(mut env, y_ref, mode, past_sets, 1u16, 0.0f32, false)?
         }
     }
 }
 
-@overflow(wrap)
-priv fn qsa_test_lcg_next(st: u32) -> u32 { st * 1664525u32 + 1013904223u32 }
-
 test "live metal GPU: Quest-RoPE 2-level indexer recall >= 99.5%, causal safety, B=2 batch, and trim rebuild" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(32u64, 8u64)?
-        defer qsa_test_env_free(move env)
-
-        // 1. Exact page_bounds build + top-512 recall >= 99.5% vs linear scan at 32K (8192 blocks, 512 pages)
-        let nb: u32 = 8192u32
-        let past_len: u32 = nb * 4u32
-        let c = RingTailQsaCache.new(env.ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
-        defer c.free()
-        c.prepare_append(env.ctx, past_len + 4u32)?
-        assert c.page_bounds.is_some() && c.page_bounds_capacity >= 512u32
-
-        // Seed 8192 realistic smooth section-coherent blocks (128 sections x 64 blocks = 4 pages/section)
-        // with 8 salient target sections + attention sink so exact top-512 spans distinct coherent pages.
+        let env = qsa_test_env_new(32u64, 8u64)?; defer qsa_test_env_free(move env)
+        let nb: u32 = 8192u32; let past_len: u32 = nb * 4u32
+        let c = qsa_test_cache(env.ctx, KV_MODE_Q84, true)?; defer c.free()
+        c.prepare_append(env.ctx, past_len + 4u32)?; assert c.page_bounds.is_some() && c.page_bounds_capacity >= 512u32
         let pk_ptr = std.ffi.MutPtr.from_raw<u16>(c.pooled_index_keys.ptr.raw())
-        let sec_vec = Vec.filled<f32>(128u64 * 128u64, 0.0f32)
-        let st_u: u32 = 0x12345678u32
-        for i in 0u64..(128u64 * 128u64) {
-            st_u = qsa_test_lcg_next(st_u)
-            let f = ((st_u >> 16u32).to_i32() - 32768i32).to_f32() / 32768.0f32
-            sec_vec[i] = f
-        }
+        let sec_vec = Vec.filled<f32>(128u64 * 128u64, 0.0f32); let st_u: u32 = 0x12345678u32
+        for i in 0u64..(128u64 * 128u64) { sec_vec[i] = qsa_test_lcg_f32(mut st_u) }
         for blk in 0u64..nb.to_u64() {
-            let sid = (blk / 64u64) % 128u64
-            let inv_pos = (blk * 4u64).to_f32() * 0.0001f32
+            let sid = (blk / 64u64) % 128u64; let inv_pos = (blk * 4u64).to_f32() * 0.0001f32
             for d in 0u64..128u64 {
-                let base_v = sec_vec[sid * 128u64 + d]
-                st_u = qsa_test_lcg_next(st_u)
-                let noise = (((st_u >> 16u32).to_i32() - 32768i32).to_f32() / 32768.0f32) * 0.08f32
-                let v = base_v + noise + if d < 64u64 { 0.05f32 * std.f32.cos(inv_pos + d.to_f32()) } else { 0.0f32 }
+                let v = sec_vec[sid * 128u64 + d] + qsa_test_lcg_f32(mut st_u) * 0.08f32 + if d < 64u64 { 0.05f32 * std.f32.cos(inv_pos + d.to_f32()) } else { 0.0f32 }
                 pk_ptr.write_at(blk * 128u64 + d, qsa_test_f32_to_bf16(v))
             }
         }
-        c.advance(past_len, nb)
-        assert c.page_bounds_blocks == 0u32
-
-        // Build page_bounds on GPU and verify strict ceiling rmax and exact mn/mx on page 0.
-        let v_arr: [QsaCacheView; 1] = [qsa_cache_view(env.cfg, c)?]
-        let pb_out: [u32; 1] = [0u32]
+        c.advance(past_len, nb); assert c.page_bounds_blocks == 0u32
+        let v_arr: [QsaCacheView; 1] = [qsa_cache_view(env.cfg, c)?]; let pb_out: [u32; 1] = [0u32]
         let cmd_b = env.ctx.begin_batch()?
-        qsa_encode_sync_page_bounds_views(mut cmd_b, env.ctx, env.w, mut v_arr, [nb], env.cfg, mut pb_out)?
-        let _ = cmd_b.commit_and_wait()?
-        c.set_page_bounds_blocks(pb_out[0u64])
-        assert c.page_bounds_blocks == nb && v_arr[0u64].page_bounds_blocks == nb
-
+        qsa_encode_sync_page_bounds_views(mut cmd_b, env.ctx, env.w, mut v_arr, [nb], env.cfg, mut pb_out)?; let _ = cmd_b.commit_and_wait()?
+        c.set_page_bounds_blocks(pb_out[0u64]); assert c.page_bounds_blocks == nb && v_arr[0u64].page_bounds_blocks == nb
         if c.page_bounds is .Some(pb_buf) {
-            let pg0 = qsa_test_read_u16(pb_buf, 0u64, QSA_QUEST_PAGE_ELEMS.to_u64())?
-            let pk0 = qsa_test_read_u16(c.pooled_index_keys, 0u64, 16u64 * 128u64)?
+            let pg0 = qsa_test_read_u16(pb_buf, 0u64, QSA_QUEST_PAGE_ELEMS.to_u64())?; let pk0 = qsa_test_read_u16(c.pooled_index_keys, 0u64, 16u64 * 128u64)?
             for d in 0u64..32u64 {
-                let mn = 1e9f32
-                let mx = -1e9f32
-                let rmax = 0.0f32
+                let mn = 1e9f32; let mx = -1e9f32; let rmax = 0.0f32
                 for j in 0u64..16u64 {
-                    let k0 = qsa_test_bf16_to_f32(pk0[j * 128u64 + d])
-                    let k1 = qsa_test_bf16_to_f32(pk0[j * 128u64 + d + 32u64])
-                    if k0 < mn { mn = k0 }
-                    if k0 > mx { mx = k0 }
-                    let r = std.f32.sqrt(k0 * k0 + k1 * k1)
-                    if r > rmax { rmax = r }
+                    let k0 = qsa_test_bf16_to_f32(pk0[j * 128u64 + d]); let k1 = qsa_test_bf16_to_f32(pk0[j * 128u64 + d + 32u64])
+                    if k0 < mn { mn = k0 }; if k0 > mx { mx = k0 }; let r = std.f32.sqrt(k0 * k0 + k1 * k1); if r > rmax { rmax = r }
                 }
-                assert qsa_test_bf16_to_f32(pg0[d]) == mn
-                assert qsa_test_bf16_to_f32(pg0[128u64 + d]) == mx
-                assert qsa_test_bf16_to_f32(pg0[256u64 + d]) >= rmax
+                assert qsa_test_bf16_to_f32(pg0[d]) == mn && qsa_test_bf16_to_f32(pg0[128u64 + d]) == mx && qsa_test_bf16_to_f32(pg0[256u64 + d]) >= rmax
             }
         } else { assert false }
 
-        // Construct L=2 query rows targeting 8 specific coherent sections, compare Quest vs Linear top-512.
-        let iq_buf = env.ctx.alloc_shared(2u64 * 4u64 * 128u64 * 2u64)?
-        defer iq_buf.free()
-        let iq_ptr = std.ffi.MutPtr.from_raw<u16>(iq_buf.ptr.raw())
-        let targets: [u64; 8] = [0u64, 11u64, 29u64, 47u64, 67u64, 89u64, 109u64, 127u64]
-        for ql in 0u64..2u64 {
-            for h in 0u64..4u64 {
-                let t0 = targets[h]
-                let t1 = targets[h + 4u64]
-                for d in 0u64..128u64 {
-                    let v = 1.4f32 * sec_vec[t0 * 128u64 + d] + 0.8f32 * sec_vec[t1 * 128u64 + d]
-                    iq_ptr.write_at((ql * 4u64 + h) * 128u64 + d, qsa_test_f32_to_bf16(v))
-                }
-            }
-        }
-
-        let q_past = past_len - 1u32 // row 0 has nb-1 blocks + 3 tail; row 1 has nb blocks + 0 tail
-        let v_q = qsa_cache_view(env.cfg, c)?
-        v_q.offset = q_past
-        let v_lin = v_q
-        v_lin.has_page_bounds = false
+        let iq_buf = env.ctx.alloc_shared(2u64 * 4u64 * 128u64 * 2u64)?; defer iq_buf.free()
+        let iq_ptr = std.ffi.MutPtr.from_raw<u16>(iq_buf.ptr.raw()); let targets: [u64; 8] = [0u64, 11u64, 29u64, 47u64, 67u64, 89u64, 109u64, 127u64]
+        for ql in 0u64..2u64 { for h in 0u64..4u64 { for d in 0u64..128u64 {
+            iq_ptr.write_at((ql * 4u64 + h) * 128u64 + d, qsa_test_f32_to_bf16(1.4f32 * sec_vec[targets[h] * 128u64 + d] + 0.8f32 * sec_vec[targets[h + 4u64] * 128u64 + d]))
+        } } }
+        let q_past = past_len - 1u32; let v_q = qsa_cache_view(env.cfg, c)?; v_q.offset = q_past; let v_lin = v_q; v_lin.has_page_bounds = false
         let bm = qsa_pack_batch_meta(1u32, 2u32, [q_past, 0u32, 0u32, 0u32], [nb, 0u32, 0u32, 0u32])
         let sp = qsa_make_params(env.cfg, 2u32, q_past, env.cfg.hq, nb, c.kv_capacity, 1u32, c.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL)
-
         let cmd_cmp = env.ctx.begin_batch()?
         let (q_toks, q_rl) = qsa_encode_score_and_radix(mut cmd_cmp, env.ctx, mut env.scratch, [v_q], iq_buf.as_ref(), 2u32, nb, [nb, 0u32, 0u32, 0u32], bm, sp, env.cfg)?
         let (l_toks, l_rl) = qsa_encode_score_and_radix(mut cmd_cmp, env.ctx, mut env.scratch, [v_lin], iq_buf.as_ref(), 2u32, nb, [nb, 0u32, 0u32, 0u32], bm, sp, env.cfg)?
         let _ = cmd_cmp.commit_and_wait()?
-
         let ms = env.cfg.max_sel().to_u64()
-        let q_host = Vec.filled<i32>(2u64 * ms, 0i32)
-        let l_host = Vec.filled<i32>(2u64 * ms, 0i32)
-        let qr_host: [i32; 2] = [0i32; 2]
-        let lr_host: [i32; 2] = [0i32; 2]
-        qwen4_metal.read_i32_slice(env.scratch.buf, q_toks.offset, mut q_host)?
-        qwen4_metal.read_i32_slice(env.scratch.buf, l_toks.offset, mut l_host)?
-        qwen4_metal.read_i32_slice(env.scratch.buf, q_rl.offset, mut qr_host)?
-        qwen4_metal.read_i32_slice(env.scratch.buf, l_rl.offset, mut lr_host)?
+        let q_host = Vec.filled<i32>(2u64 * ms, 0i32); let l_host = Vec.filled<i32>(2u64 * ms, 0i32)
+        let qr_host: [i32; 2] = [0i32; 2]; let lr_host: [i32; 2] = [0i32; 2]
+        qwen4_metal.read_i32_slice(env.scratch.buf, q_toks.offset, mut q_host)?; qwen4_metal.read_i32_slice(env.scratch.buf, l_toks.offset, mut l_host)?
+        qwen4_metal.read_i32_slice(env.scratch.buf, q_rl.offset, mut qr_host)?; qwen4_metal.read_i32_slice(env.scratch.buf, l_rl.offset, mut lr_host)?
         env.scratch.offset = 0u64
-
         for r in 0u64..2u64 {
             assert qr_host[r] == lr_host[r]
-            let n_sel = lr_host[r].to_u64()
-            let max_valid = (q_past + r.to_u32()).to_i32()
-            let hits = 0u64
-            // Both arrays are sorted ascending -> O(N) two-pointer set intersection!
-            let qi = 0u64
-            let li = 0u64
+            let n_sel = lr_host[r].to_u64(); let max_valid = (q_past + r.to_u32()).to_i32(); let hits = 0u64; let qi = 0u64; let li = 0u64
             while qi < n_sel {
-                let qt = q_host[r * ms + qi]
-                assert qt >= 0i32 && qt <= max_valid
+                let qt = q_host[r * ms + qi]; assert qt >= 0i32 && qt <= max_valid
                 while li < n_sel && l_host[r * ms + li] < qt { li += 1u64 }
-                if li < n_sel && l_host[r * ms + li] == qt { hits += 1u64 }
-                qi += 1u64
+                if li < n_sel && l_host[r * ms + li] == qt { hits += 1u64 }; qi += 1u64
             }
             assert hits * 1000u64 >= n_sel * 995u64
         }
-
-        // 2. End-to-end B=2 batched Quest-RoPE forward pass + trim/rebuild consistency
-        let c_bat = qsa_test_seeded_caches(env.ctx, KV_MODE_Q84, [16400u32, 16416u32], true)?
-        defer { for cb in move c_bat { cb.free() } }
-        qsa_test_fill_x(env.x, 4u64, 511u32)
-        qsa_test_fill_pos_batch(env.pos, [16400u32, 16416u32], 2u64)
+        let c_bat = qsa_test_seeded_caches(env.ctx, KV_MODE_Q84, [16400u32, 16416u32], true)?; defer { for cb in move c_bat { cb.free() } }
+        qsa_test_fill_x(env.x, 4u64, 511u32); qsa_test_fill_pos_batch(env.pos, [16400u32, 16416u32], 2u64)
         qsa_test_run_batch(mut env, mut c_bat, 2u32, true)?
-        assert c_bat[0u64].page_bounds_blocks == c_bat[0u64].pooled_blocks && c_bat[0u64].page_bounds_blocks == 4100u32
-        assert c_bat[1u64].page_bounds_blocks == c_bat[1u64].pooled_blocks && c_bat[1u64].page_bounds_blocks == 4104u32
-        qsa_test_check_finite_nz(env.y, 0u64, 4u64 * 256u64)?
-
-        // Partial-page trim on lane 0 (4100 -> 4099 blocks) invalidates tail page; next step rebuilds it.
-        let _ = c_bat[0u64].trim(6u32)?
-        assert c_bat[0u64].pooled_blocks == 4099u32 && c_bat[0u64].page_bounds_blocks == 4096u32
-        qsa_test_fill_pos(env.pos, c_bat[0u64].offset.to_i32(), 4u64)
-        qsa_test_run_single(mut env, mut c_bat[0u64], env.y, 0u64, 4u32, .None, false)?
-        assert c_bat[0u64].pooled_blocks == 4100u32 && c_bat[0u64].page_bounds_blocks == 4100u32
-        qsa_test_check_finite_nz(env.y, 0u64, 4u64 * 256u64)?
+        assert c_bat[0u64].page_bounds_blocks == 4100u32 && c_bat[1u64].page_bounds_blocks == 4104u32; qsa_test_check_finite_nz(env.y, 0u64, 4u64 * 256u64)?
+        let _ = c_bat[0u64].trim(6u32)?; assert c_bat[0u64].pooled_blocks == 4099u32 && c_bat[0u64].page_bounds_blocks == 4096u32
+        qsa_test_fill_pos(env.pos, c_bat[0u64].offset.to_i32(), 4u64); qsa_test_run_single(mut env, mut c_bat[0u64], env.y, 0u64, 4u32, .None, false)?
+        assert c_bat[0u64].pooled_blocks == 4100u32 && c_bat[0u64].page_bounds_blocks == 4100u32; qsa_test_check_finite_nz(env.y, 0u64, 4u64 * 256u64)?
     }
-}
-
-priv fn qsa_test_cosine_bf16(
-    a: qwen4_metal.GpuBuffer, b: qwen4_metal.GpuBuffer, count: u64,
-) -> f64 needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
-    let ha = qsa_test_read_u16(a, 0u64, count)?
-    let hb = qsa_test_read_u16(b, 0u64, count)?
-    let dot = 0.0f64
-    let na2 = 0.0f64
-    let nb2 = 0.0f64
-    for i in 0u64..count {
-        let fa = qsa_test_bf16_to_f32(ha[i])
-        let fb = qsa_test_bf16_to_f32(hb[i])
-        assert qsa_test_is_finite(fa) && qsa_test_is_finite(fb)
-        dot += fa.to_f64() * fb.to_f64()
-        na2 += fa.to_f64() * fa.to_f64()
-        nb2 += fb.to_f64() * fb.to_f64()
-    }
-    if na2 == 0.0f64 || nb2 == 0.0f64 { 0.0f64 } else { dot / ((na2 * nb2).sqrt()) }
 }
 
 test "live metal GPU: OXIL TQ4 (kv_bits=44) Dense/Sparse/B=4 parity, R=3 decode, and quality cosine vs BF16" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
-        let env = qsa_test_env_new(48u64, 64u64)?
-        defer qsa_test_env_free(move env)
-        let y_bf16 = env.ctx.alloc_shared(64u64 * 512u64)?
-        let y_q4 = env.ctx.alloc_shared(64u64 * 512u64)?
-        let y_tq4 = env.ctx.alloc_shared(64u64 * 512u64)?
-        defer { y_bf16.free(); y_q4.free(); y_tq4.free() }
-
-        // 1. Quality parity: prefill 32 tokens with heavy-tailed channel outliers, then decode L=1, 2, 3, 4.
-        qsa_test_fill_x(env.x, 42u64, 19u32)
-        let xp = std.ffi.MutPtr.from_raw<u16>(env.x.ptr.raw())
+        let env = qsa_test_env_new(48u64, 64u64)?; defer qsa_test_env_free(move env)
+        let y_bf16 = env.ctx.alloc_shared(64u64 * 512u64)?; let y_q4 = env.ctx.alloc_shared(64u64 * 512u64)?; let y_tq4 = env.ctx.alloc_shared(64u64 * 512u64)?
+        let c_bf = qsa_test_cache(env.ctx, KV_MODE_BF16, true)?; let c_q4 = qsa_test_cache(env.ctx, KV_MODE_Q4, true)?; let c_tq = qsa_test_cache(env.ctx, KV_MODE_TQ4, true)?
+        defer { y_bf16.free(); y_q4.free(); y_tq4.free(); c_bf.free(); c_q4.free(); c_tq.free() }
+        qsa_test_fill_x(env.x, 42u64, 19u32); let xp = std.ffi.MutPtr.from_raw<u16>(env.x.ptr.raw())
         for r in 0u64..42u64 {
-            // Inject realistic LLM channel outliers on dims 0 and 64
             let sgn = if (r & 1u64) == 0u64 { 6.5f32 } else { -6.5f32 }
-            xp.write_at(r * 256u64 + 0u64, qsa_test_f32_to_bf16(sgn))
-            xp.write_at(r * 256u64 + 64u64, qsa_test_f32_to_bf16(-0.8f32 * sgn))
+            xp.write_at(r * 256u64, qsa_test_f32_to_bf16(sgn)); xp.write_at(r * 256u64 + 64u64, qsa_test_f32_to_bf16(-0.8f32 * sgn))
         }
-
-        let c_bf = RingTailQsaCache.new(env.ctx, KV_MODE_BF16, 2u32, 256u32, 128u32, 4u32, true)?
-        let c_q4 = RingTailQsaCache.new(env.ctx, KV_MODE_Q4, 2u32, 256u32, 128u32, 4u32, true)?
-        let c_tq = RingTailQsaCache.new(env.ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
-        defer { c_bf.free(); c_q4.free(); c_tq.free() }
-
-        // Prefill 32 (dense_prefill_sdpa) + direct decode steps L=1, 2, 3, 4 (covering R=1,2,3,4!)
         let off = 0u32
         for sl in [32u32, 1u32, 2u32, 3u32, 4u32] {
             qsa_test_fill_pos(env.pos, off.to_i32(), sl.to_u64())
             qsa_test_run_single(mut env, mut c_bf, y_bf16, 0u64, sl, .None, false)?
             qsa_test_run_single(mut env, mut c_q4, y_q4, 0u64, sl, .None, false)?
             qsa_test_run_single(mut env, mut c_tq, y_tq4, 0u64, sl, .None, false)?
-            let cos_tq = qsa_test_cosine_bf16(y_bf16, y_tq4, sl.to_u64() * 256u64)?
-            let cos_q4 = qsa_test_cosine_bf16(y_bf16, y_q4, sl.to_u64() * 256u64)?
-            std.sys.Stdio.eprintln("tq4_dense[L=$sl, past=$off]: cos_tq4=$cos_tq cos_q4=$cos_q4")
-            assert cos_tq >= 0.994f64
-            off += sl
+            assert qsa_test_cosine_bf16(y_bf16, y_tq4, sl.to_u64() * 256u64)? >= 0.994f64; off += sl
         }
         assert c_tq.k_b.is_none() && c_tq.v_b.is_none() && c_tq.offset == 42u32
 
-        // 1b. Direct K/V channel-outlier test (simulates Qwen4 RoPE K/V heads with 12x outlier channels):
-        //     TQ4 (Rademacher FWHT-64 + Lloyd-Max) must preserve cos >= 0.995 and beat naive affine Q4!
         let n_kv: u32 = 128u32
-        let k_raw_o = env.ctx.alloc_shared(n_kv.to_u64() * 512u64 * 2u64)?
-        let v_raw_o = env.ctx.alloc_shared(n_kv.to_u64() * 512u64 * 2u64)?
-        let q_o = env.ctx.alloc_shared(16u64 * 256u64 * 2u64)?
-        let g_o = env.ctx.alloc_shared(16u64 * 512u64 * 2u64)?
-        let o_bf = env.ctx.alloc_shared(16u64 * 256u64 * 2u64)?
-        let o_q4 = env.ctx.alloc_shared(16u64 * 256u64 * 2u64)?
-        let o_tq = env.ctx.alloc_shared(16u64 * 256u64 * 2u64)?
-        defer { k_raw_o.free(); v_raw_o.free(); q_o.free(); g_o.free(); o_bf.free(); o_q4.free(); o_tq.free() }
-        let kp_o = std.ffi.MutPtr.from_raw<u16>(k_raw_o.ptr.raw())
-        let vp_o = std.ffi.MutPtr.from_raw<u16>(v_raw_o.ptr.raw())
-        let qp_o = std.ffi.MutPtr.from_raw<u16>(q_o.ptr.raw())
-        let gp_o = std.ffi.MutPtr.from_raw<u16>(g_o.ptr.raw())
-        let st_o: u32 = 0xCAFEBABEu32
-        for t in 0u64..n_kv.to_u64() {
-            for h in 0u64..2u64 {
-                for d in 0u64..256u64 {
-                    st_o = qsa_test_lcg_next(st_o)
-                    let u1 = (((st_o >> 16u32).to_i32() - 32768i32).to_f32()) / 32768.0f32
-                    st_o = qsa_test_lcg_next(st_o)
-                    let u2 = (((st_o >> 16u32).to_i32() - 32768i32).to_f32()) / 32768.0f32
-                    let kv = u1 + u2
-                    let vv = u1 - u2
-                    if (d & 63u64) == 3u64 {
-                        kv = if (t & 1u64) == 0u64 { 14.0f32 } else { -14.0f32 }
-                        vv = if (t & 2u64) == 0u64 { 12.0f32 } else { -12.0f32 }
-                    }
-                    kp_o.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(kv))
-                    vp_o.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(vv))
-                }
-            }
-        }
-        for h in 0u64..16u64 {
-            for d in 0u64..256u64 {
-                st_o = qsa_test_lcg_next(st_o)
-                let qv = (((st_o >> 16u32).to_i32() - 32768i32).to_f32()) / 32768.0f32
-                qp_o.write_at(h * 256u64 + d, qsa_test_f32_to_bf16(qv))
-                gp_o.write_at(h * 512u64 + d, qsa_test_f32_to_bf16(qv))
-                gp_o.write_at(h * 512u64 + 256u64 + d, qsa_test_f32_to_bf16(0.5f32))
-            }
-        }
-        let co_bf = RingTailQsaCache.new(env.ctx, KV_MODE_BF16, 2u32, 256u32, 128u32, 4u32, true)?
-        let co_q4 = RingTailQsaCache.new(env.ctx, KV_MODE_Q4, 2u32, 256u32, 128u32, 4u32, true)?
-        let co_tq = RingTailQsaCache.new(env.ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
-        defer { co_bf.free(); co_q4.free(); co_tq.free() }
+        let k_raw_o = env.ctx.alloc_shared(n_kv.to_u64() * 1024u64)?; let v_raw_o = env.ctx.alloc_shared(n_kv.to_u64() * 1024u64)?
+        let q_o = env.ctx.alloc_shared(16u64 * 512u64)?; let g_o = env.ctx.alloc_shared(16u64 * 1024u64)?
+        let o_bf = env.ctx.alloc_shared(16u64 * 512u64)?; let o_q4 = env.ctx.alloc_shared(16u64 * 512u64)?; let o_tq = env.ctx.alloc_shared(16u64 * 512u64)?
+        let co_bf = qsa_test_cache(env.ctx, KV_MODE_BF16, true)?; let co_q4 = qsa_test_cache(env.ctx, KV_MODE_Q4, true)?; let co_tq = qsa_test_cache(env.ctx, KV_MODE_TQ4, true)?
+        defer { k_raw_o.free(); v_raw_o.free(); q_o.free(); g_o.free(); o_bf.free(); o_q4.free(); o_tq.free(); co_bf.free(); co_q4.free(); co_tq.free() }
+        let kp_o = std.ffi.MutPtr.from_raw<u16>(k_raw_o.ptr.raw()); let vp_o = std.ffi.MutPtr.from_raw<u16>(v_raw_o.ptr.raw())
+        let qp_o = std.ffi.MutPtr.from_raw<u16>(q_o.ptr.raw()); let gp_o = std.ffi.MutPtr.from_raw<u16>(g_o.ptr.raw()); let st_o: u32 = 0xCAFEBABEu32
+        for t in 0u64..n_kv.to_u64() { for h in 0u64..2u64 { for d in 0u64..256u64 {
+            let u1 = qsa_test_lcg_f32(mut st_o); let u2 = qsa_test_lcg_f32(mut st_o)
+            let kv = if (d & 63u64) == 3u64 { if (t & 1u64) == 0u64 { 14.0f32 } else { -14.0f32 } } else { u1 + u2 }
+            let vv = if (d & 63u64) == 3u64 { if (t & 2u64) == 0u64 { 12.0f32 } else { -12.0f32 } } else { u1 - u2 }
+            kp_o.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(kv)); vp_o.write_at((t * 2u64 + h) * 256u64 + d, qsa_test_f32_to_bf16(vv))
+        } } }
+        for h in 0u64..16u64 { for d in 0u64..256u64 {
+            let qv = qsa_test_lcg_f32(mut st_o)
+            qp_o.write_at(h * 256u64 + d, qsa_test_f32_to_bf16(qv)); gp_o.write_at(h * 512u64 + d, qsa_test_f32_to_bf16(qv))
+            gp_o.write_at(h * 512u64 + 256u64 + d, qsa_test_f32_to_bf16(0.5f32))
+        } }
         co_bf.prepare_append(env.ctx, n_kv)?; co_q4.prepare_append(env.ctx, n_kv)?; co_tq.prepare_append(env.ctx, n_kv)?
         let cmd_o = env.ctx.begin_batch()?
-        qsa_encode_kv_append_views(mut cmd_o, env.ctx, [qsa_cache_view(env.cfg, co_bf)?], k_raw_o.as_ref(), v_raw_o.as_ref(), n_kv, env.cfg)?
-        qsa_encode_kv_append_views(mut cmd_o, env.ctx, [qsa_cache_view(env.cfg, co_q4)?], k_raw_o.as_ref(), v_raw_o.as_ref(), n_kv, env.cfg)?
-        qsa_encode_kv_append_views(mut cmd_o, env.ctx, [qsa_cache_view(env.cfg, co_tq)?], k_raw_o.as_ref(), v_raw_o.as_ref(), n_kv, env.cfg)?
-        qsa_encode_sdpa_dense_view(mut cmd_o, env.ctx, mut env.scratch, qsa_cache_view(env.cfg, co_bf)?, q_o.as_ref(), g_o.as_ref(), o_bf.as_ref(), 1u32, n_kv - 1u32, env.cfg)?
-        qsa_encode_sdpa_dense_view(mut cmd_o, env.ctx, mut env.scratch, qsa_cache_view(env.cfg, co_q4)?, q_o.as_ref(), g_o.as_ref(), o_q4.as_ref(), 1u32, n_kv - 1u32, env.cfg)?
-        qsa_encode_sdpa_dense_view(mut cmd_o, env.ctx, mut env.scratch, qsa_cache_view(env.cfg, co_tq)?, q_o.as_ref(), g_o.as_ref(), o_tq.as_ref(), 1u32, n_kv - 1u32, env.cfg)?
-        let _ = cmd_o.commit_and_wait()?
-        env.scratch.offset = 0u64
-        let cos_out_tq = qsa_test_cosine_bf16(o_bf, o_tq, 16u64 * 256u64)?
-        let cos_out_q4 = qsa_test_cosine_bf16(o_bf, o_q4, 16u64 * 256u64)?
-        std.sys.Stdio.eprintln("tq4_outlier_kv[N=128]: cos_tq4=$cos_out_tq vs cos_q4=$cos_out_q4")
-        assert cos_out_tq >= 0.97f64 && cos_out_tq > cos_out_q4 + 0.03f64
-
-        // 2. Sparse regime (past=2060): Split-K P1 (L=1, 4) + Single-Pass SP (L=16)
-        let sc_tq = RingTailQsaCache.new(env.ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
-        defer sc_tq.free()
-        qsa_test_seed_sparse_cache(env.ctx, mut sc_tq, 2060u32)?
-        assert sc_tq.k_b.is_none() && sc_tq.v_b.is_none()
+        for (vc, out_b) in [(qsa_cache_view(env.cfg, co_bf)?, o_bf.as_ref()), (qsa_cache_view(env.cfg, co_q4)?, o_q4.as_ref()), (qsa_cache_view(env.cfg, co_tq)?, o_tq.as_ref())] {
+            qsa_encode_kv_append_views(mut cmd_o, env.ctx, [vc], k_raw_o.as_ref(), v_raw_o.as_ref(), n_kv, env.cfg)?
+            qsa_encode_sdpa_dense_view(mut cmd_o, env.ctx, mut env.scratch, vc, q_o.as_ref(), g_o.as_ref(), out_b, 1u32, n_kv - 1u32, env.cfg)?
+        }
+        let _ = cmd_o.commit_and_wait()?; env.scratch.offset = 0u64
+        let cos_tq = qsa_test_cosine_bf16(o_bf, o_tq, 16u64 * 256u64)?; let cos_q4 = qsa_test_cosine_bf16(o_bf, o_q4, 16u64 * 256u64)?
+        assert cos_tq >= 0.97f64 && cos_tq > cos_q4 + 0.03f64
+        let sc_tq = qsa_test_cache(env.ctx, KV_MODE_TQ4, true)?; defer sc_tq.free()
+        qsa_test_seed_sparse_cache(env.ctx, mut sc_tq, 2060u32)?; assert sc_tq.k_b.is_none() && sc_tq.v_b.is_none()
         for l_cur in [1u32, 4u32, 16u32] {
-            qsa_test_fill_pos(env.pos, sc_tq.offset.to_i32(), l_cur.to_u64())
-            env.y.zero_cpu()
-            qsa_test_run_single(mut env, mut sc_tq, env.y, 0u64, l_cur, .None, false)?
-            qsa_test_check_finite_nz(env.y, 0u64, l_cur.to_u64() * 256u64)?
+            qsa_test_fill_pos(env.pos, sc_tq.offset.to_i32(), l_cur.to_u64()); env.y.zero_cpu()
+            qsa_test_run_single(mut env, mut sc_tq, env.y, 0u64, l_cur, .None, false)?; qsa_test_check_finite_nz(env.y, 0u64, l_cur.to_u64() * 256u64)?
         }
         assert sc_tq.offset == 2081u32
-
-        // 3. Batched B=4 parity vs 4 single-seq calls (Dense L=2, L=3, L=4 + Sparse L=2)
         qsa_test_fill_x(env.x, 16u64, 307u32)
-        let past_sets: [(u32, [u32; 4]); 4] = [
-            (2u32, [240u32, 248u32, 252u32, 256u32]),
-            (3u32, [240u32, 248u32, 252u32, 256u32]),
-            (4u32, [240u32, 248u32, 252u32, 256u32]),
-            (2u32, [2060u32, 2072u32, 2088u32, 2104u32]),
-        ]
-        for ps in past_sets {
-            let (sl, pasts) = ps
-            let sl_u = sl.to_u64()
-            let c_bat = qsa_test_seeded_caches(env.ctx, KV_MODE_TQ4, pasts, true)?
-            let c_ref = qsa_test_seeded_caches(env.ctx, KV_MODE_TQ4, pasts, true)?
-            defer { for c in move c_bat { c.free() } }
-            defer { for c in move c_ref { c.free() } }
-            qsa_test_fill_pos_batch(env.pos, pasts, sl_u)
-
-            env.y.zero_cpu()
-            qsa_test_run_batch(mut env, mut c_bat, sl, true)?
-            y_bf16.zero_cpu()
-            for b in 0u64..4u64 {
-                qsa_test_run_single(mut env, mut c_ref[b], y_bf16, b * sl_u, sl, .None, true)?
-            }
-            let cos_b = qsa_test_cosine_bf16(env.y, y_bf16, 4u64 * sl_u * 256u64)?
-            std.sys.Stdio.eprintln("tq4_batch4[L=$sl, past0=${pasts[0u64]}]: cos=$cos_b")
-            assert cos_b >= 0.99999f64
-            qsa_test_assert_close(env.y, 0u64, y_bf16, 0u64, 4u64 * sl_u * 256u64, 2u16, 0.002f32)?
-        }
+        qsa_test_check_batch4_parity(mut env, y_bf16, KV_MODE_TQ4, [
+            (2u32, [240u32, 248u32, 252u32, 256u32]), (3u32, [240u32, 248u32, 252u32, 256u32]),
+            (4u32, [240u32, 248u32, 252u32, 256u32]), (2u32, [2060u32, 2072u32, 2088u32, 2104u32]),
+        ], 2u16, 0.002f32, true)?
     }
 }
