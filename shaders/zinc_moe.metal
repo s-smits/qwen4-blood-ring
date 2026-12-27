@@ -19,12 +19,6 @@ constant constexpr uint ZN_FLAG_SKIP_SHGATE     = 1u << 4u;
 // File-Local Helpers (all prefixed zn_)
 // ============================================================================
 
-static inline bfloat zn_bf16_swiglu(float g, float u) {
-    const float gr = float(bfloat(g));
-    const float ur = float(bfloat(u));
-    return bfloat((gr * precise::divide(1.0f, 1.0f + precise::exp(-gr))) * ur);
-}
-
 static inline bfloat zn_prefill_swiglu(float g, float u) {
     return bfloat(float(q4_silu_bf16(bfloat(g))) * float(bfloat(u)));
 }
@@ -163,18 +157,6 @@ static inline void zn_rtr_dispatch_t(
     }
 }
 
-static inline float zn_load16_swar_u4(const device bfloat* x, thread float4* xv) {
-    #pragma clang fp reassociate(off)
-    const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
-    const uint4 r0 = x8[0], r1 = x8[1];
-    q4_uint4_to_f32x2(r0, xv[0], xv[1]);
-    q4_uint4_to_f32x2(r1, xv[2], xv[3]);
-    float s = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) s += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
-    return s;
-}
-
 static inline float zn_load16_packed_u4(const device bfloat* x, thread ushort4* h) {
     #pragma clang fp reassociate(off)
     const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
@@ -190,18 +172,6 @@ static inline float zn_load16_packed_u4(const device bfloat* x, thread ushort4* 
         s += (v.x + v.y) + (v.z + v.w);
     }
     return s;
-}
-
-static inline float zn_dot16_from_q(const thread half4* q, const thread float4* xv, float2 sb, float sx) {
-    float acc = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        acc = fma(float(q[i].x), xv[i].x, acc);
-        acc = fma(float(q[i].y), xv[i].y, acc);
-        acc = fma(float(q[i].z), xv[i].z, acc);
-        acc = fma(float(q[i].w), xv[i].w, acc);
-    }
-    return fma(sb.x, acc, sb.y * sx);
 }
 
 // 2x-rate Apple7 FP16-pipe Q4x32 dequant (sc*64 keeps small Q4 scales out of FP16 subnormals).
@@ -791,8 +761,8 @@ static inline void zn_gu_pairs_2rows(
         const float2 sbg0 = gate_meta.load(so0), sbu0 = up_meta.load(so0);
         const float2 sbg1 = gate_meta.load(so1), sbu1 = up_meta.load(so1);
         float4 xt0[4], xt1[4];
-        const float s0 = zn_load16_swar_u4(x0p + kb * 512u, xt0);
-        const float s1 = PAIRED ? zn_load16_swar_u4(x1p + kb * 512u, xt1) : 0.0f;
+        const float s0 = q4_q4_load16_swar(x0p + kb * 512u, xt0);
+        const float s1 = PAIRED ? q4_q4_load16_swar(x1p + kb * 512u, xt1) : 0.0f;
         if (PAIRED) {
             q4_q4_dot16_x2_swar(wg0, xt0, s0, xt1, s1, sbg0, g0_0, g0_1);
             q4_q4_dot16_x2_swar(wu0, xt0, s0, xt1, s1, sbu0, u0_0, u0_1);
@@ -811,12 +781,12 @@ static inline void zn_gu_pairs_2rows(
     }
     if (lane == 0u) {
         const ulong ob0 = ulong(ts) * Q4_MOE_INTER + row0;
-        H[ob0] = zn_bf16_swiglu(g0_0, u0_0);
-        H[ob0 + 1u] = zn_bf16_swiglu(g1_0, u1_0);
+        H[ob0] = q4_bf16_swiglu(g0_0, u0_0);
+        H[ob0 + 1u] = q4_bf16_swiglu(g1_0, u1_0);
         if (PAIRED) {
             const ulong ob1 = ulong(ts + 8u) * Q4_MOE_INTER + row0;
-            H[ob1] = zn_bf16_swiglu(g0_1, u0_1);
-            H[ob1 + 1u] = zn_bf16_swiglu(g1_1, u1_1);
+            H[ob1] = q4_bf16_swiglu(g0_1, u0_1);
+            H[ob1 + 1u] = q4_bf16_swiglu(g1_1, u1_1);
         }
     }
 }
@@ -886,7 +856,7 @@ kernel void qwen4_zinc_v3_down_pairs(
     threadgroup float part[2][8][RPS + 1u];
 
     float4 xt0[4];
-    const float sx0 = zn_load16_swar_u4(H + ulong(t0 * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt0);
+    const float sx0 = q4_q4_load16_swar(H + ulong(t0 * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt0);
     const float sc0 = scores[t0 * 8u + slot];
     const ulong base0 = ulong(inds[t0 * 8u + slot]) * Q4_HIDDEN_SIZE + row0;
 
@@ -894,7 +864,7 @@ kernel void qwen4_zinc_v3_down_pairs(
         zn_down_rows_single(Wd2, down_meta, base0, xt0, sx0, sc0, g, lane, part[0][slot]);
     } else {
         float4 xt1[4];
-        const float sx1 = zn_load16_swar_u4(H + ulong((t0 + 1u) * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt1);
+        const float sx1 = q4_q4_load16_swar(H + ulong((t0 + 1u) * 8u + slot) * Q4_MOE_INTER + lane * 16u, xt1);
         const float sc1 = scores[(t0 + 1u) * 8u + slot];
         const uint mask = pair_masks[pair];
         const uint dst = (params.flags & Q4_INDEPENDENT_ROWS) ? (mask >> (8u + 3u * slot)) & 7u : slot;
@@ -1118,7 +1088,7 @@ static inline void zn_prefill_gu_block(
         }
         if (MAX_C == 1u) {
             float4 xt[4];
-            const float sx = zn_load16_swar_u4(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt);
+            const float sx = q4_q4_load16_swar(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt);
             #pragma unroll
             for (uint rr = 0u; rr < ROWS; ++rr) {
                 g[rr][0] += q4_q4_dot16_swar(wgv[rr], xt, sbg[rr], sx);
@@ -1126,8 +1096,8 @@ static inline void zn_prefill_gu_block(
             }
         } else if (MAX_C == 2u) {
             float4 xt0[4], xt1[4];
-            const float s0 = zn_load16_swar_u4(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt0);
-            const float s1 = zn_load16_swar_u4(X + ulong(ts[1] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt1);
+            const float s0 = q4_q4_load16_swar(X + ulong(ts[0] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt0);
+            const float s1 = q4_q4_load16_swar(X + ulong(ts[1] >> 3u) * Q4_HIDDEN_SIZE + kb * 512u + lane * 16u, xt1);
             #pragma unroll
             for (uint rr = 0u; rr < ROWS; ++rr) {
                 q4_q4_dot16_x2_swar(wgv[rr], xt0, s0, xt1, s1, sbg[rr], g[rr][0], g[rr][1]);
