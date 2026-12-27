@@ -315,6 +315,63 @@ pub fn send_raw_bf16_gpu_fast(
     send_raw_bf16_gpu_with_meta(fd, hdr, [], shape, gpu_raw_ptr, raw_byte_len, [])?
 }
 
+/// Polls `raw_fd` for `POLLIN` up to `timeout_ms`: `1` = readable, `0` = timeout/`EINTR`, `-1` = error/`HUP`.
+pub fn poll_readable(raw_fd: i32, timeout_ms: i32) -> i32 needs { std.os.Libc } {
+    let pfd: std.os.PollBatch = std.os.poll_batch(raw_fd, std.os.POLLIN)
+    let ready: i32 = try { std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1u64), timeout_ms)? }
+        catch { std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { -1i32 } }
+    if ready <= 0i32 { return ready }
+    let rev: i16 = pfd.items[0u64].revents
+    if (rev & std.os.POLLIN) != 0i16 { 1i32 }
+    else if (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0i16 { -1i32 }
+    else { 0i32 }
+}
+
+/// Zero-memset, 1-syscall coalesced hybrid busy-spin -> `poll(poll_timeout_ms)` frame reader.
+/// Reads header + payload directly into pre-sized `buf[0..18+plen]` (growing `buf` only when
+/// `18 + plen > buf.len()`), stashing any back-to-back spillover bytes in `carry`.
+/// Returns `.Some((hdr, FRAME_HEADER_LEN))` on a full frame or `.None` on poll timeout.
+pub fn recv_raw_frame_coalesced(
+    fd: std.os.BorrowedFd, mut buf: std.bytes.Bytes, mut carry: std.bytes.Bytes,
+    spin_us: u64, poll_timeout_ms: i32, mut active: bool,
+) -> Option<(FrameHeader, u64)> needs { std.os.Libc, WireSys } fails { WireError } {
+    if buf.len() < FRAME_HEADER_LEN { buf.resize(FRAME_HEADER_LEN, 0u8) }
+    let got: u64 = if !carry.is_empty() {
+        let c_len: u64 = carry.len()
+        if c_len > buf.len() { buf.resize(c_len, 0u8) }
+        buf.copy_from_slice(0u64, carry.view_of(), 0u64, c_len)
+        carry.clear()
+        c_len
+    } else {
+        let n0: u64 = if active && spin_us > 0u64 {
+            recv_some_spin(fd, mut buf.slice_mut(0u64, buf.len()), spin_us)?
+        } else { 0u64 }
+        if n0 > 0u64 { n0 } else {
+            active = false
+            let rdy: i32 = poll_readable(fd.raw_fd(), poll_timeout_ms)
+            if rdy == 0i32 { return .None }
+            if rdy < 0i32 { fail .PeerClosed }
+            let n1: u64 = recv_some_spin(fd, mut buf.slice_mut(0u64, buf.len()), 0u64)?
+            if n1 == 0u64 { return .None }
+            n1
+        }
+    }
+    if got < FRAME_HEADER_LEN {
+        recv_exact(fd, mut buf.slice_mut(got, FRAME_HEADER_LEN), spin_us)?
+        got = FRAME_HEADER_LEN
+    }
+    let hdr: FrameHeader = unpack_header(buf.view_of()[0u64..FRAME_HEADER_LEN])?
+    let frame_total: u64 = FRAME_HEADER_LEN + hdr.payload_len.to_u64()
+    active = true
+    if frame_total > buf.len() { buf.resize(frame_total, 0u8) }
+    if got < frame_total {
+        recv_exact(fd, mut buf.slice_mut(got, frame_total), spin_us)?
+    } else if got > frame_total {
+        carry.push_bytes(buf.view_of()[frame_total..got])
+    }
+    .Some((hdr, FRAME_HEADER_LEN))
+}
+
 pub fn recv_frame_raw(fd: std.os.BorrowedFd, spin_us: u64 = 0u64) -> (FrameHeader, Vec<u8>) needs { WireSys } fails { WireError } {
     let hdr_buf: [u8; 18] = [0u8; 18]
     recv_exact(fd, mut hdr_buf, spin_us)?
