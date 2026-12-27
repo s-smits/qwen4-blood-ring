@@ -19,6 +19,8 @@ pub fn qlinear_kernel_names() -> Vec<str> {
         "qwen4_qmm_skinny16_q8_g128", "qwen4_qmm_skinny16_fused4_q8_g64",
         "qwen4_qmm_q4_g64", "qwen4_qmm_q6_g64", "qwen4_qmm_q8_g64", "qwen4_qmm_q8_g128",
         "qwen4_qmm_fused4_q8_g64",
+        "qwen4_qmm64_q4_g64", "qwen4_qmm64_q6_g64", "qwen4_qmm64_q8_g64", "qwen4_qmm64_q8_g128",
+        "qwen4_qmm64_fused4_q8_g64",
         "qwen4_se_gu_swiglu_q8_g128", "qwen4_se_gu_swiglu_qmm_q8_g128",
     ]
     out
@@ -51,12 +53,13 @@ pub fn zinc_moe_kernel_names() -> Vec<str> {
     out
 }
 
-priv fn qlinear_bm(m: u32) -> u32 {
-    if m <= 4u32 { 1u32 } else if m <= 8u32 { 8u32 } else if m <= 16u32 { 16u32 } else { 32u32 }
+priv fn qlinear_bm(m: u32, n: u64) -> u32 {
+    if m <= 4u32 { 1u32 } else if m <= 8u32 { 8u32 } else if m <= 16u32 { 16u32 }
+    else if m <= 64u32 || n <= 256u64 { 32u32 } else { 64u32 }
 }
 
 priv fn qlinear_bn(bm: u32) -> u64 {
-    if bm == 32u32 { 64u64 } else { 32u64 }
+    if bm >= 32u32 { 64u64 } else { 32u64 }
 }
 
 priv fn select_qlinear_kernel(bits: u32, gs: u32, bm: u32) -> str fails { qwen4_metal.MetalError } {
@@ -73,7 +76,8 @@ priv fn select_qlinear_kernel(bits: u32, gs: u32, bm: u32) -> str fails { qwen4_
         1u32 => "qwen4_qmv_$suffix",
         8u32 => "qwen4_qmm_skinny8_$suffix",
         16u32 => "qwen4_qmm_skinny16_$suffix",
-        _ => "qwen4_qmm_$suffix",
+        32u32 => "qwen4_qmm_$suffix",
+        _ => "qwen4_qmm64_$suffix",
     }
 }
 
@@ -94,7 +98,7 @@ pub fn encode_qlinear_flags(
     if w.affine24 {
         fail qwen4_metal.MetalError.InvalidArgument { detail: "affine24 requires a routed expert kernel" }
     }
-    let bm = qlinear_bm(m)
+    let bm = qlinear_bm(m, w.n.to_u64())
     let kname = select_qlinear_kernel(w.bits, w.gs, bm)?
     let indep = if w.bits == 8u32 && cmd.independent_rows { INDEPENDENT_ROWS } else { 0u32 }
     let params = pack_qlinear_params(m, w.n, w.k, w.bits, w.gs, w.w_stride(), w.g_stride(), flags | indep)
@@ -155,12 +159,13 @@ priv fn encode_qlinear_fused4_impl(
     let params = pack_qlinear_fused4_params(
         m, w0.k, w0.n, w1.n, w2.n, w3.n, 8u32, 64u32, w0.w_stride(), w0.g_stride(), n_total_u64.to_u32(), flags,
     )
-    let bm = qlinear_bm(m)
+    let bm = qlinear_bm(m, n_total_u64)
     let kname: str = match bm {
         1u32 => "qwen4_qmv_fused4_q8_g64",
         8u32 => "qwen4_qmm_skinny8_fused4_q8_g64",
         16u32 => "qwen4_qmm_skinny16_fused4_q8_g64",
-        _ => "qwen4_qmm_fused4_q8_g64",
+        32u32 => "qwen4_qmm_fused4_q8_g64",
+        _ => "qwen4_qmm64_fused4_q8_g64",
     }
 
     cmd.set_pso(ctx, kname)?
@@ -798,6 +803,62 @@ test "live metal GPU: encode_qlinear (all 4 formats QMV+QMM) & encode_qlinear_fu
                 }
             }
         }
+
+        // BM=64 SW=4 prefill path (M=68 > 64, N=263 > 256) across all 4 formats + fused4 + 131072.0 overflow rescue.
+        let m64: u32 = 68u32
+        let n64: u32 = 263u32
+        let x64_buf = ctx.alloc_shared(m64.to_u64() * k_dim.to_u64() * 2u64)?
+        let y64_buf = ctx.alloc_shared(m64.to_u64() * 320u64 * 2u64)?
+        defer x64_buf.free()
+        defer y64_buf.free()
+        let x64_host = Vec.with_capacity<u16>(m64.to_u64() * k_dim.to_u64())
+        for r in 0u64..m64.to_u64() {
+            let xv = f32_to_bf16_rne(((r % 8u64) + 1u64).to_f32() * 0.25f32)
+            for _ in 0u64..k_dim.to_u64() { x64_host.push(xv) }
+        }
+        x64_buf.write_u16_slice(0u64, x64_host.view_of())?
+        for fmt in fmts {
+            let (ql64, wb64, sb64, bb64) = pack_uniform_qweight(ctx, 1u64, n64, k_dim, fmt.0, fmt.1, fmt.2, 0.125f32, -0.5f32)?
+            defer wb64.free(); defer sb64.free(); defer bb64.free()
+            y64_buf.zero_cpu()
+            let cmd = ctx.begin_batch()?
+            encode_qlinear(mut cmd, ctx, ql64, x64_buf.as_ref(), y64_buf.as_ref(), m64)?
+            let _ = cmd.commit_and_wait()?
+            let out64 = Vec.filled<u16>(m64.to_u64() * n64.to_u64(), 0u16)
+            y64_buf.read_u16_slice(0u64, mut out64)?
+            let w_val = fmt.2.to_f32() * 0.125f32 - 0.5f32
+            for r in 0u64..m64.to_u64() {
+                let expected = f32_to_bf16_rne(k_dim.to_f32() * ((r % 8u64) + 1u64).to_f32() * 0.25f32 * w_val)
+                assert out64[r * n64.to_u64()] == expected && out64[r * n64.to_u64() + n64.to_u64() - 1u64] == expected
+            }
+        }
+        // BM=64 fused4 + overflow rescue (131072.0 on row 35 -> bot_ovf band + QL_FLAG_ACCUMULATE)
+        let (wf0, wf0b, sf0b, bf0b) = pack_uniform_qweight(ctx, 1u64, 260u32, k_dim, 8u32, 64u32, 8u32, 0.125f32, 0.0f32)?
+        defer wf0b.free(); defer sf0b.free(); defer bf0b.free()
+        y64_buf.zero_cpu()
+        let cmd_f64 = ctx.begin_batch()?
+        encode_qlinear_fused4(mut cmd_f64, ctx, wf0, w1, w2, w3, x64_buf.as_ref(), y64_buf.as_ref(), m64)?
+        let _ = cmd_f64.commit_and_wait()?
+        let out_f64 = Vec.filled<u16>(m64.to_u64() * 292u64, 0u16)
+        y64_buf.read_u16_slice(0u64, mut out_f64)?
+        for r in [0u64, 35u64, 67u64] {
+            let xv = ((r % 8u64) + 1u64).to_f32() * 0.25f32
+            assert out_f64[r * 292u64 + 259u64] == f32_to_bf16_rne(k_dim.to_f32() * xv)
+            assert out_f64[r * 292u64 + 291u64] == f32_to_bf16_rne(k_dim.to_f32() * xv * 4.0f32)
+        }
+        let sp64 = Vec.filled<u16>(m64.to_u64() * k_dim.to_u64(), 0u16)
+        for r in 0u64..m64.to_u64() {
+            sp64[r * k_dim.to_u64() + 5u64] = f32_to_bf16_rne(if r == 35u64 { 131072.0f32 } else { 2.0f32 })
+        }
+        x64_buf.write_u16_slice(0u64, sp64.view_of())?
+        fill_buf_u16_const(y64_buf, f32_to_bf16_rne(1.5f32))
+        let cmd_ovf64 = ctx.begin_batch()?
+        encode_qlinear_flags(mut cmd_ovf64, ctx, wf0, x64_buf.as_ref(), y64_buf.as_ref(), m64, QL_FLAG_ACCUMULATE)?
+        let _ = cmd_ovf64.commit_and_wait()?
+        let out_ovf64 = Vec.filled<u16>(m64.to_u64() * 260u64, 0u16)
+        y64_buf.read_u16_slice(0u64, mut out_ovf64)?
+        assert out_ovf64[35u64 * 260u64 + 259u64] == f32_to_bf16_rne(131073.5f32)
+        assert out_ovf64[0u64 * 260u64 + 0u64] == f32_to_bf16_rne(3.5f32)
     }
 }
 
