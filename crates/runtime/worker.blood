@@ -352,6 +352,12 @@ priv fn PleShadowState.on_control_msg(mut st: PleShadowState, mtype: u8, req_id:
     }
 }
 
+priv fn wk_advance_ple_hist_i32(cur: [i64; 2], toks: [i32], base: u64, count: u64) -> [i64; 2] {
+    if count == 0u64 { cur }
+    else if count == 1u64 { [cur[1u64], toks[base].to_i64()] }
+    else { [toks[base + count - 2u64].to_i64(), toks[base + count - 1u64].to_i64()] }
+}
+
 pub fn PleShadowState.prepare_step(
     mut st: PleShadowState,
     msg_type: u8,
@@ -386,14 +392,14 @@ pub fn PleShadowState.prepare_step(
         }
         out.push(cur_h)
 
-        let row_i64 = Vec.with_capacity<i64>(l_u64)
         let row_base = bi * l_u64
-        for t in 0u64..l_u64 { row_i64.push(tokens_i32[row_base + t].to_i64()) }
         if is_verify {
+            let row_i64 = Vec.with_capacity<i64>(l_u64)
+            for t in 0u64..l_u64 { row_i64.push(tokens_i32[row_base + t].to_i64()) }
             st.pending_hist.insert(rid, cur_h)
             st.pending_toks.insert(rid, move row_i64)
         } else {
-            let new_h = wk_advance_ple_hist(cur_h, row_i64.view_of(), l_u64)
+            let new_h = wk_advance_ple_hist_i32(cur_h, tokens_i32, row_base, l_u64)
             st.hist.insert(rid, new_h)
             if save_pfx { st.snaps.insert(rid, new_h) }
         }
@@ -932,26 +938,31 @@ priv fn wk_lookup_pre_ple(
 ) -> (Option<Vec<u16>>, Option<PlePrefetchHint>) needs { std.sys.Fs, std.tasks.Tasks } {
     let .Some(sh_store) = sh.ple_store else { return (.None, .None) }
     let mtype = hdr.msg_type
-    let items_for_ple: Vec<qwen4_wire.BatchItem> = if mtype == qwen4_wire.MSG_STEP_BATCH {
-        std.slice.to_vec(batch_items)
-    } else {
-        [qwen4_wire.BatchItem { req_id: hdr.req_id, step_id: hdr.step_id, aux: hdr.aux }]
-    }
+    let single_item: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: hdr.req_id, step_id: hdr.step_id, aux: hdr.aux }]
+    let items_ref: [qwen4_wire.BatchItem] = if mtype == qwen4_wire.MSG_STEP_BATCH { batch_items } else { single_item }
     let b_u64 = batch.to_u64()
-    if items_for_ple.len() != b_u64 { return (.None, .None) }
+    if items_ref.len() != b_u64 { return (.None, .None) }
     let hists = Shared.with_mutex(sh.ple_shadow) { mut st =>
-        st.prepare_step(mtype, hdr.flags, items_for_ple.view_of(), toks_ref, seq_len)
+        st.prepare_step(mtype, hdr.flags, items_ref, toks_ref, seq_len)
     }
     let l_u64 = seq_len.to_u64()
     let out_u16 = Vec.filled<u16>(b_u64 * l_u64 * sh.ple_hidden_size, 0u16)
     let post_hist0: [i64; 2] = hists[0u64]
     let ok_all = Shared.with(sh_store) { store =>
         let ok = true
+        let stack_i64: [i64; 16] = [0i64; 16]
         for bi in 0u64..b_u64 {
-            let row_i64 = wk_i32_to_i64_vec(toks_ref[(bi * l_u64)..((bi + 1u64) * l_u64)])
+            let src_row = toks_ref[(bi * l_u64)..((bi + 1u64) * l_u64)]
             let lo = bi * l_u64 * sh.ple_hidden_size
             let dst_slice = out_u16.slice_mut(lo, lo + l_u64 * sh.ple_hidden_size)
-            match (try qwen4_ple.lookup_tokens(store, row_i64.view_of(), hists[bi], mut dst_slice)) {
+            let res = if l_u64 <= 16u64 {
+                for t in 0u64..l_u64 { stack_i64[t] = src_row[t].to_i64() }
+                try qwen4_ple.lookup_tokens(store, stack_i64[0u64..l_u64], hists[bi], mut dst_slice)
+            } else {
+                let row_i64 = wk_i32_to_i64_vec(src_row)
+                try qwen4_ple.lookup_tokens(store, row_i64.view_of(), hists[bi], mut dst_slice)
+            }
+            match res {
                 .Ok(nh) => if bi == 0u64 { post_hist0 = nh },
                 .Err(_) => { ok = false; break },
             }
@@ -1396,18 +1407,39 @@ priv fn wk_empty_cache() -> qwen4_model.SequenceCache {
     }
 }
 
-/// Applies lazy speculative commit/abort across `caches` in ONE Metal CB (fast-pathing B=1 directly).
+@inline(always)
+priv fn wk_is_tomb_bit(tomb_mask: u64, idx: u64) -> bool { idx < 64u64 && ((tomb_mask >> idx) & 1u64) != 0u64 }
+
+/// Applies lazy speculative commit/abort across `caches` in ONE Metal CB (zero-alloc for B=1 or non-spec).
 priv fn wk_commit_prev_spec_batch(
     mut model: qwen4_model.StageModel,
     mut caches: [qwen4_model.SequenceCache],
     items: [qwen4_wire.BatchItem],
-    is_tomb: [bool],
+    tomb_mask: u64,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+    if caches.len() == 1u64 {
+        if wk_is_tomb_bit(tomb_mask, 0u64) || caches[0u64].spec_tx.is_none() { return }
+        let (vlen, klen) = qwen4_wire.decode_commit_aux(items[0u64].aux)
+        if vlen > 0u32 {
+            try { model.commit_speculative(mut caches[0u64], klen, vlen)? }
+            catch { err => fail RuntimeError.Model { err } }
+        } else {
+            try { caches[0u64].abort_spec_tx()? }
+            catch { ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } } }
+        }
+        return
+    }
+    let any_spec = false
+    for i in 0u64..caches.len() {
+        if !wk_is_tomb_bit(tomb_mask, i) && caches[i].spec_tx.is_some() { any_spec = true; break }
+    }
+    if !any_spec { return }
+
     let commit_indices: Vec<u64> = []
     let commit_k: Vec<u32> = []
     let commit_v: Vec<u32> = []
     for i in 0u64..caches.len() {
-        if (i < is_tomb.len() && is_tomb[i]) || caches[i].spec_tx.is_none() { continue }
+        if wk_is_tomb_bit(tomb_mask, i) || caches[i].spec_tx.is_none() { continue }
         let (vlen, klen) = qwen4_wire.decode_commit_aux(items[i].aux)
         if vlen > 0u32 {
             commit_indices.push(i)
@@ -1442,7 +1474,7 @@ priv fn wk_commit_prev_spec_batch(
 priv fn wk_gather_and_commit_caches(
     mut w: PipelineWorker,
     items: [qwen4_wire.BatchItem],
-    is_tomb: [bool],
+    tomb_mask: u64,
 ) -> (Vec<qwen4_model.SequenceCache>, Vec<u32>, Option<str>)
     needs { std.Unsafe, qwen4_metal.MetalSys }
 {
@@ -1457,7 +1489,7 @@ priv fn wk_gather_and_commit_caches(
             if prev == rid { err_msg = .Some("Duplicate req_id=$rid in batch"); break }
         }
         if err_msg.is_some() { break }
-        let tomb = i < is_tomb.len() && is_tomb[i]
+        let tomb = wk_is_tomb_bit(tomb_mask, i)
         let c_opt: Option<qwen4_model.SequenceCache> = if !tomb { w.caches_by_req.remove(rid) } else { .None }
         let c_res: Result<qwen4_model.SequenceCache, qwen4_model.ModelError> = match move c_opt {
             .Some(cc) => .Ok(move cc),
@@ -1469,7 +1501,7 @@ priv fn wk_gather_and_commit_caches(
         }
     }
     if err_msg.is_none() {
-        if (try wk_commit_prev_spec_batch(mut w.model, mut batch_caches.view_of_mut(), items, is_tomb)) is .Err(err) {
+        if (try wk_commit_prev_spec_batch(mut w.model, mut batch_caches.view_of_mut(), items, tomb_mask)) is .Err(err) {
             err_msg = .Some("Speculative commit failed: ${err.message()}")
         }
     }
@@ -1492,11 +1524,11 @@ priv fn wk_return_step_caches(
     mut w: PipelineWorker,
     move caches: Vec<qwen4_model.SequenceCache>,
     rids: [u32],
-    is_tomb: [bool],
+    tomb_mask: u64,
 ) needs { qwen4_metal.MetalSys } {
     let idx = 0u64
     for done_c in move caches {
-        if idx < is_tomb.len() && is_tomb[idx] {
+        if wk_is_tomb_bit(tomb_mask, idx) {
             done_c.free_all()
             w.stats.tombstone_drops += 1u64
         } else {
@@ -1768,12 +1800,9 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     let q_wait_ms = (std.perf.now_ns() - recv_ns).to_f64() / 1_000_000.0f64
     let seq_len = item_seq_len
     let has_raw_h = raw_h_len > 0u64
-    let eff_items: Vec<qwen4_wire.BatchItem> = if is_batch {
-        batch_items
-    } else {
-        [qwen4_wire.BatchItem { req_id, step_id, aux }]
-    }
-    let b_cnt = eff_items.len()
+    let single_item: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id, step_id, aux }]
+    let eff_items_v: [qwen4_wire.BatchItem] = if is_batch { batch_items.view_of() } else { single_item }
+    let b_cnt = eff_items_v.len()
 
     let invalid = if is_batch {
         b_cnt == 0u64 || seq_len == 0u32 || b_cnt != item_batch.to_u64()
@@ -1782,16 +1811,17 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     }
     if invalid {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
-        wk_fail_step(mut w, eff_items.view_of(), [], "Invalid step frame (msg=$mtype items=$b_cnt batch=$item_batch L=$seq_len)")
+        wk_fail_step(mut w, eff_items_v, [], "Invalid step frame (msg=$mtype items=$b_cnt batch=$item_batch L=$seq_len)")
         return
     }
 
-    let is_tomb = Vec.with_capacity<bool>(b_cnt)
+    let tomb_mask: u64 = 0u64
     let n_tomb = 0u64
-    for bi in eff_items {
-        let t_flag = w.evicted_tombstones.contains(bi.req_id)
-        if t_flag { n_tomb += 1u64 }
-        is_tomb.push(t_flag)
+    for ti in 0u64..b_cnt {
+        if w.evicted_tombstones.contains(eff_items_v[ti].req_id) {
+            if ti < 64u64 { tomb_mask = tomb_mask | (1u64 << ti) }
+            n_tomb += 1u64
+        }
     }
     if n_tomb == b_cnt {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
@@ -1799,10 +1829,10 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
         return
     }
 
-    let (batch_caches, batch_rids, gather_err) = wk_gather_and_commit_caches(mut w, eff_items.view_of(), is_tomb.view_of())
+    let (batch_caches, batch_rids, gather_err) = wk_gather_and_commit_caches(mut w, eff_items_v, tomb_mask)
     if gather_err is .Some(msg) {
         if has_raw_h { wk_rx_pool_return(w.rx_pool, move raw_payload) }
-        wk_fail_step(mut w, eff_items.view_of(), move batch_caches, msg)
+        wk_fail_step(mut w, eff_items_v, move batch_caches, msg)
         return
     }
 
@@ -1825,7 +1855,7 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
     match move fwd_res {
         .Ok((out, rep_gpu_ms)) => {
             // Enqueue TX BEFORE prefix snapshot so host KV copy overlaps with wire TX + next rank GPU.
-            let tx_items: Vec<qwen4_wire.BatchItem> = if is_batch { move eff_items } else { [] }
+            let tx_items: Vec<qwen4_wire.BatchItem> = if is_batch { move batch_items } else { [] }
             wk_emit_step_output(mut w, hdr, move tx_items, move out.hidden_bf16, [b_cnt.to_u32(), seq_len, stream_w], codec, move item_meta, rep_gpu_ms, q_wait_ms, slot)
             if is_batch { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
 
@@ -1835,9 +1865,9 @@ pub fn PipelineWorker.dispatch_one(mut w: PipelineWorker, move item: WorkItem)
                     .Err(ce) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=$req_id): ${std.text.show(ce)}"),
                 }
             }
-            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), is_tomb.view_of())
+            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), tomb_mask)
         },
-        .Err(me) => wk_fail_step(mut w, eff_items.view_of(), move batch_caches, "Forward error (msg=$mtype B=$b_cnt): ${std.text.show(me)}"),
+        .Err(me) => wk_fail_step(mut w, eff_items_v, move batch_caches, "Forward error (msg=$mtype B=$b_cnt): ${std.text.show(me)}"),
     }
 }
 
@@ -1911,7 +1941,7 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
     for bi in a.batch_items { all_items.push(bi) }
     for bi in b.batch_items { all_items.push(bi) }
 
-    let (batch_caches, batch_rids, gather_err) = wk_gather_and_commit_caches(mut w, all_items.view_of(), [])
+    let (batch_caches, batch_rids, gather_err) = wk_gather_and_commit_caches(mut w, all_items.view_of(), 0u64)
     let a_has_raw = a.raw_h_len > 0u64
     let b_has_raw = b.raw_h_len > 0u64
     if gather_err is .Some(msg) {
@@ -1946,7 +1976,7 @@ priv fn PipelineWorker.dispatch_joined_pair(mut w: PipelineWorker, move a: WorkI
             wk_emit_step_output(mut w, a.header, move a.batch_items, move h_out_a, [b1.to_u32(), seq_len, stream_w], codec, move a.meta, rep_gpu_ms, q_wait_a, .None)
             wk_emit_step_output(mut w, b.header, move b.batch_items, move h_out_b, [b2.to_u32(), seq_len, stream_w], codec, move b.meta, rep_gpu_ms, q_wait_b, .None)
             w.stats.steps_batch += 2u64
-            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), [])
+            wk_return_step_caches(mut w, move batch_caches, batch_rids.view_of(), 0u64)
         },
         .Err(me) => wk_fail_step(mut w, all_items.view_of(), move batch_caches, "Forward error (joined MSG_STEP_BATCH B=$b_tot L=$seq_len): ${std.text.show(me)}"),
     }
@@ -2068,6 +2098,10 @@ test "effective_hop_transport and 5-Air tail-rank routing" {
     assert resolve_outgoing_codec_for_transport(qwen4_wire.WireMode.Wht665.to_flag_bits(), 1u32, false, true) == .Raw
     assert resolve_outgoing_codec_for_transport(qwen4_wire.WireMode.Wht665.to_flag_bits(), 3u32, true, true) == .Raw
     assert resolve_outgoing_codec_for_transport(qwen4_wire.WireMode.Wht665.to_flag_bits(), 1u32, false, false) == .Wht6
+    assert resolve_outgoing_codec_for_hop(qwen4_wire.WireMode.H46444.to_flag_bits(), 1u32, false) == .H46444
+    assert resolve_outgoing_codec_for_hop(qwen4_wire.WireMode.H48444.to_flag_bits(), 3u32, true) == .H48444
+    assert resolve_outgoing_codec_for_transport(qwen4_wire.WireMode.H46444.to_flag_bits(), 1u32, false, true) == .Raw
+    assert resolve_outgoing_codec_for_transport(qwen4_wire.WireMode.H46444.to_flag_bits(), 1u32, false, false) == .H46444
 
     let t_wifi = effective_hop_transport(WorkerConfig { next_host: "192.0.2.12", tcp_conns: 4u32, tcp_qos: "vo", wire_mode: "wht665", ..base })
     assert !t_wifi.is_usb4 && !t_wifi.is_eth25g && t_wifi.n_conns == 4u64 && t_wifi.qos == "vo" && !t_wifi.raw_fast_path
