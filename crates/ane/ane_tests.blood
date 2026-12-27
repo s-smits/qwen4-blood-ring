@@ -325,3 +325,127 @@ test "WiredOverlapScheduler holds 100% steady duty cycle with zero period-2 osci
     let q_sh = VocabOverlapQuery { has_queued_batch: true, inflight_batches: 3u64, net_ms_ema: 0.9f64, min_inflight_batches: 2u64 }
     assert !sh.decide(q_sh, true, true) && sh.transitions == 0u64 && sh.decide(VocabOverlapQuery { force: true, ..q_sh }, true, true) && sh.active && sh.transitions == 1u64
 }
+
+test "zero-copy direct-ptr IOSurface BF16<->FP16 transpose, norm-transpose, and vocab argmax parity + microbench" {
+    provide { AneSys, std.sys.SystemStdio, std.Unsafe } {
+        // 1) Exact bit-for-bit parity across T in [1,2,4,6,8,12,16,32], shrink clearing, and non-8-multiple cin/cout
+        for (cin, seq) in [(64u64, 32u64), (21u64, 32u64)] {
+            let (in_s, _, in_p) = test_locked_surf(seq * cin * 2u64)?; defer test_free_locked_surf(in_s)
+            let (io_s, _, io_p) = test_locked_surf(cin * seq * 2u64)?; defer test_free_locked_surf(io_s)
+            let (out_s, _, out_p) = test_locked_surf(seq * cin * 2u64)?; defer test_free_locked_surf(out_s)
+            for i in 0u64..(cin * seq) { io_p.write_at(i, 0x3C00u16) }
+            let prev_t: u64 = seq
+            let ref_fp16 = Vec.filled<u16>(cin * seq, 0x3C00u16)
+            for t_len in [16u64, 8u64, 12u64, 6u64, 4u64, 2u64, 1u64, 32u64] {
+                let in_vec = Vec.with_capacity<u16>(t_len * cin)
+                for t in 0u64..t_len {
+                    for c in 0u64..cin {
+                        let v = f32_to_bf16_rne(pseudo_gauss((t * cin + c) * 19u64 + t_len * 3u64) * 30.0f32)
+                        in_vec.push(v); in_p.write_at(t * cin + c, v)
+                    }
+                }
+                bf16_to_fp16_transpose_active_slice(in_vec, t_len, cin, seq, prev_t, mut ref_fp16)
+                bf16_to_fp16_transpose_active_ptr(std.ffi.Ptr.as_const(in_p), t_len, cin, seq, prev_t, io_p)
+                for i in 0u64..(cin * seq) { assert io_p.read_at(i) == ref_fp16[i] }
+
+                let ref_out = Vec.filled<u16>(t_len * cin, 0u16)
+                fp16_to_bf16_transpose_active_slice(ref_fp16, t_len, cin, seq, mut ref_out)
+                fp16_to_bf16_transpose_active_ptr(std.ffi.Ptr.as_const(io_p), t_len, cin, seq, out_p)
+                for i in 0u64..(t_len * cin) { assert out_p.read_at(i) == ref_out[i] }
+
+                let ref_norm = Vec.filled<u16>(cin * seq, 0x3C00u16)
+                for i in 0u64..(cin * seq) { io_p.write_at(i, 0x3C00u16) }
+                bf16_to_fp16_norm_transpose_slice(in_vec, t_len, cin, seq, prev_t, mut ref_norm)
+                bf16_to_fp16_norm_transpose_ptr(std.ffi.Ptr.as_const(in_p), t_len, cin, seq, prev_t, io_p)
+                for i in 0u64..(cin * seq) { assert io_p.read_at(i) == ref_norm[i] }
+                // Restore un-normalized contents for next shrink check
+                for i in 0u64..(cin * seq) { io_p.write_at(i, ref_fp16[i]) }
+                prev_t = t_len
+            }
+        }
+
+        // 2) Direct-ptr vocab argmax parity vs slice argmax
+        let (v_rows, v_seq) = (256u64, 32u64)
+        let (vs, _, vp) = test_locked_surf(v_rows * v_seq * 2u64)?; defer test_free_locked_surf(vs)
+        let vbuf = Vec.filled<u16>(v_rows * v_seq, 0u16)
+        for k in 0u64..(v_rows * v_seq) {
+            let v = if k % 37u64 == 0u64 { 0x7E02u16 } else { f32_to_f16_bits(((k * 73u64 + k / 19u64) % 29u64).to_f32() - 14.0f32) }
+            vbuf[k] = v; vp.write_at(k, v)
+        }
+        for bn in [1u64, 2u64, 3u64, 4u64, 8u64, 16u64] {
+            let (rv, ri) = ([-1e30f32; 32], [0i32; 32]); let (pv, pi) = ([-1e30f32; 32], [0i32; 32])
+            fp16_vocab_argmax_slice_merge(vbuf, v_rows, v_seq, bn, 1024i32, mut rv, mut ri)
+            fp16_vocab_argmax_ptr_merge(std.ffi.Ptr.as_const(vp), v_rows, v_seq, bn, 1024i32, mut pv, mut pi)
+            for t in 0u64..bn { assert pv[t] == rv[t] && pi[t] == ri[t] }
+        }
+
+        // 3) Microbenchmark: 6-copy bounce path vs 2-pass zero-copy direct IOSurface path at 2048x32
+        let (b_cin, b_seq) = (2048u64, 32u64); let io_bytes = b_cin * b_seq * 2u64
+        let (src_s, src_b, src_p) = test_locked_surf(io_bytes)?; defer test_free_locked_surf(src_s)
+        let (dst_s, dst_b, dst_p) = test_locked_surf(io_bytes)?; defer test_free_locked_surf(dst_s)
+        let io_in = make_iosurface(io_bytes)?; defer release_iosurface(io_in)
+        let io_out = make_iosurface(io_bytes)?; defer release_iosurface(io_out)
+        zero_iosurface(io_in, io_bytes); zero_iosurface(io_out, io_bytes)
+        for i in 0u64..(b_cin * b_seq) { src_p.write_at(i, f32_to_bf16_rne(pseudo_gauss(i * 11u64 + 3u64) * 16.0f32)) }
+        let bf16_work = Vec.filled<u16>(b_cin * b_seq, 0u16); let fp16_work = Vec.filled<u16>(b_cin * b_seq, 0u16)
+        for tt in [4u64, 8u64, 12u64, 16u64] {
+            let iters = 100u64
+            // Warmup both paths equally before measuring
+            for _ in 0u64..10u64 {
+                let ib = iosurface_lock_checked(io_in, IOSURFACE_LOCK_RW, "w")?
+                bf16_to_fp16_transpose_active_ptr(std.ffi.Ptr.as_const(src_p), tt, b_cin, b_seq, tt, std.ffi.MutPtr.from_raw<u16>(ib.raw()))
+                iosurface_unlock_checked(io_in, IOSURFACE_LOCK_RW, "w")?
+            }
+            let t0 = std.perf.now_ns()
+            for _ in 0u64..iters {
+                let _ = AneSys.mem_copy_from_const_raw(mut bf16_work, std.ffi.Ptr.as_const(src_b), tt * b_cin * 2u64)
+                bf16_to_fp16_transpose_active_slice(bf16_work, tt, b_cin, b_seq, tt, mut fp16_work)
+                let ib = iosurface_lock_checked(io_in, IOSURFACE_LOCK_RW, "bench in")?
+                let _ = AneSys.mem_copy_to_raw(ib, fp16_work, io_bytes); iosurface_unlock_checked(io_in, IOSURFACE_LOCK_RW, "bench in")?
+                let ob = iosurface_lock_checked(io_out, IOSURFACE_LOCK_READ_ONLY, "bench out")?
+                let _ = AneSys.mem_copy_from_raw(mut fp16_work, ob, io_bytes); iosurface_unlock_checked(io_out, IOSURFACE_LOCK_READ_ONLY, "bench out")?
+                fp16_to_bf16_transpose_active_slice(fp16_work, tt, b_cin, b_seq, mut bf16_work)
+                let _ = AneSys.mem_copy_to_raw(dst_b, bf16_work, tt * b_cin * 2u64)
+            }
+            let old_us = (std.perf.now_ns() - t0).to_f64() / (iters.to_f64() * 1000.0)
+            let t1 = std.perf.now_ns()
+            for _ in 0u64..iters {
+                let ib = iosurface_lock_checked(io_in, IOSURFACE_LOCK_RW, "bench in")?
+                bf16_to_fp16_transpose_active_ptr(std.ffi.Ptr.as_const(src_p), tt, b_cin, b_seq, tt, std.ffi.MutPtr.from_raw<u16>(ib.raw()))
+                iosurface_unlock_checked(io_in, IOSURFACE_LOCK_RW, "bench in")?
+                let ob = iosurface_lock_checked(io_out, IOSURFACE_LOCK_READ_ONLY, "bench out")?
+                fp16_to_bf16_transpose_active_ptr(std.ffi.Ptr.from_raw<u16>(ob.raw()), tt, b_cin, b_seq, dst_p)
+                iosurface_unlock_checked(io_out, IOSURFACE_LOCK_READ_ONLY, "bench out")?
+            }
+            let new_us = (std.perf.now_ns() - t1).to_f64() / (iters.to_f64() * 1000.0)
+            std.sys.Stdio.eprintln("[bench-ane-zerocopy] 2048x32 T=${tt}: old_6copy=${old_us} us new_2pass=${new_us} us speedup=${old_us / new_us}x")
+            assert new_us < old_us
+        }
+
+        // 4) Microbenchmark: vocab argmax scan (16384x32, B=2) copy+scan vs direct-ptr scan
+        let (vr, vsq) = (16384u64, 32u64); let vbytes = vr * vsq * 2u64
+        let vio = make_iosurface(vbytes)?; defer release_iosurface(vio)
+        let vb = iosurface_lock_checked(vio, IOSURFACE_LOCK_RW, "bench vocab")?
+        let vp16 = std.ffi.MutPtr.from_raw<u16>(vb.raw())
+        for i in 0u64..(vr * vsq) { vp16.write_at(i, f32_to_f16_bits(((i * 31u64) % 13u64).to_f32() - 6.0f32)) }
+        iosurface_unlock_checked(vio, IOSURFACE_LOCK_RW, "bench vocab")?
+        let v_scratch = Vec.filled<u16>(vr * vsq, 0u16)
+        let (bv0, bi0) = ([-1e30f32; 32], [0i32; 32]); let (bv1, bi1) = ([-1e30f32; 32], [0i32; 32])
+        let tv0 = std.perf.now_ns()
+        for _ in 0u64..40u64 {
+            let ob = iosurface_lock_checked(vio, IOSURFACE_LOCK_READ_ONLY, "v")?
+            let _ = AneSys.mem_copy_from_raw(mut v_scratch, ob, vbytes); iosurface_unlock_checked(vio, IOSURFACE_LOCK_READ_ONLY, "v")?
+            fp16_vocab_argmax_slice_merge(v_scratch, vr, vsq, 2u64, 0i32, mut bv0, mut bi0)
+        }
+        let vold_us = (std.perf.now_ns() - tv0).to_f64() / 40000.0
+        let tv1 = std.perf.now_ns()
+        for _ in 0u64..40u64 {
+            let ob = iosurface_lock_checked(vio, IOSURFACE_LOCK_READ_ONLY, "v")?
+            fp16_vocab_argmax_ptr_merge(std.ffi.Ptr.from_raw<u16>(ob.raw()), vr, vsq, 2u64, 0i32, mut bv1, mut bi1)
+            iosurface_unlock_checked(vio, IOSURFACE_LOCK_READ_ONLY, "v")?
+        }
+        let vnew_us = (std.perf.now_ns() - tv1).to_f64() / 40000.0
+        assert bv0[0u64] == bv1[0u64] && bi0[0u64] == bi1[0u64] && bv0[1u64] == bv1[1u64] && bi0[1u64] == bi1[1u64]
+        std.sys.Stdio.eprintln("[bench-ane-vocab-scan] 16384x32 B=2: copy_scan=${vold_us} us direct_ptr=${vnew_us} us speedup=${vold_us / vnew_us}x")
+    }
+}

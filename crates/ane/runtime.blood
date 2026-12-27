@@ -32,7 +32,7 @@ pub struct AneEventStep {
 }
 
 priv linear enum WorkerJob {
-    VocabArgmax { io_in: IoSurfaceHandle, parts: Vec<VocabPartData>, cin: u64, vocab_rows: u64, seq: u64, batch: u64, x_bf16: Vec<u16>, reply: std.sync.Sink<Result<Vec<i32>, AneError>> }
+    VocabArgmax { io_in: IoSurfaceHandle, parts: Vec<VocabPartData>, cin: u64, vocab_rows: u64, seq: u64, batch: u64, input_ready: bool, x_bf16: Vec<u16>, reply: std.sync.Sink<Result<Vec<i32>, AneError>> }
     LinearPacked { mdl: ObjcHandle, req: ObjcHandle, surfaces: SurfacePair, ib: u64, ob: u64, src_ptrs: Vec<std.ffi.Ptr<u8>>, dst_ptrs: Vec<std.ffi.MutPtr<u8>>, reply: std.sync.Sink<Result<u64, AneError>> }
     EvalDirect { mdl: ObjcHandle, req: ObjcHandle, reply: std.sync.Sink<Result<u64, AneError>> }
     EvalBf16 { mdl: ObjcHandle, req: ObjcHandle, surfaces: SurfacePair, cin: u64, cout: u64, seq: u64, tokens: u64, src_bf16: std.ffi.Ptr<u8>, dst_bf16: std.ffi.MutPtr<u8>, reply: std.sync.Sink<Result<u64, AneError>> }
@@ -100,6 +100,9 @@ pub fn AneEvalWaitHandle.wait(move h: AneEvalWaitHandle) -> u64 fails { AneError
 pub linear struct AneContext {
     pub classes: AneClasses, priv empty_opts: ObjcHandle, priv mtl_dev: ObjcHandle,
     priv pool: Shared<Mutex<SurfacePoolState>>, priv inflight: Shared<std.sync.Atomic<u64>>,
+    priv vocab_inflight: Shared<std.sync.Atomic<u64>>, priv last_vocab_surf: Shared<std.sync.Atomic<u64>>,
+    priv last_vocab_batch: Shared<std.sync.Atomic<u64>>, priv last_bf16_surf: Shared<std.sync.Atomic<u64>>,
+    priv last_bf16_tokens: Shared<std.sync.Atomic<u64>>,
     priv worker_tx: std.sync.Sink<WorkerJob>, priv worker_thread: std.sys.Thread<()>,
 }
 
@@ -115,13 +118,18 @@ priv fn iosurface_unlock_checked(surf: IoSurfaceHandle, flags: u32, label: str) 
     if AneSys.iosurface_unlock(surf, flags, .None) != 0i32 { fail .StageIoFailed { detail: "cannot unlock ${label}" } }
 }
 priv fn iosurface_write_u16(surf: IoSurfaceHandle, data: [u16], bytes: u64, label: str) needs { AneSys } fails { AneError } {
-    let base = iosurface_lock_checked(surf, IOSURFACE_LOCK_RW, label)?; let _ = AneSys.mem_copy_to_raw(base, data, bytes); iosurface_unlock_checked(surf, IOSURFACE_LOCK_RW, label)?
+    let base = iosurface_lock_checked(surf, IOSURFACE_LOCK_RW, label)?
+    let _ = AneSys.mem_copy_to_raw(base, data, bytes); iosurface_unlock_checked(surf, IOSURFACE_LOCK_RW, label)?
 }
-priv fn iosurface_read_u16(surf: IoSurfaceHandle, mut dst: [u16], bytes: u64, label: str) needs { AneSys } fails { AneError } {
-    let base = iosurface_lock_checked(surf, IOSURFACE_LOCK_READ_ONLY, label)?; let _ = AneSys.mem_copy_from_raw(mut dst, base, bytes); iosurface_unlock_checked(surf, IOSURFACE_LOCK_READ_ONLY, label)?
+priv fn iosurface_read_u16(surf: IoSurfaceHandle, mut data: [u16], bytes: u64, label: str) needs { AneSys } fails { AneError } {
+    let base = iosurface_lock_checked(surf, IOSURFACE_LOCK_READ_ONLY, label)?
+    let _ = AneSys.mem_copy_from_raw(mut data, base, bytes); iosurface_unlock_checked(surf, IOSURFACE_LOCK_READ_ONLY, label)?
 }
-priv fn iosurface_read_u16_unchecked(surf: IoSurfaceHandle, mut dst: [u16], bytes: u64) needs { AneSys } {
-    let _ = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_READ_ONLY, .None); let _ = AneSys.mem_copy_from_raw(mut dst, AneSys.iosurface_get_base_address(surf), bytes); let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+priv fn iosurface_read_u16_unchecked(surf: IoSurfaceHandle, mut data: [u16], bytes: u64) needs { AneSys } {
+    let _ = AneSys.iosurface_lock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
+    let base = AneSys.iosurface_get_base_address(surf)
+    if !base.is_null() { let _ = AneSys.mem_copy_from_raw(mut data, base, bytes) }
+    let _ = AneSys.iosurface_unlock(surf, IOSURFACE_LOCK_READ_ONLY, .None)
 }
 priv fn eval_ane_once(mdl: ObjcHandle, req: ObjcHandle, opts: ObjcHandle) needs { AneSys } fails { AneError } {
     let err: Option<ObjcHandle> = .None; if AneSys.ane_model_eval(mdl, QOS_USER_INTERACTIVE, opts, req, mut err) == 0u8 { fail .EvalFailed { detail: nserror_message(err) } }
@@ -152,8 +160,7 @@ priv fn merge_in_mil_argmax_buf(
 }
 
 priv fn scan_vocab_part_worker(
-    pt: VocabPartData, vocab_rows: u64, seq: u64, batch: u64,
-    mut raw_scratch: Vec<u16>, mut best_val: [f32], mut best_idx: [i32],
+    pt: VocabPartData, vocab_rows: u64, seq: u64, batch: u64, mut raw_scratch: Vec<u16>, mut best_val: [f32], mut best_idx: [i32],
 ) needs { AneSys } {
     if pt.in_mil_argmax {
         let n_elems = 3u64 * pt.n_chunks * seq
@@ -193,7 +200,7 @@ priv fn eval_linear_chunks_impl(mdl: ObjcHandle, req: ObjcHandle, surfaces: Surf
     eval_ns
 }
 
-// Caller owns the enclosing autorelease pool; grows scratch monotonically to avoid alternating-shape reallocations.
+// Worker-thread BF16 eval fallback for async event chains (uses 8x8 + 4x8 SIMD transposes).
 priv fn eval_bf16_impl(mdl: ObjcHandle, req: ObjcHandle, surfaces: SurfacePair, opts: ObjcHandle, cin: u64, cout: u64, seq: u64, tokens: u64, prev_tokens: u64, src_bf16: std.ffi.Ptr<u8>, dst_bf16: std.ffi.MutPtr<u8>, mut bf16_work: Vec<u16>, mut fp16_work: Vec<u16>) -> u64 needs { AneSys } fails { AneError } {
     let (in_elems, out_elems) = (cin * seq, cout * seq)
     let max_fp16 = if in_elems > out_elems { in_elems } else { out_elems }
@@ -209,18 +216,20 @@ priv fn eval_bf16_impl(mdl: ObjcHandle, req: ObjcHandle, surfaces: SurfacePair, 
     let _ = AneSys.mem_copy_to_raw(dst_bf16, bf16_work, tokens * cout * 2u64); eval_ns
 }
 
-/// Runs ONE shared-input norm+transpose + per-part ANE eval + immediate per-part CPU argmax
-/// entirely on the ANE worker thread, returning the final `Vec<i32>` token IDs!
+/// Runs per-part ANE vocab eval + immediate CPU argmax on the ANE worker thread.
+/// When `input_ready == true`, `io_in` was already norm+transposed zero-copy on the caller thread!
 priv fn run_vocab_argmax(
     io_in: IoSurfaceHandle, parts: [VocabPartData], opts: ObjcHandle,
-    cin: u64, vocab_rows: u64, seq: u64, batch: u64, prev_batch: u64, x_bf16: [u16],
+    cin: u64, vocab_rows: u64, seq: u64, batch: u64, prev_batch: u64, input_ready: bool, x_bf16: [u16],
     mut work_in_fp16: Vec<u16>, mut raw_scratch: Vec<u16>,
 ) -> Vec<i32> needs { AneSys } fails { AneError } {
     with_autorelease_pool() {
-        let in_elems = cin * seq
-        let eff_prev = if work_in_fp16.len() < in_elems { work_in_fp16 = Vec.filled<u16>(in_elems, 0u16); 0u64 } else { prev_batch }
-        bf16_to_fp16_norm_transpose_slice(x_bf16, batch, cin, seq, eff_prev, mut work_in_fp16)
-        iosurface_write_u16(io_in, work_in_fp16, in_elems * 2u64, "shared ANE vocab input")?
+        if !input_ready {
+            let in_elems = cin * seq
+            let eff_prev = if work_in_fp16.len() < in_elems { work_in_fp16 = Vec.filled<u16>(in_elems, 0u16); 0u64 } else { prev_batch }
+            bf16_to_fp16_norm_transpose_slice(x_bf16, batch, cin, seq, eff_prev, mut work_in_fp16)
+            iosurface_write_u16(io_in, work_in_fp16, in_elems * 2u64, "shared ANE vocab input")?
+        }
         let best_val: [f32; 32] = [-1e30f32; 32]; let best_idx: [i32; 32] = [0i32; 32]
         for pt in parts {
             eval_ane_once(pt.mdl, pt.req, opts)?
@@ -244,19 +253,25 @@ priv fn wait_shared_event(event: ObjcHandle, wait_val: u64) needs { AneSys } fai
     }
 }
 
+priv fn atomic_get(a: view Shared<std.sync.Atomic<u64>>) -> u64 { Shared.with(a) { x => x.load(.Acquire) } }
+priv fn atomic_set(a: view Shared<std.sync.Atomic<u64>>, v: u64) { Shared.with(a) { x => x.store(v, .Release) } }
+
 priv fn ane_worker_loop(
-    move rx: std.sync.Channel<WorkerJob>, move inflight: Shared<std.sync.Atomic<u64>>, opts: ObjcHandle,
+    move rx: std.sync.Channel<WorkerJob>, move inflight: Shared<std.sync.Atomic<u64>>,
+    move vocab_inflight: Shared<std.sync.Atomic<u64>>, move last_vocab_surf: Shared<std.sync.Atomic<u64>>,
+    move last_vocab_batch: Shared<std.sync.Atomic<u64>>, move last_bf16_surf: Shared<std.sync.Atomic<u64>>,
+    move last_bf16_tokens: Shared<std.sync.Atomic<u64>>, opts: ObjcHandle,
 ) needs { AneSys } {
-    let (last_vocab_surf, last_vocab_batch, last_bf16_surf, last_bf16_tokens) = (0u64, 0u64, 0u64, 0u64)
-    let vocab_fp16_work: Vec<u16> = []; let bf16_fp16_work: Vec<u16> = []; let bf16_work: Vec<u16> = []; let raw_scratch: Vec<u16> = []
+    let (vocab_fp16_work, bf16_fp16_work, bf16_work, raw_scratch): (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) = ([], [], [], [])
     loop {
         let job = rx.recv() catch { std.sync.ChannelClosed {} => break }
         match move job {
-            .VocabArgmax { io_in, parts, cin, vocab_rows, seq, batch, x_bf16, reply } => {
+            .VocabArgmax { io_in, parts, cin, vocab_rows, seq, batch, input_ready, x_bf16, reply } => {
                 let sid = io_in.raw_addr()
-                let prev = if sid == last_vocab_surf { last_vocab_batch } else { seq }
-                let res = try run_vocab_argmax(io_in, parts, opts, cin, vocab_rows, seq, batch, prev, x_bf16, mut vocab_fp16_work, mut raw_scratch)
-                last_vocab_surf = sid; last_vocab_batch = batch
+                let prev = if atomic_get(last_vocab_surf) == sid { atomic_get(last_vocab_batch) } else { seq }
+                let res = try run_vocab_argmax(io_in, parts, opts, cin, vocab_rows, seq, batch, prev, input_ready, x_bf16, mut vocab_fp16_work, mut raw_scratch)
+                atomic_set(last_vocab_surf, sid); atomic_set(last_vocab_batch, if res.is_ok() { batch } else { seq })
+                let _ = Shared.with(vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
                 finish_worker_job(inflight, move reply, move res)
             },
             .LinearPacked { mdl, req, surfaces, ib, ob, src_ptrs, dst_ptrs, reply } => {
@@ -269,9 +284,9 @@ priv fn ane_worker_loop(
             },
             .EvalBf16 { mdl, req, surfaces, cin, cout, seq, tokens, src_bf16, dst_bf16, reply } => {
                 let sid = surfaces.in_0.raw_addr()
-                let prev = if sid == last_bf16_surf { last_bf16_tokens } else { seq }
+                let prev = if atomic_get(last_bf16_surf) == sid { atomic_get(last_bf16_tokens) } else { seq }
                 let res = try { with_autorelease_pool() { eval_bf16_impl(mdl, req, surfaces, opts, cin, cout, seq, tokens, prev, src_bf16, dst_bf16, mut bf16_work, mut bf16_fp16_work)? }? }
-                last_bf16_surf = sid; last_bf16_tokens = tokens
+                atomic_set(last_bf16_surf, sid); atomic_set(last_bf16_tokens, if res.is_ok() { tokens } else { seq })
                 finish_worker_job(inflight, move reply, move res)
             },
             .EvalEventChain { event, steps, packed_src, packed_dst, reply } => {
@@ -292,9 +307,10 @@ priv fn ane_worker_loop(
                                 packed_idx = end_idx; ns
                             } else {
                                 let sid = st.surfaces.in_0.raw_addr()
-                                let prev = if sid == last_bf16_surf { last_bf16_tokens } else { st.seq }
+                                let prev = if atomic_get(last_bf16_surf) == sid { atomic_get(last_bf16_tokens) } else { st.seq }
                                 let ns = eval_bf16_impl(st.mdl, st.req, st.surfaces, opts, st.cin, st.cout, st.seq, st.tokens, prev, st.src_bf16, st.dst_bf16, mut bf16_work, mut bf16_fp16_work)?
-                                last_bf16_surf = sid; last_bf16_tokens = st.tokens; ns
+                                atomic_set(last_bf16_surf, sid); atomic_set(last_bf16_tokens, st.tokens)
+                                ns
                             }
                             total_ns += step_ns
                             AneSys.event_set_signaled_value(event, st.signal_val)
@@ -302,18 +318,28 @@ priv fn ane_worker_loop(
                         total_ns
                     }?
                 }
-                if chain_res is .Err(_) && final_sig > 0u64 { AneSys.event_set_signaled_value(event, final_sig) }
+                if chain_res is .Err(_) {
+                    atomic_set(last_bf16_surf, 0u64)
+                    if final_sig > 0u64 { AneSys.event_set_signaled_value(event, final_sig) }
+                }
                 finish_worker_job(inflight, move reply, move chain_res)
             },
             .Barrier { reply } => { let _ = reply.send(()); std.sync.Sink.release(move reply) },
             .Shutdown => break,
         }
     }
-    Shared.release_atomic(move inflight)
+    Shared.release_atomic(move inflight); Shared.release_atomic(move vocab_inflight)
+    Shared.release_atomic(move last_vocab_surf); Shared.release_atomic(move last_vocab_batch)
+    Shared.release_atomic(move last_bf16_surf); Shared.release_atomic(move last_bf16_tokens)
     std.sync.Channel.close_drain(move rx) { move item => drop_worker_job(move item) }
 }
 
-priv linear struct WorkerStart { rx: std.sync.Channel<WorkerJob>, inflight: Shared<std.sync.Atomic<u64>>, opts: ObjcHandle }
+priv linear struct WorkerStart {
+    rx: std.sync.Channel<WorkerJob>, inflight: Shared<std.sync.Atomic<u64>>,
+    vocab_inflight: Shared<std.sync.Atomic<u64>>, last_vocab_surf: Shared<std.sync.Atomic<u64>>,
+    last_vocab_batch: Shared<std.sync.Atomic<u64>>, last_bf16_surf: Shared<std.sync.Atomic<u64>>,
+    last_bf16_tokens: Shared<std.sync.Atomic<u64>>, opts: ObjcHandle,
+}
 
 // ---------------- AneContext Lifecycle & Surface Pool ----------------
 
@@ -329,24 +355,40 @@ pub fn AneContext.init_with_metal_device(mtl_dev_in: ObjcHandle) -> AneContext n
     let mtl_dev = if mtl_dev_in.raw_addr() != 0u64 { AneSys.objc_retain(mtl_dev_in) } else { mtl_dev_in }
     let pool = Shared.new_mutex(SurfacePoolState { slots: Vec.with_capacity<PoolSlot>(ANE_SURFACE_POOL_MAX) })
     let inflight = Shared.new_atomic<u64>(0u64)
+    let vocab_inflight = Shared.new_atomic<u64>(0u64)
+    let last_vocab_surf = Shared.new_atomic<u64>(0u64)
+    let last_vocab_batch = Shared.new_atomic<u64>(0u64)
+    let last_bf16_surf = Shared.new_atomic<u64>(0u64)
+    let last_bf16_tokens = Shared.new_atomic<u64>(0u64)
     let work_ch = std.sync.Channel.unbounded<WorkerJob>(); let worker_tx = work_ch.sink()
-    let start = WorkerStart { rx: move work_ch, inflight: Shared.share(inflight), opts: empty_opts }
+    let start = WorkerStart {
+        rx: move work_ch, inflight: Shared.share(inflight), vocab_inflight: Shared.share(vocab_inflight),
+        last_vocab_surf: Shared.share(last_vocab_surf), last_vocab_batch: Shared.share(last_vocab_batch),
+        last_bf16_surf: Shared.share(last_bf16_surf), last_bf16_tokens: Shared.share(last_bf16_tokens), opts: empty_opts,
+    }
     let worker_thread = match std.sys.Thread.spawn(move start, std.sys.Thread.Options { name: .Some("qwen4.ane.exec") }, { move st =>
-        let WorkerStart { rx, inflight: inf, opts } = move st; ane_worker_loop(move rx, move inf, opts)
+        let WorkerStart { rx, inflight: inf, vocab_inflight: vinf, last_vocab_surf: lvs, last_vocab_batch: lvb, last_bf16_surf: lbs, last_bf16_tokens: lbt, opts } = move st
+        ane_worker_loop(move rx, move inf, move vinf, move lvs, move lvb, move lbs, move lbt, opts)
     }) {
         .Ok(th) => th,
         .Err(err) => {
             let std.sys.Thread.SpawnError { arg, error } = move err
-            let WorkerStart { rx, inflight: inf_w, opts: _ } = move arg
+            let WorkerStart { rx, inflight: inf_w, vocab_inflight: vinf_w, last_vocab_surf: lvs_w, last_vocab_batch: lvb_w, last_bf16_surf: lbs_w, last_bf16_tokens: lbt_w, opts: _ } = move arg
             std.sync.Channel.close_drain(move rx) { move item => drop_worker_job(move item) }
-            Shared.release_atomic(move inf_w); std.sync.Sink.release(move worker_tx)
-            Shared.release_atomic(move inflight); Shared.release_mutex(move pool)
+            Shared.release_atomic(move inf_w); Shared.release_atomic(move vinf_w)
+            Shared.release_atomic(move lvs_w); Shared.release_atomic(move lvb_w)
+            Shared.release_atomic(move lbs_w); Shared.release_atomic(move lbt_w)
+            std.sync.Sink.release(move worker_tx)
+            Shared.release_atomic(move inflight); Shared.release_atomic(move vocab_inflight)
+            Shared.release_atomic(move last_vocab_surf); Shared.release_atomic(move last_vocab_batch)
+            Shared.release_atomic(move last_bf16_surf); Shared.release_atomic(move last_bf16_tokens)
+            Shared.release_mutex(move pool)
             if mtl_dev.raw_addr() != 0u64 { AneSys.objc_release(mtl_dev) }
             AneSys.objc_release(empty_opts)
             fail .WorkerFailed { detail: "failed to spawn ANE worker thread: ${error.kind}" }
         },
     }
-    AneContext { classes, empty_opts, mtl_dev, pool, inflight, worker_tx, worker_thread }
+    AneContext { classes, empty_opts, mtl_dev, pool, inflight, vocab_inflight, last_vocab_surf, last_vocab_batch, last_bf16_surf, last_bf16_tokens, worker_tx, worker_thread }
 }
 
 pub fn AneContext.barrier(ctx: AneContext) {
@@ -370,10 +412,13 @@ priv fn release_surface_pair(s: SurfacePair) needs { AneSys } {
 }
 
 pub fn AneContext.close(move ctx: AneContext) needs { AneSys } {
-    let AneContext { classes: _, empty_opts, mtl_dev, pool, inflight, worker_tx, worker_thread } = move ctx
+    let AneContext { classes: _, empty_opts, mtl_dev, pool, inflight, vocab_inflight, last_vocab_surf, last_vocab_batch, last_bf16_surf, last_bf16_tokens, worker_tx, worker_thread } = move ctx
     let _ = send_worker_job(worker_tx, WorkerJob.Shutdown)
     std.sync.Sink.release(move worker_tx); std.sys.Thread.join(move worker_thread)
-    Shared.release_atomic(move inflight); AneSys.objc_release(empty_opts)
+    Shared.release_atomic(move inflight); Shared.release_atomic(move vocab_inflight)
+    Shared.release_atomic(move last_vocab_surf); Shared.release_atomic(move last_vocab_batch)
+    Shared.release_atomic(move last_bf16_surf); Shared.release_atomic(move last_bf16_tokens)
+    AneSys.objc_release(empty_opts)
     Shared.with_mutex(pool) { mut st =>
         for i in 0u64..st.slots.len() {
             if st.slots[i].in_use { release_surface_pair(st.slots[i].surfaces); st.slots[i].in_use = false; st.slots[i].refcount = 0u64 }
@@ -610,7 +655,24 @@ pub fn AneSharedExpertLut4.build_from_f16(
 pub fn AneSharedExpertLut4.surfaces(se: AneSharedExpertLut4) -> SurfacePair { se.inner.surfaces }
 pub fn AneSharedExpertLut4.eval_direct_async(ctx: AneContext, se: AneSharedExpertLut4) -> AneEvalWaitHandle fails { AneError } { AneLinear.eval_direct_async(ctx, se.inner)? }
 pub fn AneSharedExpertLut4.eval_bf16_async(ctx: AneContext, se: AneSharedExpertLut4, src_bf16: std.ffi.Ptr<u16>, dst_bf16: std.ffi.MutPtr<u16>, tokens: u64) -> AneEvalWaitHandle needs { std.Unsafe } fails { AneError } { AneLinear.eval_bf16_async(ctx, se.inner, src_bf16, dst_bf16, tokens)? }
-pub fn AneSharedExpertLut4.eval_bf16(ctx: AneContext, se: AneSharedExpertLut4, src_bf16: std.ffi.Ptr<u16>, dst_bf16: std.ffi.MutPtr<u16>, tokens: u64) -> u64 needs { std.Unsafe } fails { AneError } { AneEvalWaitHandle.wait(move AneLinear.eval_bf16_async(ctx, se.inner, src_bf16, dst_bf16, tokens)?)? }
+/// Zero-copy direct locked-IOSurface synchronous BF16 evaluation (eliminates 4 of 6 copies:
+/// 0 `bf16_work`, 0 `fp16_work`, 0 `iosurface_write_u16`, 0 `iosurface_read_u16`).
+pub fn AneLinear.eval_bf16_direct(ctx: AneContext, lin: AneLinear, src_bf16: std.ffi.Ptr<u16>, dst_bf16: std.ffi.MutPtr<u16>, tokens: u64) -> u64 needs { AneSys, std.Unsafe } fails { AneError } {
+    if tokens == 0u64 || tokens > lin.seq || src_bf16.is_null() || dst_bf16.is_null() { fail .InvalidArgs { detail: "AneLinear.eval_bf16_direct invalid args" } }
+    if atomic_get(ctx.inflight) > 0u64 { AneContext.barrier(ctx) }
+    let sid = lin.surfaces.in_0.raw_addr()
+    let prev = if atomic_get(ctx.last_bf16_surf) == sid { atomic_get(ctx.last_bf16_tokens) } else { lin.seq }
+    let in_base = iosurface_lock_checked(lin.surfaces.in_0, IOSURFACE_LOCK_RW, "ANE decode input")?
+    bf16_to_fp16_transpose_active_ptr(src_bf16, tokens, lin.cin, lin.seq, prev, std.ffi.MutPtr.from_raw<u16>(in_base.raw()))
+    iosurface_unlock_checked(lin.surfaces.in_0, IOSURFACE_LOCK_RW, "ANE decode input")?
+    atomic_set(ctx.last_bf16_surf, sid); atomic_set(ctx.last_bf16_tokens, tokens)
+    let eval_ns = AneEvalWaitHandle.wait(move AneLinear.eval_direct_async(ctx, lin)?)?
+    let out_base = iosurface_lock_checked(lin.surfaces.out_0, IOSURFACE_LOCK_READ_ONLY, "ANE decode output")?
+    fp16_to_bf16_transpose_active_ptr(std.ffi.Ptr.from_raw<u16>(out_base.raw()), tokens, lin.cout, lin.seq, dst_bf16)
+    iosurface_unlock_checked(lin.surfaces.out_0, IOSURFACE_LOCK_READ_ONLY, "ANE decode output")?
+    eval_ns
+}
+pub fn AneSharedExpertLut4.eval_bf16(ctx: AneContext, se: AneSharedExpertLut4, src_bf16: std.ffi.Ptr<u16>, dst_bf16: std.ffi.MutPtr<u16>, tokens: u64) -> u64 needs { AneSys, std.Unsafe } fails { AneError } { AneLinear.eval_bf16_direct(ctx, se.inner, src_bf16, dst_bf16, tokens)? }
 pub fn AneSharedExpertLut4.close(ctx: AneContext, move se: AneSharedExpertLut4) needs { AneSys } { AneLinear.close(ctx, move se.inner) }
 
 pub fn AneSharedExpertLut4.make_event_step(
@@ -833,16 +895,42 @@ test "vocab overlap holds a busy ring but resets on drain" {
     q.force = true; assert q.select(false, false)
 }
 
-pub fn AneVocabLut4.argmax_ptr_async(ctx: AneContext, vocab: AneVocabLut4, x_ptr: std.ffi.Ptr<u16>, batch: u64) -> AneVocabWaitHandle needs { std.Unsafe } fails { AneError } {
+pub fn AneVocabLut4.argmax_ptr_async(ctx: AneContext, vocab: AneVocabLut4, x_ptr: std.ffi.Ptr<u16>, batch: u64) -> AneVocabWaitHandle needs { AneSys, std.Unsafe } fails { AneError } {
     if batch == 0u64 || batch > vocab.seq || x_ptr.is_null() { fail .InvalidArgs { detail: "AneVocabLut4.argmax_ptr_async invalid args" } }
-    let n_elems = batch * vocab.cin
-    let x_bf16 = Vec.with_capacity<u16>(n_elems)
-    for i in 0u64..n_elems { x_bf16.push(x_ptr.read_at(i)) }
+    let prev_vinf = Shared.with(ctx.vocab_inflight) { a => a.fetch_add(1u64, .AcqRel) }
+    let (input_ready, x_bf16): (bool, Vec<u16>) = if prev_vinf == 0u64 {
+        let sid = vocab.io_in.raw_addr()
+        let prev_b = if atomic_get(ctx.last_vocab_surf) == sid { atomic_get(ctx.last_vocab_batch) } else { vocab.seq }
+        let locked = try iosurface_lock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
+        match locked {
+            .Ok(in_base) => {
+                bf16_to_fp16_norm_transpose_ptr(x_ptr, batch, vocab.cin, vocab.seq, prev_b, std.ffi.MutPtr.from_raw<u16>(in_base.raw()))
+                let unlocked = try iosurface_unlock_checked(vocab.io_in, IOSURFACE_LOCK_RW, "shared ANE vocab input")
+                if unlocked is .Err(e) {
+                    let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
+                    fail e
+                }
+                atomic_set(ctx.last_vocab_surf, sid); atomic_set(ctx.last_vocab_batch, batch)
+                (true, [])
+            },
+            .Err(e) => {
+                let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }
+                fail e
+            },
+        }
+    } else {
+        let n_elems = batch * vocab.cin
+        let buf = Vec.filled<u16>(n_elems, 0u16)
+        let _ = AneSys.mem_copy_from_const_raw(mut buf, std.ffi.Ptr.from_raw<u8>(x_ptr.raw()), n_elems * 2u64)
+        (false, move buf)
+    }
     let ch = std.sync.Channel.new<Result<Vec<i32>, AneError>>(1u64); let tx = ch.sink()
-    AneVocabWaitHandle {
-        rx: enqueue_worker_job(ctx, move ch, WorkerJob.VocabArgmax {
-            io_in: vocab.io_in, parts: std.slice.to_vec(vocab.parts), cin: vocab.cin, vocab_rows: vocab.vocab_rows, seq: vocab.seq, batch, x_bf16: move x_bf16, reply: move tx,
-        }, "AneVocabLut4 job")?,
+    let enq = try enqueue_worker_job(ctx, move ch, WorkerJob.VocabArgmax {
+        io_in: vocab.io_in, parts: std.slice.to_vec(vocab.parts), cin: vocab.cin, vocab_rows: vocab.vocab_rows, seq: vocab.seq, batch, input_ready, x_bf16: move x_bf16, reply: move tx,
+    }, "AneVocabLut4 job")
+    match move enq {
+        .Ok(rx) => AneVocabWaitHandle { rx: move rx },
+        .Err(e) => { let _ = Shared.with(ctx.vocab_inflight) { a => a.fetch_sub(1u64, .Release) }; fail e },
     }
 }
 
