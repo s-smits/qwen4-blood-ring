@@ -14,6 +14,7 @@ pub struct SurfacePair {
 
 priv struct PoolSlot {
     in_use: bool
+    bank: u64
     cin: u64
     cout: u64
     seq: u64
@@ -38,16 +39,24 @@ priv struct VocabPartData {
     chunk_w: [u64; 16]
 }
 
-/// One GPU↔ANE decode synchronization step inside a single unbroken `MTLCommandBuffer`.
+pub const ANE_EVENT_KIND_BF16: u8 = 0u8
+pub const ANE_EVENT_KIND_DIRECT: u8 = 1u8
+pub const ANE_EVENT_KIND_DIRECT2: u8 = 2u8
+pub const ANE_EVENT_KIND_PACKED: u8 = 3u8
+
+/// One GPU↔ANE synchronization step inside a single unbroken `MTLCommandBuffer`.
 @derive(Copy)
 pub struct AneEventStep {
+    pub kind: u8 = 0u8
     pub mdl: ObjcHandle
     pub req: ObjcHandle
+    pub req_1: ObjcHandle = ObjcHandle.zero()
     pub surfaces: SurfacePair
     pub cin: u64
     pub cout: u64
     pub seq: u64
     pub tokens: u64
+    pub chunks: u64 = 1u64
     pub src_bf16: std.ffi.Ptr<u8>
     pub dst_bf16: std.ffi.MutPtr<u8>
     pub wait_val: u64
@@ -95,6 +104,8 @@ priv linear enum WorkerJob {
     EvalEventChain {
         event: ObjcHandle
         steps: Vec<AneEventStep>
+        packed_src: Vec<std.ffi.Ptr<u8>>
+        packed_dst: Vec<std.ffi.MutPtr<u8>>
         reply: std.sync.Sink<Result<u64, AneError>>
     }
     Barrier {
@@ -439,34 +450,59 @@ priv fn ane_worker_loop(
                 last_bf16_surf = surf_id; last_bf16_tokens = tokens
                 finish_worker_job(inflight, move reply, move res)
             },
-            .EvalEventChain { event, steps, reply } => {
+            .EvalEventChain { event, steps, packed_src, packed_dst, reply } => {
                 let total_ns: u64 = 0u64
                 let final_sig: u64 = if steps.is_empty() { 0u64 } else { steps[steps.len() - 1u64].signal_val }
+                let packed_idx: u64 = 0u64
                 let chain_res = try {
-                    for i in 0u64..steps.len() {
-                        let st = steps[i]
-                        let deadline = std.perf.now_ns() + 5_000_000_000u64
-                        let spins: u32 = 0u32
-                        while AneSys.event_signaled_value(event) < st.wait_val {
-                            spins += 1u32
-                            if (spins & 63u32) == 0u32 {
-                                if std.perf.now_ns() >= deadline {
-                                    fail AneError.WorkerFailed { detail: "MTLSharedEvent wait timeout in ANE decode chain" }
+                    with_autorelease_pool() {
+                        for i in 0u64..steps.len() {
+                            let st = steps[i]
+                            let deadline = std.perf.now_ns() + 5_000_000_000u64
+                            let spins: u32 = 0u32
+                            while AneSys.event_signaled_value(event) < st.wait_val {
+                                spins += 1u32
+                                if (spins & 255u32) == 0u32 {
+                                    if std.perf.now_ns() >= deadline {
+                                        fail AneError.WorkerFailed { detail: "MTLSharedEvent wait timeout in ANE chain" }
+                                    }
+                                    let _ = AneSys.sched_yield()
                                 }
-                                let _ = AneSys.sched_yield()
                             }
+                            let step_ns = if st.kind == ANE_EVENT_KIND_DIRECT {
+                                let t0 = std.perf.now_ns()
+                                eval_ane_once(st.mdl, st.req, opts)?
+                                std.perf.now_ns() - t0
+                            } else if st.kind == ANE_EVENT_KIND_DIRECT2 {
+                                let t0 = std.perf.now_ns()
+                                eval_ane_once(st.mdl, st.req, opts)?
+                                eval_ane_once(st.mdl, st.req_1, opts)?
+                                std.perf.now_ns() - t0
+                            } else if st.kind == ANE_EVENT_KIND_PACKED {
+                                let ib = st.cin * st.seq * 2u64
+                                let ob = st.cout * st.seq * 2u64
+                                let end_idx = packed_idx + st.chunks
+                                let ev_ns = eval_linear_chunks_impl(
+                                    st.mdl, st.req, st.surfaces, opts, ib, ob,
+                                    packed_src[packed_idx..end_idx], packed_dst[packed_idx..end_idx],
+                                )?
+                                packed_idx = end_idx
+                                ev_ns
+                            } else {
+                                let surf_id = st.surfaces.in_0.raw_addr()
+                                let prev_tokens = if surf_id == last_bf16_surf { last_bf16_tokens } else { st.seq }
+                                let ns = eval_bf16_impl(
+                                    st.mdl, st.req, st.surfaces, opts, st.cin, st.cout, st.seq, st.tokens,
+                                    prev_tokens, st.src_bf16, st.dst_bf16, mut bf16_work, mut work_in_fp16,
+                                )?
+                                last_bf16_surf = surf_id; last_bf16_tokens = st.tokens
+                                ns
+                            }
+                            total_ns += step_ns
+                            AneSys.event_set_signaled_value(event, st.signal_val)
                         }
-                        let surf_id = st.surfaces.in_0.raw_addr()
-                        let prev_tokens = if surf_id == last_bf16_surf { last_bf16_tokens } else { st.seq }
-                        let step_ns = eval_bf16_impl(
-                            st.mdl, st.req, st.surfaces, opts, st.cin, st.cout, st.seq, st.tokens,
-                            prev_tokens, st.src_bf16, st.dst_bf16, mut bf16_work, mut work_in_fp16,
-                        )?
-                        last_bf16_surf = surf_id; last_bf16_tokens = st.tokens
-                        total_ns += step_ns
-                        AneSys.event_set_signaled_value(event, st.signal_val)
-                    }
-                    total_ns
+                        total_ns
+                    }?
                 }
                 if chain_res is .Err(_) && final_sig > 0u64 { AneSys.event_set_signaled_value(event, final_sig) }
                 finish_worker_job(inflight, move reply, move chain_res)
@@ -575,9 +611,9 @@ pub fn AneContext.close(move ctx: AneContext) needs { AneSys } {
     if mtl_dev.raw_addr() != 0u64 { AneSys.objc_release(mtl_dev) }
 }
 
-priv fn pool_find_slot(mut st: SurfacePoolState, cin: u64, cout: u64, seq: u64) -> Option<(u64, SurfacePair)> {
+priv fn pool_find_slot(mut st: SurfacePoolState, bank: u64, cin: u64, cout: u64, seq: u64) -> Option<(u64, SurfacePair)> {
     for i in 0u64..st.slots.len() {
-        if st.slots[i].in_use && st.slots[i].cin == cin && st.slots[i].cout == cout && st.slots[i].seq == seq {
+        if st.slots[i].in_use && st.slots[i].bank == bank && st.slots[i].cin == cin && st.slots[i].cout == cout && st.slots[i].seq == seq {
             st.slots[i].refcount += 1u64
             return .Some((i, st.slots[i].surfaces))
         }
@@ -585,10 +621,10 @@ priv fn pool_find_slot(mut st: SurfacePoolState, cin: u64, cout: u64, seq: u64) 
     .None
 }
 
-priv fn pool_acquire(
-    pool: view Shared<Mutex<SurfacePoolState>>, mtl_dev: ObjcHandle, cin: u64, cout: u64, seq: u64,
+priv fn pool_acquire_bank(
+    pool: view Shared<Mutex<SurfacePoolState>>, mtl_dev: ObjcHandle, bank: u64, cin: u64, cout: u64, seq: u64,
 ) -> (u64, SurfacePair) needs { AneSys, std.Unsafe } fails { AneError } {
-    let hit = Shared.with_mutex(pool) { mut st => pool_find_slot(mut st, cin, cout, seq) }
+    let hit = Shared.with_mutex(pool) { mut st => pool_find_slot(mut st, bank, cin, cout, seq) }
     if hit is .Some(pair) {
         return pair
     }
@@ -606,10 +642,10 @@ priv fn pool_acquire(
     }
 
     let committed = Shared.with_mutex(pool) { mut st =>
-        if pool_find_slot(mut st, cin, cout, seq) is .Some((idx, surf)) {
+        if pool_find_slot(mut st, bank, cin, cout, seq) is .Some((idx, surf)) {
             return (true, idx, surf)
         }
-        let slot = PoolSlot { in_use: true, cin, cout, seq, refcount: 1u64, surfaces: fresh }
+        let slot = PoolSlot { in_use: true, bank, cin, cout, seq, refcount: 1u64, surfaces: fresh }
         for i in 0u64..st.slots.len() {
             if !st.slots[i].in_use { st.slots[i] = slot; return (false, i, fresh) }
         }
@@ -619,6 +655,12 @@ priv fn pool_acquire(
     }
     if committed.0 { release_surface_pair(fresh) }
     (committed.1, committed.2)
+}
+
+priv fn pool_acquire(
+    pool: view Shared<Mutex<SurfacePoolState>>, mtl_dev: ObjcHandle, cin: u64, cout: u64, seq: u64,
+) -> (u64, SurfacePair) needs { AneSys, std.Unsafe } fails { AneError } {
+    pool_acquire_bank(pool, mtl_dev, 0u64, cin, cout, seq)?
 }
 
 priv fn pool_release(pool: view Shared<Mutex<SurfacePoolState>>, slot_idx: u64) needs { AneSys } {
@@ -683,19 +725,12 @@ priv fn compile_and_load_ane_model(
         }
         let hex_id = nsstring_to_str(hex_ns)?
 
-        let blood_stage = std.path.join("/tmp/qwen4_blood_ane", hex_id)
-        stage_dir_write(blood_stage, mil_bytes, weight_blob)?
-        defer remove_dir_quiet(blood_stage)
-
-        let ns_stage: Option<str> = match ns_temp_dir() {
-            .Some(ntd) => {
-                let p = std.path.join(ntd, hex_id)
-                if p == blood_stage { .None } else { .Some(p) }
-            },
-            .None => .None,
+        let stage_dir = match ns_temp_dir() {
+            .Some(ntd) => std.path.join(ntd, hex_id),
+            .None => std.path.join("/tmp/qwen4_blood_ane", hex_id),
         }
-        if ns_stage is .Some(nst) { stage_dir_write(nst, mil_bytes, weight_blob)? }
-        defer { if ns_stage is .Some(nst) { remove_dir_quiet(nst) } }
+        stage_dir_write(stage_dir, mil_bytes, weight_blob)?
+        defer remove_dir_quiet(stage_dir)
 
         let opts = make_empty_nsdict()?
         let err_c: Option<ObjcHandle> = .None
@@ -748,17 +783,59 @@ priv fn unload_and_release_model(mdl: ObjcHandle) needs { AneSys } {
     }
 }
 
-priv fn build_pooled_linear_from_mil(
-    ctx: AneContext, cin: u64, cout: u64, seq: u64, mil: str, blob: [u8],
-) -> AneLinear needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
-    let mdl = compile_and_load_ane_model(ctx.classes, mil, blob)?
+pub fn compile_ane_model_handle(
+    classes: AneClasses, mil_text: str, weight_blob: [u8],
+) -> ObjcHandle needs { AneSys, std.sys.Fs } fails { AneError } {
+    compile_and_load_ane_model(classes, mil_text, weight_blob)?
+}
+
+pub fn release_ane_model_handle(mdl: ObjcHandle) needs { AneSys } {
+    unload_and_release_model(mdl)
+}
+
+priv fn bind_pooled_linear_from_handle(
+    ctx: AneContext, cin: u64, cout: u64, seq: u64, mdl: ObjcHandle,
+) -> AneLinear needs { AneSys, std.Unsafe } fails { AneError } {
     let (pool_slot, surfaces) = pool_acquire(ctx.pool, ctx.mtl_dev, cin, cout, seq) catch {
         e => { unload_and_release_model(mdl); fail e }
     }
     let req_0 = build_mapped_io_request(ctx.classes, mdl, surfaces.in_0, [surfaces.out_0]) catch {
         e => { pool_release(ctx.pool, pool_slot); unload_and_release_model(mdl); fail e }
     }
-    AneLinear { mdl, req_0, pool_slot, surfaces, cin, cout, seq }
+    let req_1: Option<ObjcHandle> = .None
+    let pool_slot_1: Option<u64> = .None
+    let surfaces_1: Option<SurfacePair> = .None
+    if seq >= 256u64 && ctx.mtl_dev.raw_addr() != 0u64 {
+        if (try pool_acquire_bank(ctx.pool, ctx.mtl_dev, 1u64, cin, cout, seq)) is .Ok((slot1, s1)) {
+            if (try build_mapped_io_request(ctx.classes, mdl, s1.in_0, [s1.out_0])) is .Ok(r1) {
+                req_1 = .Some(r1)
+                pool_slot_1 = .Some(slot1)
+                surfaces_1 = .Some(s1)
+            } else {
+                pool_release(ctx.pool, slot1)
+            }
+        }
+    }
+    AneLinear { mdl, req_0, req_1, pool_slot, pool_slot_1, surfaces, surfaces_1, cin, cout, seq }
+}
+
+priv fn build_pooled_linear_from_mil(
+    ctx: AneContext, cin: u64, cout: u64, seq: u64, mil: str, blob: [u8],
+) -> AneLinear needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
+    let mdl = compile_and_load_ane_model(ctx.classes, mil, blob)?
+    bind_pooled_linear_from_handle(ctx, cin, cout, seq, mdl)?
+}
+
+pub fn AneLinear.from_compiled(
+    ctx: AneContext, cin: u64, cout: u64, seq: u64, mdl: ObjcHandle,
+) -> AneLinear needs { AneSys, std.Unsafe } fails { AneError } {
+    bind_pooled_linear_from_handle(ctx, cin, cout, seq, mdl)?
+}
+
+pub fn AneSharedExpert.from_compiled(
+    ctx: AneContext, cin: u64, ch: u64, seq: u64, mdl: ObjcHandle,
+) -> AneSharedExpert needs { AneSys, std.Unsafe } fails { AneError } {
+    AneSharedExpert { inner: bind_pooled_linear_from_handle(ctx, cin, cin, seq, mdl)?, cin, ch, seq }
 }
 
 // ---------------- AneLinear (in_proj_qkv / q_proj S=256) ----------------
@@ -766,8 +843,11 @@ priv fn build_pooled_linear_from_mil(
 pub struct AneLinear {
     priv mdl: ObjcHandle
     priv req_0: ObjcHandle
+    priv req_1: Option<ObjcHandle> = .None
     priv pool_slot: u64
+    priv pool_slot_1: Option<u64> = .None
     priv surfaces: SurfacePair
+    priv surfaces_1: Option<SurfacePair> = .None
     pub cin: u64
     pub cout: u64
     pub seq: u64
@@ -831,6 +911,36 @@ pub fn AneLinear.eval_packed_async(
 }
 
 pub fn AneLinear.surfaces(lin: AneLinear) -> SurfacePair { lin.surfaces }
+pub fn AneLinear.surfaces_bank1(lin: AneLinear) -> Option<SurfacePair> { lin.surfaces_1 }
+
+pub fn AneLinear.make_direct_event_step(lin: AneLinear, wait_val: u64, signal_val: u64) -> AneEventStep needs { std.Unsafe } {
+    AneEventStep {
+        kind: ANE_EVENT_KIND_DIRECT, mdl: lin.mdl, req: lin.req_0, req_1: ObjcHandle.zero(),
+        surfaces: lin.surfaces, cin: lin.cin, cout: lin.cout, seq: lin.seq, tokens: lin.seq, chunks: 1u64,
+        src_bf16: std.ffi.Ptr.from_raw<u8>(0u64), dst_bf16: std.ffi.MutPtr.from_raw<u8>(0u64),
+        wait_val, signal_val,
+    }
+}
+
+pub fn AneLinear.make_direct2_event_step(lin: AneLinear, wait_val: u64, signal_val: u64) -> AneEventStep needs { std.Unsafe } fails { AneError } {
+    let .Some(r1) = lin.req_1 else { fail .InvalidArgs { detail: "AneLinear missing bank-1 mapped request" } }
+    AneEventStep {
+        kind: ANE_EVENT_KIND_DIRECT2, mdl: lin.mdl, req: lin.req_0, req_1: r1,
+        surfaces: lin.surfaces, cin: lin.cin, cout: lin.cout, seq: lin.seq, tokens: lin.seq * 2u64, chunks: 2u64,
+        src_bf16: std.ffi.Ptr.from_raw<u8>(0u64), dst_bf16: std.ffi.MutPtr.from_raw<u8>(0u64),
+        wait_val, signal_val,
+    }
+}
+
+pub fn AneLinear.make_packed_event_step(
+    lin: AneLinear, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>, chunks: u64, wait_val: u64, signal_val: u64,
+) -> AneEventStep {
+    AneEventStep {
+        kind: ANE_EVENT_KIND_PACKED, mdl: lin.mdl, req: lin.req_0, req_1: ObjcHandle.zero(),
+        surfaces: lin.surfaces, cin: lin.cin, cout: lin.cout, seq: lin.seq, tokens: chunks * lin.seq, chunks,
+        src_bf16: src, dst_bf16: dst, wait_val, signal_val,
+    }
+}
 
 pub fn AneLinear.eval_direct_async(ctx: AneContext, lin: AneLinear) -> AneEvalWaitHandle fails { AneError } {
     let ch = std.sync.Channel.new<Result<u64, AneError>>(1u64)
@@ -863,8 +973,10 @@ pub fn AneLinear.eval_bf16_async(
 
 pub fn AneLinear.close(ctx: AneContext, move lin: AneLinear) needs { AneSys } {
     AneContext.barrier(ctx)
+    if lin.req_1 is .Some(r1) { AneSys.objc_release(r1) }
     AneSys.objc_release(lin.req_0)
     unload_and_release_model(lin.mdl)
+    if lin.pool_slot_1 is .Some(s1) { pool_release(ctx.pool, s1) }
     pool_release(ctx.pool, lin.pool_slot)
 }
 
@@ -904,6 +1016,21 @@ pub fn AneSharedExpert.eval_packed_async(
 }
 
 pub fn AneSharedExpert.surfaces(se: AneSharedExpert) -> SurfacePair { se.inner.surfaces }
+pub fn AneSharedExpert.surfaces_bank1(se: AneSharedExpert) -> Option<SurfacePair> { se.inner.surfaces_1 }
+
+pub fn AneSharedExpert.make_direct_event_step(se: AneSharedExpert, wait_val: u64, signal_val: u64) -> AneEventStep needs { std.Unsafe } {
+    AneLinear.make_direct_event_step(se.inner, wait_val, signal_val)
+}
+
+pub fn AneSharedExpert.make_direct2_event_step(se: AneSharedExpert, wait_val: u64, signal_val: u64) -> AneEventStep needs { std.Unsafe } fails { AneError } {
+    AneLinear.make_direct2_event_step(se.inner, wait_val, signal_val)?
+}
+
+pub fn AneSharedExpert.make_packed_event_step(
+    se: AneSharedExpert, src: std.ffi.Ptr<u8>, dst: std.ffi.MutPtr<u8>, chunks: u64, wait_val: u64, signal_val: u64,
+) -> AneEventStep {
+    AneLinear.make_packed_event_step(se.inner, src, dst, chunks, wait_val, signal_val)
+}
 
 pub fn AneSharedExpert.eval_direct_async(ctx: AneContext, se: AneSharedExpert) -> AneEvalWaitHandle fails { AneError } {
     AneLinear.eval_direct_async(ctx, se.inner)?
@@ -968,11 +1095,25 @@ pub fn AneContext.submit_event_chain(
     ctx: AneContext, event_raw: u64, move steps: Vec<AneEventStep>,
 ) -> AneEvalWaitHandle needs { std.Unsafe } fails { AneError } {
     if event_raw == 0u64 { fail .InvalidArgs { detail: "submit_event_chain requires non-null MTLSharedEvent" } }
+    let packed_src: Vec<std.ffi.Ptr<u8>> = []
+    let packed_dst: Vec<std.ffi.MutPtr<u8>> = []
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        if st.kind == ANE_EVENT_KIND_PACKED {
+            let ib = st.cin * st.seq * 2u64
+            let ob = st.cout * st.seq * 2u64
+            for c in 0u64..st.chunks {
+                packed_src.push(st.src_bf16.byte_add(c * ib))
+                packed_dst.push(st.dst_bf16.byte_add(c * ob))
+            }
+        }
+    }
     let ch = std.sync.Channel.unbounded<Result<u64, AneError>>()
     let tx = ch.sink()
     AneEvalWaitHandle {
         rx: enqueue_worker_job(ctx, move ch, WorkerJob.EvalEventChain {
-            event: ObjcHandle.from_raw(event_raw), steps: move steps, reply: move tx,
+            event: ObjcHandle.from_raw(event_raw), steps: move steps,
+            packed_src: move packed_src, packed_dst: move packed_dst, reply: move tx,
         }, "AneEventChain job")?,
     }
 }
@@ -1007,9 +1148,9 @@ priv fn cleanup_vocab_allocs(mdl: ObjcHandle, io_outs: [IoSurfaceHandle; 32], co
     unload_and_release_model(mdl)
 }
 
-priv fn compile_vocab_part(
+priv fn compile_vocab_part_with_blob(
     classes: AneClasses, shared_io_in: IoSurfaceHandle, cin: u64, spec: VocabPartSpec,
-    seq: u64, vocab_rows: u64, idx_packed: [u8], lut16_f16: [u16], sc_f16: [u16], in_mil_argmax: bool,
+    seq: u64, vocab_rows: u64, pb: VocabLut4PartBlob, in_mil_argmax: bool,
 ) -> VocabPartData needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
     let chunk_h: [u64; 16] = [1u64; 16]
     let chunk_w: [u64; 16] = [1u64; 16]
@@ -1023,9 +1164,6 @@ priv fn compile_vocab_part(
         }
     }
 
-    let pb = build_vocab_lut4_part_blob(
-        cin, spec.chunk_cout, spec.n_chunks, spec.row_offset, vocab_rows, idx_packed, lut16_f16, sc_f16,
-    )?
     let mil = if in_mil_argmax {
         build_vocab_lut4_argmax_mil(cin, spec.chunk_cout, spec.n_chunks, spec.row_offset, vocab_rows, seq, pb.off_lut, pb.off_idx, pb.off_sc)
     } else {
@@ -1053,6 +1191,32 @@ priv fn compile_vocab_part(
         mdl, req, io_outs, n_outs,
         n_chunks: spec.n_chunks, chunk_cout: spec.chunk_cout, row_offset: spec.row_offset,
         in_mil_argmax, chunk_h, chunk_w,
+    }
+}
+
+priv fn compile_vocab_part(
+    classes: AneClasses, shared_io_in: IoSurfaceHandle, cin: u64, spec: VocabPartSpec,
+    seq: u64, vocab_rows: u64, idx_packed: [u8], lut16_f16: [u16], sc_f16: [u16], in_mil_argmax: bool,
+) -> VocabPartData needs { AneSys, std.sys.Fs, std.Unsafe } fails { AneError } {
+    let pb = build_vocab_lut4_part_blob(
+        cin, spec.chunk_cout, spec.n_chunks, spec.row_offset, vocab_rows, idx_packed, lut16_f16, sc_f16,
+    )?
+    compile_vocab_part_with_blob(classes, shared_io_in, cin, spec, seq, vocab_rows, pb, in_mil_argmax)?
+}
+
+/// Fast tiny-cin (`cin=16`) probe before building a 254 MiB weight blob for tiers with `chunk_cout > 16384`.
+priv fn probe_vocab_chunk_cout_supported(classes: AneClasses, chunk_cout: u64) -> bool needs { AneSys, std.sys.Fs } {
+    let probe_cin: u64 = 16u64
+    let lut16: [u16; 16] = [0u16; 16]
+    let idx_dummy = Vec.filled<u8>(chunk_cout * (probe_cin >> 1u64), 0u8)
+    let sc_dummy = Vec.filled<u16>(chunk_cout, 0x3C00u16)
+    let .Ok(pb) = try build_vocab_lut4_part_blob(
+        probe_cin, chunk_cout, 1u64, 0u64, chunk_cout, idx_dummy.view_of(), lut16, sc_dummy.view_of(),
+    ) else { return false }
+    let mil = build_vocab_lut4_mil(probe_cin, chunk_cout, 1u64, ANE_VOCAB_SEQ, pb.off_lut, pb.off_idx, pb.off_sc)
+    match (try compile_and_load_ane_model(classes, mil, pb.blob)) {
+        .Ok(mdl) => { unload_and_release_model(mdl); true },
+        .Err(_) => false,
     }
 }
 
@@ -1087,17 +1251,44 @@ pub fn AneVocabLut4.build(
 
     for ci in 0u64..candidates.len() {
         let cand = candidates[ci]
+        if cand.parts.is_empty() { continue }
+        let p0 = cand.parts[0u64]
+        if p0.chunk_cout > 16384u64 && cin > 16u64 && !probe_vocab_chunk_cout_supported(ctx.classes, p0.chunk_cout) {
+            last_err = "chunk_cout=${p0.chunk_cout} rejected by tiny-cin ANE probe"
+            continue
+        }
+        // Build part 0's weight blob ONCE and test in-MIL argmax vs raw before building remaining parts.
+        let pb0 = match (try build_vocab_lut4_part_blob(
+            cin, p0.chunk_cout, p0.n_chunks, p0.row_offset, vocab_rows, idx_packed, lut16_f16, sc_f16,
+        )) {
+            .Ok(b) => move b,
+            .Err(e) => { last_err = "${e}"; continue },
+        }
         for use_mil_am in [true, false] {
             let built = Vec.with_capacity<VocabPartData>(cand.parts.len())
-            let tier_ok = for pi in 0u64..cand.parts.len() {
-                match (try compile_vocab_part(
-                    ctx.classes, shared_io_in, cin, cand.parts[pi], ANE_VOCAB_SEQ, vocab_rows,
-                    idx_packed, lut16_f16, sc_f16, use_mil_am,
-                )) {
-                    .Ok(pt) => built.push(move pt),
-                    .Err(e) => { last_err = "${e}"; break false },
-                }
-            } else { true }
+            let p0_ok = match (try compile_vocab_part_with_blob(
+                ctx.classes, shared_io_in, cin, p0, ANE_VOCAB_SEQ, vocab_rows, pb0, use_mil_am,
+            )) {
+                .Ok(pt) => { built.push(move pt); true },
+                .Err(e) => { last_err = "${e}"; false },
+            }
+            let tier_ok = if !p0_ok { false } else {
+                for pi in 1u64..cand.parts.len() {
+                    let spec = cand.parts[pi]
+                    let pb = match (try build_vocab_lut4_part_blob(
+                        cin, spec.chunk_cout, spec.n_chunks, spec.row_offset, vocab_rows, idx_packed, lut16_f16, sc_f16,
+                    )) {
+                        .Ok(b) => move b,
+                        .Err(e) => { last_err = "${e}"; break false },
+                    }
+                    match (try compile_vocab_part_with_blob(
+                        ctx.classes, shared_io_in, cin, spec, ANE_VOCAB_SEQ, vocab_rows, pb, use_mil_am,
+                    )) {
+                        .Ok(pt) => built.push(move pt),
+                        .Err(e) => { last_err = "${e}"; break false },
+                    }
+                } else { true }
+            }
             if tier_ok {
                 return AneVocabLut4 {
                     io_in: shared_io_in,
