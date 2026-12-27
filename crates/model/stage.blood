@@ -326,9 +326,10 @@ priv fn stage_finish_layer_batch(
 }
 
 /// Gathers `emit_n` last-token rows of `row_bytes` bytes each from `src` into `dst_opt` (or new scratch):
-/// zero-copy `slice` for 1 row when `dst_opt.is_none()`, or `blit_copy` loop directly computing each index.
+/// zero-copy `slice` for 1 row when `dst_opt.is_none()`, zero-blit 128-bit compute `qwen4_gather_last_rows`
+/// when available (keeping the active concurrent compute encoder unbroken), or `blit_copy` fallback.
 priv fn stage_gather_last_rows_blit(
-    mut cmd: qwen4_metal.CmdBatch, mut scratch: qwen4_metal.ScratchArena,
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     src: qwen4_metal.BufferRef, row_bytes: u64, emit_n: u64,
     ragged: bool, row_offs: [u32], seq_lens: [u32], stride: u64,
     dst_opt: Option<qwen4_metal.BufferRef> = .None,
@@ -338,6 +339,23 @@ priv fn stage_gather_last_rows_blit(
         return src.slice(idx0 * row_bytes, row_bytes)
     }
     let dst = match dst_opt { .Some(b) => b, .None => scratch.alloc(emit_n * row_bytes)? }
+    if (try ctx.get_pso("qwen4_gather_last_rows")).is_ok() && (row_bytes & 1u64) == 0u64 && row_bytes > 0u64 {
+        let row_elems = (row_bytes >> 1u64).to_u32()
+        if emit_n <= 8u64 {
+            let stack_rows = [0u32; 8]
+            for b in 0u64..emit_n {
+                stack_rows[b] = (if ragged { row_offs[b].to_u64() + seq_lens[b].to_u64() - 1u64 } else { b * stride + stride - 1u64 }).to_u32()
+            }
+            encode_gather_last_rows(mut cmd, ctx, src, dst, row_elems, stack_rows[0u64..emit_n])?
+        } else {
+            let heap_rows = Vec.with_capacity<u32>(emit_n)
+            for b in 0u64..emit_n {
+                heap_rows.push((if ragged { row_offs[b].to_u64() + seq_lens[b].to_u64() - 1u64 } else { b * stride + stride - 1u64 }).to_u32())
+            }
+            encode_gather_last_rows(mut cmd, ctx, src, dst, row_elems, heap_rows.view_of())?
+        }
+        return dst
+    }
     for b in 0u64..emit_n {
         let idx = if ragged { row_offs[b].to_u64() + seq_lens[b].to_u64() - 1u64 } else { b * stride + stride - 1u64 }
         cmd.blit_copy(src.slice(idx * row_bytes, row_bytes), dst.slice(b * row_bytes, row_bytes), row_bytes)?
@@ -1914,7 +1932,7 @@ pub fn StageModel.forward_coda_sampled(
 
     let logits_rows = if last_only_logits { batch } else { total_rows }
     let head_in = if !final_last_only && last_only_logits && seq_len > 1u32 {
-        match (try stage_gather_last_rows_blit(mut cmd, mut m.scratch, mixed_all, h_dim * 2u64, batch.to_u64(), false, [], [], seq_len.to_u64())) {
+        match (try stage_gather_last_rows_blit(mut cmd, m.ctx, mut m.scratch, mixed_all, h_dim * 2u64, batch.to_u64(), false, [], [], seq_len.to_u64())) {
             .Ok(b) => b,
             .Err(err) => { cmd.discard(); stage_drain_early_cbs_quiet(early_cbs.view_of(), m.ctx.shared_event, final_sig); fail ModelError.Metal { err } },
         }
@@ -2159,8 +2177,8 @@ priv fn stage_launch_mtp_core(
         if emit_u64 == 0u64 { (h_mtp, h_mtp) } else {
             try {
                 let (ha, ia) = if ragged || slice_last {
-                    let ha = stage_gather_last_rows_blit(mut cmd, mut m.scratch, h_mtp, stream_w * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?
-                    let ia: Option<qwen4_metal.BufferRef> = match inj_a { .Some(buf) => .Some(stage_gather_last_rows_blit(mut cmd, mut m.scratch, buf, hc_cnt * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?), .None => .None }
+                    let ha = stage_gather_last_rows_blit(mut cmd, m.ctx, mut m.scratch, h_mtp, stream_w * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?
+                    let ia: Option<qwen4_metal.BufferRef> = match inj_a { .Some(buf) => .Some(stage_gather_last_rows_blit(mut cmd, m.ctx, mut m.scratch, buf, hc_cnt * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?), .None => .None }
                     (ha, ia)
                 } else { (h_mtp, inj_a) }
                 let branch_m = m.scratch.alloc(emit_u64 * h_dim * 2u64)?
@@ -2283,8 +2301,8 @@ pub fn StageModel.forward_mtp_chain(
 
         try {
             let ia0: Option<qwen4_metal.BufferRef> = if ragged || seq_len > 1u32 || emit_u64 < b_u64 {
-                let _ = stage_gather_last_rows_blit(mut cmd, mut m.scratch, h_mtp0, stream_w * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64(), .Some(h_buf_a))?
-                match inj_a0 { .Some(buf) => .Some(stage_gather_last_rows_blit(mut cmd, mut m.scratch, buf, hc_cnt * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?), .None => .None }
+                let _ = stage_gather_last_rows_blit(mut cmd, m.ctx, mut m.scratch, h_mtp0, stream_w * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64(), .Some(h_buf_a))?
+                match inj_a0 { .Some(buf) => .Some(stage_gather_last_rows_blit(mut cmd, m.ctx, mut m.scratch, buf, hc_cnt * 2u64, emit_u64, ragged, row_offs, seq_lens, seq_len.to_u64())?), .None => .None }
             } else { inj_a0 }
             let mo0 = stage_encode_mtp_post_qsa(mut cmd, m.ctx, mut m.scratch, mtp_w, h_buf_a, branch0.slice(0u64, emit_u64 * h_dim * 2u64), ia0, branch_m_step, emit_b, ones_centered)?
             stage_encode_greedy_head_into(mut cmd, m.ctx, mut m.scratch, lm_head, mo0, draft_ids_all.slice(0u64, emit_u64 * 4u64), emit_b, msb_opt, sl_opt)?
