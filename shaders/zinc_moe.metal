@@ -455,19 +455,139 @@ kernel void qwen4_zinc_route_gu(
     }
 }
 
+template <uint NM>
 static inline void zn_route_gu_mma_kstep(
-    threadgroup half* Xs, threadgroup half* my_W, uint sg_col, thread simdgroup_float8x8& acc
+    threadgroup half* Xs, threadgroup half* my_W, uint sg_col, thread simdgroup_float8x8* acc
 ) {
     constexpr uint BK = 64u, BK_PAD = 72u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint kk = 0u; kk < BK; kk += 8u) {
-        simdgroup_half8x8 a, b;
-        simdgroup_load(a, Xs + kk, BK_PAD, ulong2(0, 0), false);
+        simdgroup_half8x8 b;
         simdgroup_load(b, my_W + sg_col * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(acc, a, b, acc);
+        #pragma unroll
+        for (uint m = 0u; m < NM; ++m) {
+            simdgroup_half8x8 a;
+            simdgroup_load(a, Xs + (m * 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), false);
+            simdgroup_multiply_accumulate(acc[m], a, b, acc[m]);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <uint TILE_M>
+static inline void zn_route_gu_mma_impl(
+    threadgroup half* smem_h,
+    const device bfloat* x, const device ushort4* router,
+    const device uint* w0, const device bfloat* s0, const device bfloat* b0,
+    device bfloat* logits, device float* shgate,
+    const device uint* wg, const device bfloat* gs, const device bfloat* gb,
+    const device uint* wu, const device bfloat* us, const device bfloat* ub,
+    device bfloat* h, constant ZincParams& params,
+    uint3 group, uint sg, uint lane
+) {
+    constexpr uint NM = TILE_M / 8u;
+    const uint t_base = group.y * TILE_M;
+    if (t_base >= params.num_tokens || group.x > 40u) return;
+    const uint n = min(TILE_M, params.num_tokens - t_base);
+
+    if (group.x == 40u) {
+        if (sg == 0u)
+            zn_rtr_row_block<TILE_M, true>(reinterpret_cast<const device ushort4*>(x), nullptr, w0, s0, b0, logits, shgate, 0u, lane, t_base, n, true);
+        return;
+    }
+
+    constexpr uint BK = 64u, BK_PAD = 72u;
+    const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
+    device bfloat* h_tile = h + ulong(t_base) * Q4_MOE_INTER;
+    const uint tid = sg * 32u + lane;
+    const uint xr = tid >> 4u, xc = (tid & 15u) << 2u;
+    threadgroup half* Xs = smem_h;
+
+    if (group.x < 8u) {
+        const uint col0 = group.x * 32u;
+        threadgroup half* Ws = smem_h + TILE_M * BK_PAD;
+        const uint wr = tid >> 2u, wc = (tid & 3u) << 4u;
+        const device ushort4* wr_row = router + ulong(col0 + wr) * 512ul;
+        simdgroup_float8x8 acc[NM];
+        #pragma unroll
+        for (uint m = 0u; m < NM; ++m) acc[m] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
+            #pragma unroll
+            for (uint m = 0u; m < NM; ++m) {
+                const uint mr = xr + m * 8u;
+                *reinterpret_cast<threadgroup half4*>(Xs + mr * BK_PAD + xc) =
+                    (mr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(mr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
+            }
+            const device uint4* wsrc16 = reinterpret_cast<const device uint4*>(wr_row + ((k + wc) >> 2u));
+            const uint4 q0 = wsrc16[0], q1 = wsrc16[1];
+            threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
+            wdst[0] = q4_clamp_h4(q4_u16x4_to_f4(as_type<ushort4>(q0.xy)));
+            wdst[1] = q4_clamp_h4(q4_u16x4_to_f4(as_type<ushort4>(q0.zw)));
+            wdst[2] = q4_clamp_h4(q4_u16x4_to_f4(as_type<ushort4>(q1.xy)));
+            wdst[3] = q4_clamp_h4(q4_u16x4_to_f4(as_type<ushort4>(q1.zw)));
+            zn_route_gu_mma_kstep<NM>(Xs, Ws, sg * 8u, acc);
+        }
+        threadgroup float* stage = reinterpret_cast<threadgroup float*>(smem_h);
+        #pragma unroll
+        for (uint m = 0u; m < NM; ++m) {
+            simdgroup_store(acc[m], stage + (m * 8u) * 32u + sg * 8u, 32u, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device bfloat* logits_tile = logits + ulong(t_base) * Q4_MOE_EXPERTS;
+        #pragma unroll
+        for (uint p = 0u; p < 2u * NM; ++p) {
+            const uint idx = tid + p * 128u, r = idx >> 5u, c = idx & 31u;
+            if (r < n) logits_tile[ulong(r) * Q4_MOE_EXPERTS + col0 + c] = bfloat(stage[r * 32u + c]);
+        }
+        return;
+    }
+
+    const uint col0 = (group.x - 8u) * 16u;
+    threadgroup half* Wgs = smem_h + TILE_M * BK_PAD;
+    threadgroup half* Wus = Wgs + 16u * BK_PAD;
+    const bool is_up = (tid >= 64u);
+    const uint lt = tid & 63u, wr = lt >> 2u, wc = (lt & 3u) << 4u, gn = col0 + wr;
+    const device uint* w_src = (is_up ? wu : wg) + ulong(gn) * 512ul;
+    const device bfloat* s_src = (is_up ? us : gs) + ulong(gn) * 16ul;
+    const device bfloat* b_src = (is_up ? ub : gb) + ulong(gn) * 16ul;
+    threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>((is_up ? Wus : Wgs) + wr * BK_PAD + wc);
+    const uint sg_col = (sg & 1u) * 8u;
+    simdgroup_float8x8 acc[NM];
+    #pragma unroll
+    for (uint m = 0u; m < NM; ++m) acc[m] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
+        #pragma unroll
+        for (uint m = 0u; m < NM; ++m) {
+            const uint mr = xr + m * 8u;
+            *reinterpret_cast<threadgroup half4*>(Xs + mr * BK_PAD + xc) =
+                (mr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(mr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
+        }
+        const uint g_idx = k >> 7u;
+        const float sc = float(s_src[g_idx]), bi = float(b_src[g_idx]);
+        const uint4 wv = *reinterpret_cast<const device uint4*>(w_src + ((k + wc) >> 2u));
+        wdst[0] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.x), sc, bi))));
+        wdst[1] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.y), sc, bi))));
+        wdst[2] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.z), sc, bi))));
+        wdst[3] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wv.w), sc, bi))));
+        zn_route_gu_mma_kstep<NM>(Xs, (sg < 2u) ? Wgs : Wus, sg_col, acc);
+    }
+
+    threadgroup float* stage_g = reinterpret_cast<threadgroup float*>(smem_h);
+    threadgroup float* stage_u = stage_g + TILE_M * 16u;
+    threadgroup float* my_stage = (sg < 2u) ? stage_g : stage_u;
+    #pragma unroll
+    for (uint m = 0u; m < NM; ++m) {
+        simdgroup_store(acc[m], my_stage + (m * 8u) * 16u + sg_col, 16u, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint p = 0u; p < NM; ++p) {
+        const uint idx = tid + p * 128u, r = idx >> 4u, c = idx & 15u;
+        if (r < n) h_tile[ulong(r) * Q4_MOE_INTER + col0 + c] = zn_prefill_swiglu(stage_g[idx], stage_u[idx]);
+    }
 }
 
 kernel void qwen4_zinc_route_gu_mma(
@@ -480,82 +600,22 @@ kernel void qwen4_zinc_route_gu_mma(
     uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint t_base = group.y * 8u;
-    if (t_base >= params.num_tokens || group.x > 40u) return;
-    const uint n = min(8u, params.num_tokens - t_base);
+    threadgroup half smem_h[40u * 72u];
+    zn_route_gu_mma_impl<8u>(smem_h, x, router, w0, s0, b0, logits, shgate, wg, gs, gb, wu, us, ub, h, params, group, sg, lane);
+}
 
-    if (group.x == 40u) {
-        if (sg == 0u)
-            zn_rtr_row_block<8u, true>(reinterpret_cast<const device ushort4*>(x), nullptr, w0, s0, b0, logits, shgate, 0u, lane, t_base, n, true);
-        return;
-    }
-
-    constexpr uint BK = 64u, BK_PAD = 72u;
-    const device bfloat* x_tile = x + ulong(t_base) * Q4_HIDDEN_SIZE;
-    const uint tid = sg * 32u + lane;
-    const uint xr = tid >> 4u, xc = (tid & 15u) << 2u;
-    threadgroup half smem_h[40u * BK_PAD];
-    threadgroup half* Xs = smem_h;
-    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    if (group.x < 8u) {
-        const uint col0 = group.x * 32u;
-        threadgroup half* Ws = smem_h + 8u * BK_PAD;
-        const uint wr = tid >> 2u, wc = (tid & 3u) << 4u;
-        const device ushort4* wr_row = router + ulong(col0 + wr) * 512ul;
-        for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
-            *reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc) =
-                (xr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
-            const device ushort4* wsrc = wr_row + ((k + wc) >> 2u);
-            threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(Ws + wr * BK_PAD + wc);
-            #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) wdst[j] = q4_clamp_h4(q4_u16x4_to_f4(wsrc[j]));
-            zn_route_gu_mma_kstep(Xs, Ws, sg * 8u, acc);
-        }
-        threadgroup float* stage = reinterpret_cast<threadgroup float*>(smem_h);
-        simdgroup_store(acc, stage + sg * 8u, 32u, ulong2(0, 0), false);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        device bfloat* logits_tile = logits + ulong(t_base) * Q4_MOE_EXPERTS;
-        #pragma unroll
-        for (uint p = 0u; p < 2u; ++p) {
-            const uint idx = tid + p * 128u, r = idx >> 5u, c = idx & 31u;
-            if (r < n) logits_tile[ulong(r) * Q4_MOE_EXPERTS + col0 + c] = bfloat(stage[r * 32u + c]);
-        }
-        return;
-    }
-
-    const uint col0 = (group.x - 8u) * 16u;
-    threadgroup half* Wgs = smem_h + 8u * BK_PAD;
-    threadgroup half* Wus = Wgs + 16u * BK_PAD;
-    const bool is_up = (tid >= 64u);
-    const uint lt = tid & 63u, wr = lt >> 2u, wc = (lt & 3u) << 4u, gn = col0 + wr;
-    const device uint* w_src = (is_up ? wu : wg) + ulong(gn) * 512ul;
-    const device bfloat* s_src = (is_up ? us : gs) + ulong(gn) * 16ul;
-    const device bfloat* b_src = (is_up ? ub : gb) + ulong(gn) * 16ul;
-    threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>((is_up ? Wus : Wgs) + wr * BK_PAD + wc);
-    const uint sg_col = (sg & 1u) * 8u;
-
-    for (uint k = 0u; k < Q4_HIDDEN_SIZE; k += BK) {
-        *reinterpret_cast<threadgroup half4*>(Xs + xr * BK_PAD + xc) =
-            (xr < n) ? q4_clamp_h4(q4_ld_bf16x4(x_tile + ulong(xr) * Q4_HIDDEN_SIZE + k + xc)) : half4(0.0h);
-        const uint g_idx = k >> 7u;
-        const float sc = float(s_src[g_idx]), bi = float(b_src[g_idx]);
-        const device uint* wp = w_src + ((k + wc) >> 2u);
-        #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) wdst[j] = q4_clamp_h4(float4(bfloat4(fma(q4_q8_unpack_swar(wp[j]), sc, bi))));
-        zn_route_gu_mma_kstep(Xs, (sg < 2u) ? Wgs : Wus, sg_col, acc);
-    }
-
-    threadgroup float* stage_g = reinterpret_cast<threadgroup float*>(smem_h);
-    threadgroup float* stage_u = stage_g + 128u;
-    simdgroup_store(acc, ((sg < 2u) ? stage_g : stage_u) + sg_col, 16u, ulong2(0, 0), false);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint r = tid >> 4u, c = tid & 15u;
-    if (r < n) {
-        const uint off = r * 16u + c;
-        h[ulong(t_base + r) * Q4_MOE_INTER + col0 + c] = zn_prefill_swiglu(stage_g[off], stage_u[off]);
-    }
+kernel void qwen4_zinc_route_gu_mma16(
+    const device bfloat* x [[buffer(0)]], const device ushort4* router [[buffer(1)]],
+    const device uint* w0 [[buffer(2)]], const device bfloat* s0 [[buffer(3)]], const device bfloat* b0 [[buffer(4)]],
+    device bfloat* logits [[buffer(5)]], device float* shgate [[buffer(6)]],
+    const device uint* wg [[buffer(7)]], const device bfloat* gs [[buffer(8)]], const device bfloat* gb [[buffer(9)]],
+    const device uint* wu [[buffer(10)]], const device bfloat* us [[buffer(11)]], const device bfloat* ub [[buffer(12)]],
+    device bfloat* h [[buffer(13)]], constant ZincParams& params [[buffer(14)]],
+    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half smem_h[48u * 72u];
+    zn_route_gu_mma_impl<16u>(smem_h, x, router, w0, s0, b0, logits, shgate, wg, gs, gb, wu, us, ub, h, params, group, sg, lane);
 }
 
 kernel void qwen4_zinc_topk_down(
