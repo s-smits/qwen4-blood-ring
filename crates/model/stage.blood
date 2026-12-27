@@ -134,6 +134,8 @@ pub linear struct StageModel {
     priv scratch_bank1: Option<qwen4_metal.ScratchArena> = .None,
     priv active_bank: u8 = 0u8,
     priv bank_busy: [bool; 2] = [false, false],
+    priv coda_hidden_buf: Option<qwen4_metal.GpuBuffer> = .None,
+    priv coda_hidden_rows: u64 = 0u64,
 }
 
 pub fn mtp_full_vocab_from_env() -> bool needs { std.sys.Env } {
@@ -455,7 +457,7 @@ priv fn stage_make_se_lut4_event_step(
 }
 
 priv fn stage_launch_vocab(mut opt_ane: Option<AneStageOffload>, x_ptr: std.ffi.Ptr<u16>, batch_rows: u64) -> qwen4_ane.AneVocabWaitHandle
-    needs { std.Unsafe } fails { ModelError }
+    needs { std.Unsafe, qwen4_ane.AneSys } fails { ModelError }
 {
     let .Some(a) = move opt_ane else { opt_ane = .None; fail ModelError.MissingComponent { what: "StageModel.ane" } }
     let res = try {
@@ -871,7 +873,8 @@ pub fn StageModel.make_cache(m: StageModel) -> SequenceCache needs { std.Unsafe,
 pub fn StageModel.close(move m: StageModel)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let StageModel { ctx, weights, scratch, scratch_bank1, ple_store, ane, head_msb, shortlist_buf, .. } = move m
+    let StageModel { ctx, weights, scratch, scratch_bank1, coda_hidden_buf, ple_store, ane, head_msb, shortlist_buf, .. } = move m
+    if coda_hidden_buf is .Some(b) { b.free() }
     if shortlist_buf is .Some(b) { b.free() }
     if head_msb is .Some(b) { b.free() }
     if move ane is .Some(a) { a.close() }
@@ -1586,10 +1589,24 @@ pub fn StageModel.forward_coda_and_head_ex(mut m: StageModel, mut caches: [Seque
     needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError }
 { m.forward_coda_sampled(mut caches, h_in, batch, seq_len, last_only_logits, is_verify, skip_head, false)? }
 
+priv fn stage_ensure_coda_hidden_buf(mut m: StageModel, bytes: u64) -> qwen4_metal.GpuBuffer
+    needs { qwen4_metal.MetalSys } fails { ModelError }
+{
+    if m.coda_hidden_buf is .Some(b) && b.len >= bytes { return b }
+    let cap = if bytes < 262_144u64 { 262_144u64 } else { bytes }
+    let fresh = try { m.ctx.alloc_shared(cap)? } catch { err => fail ModelError.Metal { err } }
+    if m.coda_hidden_buf is .Some(old) { old.free() }
+    m.coda_hidden_buf = .Some(fresh)
+    match m.coda_hidden_buf {
+        .Some(b) => b,
+        .None => fail ModelError.MissingComponent { what: "StageModel.coda_hidden_buf" },
+    }
+}
+
 pub fn StageModel.forward_coda_sampled(
     mut m: StageModel, mut caches: [SequenceCache], h_in: [u16],
     batch: u32, seq_len: u32, last_only_logits: bool, is_verify: bool,
-    skip_head: bool, greedy: bool, need_raw_hidden: bool = true,
+    skip_head: bool, greedy: bool, need_raw_hidden: bool = true, retain_hidden_gpu: bool = false,
 ) -> CodaOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     if batch == 0u32 || seq_len == 0u32 { return CodaOutput { logits_bf16: [], raw_hidden_bf16: [], batch, seq_len, logits_rows: 0u32, gpu_ms: 0.0f64 } }
     if caches.len() != batch.to_u64() { fail ModelError.InvalidInput { msg: "caches.len() (${caches.len()}) != batch ($batch)" } }
@@ -1603,9 +1620,18 @@ pub fn StageModel.forward_coda_sampled(
 
     stage_prepare_caches(m.ctx, mut caches, seq_len, is_verify, m.is_8gb_host)?
     m.scratch.reset()
-    let h_buf = stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?
+    let keep_gpu_h = retain_hidden_gpu && need_raw_hidden
+    let h_buf = if keep_gpu_h {
+        let cbuf = stage_ensure_coda_hidden_buf(mut m, h_elems * 2u64)?
+        stage_write_u16(cbuf, 0u64, h_in[0u64..h_elems])?
+        m.coda_hidden_rows = rows_u64
+        cbuf.slice(0u64, h_elems * 2u64)
+    } else {
+        let sb = stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?
+        stage_write_u16(m.scratch.buf, sb.offset, h_in[0u64..h_elems])?
+        sb
+    }
     let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, [], rows_u64, false)?
-    stage_write_u16(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])?
 
     let cmd0 = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     if m.trace_ops { cmd0.start_trace(m.ctx) }
@@ -1632,7 +1658,7 @@ pub fn StageModel.forward_coda_sampled(
     }
     if skip_head {
         let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd, move early_cbs, move ane_chain, coda_start, coda_end, seq_len, is_verify, m.trace_ops)?
-        return CodaOutput { logits_bf16: [], raw_hidden_bf16: stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)?, batch, seq_len, logits_rows: 0u32, gpu_ms: prior_ms + fin_ms }
+        return CodaOutput { logits_bf16: [], raw_hidden_bf16: if keep_gpu_h { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }, batch, seq_len, logits_rows: 0u32, gpu_ms: prior_ms + fin_ms }
     }
 
     let logits_rows = if last_only_logits { batch } else { total_rows }
@@ -1655,7 +1681,7 @@ pub fn StageModel.forward_coda_sampled(
     stage_finalize_layers(m.ctx, mut caches, coda_start, coda_end, seq_len, is_verify)?
     CodaOutput {
         greedy_tokens: move tokens, logits_bf16: move logits_out,
-        raw_hidden_bf16: if need_raw_hidden { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? } else { [] },
+        raw_hidden_bf16: if need_raw_hidden && !keep_gpu_h { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? } else { [] },
         batch, seq_len, logits_rows, gpu_ms: prior_ms + early_ms + tail_ms,
     }
 }
@@ -1802,6 +1828,7 @@ priv fn stage_encode_mtp_post_qsa(
 priv fn stage_mtp_validate_rows(
     caches_len: u64, ragged: bool, row_offs: [u32], seq_lens: [u32], batch: u32, seq_len: u32,
     next_tokens_len: u64, raw_hidden_len: u64, stream_w: u64,
+    coda_src_offs: Option<[u32]> = .None, coda_hidden_rows: u64 = 0u64,
 ) -> u64 fails { ModelError } {
     let total_rows_u64 = if ragged {
         if row_offs.len() != caches_len || seq_lens.len() != caches_len {
@@ -1824,10 +1851,57 @@ priv fn stage_mtp_validate_rows(
         }
         caches_len * seq_len.to_u64()
     }
-    if next_tokens_len < total_rows_u64 || raw_hidden_len < total_rows_u64 * stream_w {
-        fail ModelError.InvalidInput { msg: "mtp input buffer too short for $total_rows_u64 rows" }
+    if next_tokens_len < total_rows_u64 {
+        fail ModelError.InvalidInput { msg: "mtp next_tokens too short for $total_rows_u64 rows" }
+    }
+    match coda_src_offs {
+        .None => {
+            if raw_hidden_len < total_rows_u64 * stream_w {
+                fail ModelError.InvalidInput { msg: "mtp input buffer too short for $total_rows_u64 rows" }
+            }
+        },
+        .Some(src_offs) => {
+            if src_offs.len() != caches_len {
+                fail ModelError.InvalidInput { msg: "mtp coda_src_offs len ${src_offs.len()} != caches $caches_len" }
+            }
+            for b in 0u64..caches_len {
+                let lb = if ragged { seq_lens[b].to_u64() } else { seq_len.to_u64() }
+                if src_offs[b].to_u64() + lb > coda_hidden_rows {
+                    fail ModelError.InvalidInput { msg: "mtp coda_src_offs[$b]+$lb exceeds retained coda_hidden_rows=$coda_hidden_rows" }
+                }
+            }
+        },
     }
     total_rows_u64
+}
+
+/// Zero-bounce GPU binding of retained `coda_hidden_buf` rows for MTP:
+/// - Contiguous span: returns a zero-copy `BufferRef.slice(...)` directly (0 bytes copied, 0 GPU blits).
+/// - Ragged / partial-accept span: gathers per-lane slices inside the active `CmdBatch` via `cmd.blit_copy`.
+priv fn stage_bind_coda_hidden_for_mtp(
+    mut cmd: qwen4_metal.CmdBatch, mut scratch: qwen4_metal.ScratchArena,
+    coda_buf_opt: Option<qwen4_metal.GpuBuffer>, coda_src_offs: [u32],
+    ragged: bool, row_offs: [u32], seq_lens: [u32], seq_len: u32,
+    total_rows_u64: u64, stream_w: u64,
+) -> qwen4_metal.BufferRef needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let .Some(cbuf) = coda_buf_opt else { fail ModelError.MissingComponent { what: "StageModel.coda_hidden_buf" } }
+    let row_bytes = stream_w * 2u64
+    let base0 = coda_src_offs[0u64].to_u64()
+    let contig = true
+    for b in 0u64..coda_src_offs.len() {
+        let exp = if ragged { base0 + row_offs[b].to_u64() } else { base0 + b * seq_len.to_u64() }
+        if coda_src_offs[b].to_u64() != exp { contig = false; break }
+    }
+    if contig { return cbuf.slice(base0 * row_bytes, total_rows_u64 * row_bytes) }
+    let dst = stage_alloc_scratch(mut scratch, total_rows_u64 * row_bytes)?
+    for b in 0u64..coda_src_offs.len() {
+        let lb = if ragged { seq_lens[b].to_u64() } else { seq_len.to_u64() }
+        let dst_row = if ragged { row_offs[b].to_u64() } else { b * seq_len.to_u64() }
+        try {
+            cmd.blit_copy(cbuf.slice(coda_src_offs[b].to_u64() * row_bytes, lb * row_bytes), dst.slice(dst_row * row_bytes, lb * row_bytes), lb * row_bytes)?
+        } catch { err => fail ModelError.Metal { err } }
+    }
+    dst
 }
 
 /// Shared MTP core for both uniform (`ragged == false`) and ragged (`ragged == true`) batches.
@@ -1836,7 +1910,7 @@ priv fn stage_launch_mtp_core(
     ragged: bool, row_offs: [u32], seq_lens: [u32],
     batch: u32, seq_len: u32, last_only: bool, emit_rows: u32,
     use_ane_vocab: bool, read_logits: bool, return_hidden: bool,
-    mut job: Option<qwen4_ane.AneVocabWaitHandle>,
+    mut job: Option<qwen4_ane.AneVocabWaitHandle>, coda_src_offs: Option<[u32]> = .None,
 ) -> MtpOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     let .Some(embed_w) = m.weights.embed_tokens else { fail ModelError.MissingComponent { what: "StageWeights.embed_tokens" } }
     let .Some(mtp_w) = m.weights.mtp else { fail ModelError.MissingComponent { what: "StageWeights.mtp" } }
@@ -1844,7 +1918,7 @@ priv fn stage_launch_mtp_core(
 
     let (h_dim, hc_cnt) = (m.weights.config.hidden_size.to_u64(), m.weights.config.hc_count.to_u64())
     let stream_w = hc_cnt * h_dim
-    let total_rows_u64 = stage_mtp_validate_rows(caches.len(), ragged, row_offs, seq_lens, batch, seq_len, next_tokens.len(), raw_hidden.len(), stream_w)?
+    let total_rows_u64 = stage_mtp_validate_rows(caches.len(), ragged, row_offs, seq_lens, batch, seq_len, next_tokens.len(), raw_hidden.len(), stream_w, coda_src_offs, m.coda_hidden_rows)?
     let (total_rows, emit_u64, out_batch) = (total_rows_u64.to_u32(), emit_rows.to_u64(), if ragged { emit_rows } else { batch })
     let (ones_centered, rms_eps, qsa_cfg) = (m.weights.rmsnorm_ones_centered(), m.weights.config.rms_norm_eps, QsaConfig.from_stage_weights(m.weights))
 
@@ -1855,11 +1929,14 @@ priv fn stage_launch_mtp_core(
     m.scratch.reset()
     let tok_buf = stage_alloc_scratch(mut m.scratch, total_rows_u64 * 4u64)?
     let embed_buf = stage_alloc_scratch(mut m.scratch, total_rows_u64 * h_dim * 2u64)?
-    let raw_h_buf = stage_alloc_scratch(mut m.scratch, total_rows_u64 * stream_w * 2u64)?
     let h_mtp = stage_alloc_scratch(mut m.scratch, total_rows_u64 * stream_w * 2u64)?
     let pos_ids_buf = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, seq_lens, total_rows_u64, true)?
     stage_write_i32(m.scratch.buf, tok_buf.offset, next_tokens[0u64..total_rows_u64])?
-    stage_write_u16(m.scratch.buf, raw_h_buf.offset, raw_hidden[0u64..(total_rows_u64 * stream_w)])?
+    let cpu_raw_h_opt: Option<qwen4_metal.BufferRef> = if coda_src_offs.is_none() {
+        let rb = stage_alloc_scratch(mut m.scratch, total_rows_u64 * stream_w * 2u64)?
+        stage_write_u16(m.scratch.buf, rb.offset, raw_hidden[0u64..(total_rows_u64 * stream_w)])?
+        .Some(rb)
+    } else { .None }
 
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     if m.trace_ops { cmd.start_trace(m.ctx); cmd.phase("mtp") }
@@ -1867,6 +1944,11 @@ priv fn stage_launch_mtp_core(
     let slice_last = !ragged && last_only && seq_len > 1u32
     let qsa_out_rows = if ragged { caches.len() } else if slice_last { batch.to_u64() } else { total_rows_u64 }
     let prep_res: Result<(qwen4_metal.BufferRef, qwen4_metal.BufferRef), ModelError> = try {
+        let raw_h_buf = match (cpu_raw_h_opt, coda_src_offs) {
+            (.Some(rb), _) => rb,
+            (.None, .Some(src_offs)) => stage_bind_coda_hidden_for_mtp(mut cmd, mut m.scratch, m.coda_hidden_buf, src_offs, ragged, row_offs, seq_lens, seq_len, total_rows_u64, stream_w)?,
+            (.None, .None) => fail ModelError.MissingComponent { what: "coda_src_offs" },
+        }
         let (mixed_a, inj_a) = try {
             encode_embed(mut cmd, m.ctx, embed_w, tok_buf, embed_buf, total_rows, false)?
             encode_mtp_fuse_inputs_ex(mut cmd, m.ctx, mut m.scratch, mtp_w, embed_buf, raw_h_buf, h_mtp, total_rows, ones_centered, rms_eps)?
@@ -1944,6 +2026,7 @@ priv fn stage_rollback_mtp_offsets(mut caches: [SequenceCache], init_offs: [u32]
 pub fn StageModel.forward_mtp_chain(
     mut m: StageModel, mut caches: [SequenceCache], next_tokens: [i32], raw_hidden: [u16],
     row_offs: [u32], seq_lens: [u32], batch: u32, seq_len: u32, steps: u32, head_lanes: u32 = 0u32,
+    coda_src_offs: Option<[u32]> = .None,
 ) -> MtpChainOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     let b_u64 = caches.len()
     if b_u64 == 0u64 || steps == 0u32 { return MtpChainOutput { draft_tokens: [], batch: 0u32, steps, gpu_ms: 0.0f64 } }
@@ -1954,7 +2037,7 @@ pub fn StageModel.forward_mtp_chain(
     let ragged = !row_offs.is_empty()
     let (h_dim, hc_cnt) = (m.weights.config.hidden_size.to_u64(), m.weights.config.hc_count.to_u64())
     let stream_w = hc_cnt * h_dim
-    let total_rows_u64 = stage_mtp_validate_rows(b_u64, ragged, row_offs, seq_lens, batch, seq_len, next_tokens.len(), raw_hidden.len(), stream_w)?
+    let total_rows_u64 = stage_mtp_validate_rows(b_u64, ragged, row_offs, seq_lens, batch, seq_len, next_tokens.len(), raw_hidden.len(), stream_w, coda_src_offs, m.coda_hidden_rows)?
     let total_rows = total_rows_u64.to_u32()
     let emit_u64 = if head_lanes > 0u32 && head_lanes.to_u64() < b_u64 { head_lanes.to_u64() } else { b_u64 }
     let emit_b = emit_u64.to_u32()
@@ -1987,9 +2070,12 @@ pub fn StageModel.forward_mtp_chain(
     } else { pos_ids0 }
 
     let tok_buf0 = stage_alloc_scratch(mut m.scratch, total_rows_u64 * 4u64)?
-    let raw_h_buf0 = stage_alloc_scratch(mut m.scratch, total_rows_u64 * stream_w * 2u64)?
     stage_write_i32(m.scratch.buf, tok_buf0.offset, next_tokens[0u64..total_rows_u64])?
-    stage_write_u16(m.scratch.buf, raw_h_buf0.offset, raw_hidden[0u64..(total_rows_u64 * stream_w)])?
+    let cpu_raw_h0_opt: Option<qwen4_metal.BufferRef> = if coda_src_offs.is_none() {
+        let rb = stage_alloc_scratch(mut m.scratch, total_rows_u64 * stream_w * 2u64)?
+        stage_write_u16(m.scratch.buf, rb.offset, raw_hidden[0u64..(total_rows_u64 * stream_w)])?
+        .Some(rb)
+    } else { .None }
 
     let h_buf_a = stage_alloc_scratch(mut m.scratch, emit_u64 * stream_w * 2u64)?
     let h_buf_b = stage_alloc_scratch(mut m.scratch, emit_u64 * stream_w * 2u64)?
@@ -2004,6 +2090,11 @@ pub fn StageModel.forward_mtp_chain(
     if m.trace_ops { cmd.start_trace(m.ctx); cmd.phase("mtp_chain") }
 
     let enc_res: Result<(), ModelError> = try {
+        let raw_h_buf0 = match (cpu_raw_h0_opt, coda_src_offs) {
+            (.Some(rb), _) => rb,
+            (.None, .Some(src_offs)) => stage_bind_coda_hidden_for_mtp(mut cmd, mut m.scratch, m.coda_hidden_buf, src_offs, ragged, row_offs, seq_lens, seq_len, total_rows_u64, stream_w)?,
+            (.None, .None) => fail ModelError.MissingComponent { what: "coda_src_offs" },
+        }
         // Step 0: prime all `B` caches -> gather `emit_b` into `h_buf_a` -> head -> `draft_ids_all[0]`.
         let embed0 = stage_alloc_scratch(mut m.scratch, total_rows_u64 * h_dim * 2u64)?
         let h_mtp0 = if !ragged && seq_len == 1u32 && emit_u64 == b_u64 { h_buf_a }
@@ -2063,7 +2154,7 @@ pub fn StageModel.forward_mtp_chain(
 pub fn StageModel.launch_mtp(
     mut m: StageModel, mut caches: [SequenceCache], next_tokens: [i32], raw_hidden: [u16],
     batch: u32, seq_len: u32, last_only: bool, use_ane_vocab: bool, read_logits: bool,
-    mut job: Option<qwen4_ane.AneVocabWaitHandle>, skip_head: bool = false,
+    mut job: Option<qwen4_ane.AneVocabWaitHandle>, skip_head: bool = false, coda_src_offs: Option<[u32]> = .None,
 ) -> MtpOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     if batch == 0u32 || seq_len == 0u32 {
         return MtpOutput { logits_bf16: [], draft_tokens: [], mtp_hidden_bf16: [], batch, seq_len, out_rows: 0u32, used_ane_vocab: false, gpu_ms: 0.0f64 }
@@ -2074,14 +2165,14 @@ pub fn StageModel.launch_mtp(
     let emit_rows = if skip_head { 0u32 } else if last_only && seq_len > 1u32 { batch } else { batch * seq_len }
     stage_launch_mtp_core(
         mut m, mut caches, next_tokens, raw_hidden, false, [], [], batch, seq_len, last_only,
-        emit_rows, use_ane_vocab, read_logits, true, mut job,
+        emit_rows, use_ane_vocab, read_logits, coda_src_offs.is_none(), mut job, coda_src_offs,
     )?
 }
 
 pub fn StageModel.launch_mtp_ragged(
     mut m: StageModel, mut caches: [SequenceCache], next_tokens: [i32], raw_hidden: [u16],
     row_offs: [u32], seq_lens: [u32], use_ane_vocab: bool, mut job: Option<qwen4_ane.AneVocabWaitHandle>,
-    head_lanes: u32 = 0u32, skip_head_all: bool = false, return_hidden: bool = false,
+    head_lanes: u32 = 0u32, skip_head_all: bool = false, return_hidden: bool = false, coda_src_offs: Option<[u32]> = .None,
 ) -> MtpOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     let b_u64 = caches.len()
     if b_u64 == 0u64 {
@@ -2102,11 +2193,11 @@ pub fn StageModel.launch_mtp_ragged(
         else if head_lanes > 0u32 && head_lanes.to_u64() < b_u64 { head_lanes.to_u64() }
         else { b_u64 }
     if all_ones && !skip_head_all && emit_u64 == b_u64 {
-        return m.launch_mtp(mut caches, next_tokens, raw_hidden, b_u64.to_u32(), 1u32, true, use_ane_vocab, false, mut job, false)?
+        return m.launch_mtp(mut caches, next_tokens, raw_hidden, b_u64.to_u32(), 1u32, true, use_ane_vocab, false, mut job, false, coda_src_offs)?
     }
     stage_launch_mtp_core(
         mut m, mut caches, next_tokens, raw_hidden, true, row_offs, seq_lens, b_u64.to_u32(), max_sl, true,
-        emit_u64.to_u32(), use_ane_vocab, false, return_hidden, mut job,
+        emit_u64.to_u32(), use_ane_vocab, false, return_hidden, mut job, coda_src_offs,
     )?
 }
 
@@ -2114,6 +2205,9 @@ pub fn StageModel.launch_mtp_ragged(
 // Speculative Commit & Single-Layer Diagnostic Entry Points
 // ============================================================================
 
+/// Pure CPU deferred speculative commit (`0.000 ms` GPU, zero `commit_and_wait`):
+/// rewinds QSA/PLE offsets immediately and arms `pending_replay_keep` so the next
+/// `forward_coda` / `forward_worker` fuses GDN rollback into its own command buffer.
 pub fn StageModel.commit_speculative_batch(
     mut m: StageModel, mut caches: [SequenceCache], keeps: [u32], verify_lens: [u32],
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
@@ -2129,6 +2223,7 @@ pub fn StageModel.commit_speculative_batch(
     }
 }
 
+/// Pure CPU deferred speculative commit for a single sequence (zero Metal sync bubble).
 pub fn StageModel.commit_speculative(
     mut m: StageModel, mut cache: SequenceCache, keep: u32, verify_len: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
@@ -2136,22 +2231,28 @@ pub fn StageModel.commit_speculative(
         fail ModelError.Cache { err: CacheError.InvalidKeepCount { keep, block_size: verify_len } }
     }
     try { cache.commit_spec_tx(keep)? } catch { ce => fail ModelError.Cache { err: ce } }
-    if cache.has_pending_gdn_replay() {
-        let cmd = stage_begin_batch(m.ctx)?
-        let rep_res = try {
-            for li in 0u64..cache.layer_ids.len() {
-                if cache.layer_is_linear[li] && li < m.weights.layers.len() {
-                    let slot = cache.layer_slot[li]
-                    let k_rep = cache.gdn_states[slot].pending_replay_keep
-                    if k_rep > 0u32 && m.weights.layers[li].gdn is .Some(lw) {
-                        encode_gdn_rollback_replay(mut cmd, m.ctx, lw, mut cache.gdn_states[slot], k_rep)?
-                    }
+}
+
+/// Explicit synchronous GDN rollback replay flush (only needed before `snapshot_prefix_bytes`
+/// on a cache with unflushed `pending_replay_keep > 0`).
+pub fn StageModel.flush_gdn_replay(
+    mut m: StageModel, mut cache: SequenceCache,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    if !cache.has_pending_gdn_replay() { return }
+    let cmd = stage_begin_batch(m.ctx)?
+    let rep_res = try {
+        for li in 0u64..cache.layer_ids.len() {
+            if cache.layer_is_linear[li] && li < m.weights.layers.len() {
+                let slot = cache.layer_slot[li]
+                let k_rep = cache.gdn_states[slot].pending_replay_keep
+                if k_rep > 0u32 && m.weights.layers[li].gdn is .Some(lw) {
+                    encode_gdn_rollback_replay(mut cmd, m.ctx, lw, mut cache.gdn_states[slot], k_rep)?
                 }
             }
         }
-        if rep_res is .Err(err) { cmd.discard(); fail ModelError.Metal { err } }
-        let _ = stage_commit_wait(move cmd)?
     }
+    if rep_res is .Err(err) { cmd.discard(); fail ModelError.Metal { err } }
+    let _ = stage_commit_wait(move cmd)?
 }
 
 pub fn StageModel.run_single_layer_with_cache(
@@ -2855,9 +2956,30 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + forward_mtp_chain(K=3
                 let (m1, b1) = m.snapshot_prefix_bytes(r_seq[bi])?; let (m2, b2) = m.snapshot_prefix_bytes(r_chn[bi])?
                 assert m1 == m2 && b1 == b2
             }
+
+            // Zero-bounce GPU-retained coda_hidden_buf -> forward_mtp_chain (contiguous B=1 & ragged non-contiguous B=2) 0-ULP parity!
+            let c_ret: Vec<SequenceCache> = [m.make_cache()?]
+            let coda_ret = m.forward_coda_sampled(mut c_ret.view_of_mut(), pre_out.hidden_bf16.view_of(), 1u32, 2u32, true, false, false, false, true, true)?
+            assert coda_ret.raw_hidden_bf16.is_empty() && coda_ret.logits_bf16 == coda_out.logits_bf16
+            let c_zb: Vec<SequenceCache> = [m.make_cache()?]
+            let ch_zb = m.forward_mtp_chain(mut c_zb.view_of_mut(), toks2, [], [], [], 1u32, 2u32, 3u32, 1u32, .Some([0u32]))?
+            let r_zb: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]
+            let r_cpu: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]
+            let ch_rzb = m.forward_mtp_chain(mut r_zb.view_of_mut(), [7i32, 3i32], [], [0u32, 1u32], [1u32, 1u32], 2u32, 0u32, 3u32, 2u32, .Some([1u32, 0u32]))?
+            let sw_h = Vec.with_capacity<u16>(2u64 * 8192u64)
+            for k in 8192u64..(2u64 * 8192u64) { sw_h.push(coda_out.raw_hidden_bf16[k]) }
+            for k in 0u64..8192u64 { sw_h.push(coda_out.raw_hidden_bf16[k]) }
+            let ch_rcpu = m.forward_mtp_chain(mut r_cpu.view_of_mut(), [7i32, 3i32], sw_h.view_of(), [0u32, 1u32], [1u32, 1u32], 2u32, 0u32, 3u32, 2u32)?
+            assert ch_rzb.draft_tokens == ch_rcpu.draft_tokens
+            for c in move c_ret { c.free_all() }; for c in move r_zb { c.free_all() }; for c in move r_cpu { c.free_all() }
+
             for c in move c_seq { c.free_all() }; for c in move c_chn { c.free_all() }
             for c in move r_seq { c.free_all() }; for c in move r_chn { c.free_all() }
             m.use_full_mtp_vocab = true
+            let c_zb_full: Vec<SequenceCache> = [m.make_cache()?]
+            let ch_zb_full = m.forward_mtp_chain(mut c_zb_full.view_of_mut(), toks2, [], [], [], 1u32, 2u32, 3u32, 1u32, .Some([0u32]))?
+            assert ch_zb_full.draft_tokens == ch.draft_tokens && ch_zb.draft_tokens.len() == 3u64
+            for c in move c_zb { c.free_all() }; for c in move c_zb_full { c.free_all() }
 
             let mtp_out = m.forward_mtp(mut caches_coda.view_of_mut(), toks2, coda_out.raw_hidden_bf16.view_of(), 1u32, 2u32, true, false)?
             assert mtp_out.out_rows == 1u32 && mtp_out.draft_tokens.len() == 1u64 && mtp_out.mtp_hidden_bf16.len() == 8192u64 && !mtp_out.used_ane_vocab
@@ -2875,7 +2997,9 @@ test "live metal GPU: StageModel.load + prelude/coda/MTP + forward_mtp_chain(K=3
             let _ = m.forward_coda_and_head_ex(mut caches_coda.view_of_mut(), pre3.hidden_bf16.view_of(), 1u32, 3u32, true, true, false)?
             assert caches_pre[0u64].offset == 5u32 && caches_coda[0u64].offset == 5u32
             m.commit_speculative(mut caches_pre[0u64], 1u32, 3u32)?; m.commit_speculative(mut caches_coda[0u64], 1u32, 3u32)?
-            assert caches_pre[0u64].offset == 3u32 && !caches_pre[0u64].has_pending_gdn_replay() && caches_coda[0u64].offset == 3u32
+            assert caches_pre[0u64].offset == 3u32 && caches_pre[0u64].has_pending_gdn_replay() && caches_coda[0u64].offset == 3u32
+            let next_pre = m.forward_prelude_and_layers(mut caches_pre.view_of_mut(), .Some([5i32]), .None, .Some(Vec.filled<u16>(2048u64, f32_to_bf16_rne(0.25f32)).view_of()), 1u32, 1u32, false)?
+            assert next_pre.hidden_bf16.len() == 8192u64 && !caches_pre[0u64].has_pending_gdn_replay() && caches_pre[0u64].offset == 4u32
 
             m.restore_prefix_bytes(mut caches_coda[0u64], decoded.meta, decoded.raw_payload.view_of())?
             assert caches_coda[0u64].offset == 2u32
