@@ -372,3 +372,49 @@ test "microbench prefix_disk encode and decode 1 MiB" {
         std.sys.Stdio.eprintln("[bench-pfx] enc_1m_x10=${(t1 - t0) / 1000u64}us dec_1m_x10=${(t3 - t2) / 1000u64}us comp_len=${blob.len()}")
     }
 }
+
+test "SpillSink enforces 256 MiB default cap, drops oversized bursts fail-closed, and preserves FIFO load-after-write" {
+    assert DEFAULT_MAX_INFLIGHT_SPILL_BYTES == 268_435_456u64
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_pfx_sink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cap: u64 = 65_536u64
+        let sink = SpillSink.open(DiskPrefixConfig { cache_dir: tmp.path(), rank: 0u32, kv_bits: 84u32, max_disk_bytes: 16_777_216u64 }, cap)?
+        defer SpillSink.close(move sink)
+        assert sink.max_inflight_bytes() == cap && sink.inflight_bytes() == 0u64
+
+        // Payload strictly larger than cap must drop immediately with zero inflight leak
+        let too_big = gen_compressible_bytes(cap + 1024u64, 0x99u8)
+        let drop_res = sink.try_enqueue(SpillJob { rid: 999u64, meta: PrefixMeta.raw_blob(0u32, 84u32, too_big.len()), raw_payload: move too_big, now_ns: 1_000_000u64 })
+        assert drop_res is .BackpressureDropped { needed_bytes: 66_560u64, inflight_bytes: 0u64, limit_bytes: 65_536u64 }
+        assert sink.inflight_bytes() == 0u64 && sink.stats().backpressure_drops == 1u64
+
+        // Enqueue valid payload and immediately call FIFO load() without explicit flush()
+        let (meta1, p1) = sample_full_meta(0u32, 84u32)?
+        assert (sink.try_enqueue(SpillJob { rid: 42u64, meta: meta1.clone(), raw_payload: p1.clone(), now_ns: 2_000_000u64 }) is .Queued { .. })
+        let loaded = sink.load(42u64)?
+        assert loaded.meta == meta1 && std.bytes.eq(loaded.raw_payload.view_of(), p1.view_of())
+
+        // Burst enqueue loop within tight cap: inflight bytes never exceed cap, drops stay bounded, flush drains to 0
+        let queued_n = 0u64
+        let dropped_n = 0u64
+        for i in 0u64..16u64 {
+            let chunk = gen_incompressible_bytes(32_768u64, 100u64 + i)
+            match sink.try_enqueue(SpillJob { rid: 100u64 + i, meta: PrefixMeta.raw_blob(0u32, 84u32, chunk.len()), raw_payload: move chunk, now_ns: 3_000_000u64 + i * 1_000u64 }) {
+                .Queued { inflight_bytes, .. } => { assert inflight_bytes <= cap; queued_n += 1u64 },
+                .BackpressureDropped { inflight_bytes, limit_bytes, .. } => { assert inflight_bytes <= cap && limit_bytes == cap; dropped_n += 1u64 },
+                .Closed => assert false,
+            }
+        }
+        sink.flush()
+        let st = sink.stats()
+        assert st.inflight_bytes == 0u64 && st.written == 1u64 + queued_n && st.backpressure_drops == 1u64 + dropped_n
+
+        sink.evict(42u64)
+        sink.flush()
+        assert ((try sink.load(42u64)) is .Err(.NotFound { rid: 42u64 }))
+        sink.clear()
+        sink.flush()
+        assert sink.inflight_bytes() == 0u64
+    }
+}

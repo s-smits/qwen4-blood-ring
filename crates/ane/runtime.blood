@@ -799,14 +799,93 @@ pub struct VocabOverlapQuery {
     pub inflight_batches: u64 = 0u64, pub net_threshold_ms: f64 = 35.0f64, pub min_inflight_batches: u64 = 2u64, pub r0_q_threshold_ms: f64 = 15.0f64,
 }
 
-/// Keep the ANE active across a single empty inbox sample while there is
-/// still other work in flight. Once the ring drains, reset immediately.
+/// Evaluates `force`, wired `fast_path`, and hysteresis-smoothed `net_ms_ema` before
+/// transient `!has_queued_batch` drops so busy rings hold a steady ANE duty cycle and
+/// reset immediately when the ring drains.
 pub fn VocabOverlapQuery.select(q: VocabOverlapQuery, fast: bool, was_active: bool) -> bool {
-    if q.force || q.has_queued_batch { return true }
-    if q.inflight_batches == 0u64 { return false }
-    if fast || q.inflight_batches >= q.min_inflight_batches || q.r0_q_ms_ema >= q.r0_q_threshold_ms { return true }
+    if q.force { return true }
+    if q.inflight_batches == 0u64 && !q.has_queued_batch { return false }
+    let wired_net_ok = q.net_ms_ema <= 0.0f64 || q.net_ms_ema < q.net_threshold_ms
+    if fast && wired_net_ok { return true }
+    if q.has_queued_batch || q.inflight_batches >= q.min_inflight_batches || q.r0_q_ms_ema >= q.r0_q_threshold_ms { return true }
     was_active && q.inflight_batches + 1u64 >= q.min_inflight_batches
-        && (q.net_ms_ema < q.net_threshold_ms || q.r0_q_ms_ema >= 0.75f64 * q.r0_q_threshold_ms)
+        && (q.net_ms_ema < q.net_threshold_ms * 1.15f64 || q.r0_q_ms_ema >= 0.75f64 * q.r0_q_threshold_ms)
+}
+
+/// Stateful hysteresis scheduler eliminating period-2 ANE duty-cycle oscillation across
+/// staggered 4-slot / 5-slot wired timelines while staying off on under-saturated Wi-Fi
+/// or when shortlist GPU MTP is faster.
+@derive(Copy, Eq, Show)
+pub struct WiredOverlapScheduler {
+    pub active: bool = false,
+    pub hold_remaining: u8 = 0u8,
+    pub default_hold_ticks: u8 = 4u8,
+    pub net_ms_ema: f64 = 0.0f64,
+    pub r0_q_ms_ema: f64 = 0.0f64,
+    pub samples: u64 = 0u64,
+    pub transitions: u64 = 0u64,
+}
+
+pub fn WiredOverlapScheduler.new(hold_ticks: u8 = 4u8) -> WiredOverlapScheduler {
+    WiredOverlapScheduler { default_hold_ticks: hold_ticks }
+}
+
+pub fn WiredOverlapScheduler.reset(mut s: WiredOverlapScheduler) {
+    if s.active { s.transitions += 1u64 }
+    s.active = false
+    s.hold_remaining = 0u8
+}
+
+pub fn WiredOverlapScheduler.observe(mut s: WiredOverlapScheduler, net_ms: f64, r0_q_ms: f64) {
+    let n = if net_ms < 0.0f64 || net_ms != net_ms { 0.0f64 } else { net_ms }
+    let q = if r0_q_ms < 0.0f64 || r0_q_ms != r0_q_ms { 0.0f64 } else { r0_q_ms }
+    if s.samples == 0u64 {
+        s.net_ms_ema = n; s.r0_q_ms_ema = q
+    } else {
+        s.net_ms_ema = 0.75f64 * s.net_ms_ema + 0.25f64 * n
+        s.r0_q_ms_ema = 0.75f64 * s.r0_q_ms_ema + 0.25f64 * q
+    }
+    s.samples += 1u64
+}
+
+pub fn WiredOverlapScheduler.decide(
+    mut s: WiredOverlapScheduler, q: VocabOverlapQuery, fast_path: bool, prefer_shortlist_gpu: bool,
+) -> bool {
+    let prev = s.active
+    let next = if q.force {
+        s.hold_remaining = s.default_hold_ticks
+        true
+    } else if prefer_shortlist_gpu {
+        s.hold_remaining = 0u8
+        false
+    } else if q.inflight_batches == 0u64 && !q.has_queued_batch {
+        s.hold_remaining = 0u8
+        false
+    } else {
+        let eff_net = if s.samples > 0u64 { s.net_ms_ema } else { q.net_ms_ema }
+        let eff_q = if s.samples > 0u64 { s.r0_q_ms_ema } else { q.r0_q_ms_ema }
+        let wired_net_ok = eff_net <= 0.0f64 || eff_net < q.net_threshold_ms
+        let wired_net_hold = eff_net <= 0.0f64 || eff_net < q.net_threshold_ms * 1.15f64
+        let enter = (fast_path && wired_net_ok)
+            || (q.inflight_batches >= q.min_inflight_batches && wired_net_ok)
+            || eff_q >= q.r0_q_threshold_ms
+            || (q.has_queued_batch && (wired_net_ok || q.inflight_batches >= q.min_inflight_batches))
+        if enter {
+            s.hold_remaining = s.default_hold_ticks
+            true
+        } else if s.active && wired_net_hold
+            && (s.hold_remaining > 0u8 || q.inflight_batches + 1u64 >= q.min_inflight_batches || eff_q >= 0.75f64 * q.r0_q_threshold_ms)
+        {
+            if s.hold_remaining > 0u8 { s.hold_remaining -= 1u8 }
+            true
+        } else {
+            s.hold_remaining = 0u8
+            false
+        }
+    }
+    if next != prev { s.transitions += 1u64 }
+    s.active = next
+    next
 }
 
 test "vocab overlap holds a busy ring but resets on drain" {

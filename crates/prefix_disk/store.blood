@@ -1,6 +1,7 @@
 namespace qwen4_prefix_disk
 
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 4_294_967_296u64
+pub const DEFAULT_MAX_INFLIGHT_SPILL_BYTES: u64 = 268_435_456u64
 priv const FILE_MODE_0644: u32 = 420u32
 
 pub struct DiskPrefixConfig {
@@ -70,6 +71,24 @@ pub struct SpillJob {
 pub struct AsyncWriterStats {
     pub written: u64
     pub budget_skipped: u64
+    pub failed: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpillEnqueueOutcome {
+    Queued { reserved_bytes: u64, inflight_bytes: u64 }
+    BackpressureDropped { needed_bytes: u64, inflight_bytes: u64, limit_bytes: u64 }
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpillSinkStats {
+    pub inflight_bytes: u64
+    pub max_inflight_bytes: u64
+    pub queued: u64
+    pub written: u64
+    pub budget_skipped: u64
+    pub backpressure_drops: u64
     pub failed: u64
 }
 
@@ -365,4 +384,202 @@ priv fn scan_existing_entries(mut s: DiskPrefixStore) needs { std.sys.Fs } {
         s.entry_idx.insert(item.rid, s.entries.len())
         s.entries.push(DiskEntry { rid: item.rid, path: item.path, disk_bytes: item.disk_bytes, last_used_seq: s.access_seq })
     }
+}
+
+// ---------------- Byte-Bounded Async SpillSink (256 MiB Default Cap) ---------------- //
+
+priv struct SpillCounters {
+    inflight_bytes: u64 = 0u64,
+    max_inflight_bytes: u64,
+    queued: u64 = 0u64,
+    written: u64 = 0u64,
+    budget_skipped: u64 = 0u64,
+    backpressure_drops: u64 = 0u64,
+    failed: u64 = 0u64,
+    closed: bool = false,
+}
+
+priv linear enum SpillCmd {
+    Write { job: SpillJob, reserved_bytes: u64 }
+    Load { rid: u64, reply: std.sync.Sink<Result<LoadedPrefix, PrefixError>> }
+    Evict { rid: u64 }
+    Clear
+    Flush { reply: std.sync.Sink<()> }
+    Shutdown
+}
+
+priv linear struct SpillWorkerStart {
+    store: DiskPrefixStore,
+    rx: std.sync.Channel<SpillCmd>,
+    counters: Shared<Mutex<SpillCounters>>,
+}
+
+priv fn drop_spill_cmd(move cmd: SpillCmd, counters: view Shared<Mutex<SpillCounters>>) {
+    match move cmd {
+        .Write { reserved_bytes, .. } => {
+            Shared.with_mutex(counters) { mut c => c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes) }
+        },
+        .Load { reply, .. } => std.sync.Sink.release(move reply),
+        .Flush { reply } => std.sync.Sink.release(move reply),
+        .Evict { .. } | .Clear | .Shutdown => (),
+    }
+}
+
+priv fn send_spill_cmd(tx: std.sync.Sink<SpillCmd>, move cmd: SpillCmd, counters: view Shared<Mutex<SpillCounters>>) -> bool {
+    match tx.send(move cmd) {
+        .Ok(_) => true,
+        .Err(.Closed { item }) | .Err(.Full { item }) => { drop_spill_cmd(move item, counters); false },
+    }
+}
+
+priv fn spill_worker_loop(move start: SpillWorkerStart) needs { std.sys.Fs, std.sys.Clock } {
+    let SpillWorkerStart { store, rx, counters } = move start
+    loop {
+        let cmd = rx.recv() catch { std.sync.ChannelClosed {} => break }
+        match move cmd {
+            .Write { job, reserved_bytes } => {
+                let res = if job.now_ns > 0u64 {
+                    try store.save_at(job.rid, job.meta, job.raw_payload.view_of(), job.now_ns)
+                } else {
+                    try store.save(job.rid, job.meta, job.raw_payload.view_of())
+                }
+                Shared.with_mutex(counters) { mut c =>
+                    c.inflight_bytes = sat_sub(c.inflight_bytes, reserved_bytes)
+                    match res {
+                        .Ok(.Written { .. }) => c.written += 1u64,
+                        .Ok(.BudgetExceeded) => c.budget_skipped += 1u64,
+                        .Err(_) => c.failed += 1u64,
+                    }
+                }
+            },
+            .Load { rid, reply } => {
+                let _ = reply.send(try store.load(rid))
+                std.sync.Sink.release(move reply)
+            },
+            .Evict { rid } => store.evict(rid),
+            .Clear => store.clear(),
+            .Flush { reply } => {
+                let _ = reply.send(())
+                std.sync.Sink.release(move reply)
+            },
+            .Shutdown => break,
+        }
+    }
+    Shared.with_mutex(counters) { mut c => c.closed = true }
+    std.sync.Channel.close_drain(move rx) { move item => drop_spill_cmd(move item, counters) }
+    Shared.release_mutex(move counters)
+}
+
+/// Byte-bounded asynchronous NVMe prefix spill sink (`256 MiB` default inflight cap).
+/// Serializes `Write`/`Load`/`Evict`/`Clear` on a dedicated writer thread in strict FIFO order
+/// so burst RAM evictions never stall the coordinator loop or spike RAM on 8 GB nodes.
+pub linear struct SpillSink {
+    priv tx: std.sync.Sink<SpillCmd>,
+    priv counters: Shared<Mutex<SpillCounters>>,
+    priv worker: std.sys.Thread<()>,
+}
+
+pub fn SpillSink.open(
+    cfg: DiskPrefixConfig,
+    max_inflight_bytes: u64 = DEFAULT_MAX_INFLIGHT_SPILL_BYTES,
+) -> SpillSink needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { PrefixError } {
+    let store = DiskPrefixStore.open(cfg)?
+    let counters = Shared.new_mutex(SpillCounters { max_inflight_bytes })
+    let ch = std.sync.Channel.unbounded<SpillCmd>()
+    let tx = ch.sink()
+    let start = SpillWorkerStart { store: move store, rx: move ch, counters: Shared.share(counters) }
+    let worker = match std.sys.Thread.spawn(move start, std.sys.Thread.Options { name: .Some("qwen4.pfx.spill") }, { move st =>
+        spill_worker_loop(move st)
+    }) {
+        .Ok(th) => th,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let SpillWorkerStart { rx, counters: c_w, .. } = move arg
+            std.sync.Channel.close_drain(move rx) { move item => drop_spill_cmd(move item, c_w) }
+            Shared.release_mutex(move c_w)
+            std.sync.Sink.release(move tx)
+            Shared.release_mutex(move counters)
+            fail PrefixError.Io { detail: "failed to spawn SpillSink worker: ${error.kind}" }
+        },
+    }
+    SpillSink { tx: move tx, counters: move counters, worker: move worker }
+}
+
+pub fn SpillSink.try_enqueue(s: SpillSink, move job: SpillJob) -> SpillEnqueueOutcome {
+    let need = job.raw_payload.len()
+    let outcome = Shared.with_mutex(s.counters) { mut c =>
+        if c.closed { return SpillEnqueueOutcome.Closed }
+        if c.inflight_bytes > c.max_inflight_bytes || need > c.max_inflight_bytes - c.inflight_bytes {
+            c.backpressure_drops += 1u64
+            return SpillEnqueueOutcome.BackpressureDropped { needed_bytes: need, inflight_bytes: c.inflight_bytes, limit_bytes: c.max_inflight_bytes }
+        }
+        c.inflight_bytes += need
+        c.queued += 1u64
+        SpillEnqueueOutcome.Queued { reserved_bytes: need, inflight_bytes: c.inflight_bytes }
+    }
+    if !(outcome is .Queued { .. }) { return outcome }
+    if !send_spill_cmd(s.tx, SpillCmd.Write { job: move job, reserved_bytes: need }, s.counters) {
+        return .Closed
+    }
+    outcome
+}
+
+pub fn SpillSink.load(s: SpillSink, rid: u64) -> LoadedPrefix fails { PrefixError } {
+    let ch = std.sync.Channel.new<Result<LoadedPrefix, PrefixError>>(1u64)
+    if !send_spill_cmd(s.tx, SpillCmd.Load { rid, reply: ch.sink() }, s.counters) {
+        std.sync.Channel.release(move ch)
+        fail PrefixError.Io { detail: "SpillSink closed before load" }
+    }
+    let res = ch.recv() catch {
+        std.sync.ChannelClosed {} => { std.sync.Channel.release(move ch); fail PrefixError.Io { detail: "SpillSink load channel closed" } }
+    }
+    std.sync.Channel.release(move ch)
+    match move res { .Ok(lp) => move lp, .Err(e) => fail e }
+}
+
+pub fn SpillSink.evict(s: SpillSink, rid: u64) {
+    let _ = send_spill_cmd(s.tx, SpillCmd.Evict { rid }, s.counters)
+}
+
+pub fn SpillSink.clear(s: SpillSink) {
+    let _ = send_spill_cmd(s.tx, SpillCmd.Clear, s.counters)
+}
+
+pub fn SpillSink.flush(s: SpillSink) {
+    let ch = std.sync.Channel.new<()>(1u64)
+    if send_spill_cmd(s.tx, SpillCmd.Flush { reply: ch.sink() }, s.counters) {
+        let _ = try ch.recv()
+    }
+    std.sync.Channel.release(move ch)
+}
+
+pub fn SpillSink.inflight_bytes(s: SpillSink) -> u64 {
+    Shared.with_mutex(s.counters) { c => c.inflight_bytes }
+}
+
+pub fn SpillSink.max_inflight_bytes(s: SpillSink) -> u64 {
+    Shared.with_mutex(s.counters) { c => c.max_inflight_bytes }
+}
+
+pub fn SpillSink.stats(s: SpillSink) -> SpillSinkStats {
+    Shared.with_mutex(s.counters) { c =>
+        SpillSinkStats {
+            inflight_bytes: c.inflight_bytes,
+            max_inflight_bytes: c.max_inflight_bytes,
+            queued: c.queued,
+            written: c.written,
+            budget_skipped: c.budget_skipped,
+            backpressure_drops: c.backpressure_drops,
+            failed: c.failed,
+        }
+    }
+}
+
+pub fn SpillSink.close(move s: SpillSink) {
+    let SpillSink { tx, counters, worker } = move s
+    Shared.with_mutex(counters) { mut c => c.closed = true }
+    let _ = send_spill_cmd(tx, SpillCmd.Shutdown, counters)
+    std.sync.Sink.release(move tx)
+    std.sys.Thread.join(move worker)
+    Shared.release_mutex(move counters)
 }
