@@ -10,7 +10,12 @@ using namespace metal;
 // ============================================================================
 
 // Bit 8 of QLinear, QLinearFused4, Zinc and HC flags.
-constant constexpr uint Q4_INDEPENDENT_ROWS = 256u;
+constant constexpr uint Q4_INDEPENDENT_ROWS        = 256u;
+// Shared OXIL / Zinc / HC-reduce flag bits (single source of truth matching params.blood).
+constant constexpr uint Q4_OX_FLAG_NORM_TOPK       = 1u << 0u;   // 1u
+constant constexpr uint Q4_OX_FLAG_ADD_SHARED      = 1u << 1u;   // 2u
+constant constexpr uint Q4_OX_FLAG_SHARED_PREGATED = 1u << 3u;   // 8u
+constant constexpr uint Q4_OX_FLAG_ANE_S32_OUT     = 1u << 13u;  // 8192u
 constant constexpr uint Q4_HIDDEN_SIZE      = 2048u;
 constant constexpr uint Q4_HC_COUNT         = 4u;
 constant constexpr uint Q4_STREAM_WIDTH     = 8192u;
@@ -166,13 +171,20 @@ struct Q4Affine {
     const device bfloat *b;
     bool packed;
 
-    inline float2 load(ulong i) const thread {
-        if (!packed) return float2(float(s[i]), float(b[i]));
+    inline uint load_pair(ulong i) const thread {
+        if (!packed) {
+            return uint(as_type<ushort>(s[i])) | (uint(as_type<ushort>(b[i])) << 16u);
+        }
         const uint code = reinterpret_cast<const device ushort*>(s)[i];
         const uint lo = reinterpret_cast<const device uchar*>(b)[i];
         const uint scale = (code & 0x8000u) | (0x3a80u + (code & 0x3ffu));
         const uint bias = ((code & 0x4000u) << 1u) | (0x3400u + ((code >> 2u) & 0xf00u) + lo);
-        return as_type<float2>(uint2(scale, bias) << 16u);
+        return scale | (bias << 16u);
+    }
+
+    inline float2 load(ulong i) const thread {
+        const uint p = load_pair(i);
+        return as_type<float2>(uint2(p << 16u, p & 0xFFFF0000u));
     }
 };
 

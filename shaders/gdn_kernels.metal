@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Metal 3.2 Gated DeltaNet (GDN) kernels for Qwen4-35B-A3B:
-//   qwen4_gdn_batch_decode_step{_multi}, qwen4_gdn_batch_verify_step{_multi,_multi_s2,_multi_s4,_multi_s6},
-//   qwen4_gdn_batch_verify_step_replay_prologue{_i16,_f16},
-//   qwen4_gdn_verify_replay_single{_i16,_f16}, qwen4_gdn_prefill_prework,
-//   qwen4_gdn_prefill_prework, qwen4_gdn_wy_solve16, qwen4_gdn_wy_scan16,
-//   qwen4_gdn_prefill_norm_gate.
+// Unified Metal 4.0 Gated DeltaNet (GDN) kernels for Qwen4-35B-A3B (FP16 + FP32 SSM):
+//   - qwen4_gdn_step_{s1,s4,s8}{,_f16} : Single unified Metal 4 GPU-address-in-params
+//     kernel covering S=1 decode, S=1..8 in-place/legacy speculative verify, fused
+//     rollback-replay prologue (k_rep=0..8), short prefill (<16), and standalone replay (S=0).
+//     Apple7-optimal 16-lane half-warp (128-bit coalesced uint4, 2 pairs = 4 rows/iter,
+//     interleaved simd_shuffle_xor, sliding-window Stage 1, adaptive 2/4 SG/TG occupancy).
+//   - qwen4_gdn_prefill_prework, qwen4_gdn_wy_solve16, qwen4_gdn_wy_scan16,
+//     qwen4_gdn_prefill_norm_gate : Chunked OXIL WY Block-16 prefill (FP16 + FP32 SSM).
 //
 // Copyright (c) 2026 David Dalcu. The Qwen4 decode/verify/prefill prework and
 // norm-gate kernels below are adapted from ddalcu/mlx-serve's MIT-licensed
@@ -31,39 +33,49 @@
 
 #include "common.h"
 
-constant constexpr uint kGdnHK             = Q4_GDN_HK;          // 16u
-constant constexpr uint kGdnHV             = Q4_GDN_HV;          // 32u
+constant constexpr uint kGdnHK             = Q4_GDN_HK;          // 16u (8u TP2)
+constant constexpr uint kGdnHV             = Q4_GDN_HV;          // 32u (16u TP2)
 constant constexpr uint kGdnHvPerHk        = kGdnHV / kGdnHK;    // 2u
 constant constexpr uint kGdnDK             = Q4_GDN_DK;          // 128u
 constant constexpr uint kGdnDV             = Q4_GDN_DV;          // 128u
 constant constexpr uint kGdnConvKeep       = Q4_GDN_CONV_K - 1u; // 3u
-constant constexpr uint kGdnC              = Q4_GDN_QKV_DIM;     // 8192u
-constant constexpr uint kGdnZDim           = Q4_GDN_Z_DIM;       // 4096u
-constant constexpr uint kGdnZOff           = kGdnC;              // 8192u
-constant constexpr uint kGdnBOff           = kGdnZOff + kGdnZDim;// 12288u
-constant constexpr uint kGdnAOff           = kGdnBOff + kGdnHV;  // 12320u
+constant constexpr uint kGdnC              = Q4_GDN_QKV_DIM;     // 8192u (4096u TP2)
+constant constexpr uint kGdnZDim           = Q4_GDN_Z_DIM;       // 4096u (2048u TP2)
+constant constexpr uint kGdnZOff           = kGdnC;
+constant constexpr uint kGdnBOff           = kGdnZOff + kGdnZDim;
+constant constexpr uint kGdnAOff           = kGdnBOff + kGdnHV;
 constant constexpr uint kGdnProjDim        = Q4_GDN_TOTAL_PROJ;  // 12352u
 constant constexpr uint kGdnCompactProjDim = kGdnC + 2u * kGdnHV;// 8256u
-constant constexpr uint kGdnSimdgroups     = kGdnDV / 8u;        // 16u (512 threads)
-constant constexpr uint kGdnMaxVerifySteps = 8u;
 constant constexpr uint kGdnSolFloats      = Q4_GDN_SOL_FLOATS;  // 544u
-constant constexpr size_t kGdnSsmInt16QElems = size_t(kGdnHV) * size_t(kGdnDV) * size_t(kGdnDK);
-constant constexpr size_t kGdnSsmInt16Bytes  = kGdnSsmInt16QElems * sizeof(short) + size_t(kGdnHV) * size_t(kGdnDV) * sizeof(float);
-constant constexpr size_t kGdnSsmFp16Bytes   = kGdnSsmInt16QElems * sizeof(half);
+constant constexpr uint kGdnSmallStride    = 20u;
 
-constant constexpr uint GDN_SSM_MODE_FP32  = 0u;
-constant constexpr uint GDN_SSM_MODE_INT16 = 1u;
-constant constexpr uint GDN_SSM_MODE_FP16  = 2u;
+constant constexpr uint GDN_SSM_MODE_FP32          = 0u;
+constant constexpr uint GDN_SSM_MODE_FP16          = 2u;
+constant constexpr uint GDN_FLAG_SILU_GATE         = 0x04u;
+constant constexpr uint GDN_FLAG_BA_CONTIGUOUS     = 0x08u;
+constant constexpr uint GDN_FLAG_A_LOG_F32         = 0x10u;
+constant constexpr uint GDN_WY_FLAG_HAS_INIT_STATE = 0x01u;
+constant constexpr uint GDN_WY_FLAG_SSM_FP16       = 0x04u;
 
-constant constexpr uint GDN_FLAG_WRITE_CONV_WINDOW  = 0x01u;
-constant constexpr uint GDN_FLAG_SILU_GATE          = 0x04u;
-constant constexpr uint GDN_FLAG_BA_CONTIGUOUS      = 0x08u;
-constant constexpr uint GDN_FLAG_SKIP_SAVED_PROJ    = 0x20u;
-constant constexpr uint GDN_FLAG_WRITE_COMMIT_STATE = 0x40u;
-constant constexpr uint GDN_WY_FLAG_HAS_INIT_STATE  = 0x01u;
-constant constexpr uint GDN_WY_FLAG_SSM_INT16       = 0x02u;
-constant constexpr uint GDN_WY_FLAG_SSM_FP16        = 0x04u;
-constant constexpr uint kGdnSmallStride             = 20u;
+struct alignas(16) GdnStepArgs {
+    const device bfloat* proj;
+    const device bfloat* conv_w;
+    const device bfloat* A_log;
+    const device bfloat* dt_bias;
+    const device bfloat* norm_w;
+    device bfloat*       out;
+    const device bfloat* conv_in[4];
+    const device float*  ssm_in[4];
+    device bfloat*       conv_commit[4];
+    device float*        ssm_commit[4];
+    device bfloat*       conv_out[4];
+    device float*        ssm_out[4];
+    const device bfloat* rproj[4];
+    device bfloat*       saved_proj[4];
+    uint32_t             lane_meta[4];   // bits 0..7 = k_rep, bits 8..15 = save_rows
+    GdnVerifyParams      p;
+};
+static_assert(sizeof(GdnStepArgs) == 368u, "GdnStepArgs must be 368 bytes");
 
 union GdnScanSmem {
     float q_s[16u][128u];
@@ -75,18 +87,13 @@ union GdnScanSmem {
     } cyw;
 };
 
-#define GDN_P4(T) T, T, T, T
-#define GDN_INST3(MACRO, BASE) \
-    MACRO(BASE, 0u) \
-    MACRO(BASE##_i16, 1u) \
-    MACRO(BASE##_f16, 2u)
-
 // ============================================================================
-// Internal Helpers (strict 0-ULP FP order)
+// 1. Exact MLX-Order Scalar & Stage-1/Stage-3 Primitives (0-ULP)
 // ============================================================================
 
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
+
 static inline float gdn_log1p(float x) {
     const float xp1 = 1.0f + x;
     if (xp1 == numeric_limits<float>::max()) return numeric_limits<float>::max();
@@ -108,7 +115,7 @@ static inline float gdn_sigmoid_f32(float x) {
 }
 
 static inline float gdn_load_a_log(const device bfloat* A_log, uint hv, uint flags) {
-    return ((flags & 16u) != 0u) ? reinterpret_cast<const device float*>(A_log)[hv] : float(A_log[hv]);
+    return ((flags & GDN_FLAG_A_LOG_F32) != 0u) ? reinterpret_cast<const device float*>(A_log)[hv] : float(A_log[hv]);
 }
 
 static inline float gdn_compute_g(bfloat a_val, bfloat dt_bias_val, float a_log_f32, bool prefill = false) {
@@ -126,83 +133,13 @@ static inline float gdn_l2_row_sum_bf16(bfloat partial) {
     return tv;
 }
 
-static inline float4 gdn_tg_ld4(vec<bfloat, 4> v) { return float4(float(v.x), float(v.y), float(v.z), float(v.w)); }
-static inline float gdn_dot4(float4 a, float4 b) { return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, a.x * b.x))); }
-static inline float4 gdn_as_f4(float4 v) { return v; }
-static inline float4 gdn_as_f4(ushort4 v) { return q4_u16x4_to_f4(v); }
-
-template <typename V> static inline V gdn_ld_tg_v4(const threadgroup bfloat* p);
-template <> inline float4 gdn_ld_tg_v4<float4>(const threadgroup bfloat* p) {
-    return gdn_tg_ld4(*reinterpret_cast<const threadgroup vec<bfloat, 4>*>(p));
-}
-template <> inline ushort4 gdn_ld_tg_v4<ushort4>(const threadgroup bfloat* p) {
-    return *reinterpret_cast<const threadgroup ushort4*>(p);
-}
-
 static inline uint gdn_channel_base(uint kind, uint hk, uint hv) {
-    return (kind == 0u) ? (hk * kGdnDK) : ((kind == 1u) ? (kGdnHK * kGdnDK + hk * kGdnDK) : (2u * kGdnHK * kGdnDK + hv * kGdnDV));
+    return (kind == 0u) ? (hk * kGdnDK)
+         : ((kind == 1u) ? (kGdnHK * kGdnDK + hk * kGdnDK) : (2u * kGdnHK * kGdnDK + hv * kGdnDV));
 }
-
-template <typename Ptr>
-static inline Ptr gdn_pick4(uint idx, Ptr p0, Ptr p1, Ptr p2, Ptr p3) {
-    return (idx == 0u) ? p0 : ((idx == 1u) ? p1 : ((idx == 2u) ? p2 : p3));
-}
-
-// Unified logical view across [conv_snap(3), optional replay_proj(k_rep), proj_row(S)].
-struct GdnSeqView {
-    const device bfloat* conv;
-    const device bfloat* rep;
-    const device bfloat* proj;
-    size_t p_stride;
-    uint k_rep;
-
-    template <bool HAS_REPLAY>
-    inline vec<bfloat, 4> ld4(uint ch4, uint idx) const thread {
-        if (idx < 3u) return *reinterpret_cast<const device vec<bfloat, 4>*>(conv + size_t(idx) * size_t(kGdnC) + ch4);
-        if (HAS_REPLAY && idx < 3u + k_rep) {
-            return *reinterpret_cast<const device vec<bfloat, 4>*>(rep + size_t(idx - 3u) * size_t(kGdnCompactProjDim) + ch4);
-        }
-        const uint p_idx = HAS_REPLAY ? (idx - 3u - k_rep) : (idx - 3u);
-        return *reinterpret_cast<const device vec<bfloat, 4>*>(proj + size_t(p_idx) * p_stride + ch4);
-    }
-
-    template <bool HAS_REPLAY>
-    inline bfloat conv4_silu(const device bfloat* conv_w, uint ch4, uint step_idx, thread bfloat* act_out) const thread {
-        const vec<bfloat, 4> x0 = ld4<HAS_REPLAY>(ch4, step_idx);
-        const vec<bfloat, 4> x1 = ld4<HAS_REPLAY>(ch4, step_idx + 1u);
-        const vec<bfloat, 4> x2 = ld4<HAS_REPLAY>(ch4, step_idx + 2u);
-        const vec<bfloat, 4> x3 = HAS_REPLAY
-            ? ld4<true>(ch4, step_idx + 3u)
-            : *reinterpret_cast<const device vec<bfloat, 4>*>(proj + size_t(step_idx) * p_stride + ch4);
-        bfloat l2acc = bfloat(0.0f);
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const vec<bfloat, 4> w = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + (ch4 + i) * 4u);
-            float acc = 0.0f;
-            acc += float(x0[i]) * float(w.x);
-            acc += float(x1[i]) * float(w.y);
-            acc += float(x2[i]) * float(w.z);
-            acc += float(x3[i]) * float(w.w);
-            const bfloat act = q4_silu_bf16(bfloat(acc));
-            act_out[i] = act;
-            l2acc = bfloat(float(l2acc) + float(bfloat(float(act) * float(act))));
-        }
-        return l2acc;
-    }
-
-    template <bool HAS_REPLAY>
-    inline void copy_conv_rows(device bfloat* conv_out, uint start_idx, uint ch4) const thread {
-        #pragma unroll
-        for (uint row = 0u; row < 3u; ++row) {
-            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out + size_t(row) * size_t(kGdnC) + ch4) =
-                ld4<HAS_REPLAY>(ch4, start_idx + row);
-        }
-    }
-};
 
 static inline vec<bfloat, 4> gdn_l2_norm4(const thread bfloat* act, bfloat l2acc, float l2_eps_f, bool scale_q, float q_scale) {
-    const float tv_sum = gdn_l2_row_sum_bf16(l2acc);
-    const bfloat inv = bfloat(precise::rsqrt(float(bfloat(float(bfloat(tv_sum)) + float(bfloat(l2_eps_f))))));
+    const bfloat inv = bfloat(precise::rsqrt(float(bfloat(float(bfloat(gdn_l2_row_sum_bf16(l2acc))) + float(bfloat(l2_eps_f))))));
     vec<bfloat, 4> out4;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
@@ -210,6 +147,39 @@ static inline vec<bfloat, 4> gdn_l2_norm4(const thread bfloat* act, bfloat l2acc
         out4[i] = scale_q ? bfloat(float(l2) * float(bfloat(q_scale))) : l2;
     }
     return out4;
+}
+
+static inline void gdn_conv4_tap_step(
+    vec<bfloat, 4> x0, vec<bfloat, 4> x1, vec<bfloat, 4> x2, vec<bfloat, 4> x3,
+    const thread vec<bfloat, 4> ws[4], thread bfloat* act_out, thread bfloat& l2acc
+) {
+    l2acc = bfloat(0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        float acc = 0.0f;
+        acc += float(x0[i]) * float(ws[i].x);
+        acc += float(x1[i]) * float(ws[i].y);
+        acc += float(x2[i]) * float(ws[i].z);
+        acc += float(x3[i]) * float(ws[i].w);
+        const bfloat act = q4_silu_bf16(bfloat(acc));
+        act_out[i] = act;
+        l2acc = bfloat(float(l2acc) + float(bfloat(float(act) * float(act))));
+    }
+}
+
+static inline void gdn_store_conv3(device bfloat* dst, uint ch4, vec<bfloat, 4> x0, vec<bfloat, 4> x1, vec<bfloat, 4> x2) {
+    *reinterpret_cast<device vec<bfloat, 4>*>(dst + 0u * size_t(kGdnC) + ch4) = x0;
+    *reinterpret_cast<device vec<bfloat, 4>*>(dst + 1u * size_t(kGdnC) + ch4) = x1;
+    *reinterpret_cast<device vec<bfloat, 4>*>(dst + 2u * size_t(kGdnC) + ch4) = x2;
+}
+
+static inline vec<bfloat, 4> gdn_seq_ld4(
+    const device bfloat* conv_in, const device bfloat* rproj, const device bfloat* proj_row,
+    size_t p_stride, uint k_rep, uint ch4, uint idx
+) {
+    if (idx < 3u) return *reinterpret_cast<const device vec<bfloat, 4>*>(conv_in + size_t(idx) * size_t(kGdnC) + ch4);
+    if (idx < 3u + k_rep) return *reinterpret_cast<const device vec<bfloat, 4>*>(rproj + size_t(idx - 3u) * size_t(kGdnCompactProjDim) + ch4);
+    return *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(idx - 3u - k_rep) * p_stride + ch4);
 }
 
 static inline void gdn_save_compact_proj_step(
@@ -231,9 +201,9 @@ static inline void gdn_save_compact_proj_step(
 static inline void gdn_load_gb_step(
     const device bfloat* proj_row, size_t p_stride, size_t b_off, size_t a_off,
     const device bfloat* A_log, const device bfloat* dt_bias,
-    uint hv, uint flags, uint t, threadgroup float* tg_g, threadgroup bfloat* tg_beta
+    uint hv, uint flags, uint t, threadgroup float* tg_g, threadgroup float* tg_beta
 ) {
-    tg_beta[t] = q4_sigmoid_bf16(proj_row[size_t(t) * p_stride + b_off + hv]);
+    tg_beta[t] = float(q4_sigmoid_bf16(proj_row[size_t(t) * p_stride + b_off + hv]));
     tg_g[t] = gdn_compute_g(proj_row[size_t(t) * p_stride + a_off + hv], dt_bias[hv], gdn_load_a_log(A_log, hv, flags));
 }
 
@@ -255,756 +225,355 @@ static inline void gdn_norm_gate_v4(
 }
 
 // ============================================================================
-// 1 & 2. Unified SSM Storage (FP32 / Scaled-INT16 / Native-FP16) & Recurrence
+// 2. Half-Warp (16-lane x 8-elem, 128-bit Coalesced uint4) FP16/FP32 Engine
+//    2 rows per half-warp x 2 pairs/iter = 4 contiguous DV rows per loop iter.
+//    Interleaved simd_shuffle_xor hides shuffle latency while keeping 0-ULP order.
 // ============================================================================
 
-static inline short4 gdn_quantize_row_i16(float4 s, thread float& sc_out) {
-    const float4 as = abs(s);
-    const float2 m2 = max(as.xy, as.zw);
-    const float row_max = simd_max(max(m2.x, m2.y));
-    const bool nz = (row_max > 1e-30f);
-    sc_out = nz ? (row_max * (1.0f / 32767.0f)) : 0.0f;
-    const float inv_sc = nz ? fast::divide(32767.0f, row_max) : 0.0f;
-    return short4(clamp(rint(s * inv_sc), -32767.0f, 32767.0f));
+struct GdnHw8 { float4 lo, hi; };
+
+static inline float gdn_dot4(float4 a, float4 b) {
+    return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, a.x * b.x)));
 }
 
-template <uint SSM_MODE>
-static inline size_t gdn_ssm_f32_stride() {
-    return (SSM_MODE == GDN_SSM_MODE_INT16) ? (kGdnSsmInt16Bytes / sizeof(float))
-         : (SSM_MODE == GDN_SSM_MODE_FP16)  ? (kGdnSsmFp16Bytes / sizeof(float))
-         : (size_t(kGdnHV) * size_t(kGdnDV) * size_t(kGdnDK));
+static inline float gdn_dot_hw8(GdnHw8 a, GdnHw8 b) {
+    return gdn_dot4(a.lo, b.lo) + gdn_dot4(a.hi, b.hi);
 }
 
-static inline const device float* gdn_i16_scale_ptr(const device float* base, size_t sc_off) {
-    return reinterpret_cast<const device float*>(reinterpret_cast<const device short*>(base) + kGdnSsmInt16QElems) + sc_off;
-}
-static inline device float* gdn_i16_scale_ptr_mut(device float* base, size_t sc_off) {
-    return reinterpret_cast<device float*>(reinterpret_cast<device short*>(base) + kGdnSsmInt16QElems) + sc_off;
-}
-
-template <uint MODE> struct GdnSsmType { using T = float; using V4 = float4; };
-template <> struct GdnSsmType<GDN_SSM_MODE_INT16> { using T = short; using V4 = short4; };
-template <> struct GdnSsmType<GDN_SSM_MODE_FP16>  { using T = half;  using V4 = half4;  };
-
-template <uint SSM_MODE>
-struct GdnSsmReader {
-    using T = typename GdnSsmType<SSM_MODE>::T;
-    using V4 = typename GdnSsmType<SSM_MODE>::V4;
-    V4 cur, nxt;
-    float sc;
-
-    inline void init(const device float* base, size_t off, size_t sc_off, uint lane) thread {
-        const device T* p = reinterpret_cast<const device T*>(base) + off;
-        cur = *reinterpret_cast<const device V4*>(p);
-        nxt = *reinterpret_cast<const device V4*>(p + size_t(kGdnDK));
-        if (SSM_MODE == GDN_SSM_MODE_INT16) sc = (lane < 8u) ? gdn_i16_scale_ptr(base, sc_off)[lane] : 0.0f;
-    }
-
-    inline float4 next(const device float* base, size_t off, uint r) thread {
-        const float4 s = (SSM_MODE == GDN_SSM_MODE_INT16) ? (float4(cur) * simd_shuffle(sc, ushort(r))) : float4(cur);
-        cur = nxt;
-        if (r + 2u < 8u) nxt = *reinterpret_cast<const device V4*>(reinterpret_cast<const device T*>(base) + off + size_t(r + 2u) * size_t(kGdnDK));
-        return s;
-    }
-
-    inline void copy_all(const device float* src, device float* dst, size_t off, size_t sc_off, uint lane) thread {
-        const device T* ip = reinterpret_cast<const device T*>(src) + off;
-        device T* op = reinterpret_cast<device T*>(dst) + off;
-        *reinterpret_cast<device V4*>(op) = cur;
-        *reinterpret_cast<device V4*>(op + size_t(kGdnDK)) = nxt;
-        for (uint r = 2u; r < 8u; ++r) {
-            *reinterpret_cast<device V4*>(op + size_t(r) * size_t(kGdnDK)) =
-                *reinterpret_cast<const device V4*>(ip + size_t(r) * size_t(kGdnDK));
-        }
-        if (SSM_MODE == GDN_SSM_MODE_INT16 && lane < 8u) gdn_i16_scale_ptr_mut(dst, sc_off)[lane] = sc;
-    }
-};
-
-template <uint SSM_MODE>
-static inline void gdn_ssm_store_row(device float* dst, size_t off, uint r, uint lane, float4 s, thread float& sc_lane) {
-    if (SSM_MODE == GDN_SSM_MODE_INT16) {
-        float sc_out;
-        *reinterpret_cast<device short4*>(reinterpret_cast<device short*>(dst) + off + size_t(r) * size_t(kGdnDK)) = gdn_quantize_row_i16(s, sc_out);
-        if (lane == r) sc_lane = sc_out;
-    } else if (SSM_MODE == GDN_SSM_MODE_FP16) {
-        *reinterpret_cast<device half4*>(reinterpret_cast<device half*>(dst) + off + size_t(r) * size_t(kGdnDK)) = q4_clamp_h4(s);
-    } else {
-        *reinterpret_cast<device float4*>(dst + off + size_t(r) * size_t(kGdnDK)) = s;
-    }
+static inline float2 gdn_hw16_sum2(float a, float b) {
+    a += simd_shuffle_xor(a, ushort(1u)); b += simd_shuffle_xor(b, ushort(1u));
+    a += simd_shuffle_xor(a, ushort(2u)); b += simd_shuffle_xor(b, ushort(2u));
+    a += simd_shuffle_xor(a, ushort(4u)); b += simd_shuffle_xor(b, ushort(4u));
+    a += simd_shuffle_xor(a, ushort(8u)); b += simd_shuffle_xor(b, ushort(8u));
+    return float2(a, b);
 }
 
-template <uint SSM_MODE>
-static inline void gdn_ssm_flush_scale(device float* dst, size_t sc_off, uint lane, float sc_lane) {
-    if (SSM_MODE == GDN_SSM_MODE_INT16 && lane < 8u) gdn_i16_scale_ptr_mut(dst, sc_off)[lane] = sc_lane;
+static inline GdnHw8 gdn_ld_tg_hw8(const threadgroup bfloat* p) {
+    const uint4 u = *reinterpret_cast<const threadgroup uint4*>(p);
+    return { q4_u16x4_to_f4(as_type<ushort4>(u.xy)), q4_u16x4_to_f4(as_type<ushort4>(u.zw)) };
 }
 
-static inline void gdn_step_f32(
-    thread float4& s, float gt, float bt, float4 kv, float4 qv, threadgroup bfloat* tvy_slot, uint lane
-) {
-    const float v_val = float(*tvy_slot);
-    s *= gt;
-    const float delta = (v_val - simd_sum(gdn_dot4(s, kv))) * bt;
-    s = fma(kv, delta, s);
-    const float out_v = simd_sum(gdn_dot4(s, qv));
-    if (lane == 0u) *tvy_slot = bfloat(out_v);
-}
-
-// Match decode storage round-trip only when another token consumes the state row.
 template <uint MODE>
-static inline float4 gdn_carry(float4 s) {
-    if (MODE == GDN_SSM_MODE_FP16) return float4(q4_clamp_h4(s));
-    if (MODE == GDN_SSM_MODE_INT16) {
-        float scale;
-        const short4 q = gdn_quantize_row_i16(s, scale);
-        return float4(q) * scale;
+static inline GdnHw8 gdn_ssm_ld_hw8(const device float* base, size_t elem_off) {
+    if (MODE == GDN_SSM_MODE_FP16) {
+        const uint4 u = *reinterpret_cast<const device uint4*>(reinterpret_cast<const device half*>(base) + elem_off);
+        return { float4(as_type<half4>(u.xy)), float4(as_type<half4>(u.zw)) };
     }
+    const device float* fp = base + elem_off;
+    return { *reinterpret_cast<const device float4*>(fp), *reinterpret_cast<const device float4*>(fp + 4u) };
+}
+
+template <uint MODE>
+static inline void gdn_ssm_st_hw8(device float* dst, size_t elem_off, GdnHw8 s) {
+    if (MODE == GDN_SSM_MODE_FP16) {
+        *reinterpret_cast<device uint4*>(reinterpret_cast<device half*>(dst) + elem_off) =
+            uint4(as_type<uint2>(q4_clamp_h4(s.lo)), as_type<uint2>(q4_clamp_h4(s.hi)));
+    } else {
+        device float* fp = dst + elem_off;
+        *reinterpret_cast<device float4*>(fp)      = s.lo;
+        *reinterpret_cast<device float4*>(fp + 4u) = s.hi;
+    }
+}
+
+template <uint MODE>
+static inline GdnHw8 gdn_carry_hw8(GdnHw8 s) {
+    if (MODE == GDN_SSM_MODE_FP16) return { float4(q4_clamp_h4(s.lo)), float4(q4_clamp_h4(s.hi)) };
     return s;
 }
 
-template <uint MODE>
-static inline void gdn_carry4(thread float4& a, thread float4& b, thread float4& c, thread float4& d) {
-    a = gdn_carry<MODE>(a); b = gdn_carry<MODE>(b); c = gdn_carry<MODE>(c); d = gdn_carry<MODE>(d);
-}
-
-template <uint MODE, uint N, typename V>
-struct GdnHoist {
-    float g[N], b[N];
-    V k[N], q[N];
-
-    inline void load(uint S, uint lane, const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-                     const threadgroup bfloat* tk, const threadgroup bfloat* tq) thread {
-        #pragma unroll
-        for (uint t = 0u; t < N; ++t) {
-            const bool active = (t == 0u) || (t < S);
-            g[t] = active ? tg_g[t] : 0.0f;
-            b[t] = active ? float(tg_beta[t]) : 0.0f;
-            k[t] = active ? gdn_ld_tg_v4<V>(tk + t * kGdnDK + lane * 4u) : V(0);
-            q[t] = active ? gdn_ld_tg_v4<V>(tq + t * kGdnDK + lane * 4u) : V(0);
+template <bool WRITE_Y>
+static inline void gdn_step_hw8_pair(
+    thread GdnHw8& s0, thread GdnHw8& s1, float gt, float bt,
+    uint col8, uint dv0, uint dv1, uint l16,
+    const threadgroup bfloat* tk_row, const threadgroup bfloat* tq_row, threadgroup bfloat* tvy_row
+) {
+    const GdnHw8 kv = gdn_ld_tg_hw8(tk_row + col8);
+    s0.lo *= gt; s0.hi *= gt;
+    s1.lo *= gt; s1.hi *= gt;
+    const float2 dots = gdn_hw16_sum2(gdn_dot_hw8(s0, kv), gdn_dot_hw8(s1, kv));
+    const float d0 = (float(tvy_row[dv0]) - dots.x) * bt;
+    const float d1 = (float(tvy_row[dv1]) - dots.y) * bt;
+    s0.lo = fma(kv.lo, d0, s0.lo); s0.hi = fma(kv.hi, d0, s0.hi);
+    s1.lo = fma(kv.lo, d1, s1.lo); s1.hi = fma(kv.hi, d1, s1.hi);
+    if (WRITE_Y) {
+        const GdnHw8 qv = gdn_ld_tg_hw8(tq_row + col8);
+        const float2 outs = gdn_hw16_sum2(gdn_dot_hw8(s0, qv), gdn_dot_hw8(s1, qv));
+        if (l16 == 0u) {
+            tvy_row[dv0] = bfloat(outs.x);
+            tvy_row[dv1] = bfloat(outs.y);
         }
     }
+}
 
-    inline void apply(thread float4& s, uint S, uint dv, uint lane, threadgroup bfloat* tvy) const thread {
-        #pragma unroll
-        for (uint t = 0u; t < N; ++t) {
-            if (t == 0u || t < S) {
-                if (t != 0u) s = gdn_carry<MODE>(s);
-                gdn_step_f32(s, g[t], b[t], gdn_as_f4(k[t]), gdn_as_f4(q[t]), &tvy[t * kGdnDV + dv], lane);
+template <uint SSM_MODE, uint K_MODE>
+static inline void gdn_s4_inplace_loop(
+    const device float* ssm_in, device float* ssm_commit, size_t head_off,
+    uint sg, uint dv_stride, uint hw, uint l16, uint col8, uint k_rep,
+    const threadgroup bfloat* tk_rep, threadgroup bfloat* tv_rep,
+    const threadgroup float* tg_g_rep, const threadgroup float* tg_b_rep,
+    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
+    const threadgroup float* tg_g, const threadgroup float* tg_beta
+) {
+    const float g0 = tg_g[0], g1 = tg_g[1], g2 = tg_g[2], g3 = tg_g[3];
+    const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2], b3 = tg_beta[3];
+    for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
+        const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
+        const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
+        const size_t o1 = head_off + size_t(dv1) * size_t(kGdnDK);
+        GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
+        GdnHw8 s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
+        if (K_MODE == 1u) {
+            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[0], tg_b_rep[0], col8, dv0, dv1, l16, tk_rep, nullptr, tv_rep);
+        } else if (K_MODE == 2u) {
+            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[0], tg_b_rep[0], col8, dv0, dv1, l16, tk_rep + 0u * kGdnDK, nullptr, tv_rep + 0u * kGdnDV);
+            s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[1], tg_b_rep[1], col8, dv0, dv1, l16, tk_rep + 1u * kGdnDK, nullptr, tv_rep + 1u * kGdnDV);
+        } else if (K_MODE == 3u) {
+            for (uint tr = 0u; tr < k_rep; ++tr) {
+                if (tr != 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
+                gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, dv1, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
+            }
+        }
+        if (K_MODE > 0u) {
+            gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0);
+            gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1);
+            s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+        }
+        gdn_step_hw8_pair<true>(s0, s1, g0, b0, col8, dv0, dv1, l16, tk + 0u * kGdnDK, tq + 0u * kGdnDK, tvy + 0u * kGdnDV);
+        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+        gdn_step_hw8_pair<true>(s0, s1, g1, b1, col8, dv0, dv1, l16, tk + 1u * kGdnDK, tq + 1u * kGdnDK, tvy + 1u * kGdnDV);
+        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+        gdn_step_hw8_pair<true>(s0, s1, g2, b2, col8, dv0, dv1, l16, tk + 2u * kGdnDK, tq + 2u * kGdnDK, tvy + 2u * kGdnDV);
+        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+        gdn_step_hw8_pair<true>(s0, s1, g3, b3, col8, dv0, dv1, l16, tk + 3u * kGdnDK, tq + 3u * kGdnDK, tvy + 3u * kGdnDV);
+    }
+}
+
+// ============================================================================
+// 3. Unified Metal 4 GDN Step Core (Sliding-Window Stage 1 + Adaptive 2/4 SG)
+// ============================================================================
+
+template <uint MAX_S, uint MAX_REP, uint SSM_MODE>
+static inline void gdn_step_core(
+    constant GdnStepArgs& a, uint batch_row, uint hv, uint sg, uint n_sg, uint lane,
+    threadgroup bfloat* tq, threadgroup bfloat* tk, threadgroup bfloat* tvy,
+    threadgroup float* tg_g, threadgroup float* tg_beta,
+    threadgroup bfloat* tk_rep, threadgroup bfloat* tv_rep,
+    threadgroup float* tg_g_rep, threadgroup float* tg_b_rep
+) {
+    const uint S = (MAX_S == 1u && MAX_REP == 0u) ? 1u : a.p.steps;
+    const uint meta = a.lane_meta[batch_row];
+    const uint k_rep = (MAX_REP > 0u) ? (meta & 0xFFu) : 0u;
+    const uint save_rows = (MAX_S > 0u) ? ((meta >> 8u) & 0xFFu) : 0u;
+    if ((S == 0u && k_rep == 0u) || S > MAX_S || k_rep > MAX_REP) return;
+
+    const uint hk = hv / kGdnHvPerHk;
+    const bool owns_qk = ((hv % kGdnHvPerHk) == 0u);
+    const size_t p_stride = size_t((a.p.proj_stride != 0u) ? a.p.proj_stride : kGdnProjDim);
+    const float l2_eps_f = (a.p.l2_eps > 0.0f) ? a.p.l2_eps : 1e-6f;
+
+    const device bfloat* proj_row = (S > 0u) ? (a.proj + size_t(batch_row) * size_t(S) * p_stride) : nullptr;
+    device bfloat* out_row = (S > 0u) ? (a.out + size_t(batch_row) * size_t(S) * size_t(kGdnZDim)) : nullptr;
+    const device bfloat* conv_in = a.conv_in[batch_row];
+    const device float*  ssm_in = a.ssm_in[batch_row];
+    device bfloat*       conv_commit = (MAX_REP > 0u) ? a.conv_commit[batch_row] : nullptr;
+    device float*        ssm_commit = (MAX_REP > 0u) ? a.ssm_commit[batch_row] : nullptr;
+    device bfloat*       conv_out = a.conv_out[batch_row];
+    device float*        ssm_out = a.ssm_out[batch_row];
+    const device bfloat* rproj = (MAX_REP > 0u) ? a.rproj[batch_row] : nullptr;
+    device bfloat*       saved_proj = a.saved_proj[batch_row];
+
+    // Stage 1: Sliding-Window Conv1d (loads conv_w once/kind, slides x0..x2 in regs,
+    // writes conv_commit & conv_out directly from regs, overlaps save_compact_proj + g/beta).
+    for (uint job = sg; job < 4u; job += n_sg) {
+        if (job < 3u) {
+            const uint kind = job; // 0=Q, 1=K, 2=V
+            const bool is_q = (kind == 0u), is_k = (kind == 1u);
+            const uint ch4 = gdn_channel_base(kind, hk, hv) + lane * 4u;
+            const uint4 w01 = *reinterpret_cast<const device uint4*>(a.conv_w + ch4 * 4u);
+            const uint4 w23 = *reinterpret_cast<const device uint4*>(a.conv_w + ch4 * 4u + 8u);
+            const vec<bfloat, 4> ws[4] = {
+                as_type<vec<bfloat, 4>>(w01.xy), as_type<vec<bfloat, 4>>(w01.zw),
+                as_type<vec<bfloat, 4>>(w23.xy), as_type<vec<bfloat, 4>>(w23.zw),
+            };
+            if (is_q) {
+                vec<bfloat, 4> x0 = gdn_seq_ld4(conv_in, rproj, proj_row, p_stride, k_rep, ch4, k_rep);
+                vec<bfloat, 4> x1 = gdn_seq_ld4(conv_in, rproj, proj_row, p_stride, k_rep, ch4, k_rep + 1u);
+                vec<bfloat, 4> x2 = gdn_seq_ld4(conv_in, rproj, proj_row, p_stride, k_rep, ch4, k_rep + 2u);
+                if (MAX_REP > 0u && k_rep > 0u && conv_commit != nullptr && owns_qk) gdn_store_conv3(conv_commit, ch4, x0, x1, x2);
+                for (uint t = 0u; t < S; ++t) {
+                    const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(t) * p_stride + ch4);
+                    bfloat act[4], l2acc;
+                    gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc);
+                    *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tq + t * kGdnDK + lane * 4u) = gdn_l2_norm4(act, l2acc, l2_eps_f, true, a.p.q_scale);
+                    x0 = x1; x1 = x2; x2 = x3;
+                }
+                if (S > 0u && conv_out != nullptr && owns_qk) gdn_store_conv3(conv_out, ch4, x0, x1, x2);
+            } else {
+                vec<bfloat, 4> x0 = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_in + 0u * size_t(kGdnC) + ch4);
+                vec<bfloat, 4> x1 = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_in + 1u * size_t(kGdnC) + ch4);
+                vec<bfloat, 4> x2 = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_in + 2u * size_t(kGdnC) + ch4);
+                if (MAX_REP > 0u) {
+                    for (uint tr = 0u; tr < k_rep; ++tr) {
+                        const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(rproj + size_t(tr) * size_t(kGdnCompactProjDim) + ch4);
+                        bfloat act[4], l2acc;
+                        gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc);
+                        if (is_k) *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tk_rep + tr * kGdnDK + lane * 4u) = gdn_l2_norm4(act, l2acc, l2_eps_f, false, 1.0f);
+                        else      *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tv_rep + tr * kGdnDV + lane * 4u) = vec<bfloat, 4>(act[0], act[1], act[2], act[3]);
+                        x0 = x1; x1 = x2; x2 = x3;
+                    }
+                    if (k_rep > 0u && conv_commit != nullptr && (!is_k || owns_qk)) gdn_store_conv3(conv_commit, ch4, x0, x1, x2);
+                }
+                for (uint t = 0u; t < S; ++t) {
+                    const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(t) * p_stride + ch4);
+                    bfloat act[4], l2acc;
+                    gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc);
+                    if (is_k) *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tk + t * kGdnDK + lane * 4u) = gdn_l2_norm4(act, l2acc, l2_eps_f, false, 1.0f);
+                    else      *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tvy + t * kGdnDV + lane * 4u) = vec<bfloat, 4>(act[0], act[1], act[2], act[3]);
+                    x0 = x1; x1 = x2; x2 = x3;
+                }
+                if (S > 0u && conv_out != nullptr && (!is_k || owns_qk)) gdn_store_conv3(conv_out, ch4, x0, x1, x2);
+            }
+        } else {
+            if (MAX_REP > 0u && k_rep > 0u && lane < k_rep) {
+                gdn_load_gb_step(rproj, size_t(kGdnCompactProjDim), size_t(kGdnC), size_t(kGdnC + kGdnHV),
+                                 a.A_log, a.dt_bias, hv, a.p.flags, lane, tg_g_rep, tg_b_rep);
+            }
+            if (S > 0u && lane < S) {
+                gdn_load_gb_step(proj_row, p_stride, size_t(kGdnBOff), size_t(kGdnAOff),
+                                 a.A_log, a.dt_bias, hv, a.p.flags, lane, tg_g, tg_beta);
+            }
+            if (saved_proj != nullptr && save_rows > 0u && S > 0u) {
+                for (uint t = 0u; t < save_rows; ++t) gdn_save_compact_proj_step(proj_row, saved_proj, p_stride, t, hv, lane);
             }
         }
     }
-};
-
-template <bool SINGLE_STEP, bool WRITE_WINDOW, bool HAS_REPLAY>
-static inline void gdn_stage1_qkv_task(
-    uint task, uint S, uint hk, uint hv, uint lane, float l2_eps_f, float q_scale, bool do_write_win,
-    const thread GdnSeqView& seq, const device bfloat* conv_w, device bfloat* conv_out, device bfloat* window_row,
-    threadgroup bfloat* tq, threadgroup bfloat* tk, threadgroup bfloat* tv
-) {
-    const uint t = SINGLE_STEP ? 0u : (task / 3u);
-    const uint kind = SINGLE_STEP ? task : (task % 3u);
-    const bool is_q = (kind == 0u), is_k = (kind == 1u);
-    const bool write_conv = !(is_q || is_k) || ((hv % kGdnHvPerHk) == 0u);
-    const uint ch4 = gdn_channel_base(kind, hk, hv) + lane * 4u;
-
-    bfloat activated[4];
-    const bfloat l2acc = seq.conv4_silu<HAS_REPLAY>(conv_w, ch4, seq.k_rep + t, activated);
-
-    if (write_conv) {
-        if (WRITE_WINDOW && do_write_win) {
-            *reinterpret_cast<device vec<bfloat, 4>*>(window_row + size_t(3u + t) * size_t(kGdnC) + ch4) =
-                *reinterpret_cast<const device vec<bfloat, 4>*>(seq.proj + size_t(t) * seq.p_stride + ch4);
-        }
-        if (t == 0u) {
-            if (WRITE_WINDOW && do_write_win) seq.copy_conv_rows<false>(window_row, 0u, ch4);
-            seq.copy_conv_rows<HAS_REPLAY>(conv_out, seq.k_rep + S, ch4);
-        }
-    }
-
-    if (is_q || is_k) {
-        const vec<bfloat, 4> out4 = gdn_l2_norm4(activated, l2acc, l2_eps_f, is_q, q_scale);
-        *reinterpret_cast<threadgroup vec<bfloat, 4>*>((is_q ? tq : tk) + t * kGdnDK + lane * 4u) = out4;
-    } else {
-        *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tv + t * kGdnDV + lane * 4u) =
-            vec<bfloat, 4>(activated[0], activated[1], activated[2], activated[3]);
-    }
-}
-
-static inline void gdn_stage1_replay_kv(
-    uint keep, uint hk, uint hv, uint sg, uint lane, size_t r_stride, size_t b_off, size_t a_off,
-    float l2_eps_f, uint flags, bool write_conv_out,
-    const device bfloat* conv_snap, const device bfloat* r_proj, const device bfloat* conv_w,
-    const device bfloat* A_log, const device bfloat* dt_bias, device bfloat* conv_out,
-    threadgroup bfloat* tk, threadgroup bfloat* tv, threadgroup float* tg_g, threadgroup bfloat* tg_beta
-) {
-    const GdnSeqView seq = { conv_snap, nullptr, r_proj, r_stride, 0u };
-    if (write_conv_out && sg == 0u && ((hv % kGdnHvPerHk) == 0u)) seq.copy_conv_rows<false>(conv_out, keep, hk * kGdnDK + lane * 4u);
-    for (uint task = sg; task < 2u * keep; task += kGdnSimdgroups) {
-        const uint t = task >> 1u;
-        const bool is_k = ((task & 1u) == 0u);
-        const bool write_conv = (!is_k) || ((hv % kGdnHvPerHk) == 0u);
-        const uint ch4 = gdn_channel_base(is_k ? 1u : 2u, hk, hv) + lane * 4u;
-        bfloat activated[4];
-        const bfloat l2acc = seq.conv4_silu<false>(conv_w, ch4, t, activated);
-        if (write_conv_out && t == 0u && write_conv) seq.copy_conv_rows<false>(conv_out, keep, ch4);
-        if (is_k) *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tk + t * kGdnDK + lane * 4u) = gdn_l2_norm4(activated, l2acc, l2_eps_f, false, 1.0f);
-        else      *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tv + t * kGdnDV + lane * 4u) = vec<bfloat, 4>(activated[0], activated[1], activated[2], activated[3]);
-    }
-    if (sg == (kGdnSimdgroups - 1u) && lane < keep) gdn_load_gb_step(r_proj, r_stride, b_off, a_off, A_log, dt_bias, hv, flags, lane, tg_g, tg_beta);
-}
-
-static inline void gdn_stage1_save_compact_proj(
-    uint S, uint sg, uint hv, uint lane, uint flags, size_t p_stride,
-    const device bfloat* proj_row, device bfloat* saved_proj_row
-) {
-    if (((flags & GDN_FLAG_SKIP_SAVED_PROJ) != 0u) || S <= 1u) return;
-    if (S <= 4u) {
-        if (sg >= 12u && sg < 12u + (S - 1u)) gdn_save_compact_proj_step(proj_row, saved_proj_row, p_stride, sg - 12u, hv, lane);
-    } else {
-        // Assign from sg=14 downward so sg=0..1 (which handle 2 QKV tasks when S=6) are not double-loaded.
-        if (sg <= 14u && (14u - sg) < (S - 1u)) {
-            gdn_save_compact_proj_step(proj_row, saved_proj_row, p_stride, 14u - sg, hv, lane);
-        }
-    }
-}
-
-// 4-row interleaved FP32 SSM replay/verify helpers (0-ULP bit-exact, 4x simd_sum ILP, 4x fewer TG loads).
-template <uint MODE>
-static inline void gdn_replay4_f32(
-    thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
-    uint k_rep, uint dv0, uint lane,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tv,
-    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta
-) {
-    for (uint tr = 0u; tr < k_rep; ++tr) {
-        if (tr != 0u) gdn_carry4<MODE>(s0, s1, s2, s3);
-        const float gt = tg_g[tr], bt = float(tg_beta[tr]);
-        const float4 kv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tk + tr * kGdnDK + lane * 4u));
-        const float4 vv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tv + tr * kGdnDV + dv0));
-        s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
-        const float d0 = (vv.x - simd_sum(gdn_dot4(s0, kv))) * bt;
-        const float d1 = (vv.y - simd_sum(gdn_dot4(s1, kv))) * bt;
-        const float d2 = (vv.z - simd_sum(gdn_dot4(s2, kv))) * bt;
-        const float d3 = (vv.w - simd_sum(gdn_dot4(s3, kv))) * bt;
-        s0 = fma(kv, d0, s0); s1 = fma(kv, d1, s1); s2 = fma(kv, d2, s2); s3 = fma(kv, d3, s3);
-    }
-}
-
-template <uint MODE>
-static inline void gdn_verify4_f32(
-    thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
-    uint S, uint dv0, uint lane,
-    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
-    bool replayed = false
-) {
-    for (uint t = 0u; t < S; ++t) {
-        if (t != 0u || replayed) gdn_carry4<MODE>(s0, s1, s2, s3);
-        const float gt = tg_g[t], bt = float(tg_beta[t]);
-        const float4 kv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tk + t * kGdnDK + lane * 4u));
-        const float4 qv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(tq + t * kGdnDK + lane * 4u));
-        threadgroup bfloat* row = tvy + t * kGdnDV + dv0;
-        const float4 vv = q4_u16x4_to_f4(*reinterpret_cast<const threadgroup ushort4*>(row));
-        s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
-        const float d0 = (vv.x - simd_sum(gdn_dot4(s0, kv))) * bt;
-        const float d1 = (vv.y - simd_sum(gdn_dot4(s1, kv))) * bt;
-        const float d2 = (vv.z - simd_sum(gdn_dot4(s2, kv))) * bt;
-        const float d3 = (vv.w - simd_sum(gdn_dot4(s3, kv))) * bt;
-        s0 = fma(kv, d0, s0); s1 = fma(kv, d1, s1); s2 = fma(kv, d2, s2); s3 = fma(kv, d3, s3);
-        const float o0 = simd_sum(gdn_dot4(s0, qv)), o1 = simd_sum(gdn_dot4(s1, qv));
-        const float o2 = simd_sum(gdn_dot4(s2, qv)), o3 = simd_sum(gdn_dot4(s3, qv));
-        if (lane == 0u) {
-            *reinterpret_cast<threadgroup bfloat4*>(row) = bfloat4(bfloat(o0), bfloat(o1), bfloat(o2), bfloat(o3));
-        }
-    }
-}
-
-template <uint SSM_MODE>
-static inline void gdn_ssm_store4(
-    device float* dst, size_t off, uint r, uint lane,
-    float4 s0, float4 s1, float4 s2, float4 s3, thread float& sc_lane
-) {
-    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 0u, lane, s0, sc_lane);
-    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 1u, lane, s1, sc_lane);
-    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 2u, lane, s2, sc_lane);
-    gdn_ssm_store_row<SSM_MODE>(dst, off, r + 3u, lane, s3, sc_lane);
-}
-
-// Unified 8-row (2x4 interleaved) SSM recurrence for verify, fused replay+verify, and standalone replay.
-// Preserves 8-row half4 burst preload for FP16 while enforcing per-token storage carry boundaries.
-template <uint SSM_MODE, bool HAS_REPLAY, bool DO_VERIFY>
-static inline void gdn_stage2_stream8(
-    thread GdnSsmReader<SSM_MODE>& rdr, uint k_rep, uint S, uint sg, uint lane, bool write_commit,
-    const device float* state_in, device float* state_commit, device float* state_out, size_t sg_state_base,
-    const threadgroup bfloat* tk_rep, const threadgroup bfloat* tv_rep,
-    const threadgroup float* tg_g_rep, const threadgroup bfloat* tg_b_rep,
-    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
-    thread float& sc_commit_lane, thread float& sc_out_lane
-) {
-    half4 h[8];
-    if (SSM_MODE == GDN_SSM_MODE_FP16) {
-        const device half* src_h = reinterpret_cast<const device half*>(state_in) + sg_state_base;
-        h[0] = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).cur;
-        h[1] = reinterpret_cast<thread GdnSsmReader<GDN_SSM_MODE_FP16>&>(rdr).nxt;
-        #pragma unroll
-        for (uint i = 2u; i < 8u; ++i) h[i] = *reinterpret_cast<const device half4*>(src_h + size_t(i) * size_t(kGdnDK));
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 8u; r += 4u) {
-        float4 s0 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 0u]) : rdr.next(state_in, sg_state_base, r + 0u);
-        float4 s1 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 1u]) : rdr.next(state_in, sg_state_base, r + 1u);
-        float4 s2 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 2u]) : rdr.next(state_in, sg_state_base, r + 2u);
-        float4 s3 = (SSM_MODE == GDN_SSM_MODE_FP16) ? float4(h[r + 3u]) : rdr.next(state_in, sg_state_base, r + 3u);
-        const uint dv0 = sg * 8u + r;
-        if (HAS_REPLAY && k_rep > 0u) {
-            gdn_replay4_f32<SSM_MODE>(s0, s1, s2, s3, k_rep, dv0, lane, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
-            if (DO_VERIFY && write_commit) gdn_ssm_store4<SSM_MODE>(state_commit, sg_state_base, r, lane, s0, s1, s2, s3, sc_commit_lane);
-        }
-        if (DO_VERIFY) gdn_verify4_f32<SSM_MODE>(s0, s1, s2, s3, S, dv0, lane, tg_g, tg_beta, tk, tq, tvy, HAS_REPLAY && k_rep != 0u);
-        gdn_ssm_store4<SSM_MODE>(state_out, sg_state_base, r, lane, s0, s1, s2, s3, sc_out_lane);
-    }
-}
-
-template <uint SSM_MODE, uint N, typename V>
-static inline void gdn_stage2_hoist(
-    thread GdnSsmReader<SSM_MODE>& rdr, uint S, uint sg, uint lane,
-    const device float* state_in, device float* state_out, size_t sg_state_base,
-    const threadgroup float* tg_g, const threadgroup bfloat* tg_beta,
-    const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy, thread float& sc_out_lane
-) {
-    if (N <= 4u && SSM_MODE != GDN_SSM_MODE_FP16) {
-        GdnHoist<SSM_MODE, N, V> h;
-        h.load(S, lane, tg_g, tg_beta, tk, tq);
-        #pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            float4 s = rdr.next(state_in, sg_state_base, r);
-            h.apply(s, S, sg * 8u + r, lane, tvy);
-            gdn_ssm_store_row<SSM_MODE>(state_out, sg_state_base, r, lane, s, sc_out_lane);
-        }
-    } else {
-        float sc_unused = 0.0f;
-        gdn_stage2_stream8<SSM_MODE, false, true>(rdr, 0u, S, sg, lane, false,
-            state_in, nullptr, state_out, sg_state_base,
-            nullptr, nullptr, nullptr, nullptr, tg_g, tg_beta, tk, tq, tvy, sc_unused, sc_out_lane);
-    }
-}
-
-template <bool SINGLE_STEP, bool WRITE_WINDOW, uint SSM_MODE, bool SAVE_COMPACT_PROJ, uint MAX_S_HINT, bool HAS_REPLAY>
-static inline void gdn_recurrent_core(
-    const device bfloat* proj_row, const device bfloat* conv_in, const device bfloat* conv_w,
-    const device bfloat* A_log, const device bfloat* dt_bias, const device float* state_in,
-    const device bfloat* norm_w, device bfloat* conv_out, device bfloat* window_row,
-    device float* state_out, device bfloat* out_row, device bfloat* saved_proj_row,
-    const device bfloat* r_proj, device bfloat* conv_commit, device float* state_commit, uint k_rep,
-    constant GdnVerifyParams& p,
-    threadgroup bfloat* tq, threadgroup bfloat* tk, threadgroup bfloat* tvy,
-    threadgroup float* tg_g, threadgroup bfloat* tg_beta,
-    threadgroup bfloat* tk_rep, threadgroup bfloat* tv_rep, threadgroup float* tg_g_rep, threadgroup bfloat* tg_b_rep,
-    uint hv, uint lane, uint sg
-) {
-    const uint S = SINGLE_STEP ? 1u : p.steps;
-    const uint hk = hv / kGdnHvPerHk;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    const float l2_eps_f = (p.l2_eps > 0.0f) ? p.l2_eps : 1e-6f;
-    const bool do_write_win = WRITE_WINDOW && ((p.flags & GDN_FLAG_WRITE_CONV_WINDOW) != 0u);
-    const bool write_commit = HAS_REPLAY && ((p.flags & GDN_FLAG_WRITE_COMMIT_STATE) != 0u) && (k_rep > 0u);
-    const size_t sg_state_base = (size_t(hv) * size_t(kGdnDV) + size_t(sg * 8u)) * size_t(kGdnDK) + size_t(lane * 4u);
-    const size_t sg_sc_base = size_t(hv) * size_t(kGdnDV) + size_t(sg * 8u);
-    const GdnSeqView seq = { conv_in, r_proj, proj_row, p_stride, HAS_REPLAY ? k_rep : 0u };
-
-    GdnSsmReader<SSM_MODE> rdr;
-    rdr.init(state_in, sg_state_base, sg_sc_base, lane);
-
-    if (HAS_REPLAY && k_rep > 0u) {
-        gdn_stage1_replay_kv(
-            k_rep, hk, hv, sg, lane, size_t(kGdnCompactProjDim), size_t(kGdnC), size_t(kGdnC + kGdnHV),
-            l2_eps_f, p.flags, write_commit, conv_in, r_proj, conv_w, A_log, dt_bias, conv_commit,
-            tk_rep, tv_rep, tg_g_rep, tg_b_rep);
-    }
-
-    if (!HAS_REPLAY && MAX_S_HINT <= 4u) {
-        if (sg < 3u * S) gdn_stage1_qkv_task<SINGLE_STEP, WRITE_WINDOW, false>(sg, S, hk, hv, lane, l2_eps_f, p.q_scale, do_write_win, seq, conv_w, conv_out, window_row, tq, tk, tvy);
-        if (SINGLE_STEP) {
-            if (sg == 3u && lane == 0u) gdn_load_gb_step(proj_row, p_stride, kGdnBOff, kGdnAOff, A_log, dt_bias, hv, p.flags, 0u, tg_g, tg_beta);
-        } else if (sg == (kGdnSimdgroups - 1u) && lane < S) {
-            gdn_load_gb_step(proj_row, p_stride, kGdnBOff, kGdnAOff, A_log, dt_bias, hv, p.flags, lane, tg_g, tg_beta);
-        } else if (SAVE_COMPACT_PROJ) {
-            gdn_stage1_save_compact_proj(S, sg, hv, lane, p.flags, p_stride, proj_row, saved_proj_row);
-        }
-    } else {
-        for (uint task = sg; task < 3u * S; task += kGdnSimdgroups) {
-            gdn_stage1_qkv_task<false, WRITE_WINDOW, HAS_REPLAY>(task, S, hk, hv, lane, l2_eps_f, p.q_scale, do_write_win, seq, conv_w, conv_out, window_row, tq, tk, tvy);
-        }
-        if (sg == (kGdnSimdgroups - 1u) && lane < S) gdn_load_gb_step(proj_row, p_stride, kGdnBOff, kGdnAOff, A_log, dt_bias, hv, p.flags, lane, tg_g, tg_beta);
-        if (SAVE_COMPACT_PROJ) gdn_stage1_save_compact_proj(S, sg, hv, lane, p.flags, p_stride, proj_row, saved_proj_row);
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float sc_commit_lane = 0.0f, sc_out_lane = 0.0f;
-    if (!HAS_REPLAY && SINGLE_STEP)           gdn_stage2_hoist<SSM_MODE, 1u, float4>(rdr, 1u, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
-    else if (!HAS_REPLAY && MAX_S_HINT == 2u) gdn_stage2_hoist<SSM_MODE, 2u, float4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
-    else if (!HAS_REPLAY && MAX_S_HINT == 4u) gdn_stage2_hoist<SSM_MODE, 4u, ushort4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
-    else if (!HAS_REPLAY)                     gdn_stage2_hoist<SSM_MODE, 8u, ushort4>(rdr, S, sg, lane, state_in, state_out, sg_state_base, tg_g, tg_beta, tk, tq, tvy, sc_out_lane);
-    else {
-        gdn_stage2_stream8<SSM_MODE, true, true>(rdr, k_rep, S, sg, lane, write_commit,
-            state_in, state_commit, state_out, sg_state_base,
-            tk_rep, tv_rep, tg_g_rep, tg_b_rep, tg_g, tg_beta, tk, tq, tvy, sc_commit_lane, sc_out_lane);
+    // Stage 2: Half-Warp SSM recurrence (4 contiguous DV rows/iter, strided across n_sg).
+    const uint hw = lane >> 4u, l16 = lane & 15u, col8 = l16 * 8u;
+    const size_t head_off = size_t(hv) * size_t(kGdnDV) * size_t(kGdnDK) + size_t(col8);
+    const bool do_commit = (MAX_REP > 0u) && (k_rep > 0u) && (ssm_commit != nullptr);
+    const bool do_out = (S > 0u) && (ssm_out != nullptr);
+    const uint dv_stride = n_sg * 4u;
+
+    if (MAX_S == 1u && MAX_REP == 0u) {
+        // Dedicated S=1 decode fast path: hoists kv & qv into registers once per head!
+        const float gt = tg_g[0], bt = tg_beta[0];
+        const GdnHw8 kv = gdn_ld_tg_hw8(tk + col8);
+        const GdnHw8 qv = gdn_ld_tg_hw8(tq + col8);
+        for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
+            const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
+            const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
+            const size_t o1 = head_off + size_t(dv1) * size_t(kGdnDK);
+            GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
+            GdnHw8 s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
+            s0.lo *= gt; s0.hi *= gt; s1.lo *= gt; s1.hi *= gt;
+            const float2 dots = gdn_hw16_sum2(gdn_dot_hw8(s0, kv), gdn_dot_hw8(s1, kv));
+            const float d0 = (float(tvy[dv0]) - dots.x) * bt, d1 = (float(tvy[dv1]) - dots.y) * bt;
+            s0.lo = fma(kv.lo, d0, s0.lo); s0.hi = fma(kv.hi, d0, s0.hi);
+            s1.lo = fma(kv.lo, d1, s1.lo); s1.hi = fma(kv.hi, d1, s1.hi);
+            const float2 outs = gdn_hw16_sum2(gdn_dot_hw8(s0, qv), gdn_dot_hw8(s1, qv));
+            if (l16 == 0u) { tvy[dv0] = bfloat(outs.x); tvy[dv1] = bfloat(outs.y); }
+            if (do_out) { gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o1, s1); }
+        }
+    } else if (MAX_S == 4u && S == 4u && !do_out && (k_rep == 0u || do_commit)) {
+        // Production zero-state_out in-place speculative verify fast path (branch hoisted outside dv loop).
+        if (k_rep == 0u)      gdn_s4_inplace_loop<SSM_MODE, 0u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+        else if (k_rep == 1u) gdn_s4_inplace_loop<SSM_MODE, 1u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+        else if (k_rep == 2u) gdn_s4_inplace_loop<SSM_MODE, 2u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+        else                  gdn_s4_inplace_loop<SSM_MODE, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+    } else {
+        for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
+            const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
+            const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
+            const size_t o1 = head_off + size_t(dv1) * size_t(kGdnDK);
+            GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
+            GdnHw8 s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
+            if (MAX_REP > 0u && k_rep > 0u) {
+                for (uint tr = 0u; tr < k_rep; ++tr) {
+                    if (tr != 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
+                    gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, dv1, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
+                }
+                if (do_commit) { gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1); }
+            }
+            if (S > 0u) {
+                for (uint t = 0u; t < S; ++t) {
+                    if (t != 0u || (MAX_REP > 0u && k_rep > 0u)) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
+                    gdn_step_hw8_pair<true>(s0, s1, tg_g[t], tg_beta[t], col8, dv0, dv1, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
+                }
+                if (do_out) { gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o1, s1); }
+            }
+        }
     }
-    if (write_commit) gdn_ssm_flush_scale<SSM_MODE>(state_commit, sg_sc_base, lane, sc_commit_lane);
-    gdn_ssm_flush_scale<SSM_MODE>(state_out, sg_sc_base, lane, sc_out_lane);
+
+    if (S == 0u) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg < S) {
-        const uint t = SINGLE_STEP ? 0u : sg;
+    // Stage 3: RMSNorm + gate across all S output steps.
+    for (uint t = sg; t < S; t += n_sg) {
         const size_t base = (size_t(t) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDV) + size_t(lane) * 4u;
         const size_t z_base = size_t(t) * p_stride + size_t(kGdnZOff) + size_t(hv) * size_t(kGdnDV) + size_t(lane) * 4u;
         gdn_norm_gate_v4(
             *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(tvy + t * kGdnDV + lane * 4u),
             *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + z_base),
-            *reinterpret_cast<const device vec<bfloat, 4>*>(norm_w + lane * 4u),
-            out_row + base, p.norm_eps, (p.flags & GDN_FLAG_SILU_GATE) != 0u);
+            *reinterpret_cast<const device vec<bfloat, 4>*>(a.norm_w + lane * 4u),
+            out_row + base, a.p.norm_eps, (a.p.flags & GDN_FLAG_SILU_GATE) != 0u);
     }
 }
 
 template <uint SSM_MODE>
-kernel void gdn_batch_decode_step_t(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_state [[buffer(1)]],
-    const device bfloat* conv_w [[buffer(2)]], const device bfloat* A_log [[buffer(3)]],
-    const device bfloat* dt_bias [[buffer(4)]], const device float* state_in [[buffer(5)]],
-    const device bfloat* norm_w [[buffer(6)]], device bfloat* conv_out [[buffer(7)]],
-    device float* state_out [[buffer(8)]], device bfloat* out [[buffer(9)]],
-    constant GdnVerifyParams& p [[buffer(10)]],
+kernel void gdn_step_s1_t(
+    constant GdnStepArgs& a [[buffer(0)]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
-    if (batch_row >= B) return;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    const size_t ssm_stride = gdn_ssm_f32_stride<SSM_MODE>();
-    alignas(16) threadgroup bfloat tq[kGdnDK], tk[kGdnDK], tvy[kGdnDV];
-    threadgroup bfloat tg_beta[1];
-    threadgroup float tg_g[1];
-    gdn_recurrent_core<true, false, SSM_MODE, false, 1u, false>(
-        proj + size_t(batch_row) * p_stride, conv_state + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC),
-        conv_w, A_log, dt_bias, state_in + size_t(batch_row) * ssm_stride, norm_w,
-        conv_out + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC), nullptr,
-        state_out + size_t(batch_row) * ssm_stride, out + size_t(batch_row) * size_t(kGdnZDim), nullptr,
-        nullptr, nullptr, nullptr, 0u, p, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, hv, lane, sg);
-}
-
-#define GDN_DECODE_STEP(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_decode_step_t<MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, const device float*, const device bfloat*, \
-        device bfloat*, device float*, device bfloat*, constant GdnVerifyParams&, uint, uint, uint3);
-GDN_INST3(GDN_DECODE_STEP, qwen4_gdn_batch_decode_step)
-#undef GDN_DECODE_STEP
-
-template <uint SSM_MODE>
-kernel void gdn_batch_decode_step_multi_t(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_w [[buffer(1)]],
-    const device bfloat* A_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
-    const device bfloat* norm_w [[buffer(4)]], device bfloat* out [[buffer(5)]],
-    const device bfloat* conv_in0 [[buffer(6)]], const device bfloat* conv_in1 [[buffer(7)]],
-    const device bfloat* conv_in2 [[buffer(8)]], const device bfloat* conv_in3 [[buffer(9)]],
-    device bfloat* conv_out0 [[buffer(10)]], device bfloat* conv_out1 [[buffer(11)]],
-    device bfloat* conv_out2 [[buffer(12)]], device bfloat* conv_out3 [[buffer(13)]],
-    device float* ssm0 [[buffer(14)]], device float* ssm1 [[buffer(15)]],
-    device float* ssm2 [[buffer(16)]], device float* ssm3 [[buffer(17)]],
-    constant GdnVerifyParams& p [[buffer(18)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
+    const uint B = (a.p.batch != 0u) ? a.p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
     if (batch_row >= B || batch_row >= 4u) return;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    device float* ssm = gdn_pick4(batch_row, ssm0, ssm1, ssm2, ssm3);
     alignas(16) threadgroup bfloat tq[kGdnDK], tk[kGdnDK], tvy[kGdnDV];
-    threadgroup bfloat tg_beta[1];
-    threadgroup float tg_g[1];
-    gdn_recurrent_core<true, false, SSM_MODE, false, 1u, false>(
-        proj + size_t(batch_row) * p_stride, gdn_pick4(batch_row, conv_in0, conv_in1, conv_in2, conv_in3),
-        conv_w, A_log, dt_bias, ssm, norm_w, gdn_pick4(batch_row, conv_out0, conv_out1, conv_out2, conv_out3), nullptr,
-        ssm, out + size_t(batch_row) * size_t(kGdnZDim), nullptr,
-        nullptr, nullptr, nullptr, 0u, p, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, hv, lane, sg);
+    threadgroup float tg_g[1], tg_beta[1];
+    gdn_step_core<1u, 0u, SSM_MODE>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr);
 }
-
-#define GDN_DECODE_MULTI(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_decode_step_multi_t<MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, device bfloat*, \
-        GDN_P4(const device bfloat*), GDN_P4(device bfloat*), GDN_P4(device float*), \
-        constant GdnVerifyParams&, uint, uint, uint3);
-GDN_INST3(GDN_DECODE_MULTI, qwen4_gdn_batch_decode_step_multi)
-#undef GDN_DECODE_MULTI
-
-template <uint SSM_MODE>
-kernel void gdn_batch_verify_step_t(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_state [[buffer(1)]],
-    const device bfloat* conv_w [[buffer(2)]], const device bfloat* A_log [[buffer(3)]],
-    const device bfloat* dt_bias [[buffer(4)]], const device float* state_in [[buffer(5)]],
-    const device bfloat* norm_w [[buffer(6)]], device bfloat* conv_out [[buffer(7)]],
-    device bfloat* window [[buffer(8)]], device float* state_out [[buffer(9)]],
-    device bfloat* out [[buffer(10)]], constant GdnVerifyParams& p [[buffer(11)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV, S = p.steps;
-    if (batch_row >= B || S == 0u || S > kGdnMaxVerifySteps) return;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    const size_t ssm_stride = gdn_ssm_f32_stride<SSM_MODE>();
-    alignas(16) threadgroup bfloat tq[kGdnMaxVerifySteps * kGdnDK], tk[kGdnMaxVerifySteps * kGdnDK], tvy[kGdnMaxVerifySteps * kGdnDV];
-    threadgroup bfloat tg_beta[kGdnMaxVerifySteps];
-    threadgroup float tg_g[kGdnMaxVerifySteps];
-    gdn_recurrent_core<false, true, SSM_MODE, false, 8u, false>(
-        proj + size_t(batch_row) * size_t(S) * p_stride,
-        conv_state + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC),
-        conv_w, A_log, dt_bias, state_in + size_t(batch_row) * ssm_stride, norm_w,
-        conv_out + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC),
-        window + size_t(batch_row) * size_t(kGdnConvKeep + S) * size_t(kGdnC),
-        state_out + size_t(batch_row) * ssm_stride, out + size_t(batch_row) * size_t(S) * size_t(kGdnZDim), nullptr,
-        nullptr, nullptr, nullptr, 0u, p, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, hv, lane, sg);
-}
-
-#define GDN_VERIFY_STEP(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_verify_step_t<MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, const device float*, const device bfloat*, \
-        device bfloat*, device bfloat*, device float*, device bfloat*, constant GdnVerifyParams&, uint, uint, uint3);
-GDN_INST3(GDN_VERIFY_STEP, qwen4_gdn_batch_verify_step)
-#undef GDN_VERIFY_STEP
-
-template <uint MAX_S, uint SSM_MODE>
-kernel void gdn_batch_verify_step_multi(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_w [[buffer(1)]],
-    const device bfloat* A_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
-    const device bfloat* norm_w [[buffer(4)]], device bfloat* out [[buffer(5)]],
-    const device bfloat* conv_in0 [[buffer(6)]], const device bfloat* conv_in1 [[buffer(7)]],
-    const device bfloat* conv_in2 [[buffer(8)]], const device bfloat* conv_in3 [[buffer(9)]],
-    const device float* ssm_in0 [[buffer(10)]], const device float* ssm_in1 [[buffer(11)]],
-    const device float* ssm_in2 [[buffer(12)]], const device float* ssm_in3 [[buffer(13)]],
-    device bfloat* conv_out0 [[buffer(14)]], device bfloat* conv_out1 [[buffer(15)]],
-    device bfloat* conv_out2 [[buffer(16)]], device bfloat* conv_out3 [[buffer(17)]],
-    device bfloat* win_out0 [[buffer(18)]], device bfloat* win_out1 [[buffer(19)]],
-    device bfloat* win_out2 [[buffer(20)]], device bfloat* win_out3 [[buffer(21)]],
-    device float* ssm_out0 [[buffer(22)]], device float* ssm_out1 [[buffer(23)]],
-    device float* ssm_out2 [[buffer(24)]], device float* ssm_out3 [[buffer(25)]],
-    device bfloat* saved0 [[buffer(26)]], device bfloat* saved1 [[buffer(27)]],
-    device bfloat* saved2 [[buffer(28)]], device bfloat* saved3 [[buffer(29)]],
-    constant GdnVerifyParams& p [[buffer(30)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV, S = p.steps;
-    if (batch_row >= B || batch_row >= 4u || S == 0u || S > MAX_S) return;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    alignas(16) threadgroup bfloat tq[MAX_S * kGdnDK], tk[MAX_S * kGdnDK], tvy[MAX_S * kGdnDV];
-    threadgroup bfloat tg_beta[MAX_S];
-    threadgroup float tg_g[MAX_S];
-    gdn_recurrent_core<false, false, SSM_MODE, true, MAX_S, false>(
-        proj + size_t(batch_row) * size_t(S) * p_stride,
-        gdn_pick4(batch_row, conv_in0, conv_in1, conv_in2, conv_in3), conv_w, A_log, dt_bias,
-        gdn_pick4(batch_row, ssm_in0, ssm_in1, ssm_in2, ssm_in3), norm_w,
-        gdn_pick4(batch_row, conv_out0, conv_out1, conv_out2, conv_out3),
-        gdn_pick4(batch_row, win_out0, win_out1, win_out2, win_out3),
-        gdn_pick4(batch_row, ssm_out0, ssm_out1, ssm_out2, ssm_out3),
-        out + size_t(batch_row) * size_t(S) * size_t(kGdnZDim),
-        gdn_pick4(batch_row, saved0, saved1, saved2, saved3),
-        nullptr, nullptr, nullptr, 0u, p, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, hv, lane, sg);
-}
-
-#define GDN_VERIFY_MULTI_S(NAME, MAX_S, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_verify_step_multi<MAX_S, MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, device bfloat*, \
-        GDN_P4(const device bfloat*), GDN_P4(const device float*), GDN_P4(device bfloat*), \
-        GDN_P4(device bfloat*), GDN_P4(device float*), GDN_P4(device bfloat*), \
-        constant GdnVerifyParams&, uint, uint, uint3);
-#define GDN_VM2(NAME, MODE) GDN_VERIFY_MULTI_S(NAME, 2u, MODE)
-#define GDN_VM4(NAME, MODE) GDN_VERIFY_MULTI_S(NAME, 4u, MODE)
-#define GDN_VM6(NAME, MODE) GDN_VERIFY_MULTI_S(NAME, 6u, MODE)
-#define GDN_VM8(NAME, MODE) GDN_VERIFY_MULTI_S(NAME, 8u, MODE)
-GDN_INST3(GDN_VM2, qwen4_gdn_batch_verify_step_multi_s2)
-GDN_INST3(GDN_VM4, qwen4_gdn_batch_verify_step_multi_s4)
-GDN_INST3(GDN_VM6, qwen4_gdn_batch_verify_step_multi_s6)
-GDN_INST3(GDN_VM8, qwen4_gdn_batch_verify_step_multi)
-#undef GDN_VM2
-#undef GDN_VM4
-#undef GDN_VM6
-#undef GDN_VM8
-#undef GDN_VERIFY_MULTI_S
-
-// ============================================================================
-// 2b. Fused Rollback-Replay-Prologue + Verify/Decode (`B=1..4`, `k_rep=0..8`, `S=1..8`)
-// ============================================================================
 
 template <uint MAX_S, uint MAX_REP, uint SSM_MODE>
-kernel void gdn_batch_verify_step_replay_prologue_t(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_w [[buffer(1)]],
-    const device bfloat* A_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
-    const device bfloat* norm_w [[buffer(4)]], device bfloat* out [[buffer(5)]],
-    const device bfloat* conv_in0 [[buffer(6)]], const device bfloat* conv_in1 [[buffer(7)]],
-    const device bfloat* conv_in2 [[buffer(8)]], const device bfloat* conv_in3 [[buffer(9)]],
-    const device float* ssm_in0 [[buffer(10)]], const device float* ssm_in1 [[buffer(11)]],
-    const device float* ssm_in2 [[buffer(12)]], const device float* ssm_in3 [[buffer(13)]],
-    device float* ssm_commit0 [[buffer(14)]], device float* ssm_commit1 [[buffer(15)]],
-    device float* ssm_commit2 [[buffer(16)]], device float* ssm_commit3 [[buffer(17)]],
-    device float* ssm_out0 [[buffer(18)]], device float* ssm_out1 [[buffer(19)]],
-    device float* ssm_out2 [[buffer(20)]], device float* ssm_out3 [[buffer(21)]],
-    const device bfloat* rproj0 [[buffer(22)]], const device bfloat* rproj1 [[buffer(23)]],
-    const device bfloat* rproj2 [[buffer(24)]], const device bfloat* rproj3 [[buffer(25)]],
-    device bfloat* conv_commit_all [[buffer(26)]], device bfloat* conv_out_all [[buffer(27)]],
-    device bfloat* saved_proj_all [[buffer(28)]], constant uint4& replay_keeps [[buffer(29)]],
-    constant GdnVerifyParams& p [[buffer(30)]],
+kernel void gdn_step_multi_t(
+    constant GdnStepArgs& a [[buffer(0)]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    const uint B = (p.batch != 0u) ? p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV, S = p.steps;
-    if (batch_row >= B || batch_row >= 4u || S == 0u || S > MAX_S) return;
-    const uint k_rep = replay_keeps[batch_row];
-    if (k_rep > MAX_REP) return;
-
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    alignas(16) threadgroup bfloat tk_rep[MAX_REP * kGdnDK];
-    alignas(16) threadgroup bfloat tv_rep[MAX_REP * kGdnDV];
-    threadgroup bfloat tg_b_rep[MAX_REP];
-    threadgroup float tg_g_rep[MAX_REP];
+    const uint B = (a.p.batch != 0u) ? a.p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
+    if (batch_row >= B || batch_row >= 4u) return;
+    alignas(16) threadgroup bfloat tk_rep[MAX_REP * kGdnDK], tv_rep[MAX_REP * kGdnDV];
+    threadgroup float tg_g_rep[MAX_REP], tg_b_rep[MAX_REP];
     alignas(16) threadgroup bfloat tq[MAX_S * kGdnDK], tk[MAX_S * kGdnDK], tvy[MAX_S * kGdnDV];
-    threadgroup bfloat tg_beta[MAX_S];
-    threadgroup float tg_g[MAX_S];
-
-    gdn_recurrent_core<false, false, SSM_MODE, true, MAX_S, true>(
-        proj + size_t(batch_row) * size_t(S) * p_stride,
-        gdn_pick4(batch_row, conv_in0, conv_in1, conv_in2, conv_in3), conv_w, A_log, dt_bias,
-        gdn_pick4(batch_row, ssm_in0, ssm_in1, ssm_in2, ssm_in3), norm_w,
-        conv_out_all + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC), nullptr,
-        gdn_pick4(batch_row, ssm_out0, ssm_out1, ssm_out2, ssm_out3),
-        out + size_t(batch_row) * size_t(S) * size_t(kGdnZDim),
-        saved_proj_all + size_t(batch_row) * size_t(S > 1u ? (S - 1u) : 0u) * size_t(kGdnCompactProjDim),
-        gdn_pick4(batch_row, rproj0, rproj1, rproj2, rproj3),
-        conv_commit_all + size_t(batch_row) * size_t(kGdnConvKeep) * size_t(kGdnC),
-        gdn_pick4(batch_row, ssm_commit0, ssm_commit1, ssm_commit2, ssm_commit3), k_rep,
-        p, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep, hv, lane, sg);
+    threadgroup float tg_g[MAX_S], tg_beta[MAX_S];
+    gdn_step_core<MAX_S, MAX_REP, SSM_MODE>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
 }
 
-#define GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, MAX_S, MAX_REP, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_batch_verify_step_replay_prologue_t<MAX_S, MAX_REP, MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, device bfloat*, \
-        GDN_P4(const device bfloat*), GDN_P4(const device float*), GDN_P4(device float*), \
-        GDN_P4(device float*), GDN_P4(const device bfloat*), \
-        device bfloat*, device bfloat*, device bfloat*, constant uint4&, constant GdnVerifyParams&, uint, uint, uint3);
-#define GDN_VRP2(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 2u, 1u, MODE)
-#define GDN_VRP4(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 4u, 3u, MODE)
-#define GDN_VRP8(NAME, MODE) GDN_VERIFY_REPLAY_PROLOGUE_S(NAME, 8u, 8u, MODE)
-GDN_INST3(GDN_VRP2, qwen4_gdn_batch_verify_step_replay_prologue_s2)
-GDN_INST3(GDN_VRP4, qwen4_gdn_batch_verify_step_replay_prologue_s4)
-GDN_INST3(GDN_VRP8, qwen4_gdn_batch_verify_step_replay_prologue)
-#undef GDN_VRP2
-#undef GDN_VRP4
-#undef GDN_VRP8
-#undef GDN_VERIFY_REPLAY_PROLOGUE_S
+#define GDN_INST2(MACRO, BASE) \
+    MACRO(BASE, 0u) \
+    MACRO(BASE##_f16, 2u)
+
+#define GDN_S1(NAME, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_step_s1_t<MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
+#define GDN_S4(NAME, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<4u, 4u, MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
+#define GDN_S8(NAME, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
+
+GDN_INST2(GDN_S1, qwen4_gdn_step_s1)
+GDN_INST2(GDN_S4, qwen4_gdn_step_s4)
+GDN_INST2(GDN_S8, qwen4_gdn_step_s8)
+
+#undef GDN_S1
+#undef GDN_S4
+#undef GDN_S8
+#undef GDN_INST2
 
 // ============================================================================
-// 3. qwen4_gdn_verify_replay_single{,_i16,_f16} (sg=16, 512 threads)
+// 4. Prefill Prework (Sliding-Window Conv1d + SiLU + L2 Norm + g/beta)
 // ============================================================================
 
-template <uint SSM_MODE>
-kernel void gdn_verify_replay_single_t(
-    const device bfloat* proj [[buffer(0)]], const device bfloat* conv_snap [[buffer(1)]],
-    const device bfloat* conv_w [[buffer(2)]], const device bfloat* A_log [[buffer(3)]],
-    const device bfloat* dt_bias [[buffer(4)]], const device float* state_snap [[buffer(5)]],
-    device bfloat* conv_out [[buffer(6)]], device float* state_out [[buffer(7)]],
-    constant GdnVerifyParams& p [[buffer(8)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint hv = tgid.z, keep = p.steps;
-    if (hv >= kGdnHV || keep > kGdnMaxVerifySteps) return;
-    const uint hk = hv / kGdnHvPerHk;
-    const size_t p_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnProjDim);
-    const size_t b_off = (p_stride == size_t(kGdnCompactProjDim)) ? size_t(kGdnC) : size_t(kGdnBOff);
-    const size_t sg_state_base = (size_t(hv) * size_t(kGdnDV) + size_t(sg * 8u)) * size_t(kGdnDK) + size_t(lane * 4u);
-    const size_t sg_sc_base = size_t(hv) * size_t(kGdnDV) + size_t(sg * 8u);
-
-    GdnSsmReader<SSM_MODE> rdr;
-    rdr.init(state_snap, sg_state_base, sg_sc_base, lane);
-
-    if (keep == 0u) {
-        if (sg < 3u && ((sg == 2u) || ((hv % kGdnHvPerHk) == 0u))) {
-            const GdnSeqView seq = { conv_snap, nullptr, proj, p_stride, 0u };
-            seq.copy_conv_rows<false>(conv_out, 0u, gdn_channel_base(sg, hk, hv) + lane * 4u);
-        }
-        rdr.copy_all(state_snap, state_out, sg_state_base, sg_sc_base, lane);
-        return;
-    }
-
-    alignas(16) threadgroup bfloat tk[kGdnMaxVerifySteps * kGdnDK];
-    alignas(16) threadgroup bfloat tv[kGdnMaxVerifySteps * kGdnDV];
-    threadgroup bfloat tg_beta[kGdnMaxVerifySteps];
-    threadgroup float tg_g[kGdnMaxVerifySteps];
-    gdn_stage1_replay_kv(
-        keep, hk, hv, sg, lane, p_stride, b_off, b_off + size_t(kGdnHV),
-        (p.l2_eps > 0.0f) ? p.l2_eps : 1e-6f, p.flags, true,
-        conv_snap, proj, conv_w, A_log, dt_bias, conv_out, tk, tv, tg_g, tg_beta);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float sc_unused = 0.0f, sc_out_lane = 0.0f;
-    gdn_stage2_stream8<SSM_MODE, true, false>(rdr, keep, 0u, sg, lane, false,
-        state_snap, nullptr, state_out, sg_state_base,
-        tk, tv, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr, nullptr, sc_unused, sc_out_lane);
-    gdn_ssm_flush_scale<SSM_MODE>(state_out, sg_sc_base, lane, sc_out_lane);
-}
-
-// ============================================================================
-// 3b. Zero-Blit 128-bit Compute Copy of GDN Conv/Saved-Proj States (`B <= 4`)
-//     Runs inside the active compute encoder (overlapping with `out_proj`),
-//     eliminating Compute <-> Blit encoder breaks on all 30 GDN layers.
-// ============================================================================
-
-struct alignas(16) GdnCopyParams {
-    uint32_t batch, commit_mask, out_mask, saved_u4;
-};
-static_assert(sizeof(GdnCopyParams) == 16u, "GdnCopyParams must be 16 bytes");
-
-kernel void qwen4_gdn_copy_states(
-    const device uint4* src_commit [[buffer(0)]],
-    const device uint4* src_out    [[buffer(1)]],
-    const device uint4* src_saved  [[buffer(2)]],
-    device uint4* dc0 [[buffer(3)]],  device uint4* dc1 [[buffer(4)]],
-    device uint4* dc2 [[buffer(5)]],  device uint4* dc3 [[buffer(6)]],
-    device uint4* do0 [[buffer(7)]],  device uint4* do1 [[buffer(8)]],
-    device uint4* do2 [[buffer(9)]],  device uint4* do3 [[buffer(10)]],
-    device uint4* ds0 [[buffer(11)]], device uint4* ds1 [[buffer(12)]],
-    device uint4* ds2 [[buffer(13)]], device uint4* ds3 [[buffer(14)]],
-    constant GdnCopyParams& p [[buffer(15)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    constexpr uint CONV_U4 = (kGdnConvKeep * kGdnC * 2u) / 16u; // 3072
-    const uint lane = gid.y;
-    if (lane >= p.batch || lane >= 4u) return;
-    const uint idx = gid.x;
-    const uint bit = 1u << lane;
-    if (idx < CONV_U4) {
-        const size_t src_off = size_t(lane) * size_t(CONV_U4) + size_t(idx);
-        if ((p.commit_mask & bit) != 0u) gdn_pick4(lane, dc0, dc1, dc2, dc3)[idx] = src_commit[src_off];
-        if ((p.out_mask    & bit) != 0u) gdn_pick4(lane, do0, do1, do2, do3)[idx] = src_out[src_off];
-    }
-    if (idx < p.saved_u4) {
-        const size_t src_off = size_t(lane) * size_t(p.saved_u4) + size_t(idx);
-        gdn_pick4(lane, ds0, ds1, ds2, ds3)[idx] = src_saved[src_off];
-    }
-}
-
-#define GDN_VERIFY_REPLAY(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_verify_replay_single_t<MODE>( \
-        GDN_P4(const device bfloat*), const device bfloat*, const device float*, \
-        device bfloat*, device float*, constant GdnVerifyParams&, uint, uint, uint3);
-GDN_INST3(GDN_VERIFY_REPLAY, qwen4_gdn_verify_replay_single)
-#undef GDN_VERIFY_REPLAY
-#undef GDN_INST3
-#undef GDN_P4
-
-// ============================================================================
-// 4 & 4b. Prefill Prework & Standalone g/beta
-// ============================================================================
-
-// Sliding-window prefill prework: 4 SGs/TG x 8 tokens/SG = 32 tokens/TG (0-ULP bit-exact, ~3x fewer qkv loads, 8x fewer conv_w loads).
 kernel void qwen4_gdn_prefill_prework(
     const device bfloat* qkv [[buffer(0)]], const device bfloat* conv_state [[buffer(1)]],
     const device bfloat* conv_w [[buffer(2)]], const device bfloat* b_in [[buffer(3)]],
@@ -1026,18 +595,20 @@ kernel void qwen4_gdn_prefill_prework(
     const uint qkv_stride_u = (p.proj_stride != 0u) ? p.proj_stride : kGdnC;
     const size_t qkv_stride = size_t(qkv_stride_u);
     const size_t ba_stride = size_t(((p.flags & GDN_FLAG_BA_CONTIGUOUS) != 0u) ? kGdnHV : ((qkv_stride_u >= kGdnProjDim) ? qkv_stride_u : kGdnHV));
-    const GdnSeqView seq = { conv_state, nullptr, qkv, qkv_stride, 0u };
     const float l2_eps_f = (p.l2_eps > 0.0f) ? p.l2_eps : 1e-6f;
     const float a_log_f = (!is_q && !is_k && lane == 0u) ? gdn_load_a_log(A_log, head, p.flags) : 0.0f;
     const bfloat dt_b = (!is_q && !is_k && lane == 0u) ? dt_bias[head] : bfloat(0.0f);
 
-    vec<bfloat, 4> w[4];
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) w[i] = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + (ch4 + i) * 4u);
+    const uint4 w01 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u);
+    const uint4 w23 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u + 8u);
+    const vec<bfloat, 4> ws[4] = {
+        as_type<vec<bfloat, 4>>(w01.xy), as_type<vec<bfloat, 4>>(w01.zw),
+        as_type<vec<bfloat, 4>>(w23.xy), as_type<vec<bfloat, 4>>(w23.zw),
+    };
 
-    vec<bfloat, 4> x0 = seq.ld4<false>(ch4, t_start);
-    vec<bfloat, 4> x1 = seq.ld4<false>(ch4, t_start + 1u);
-    vec<bfloat, 4> x2 = seq.ld4<false>(ch4, t_start + 2u);
+    vec<bfloat, 4> x0 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, ch4, t_start);
+    vec<bfloat, 4> x1 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, ch4, t_start + 1u);
+    vec<bfloat, 4> x2 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, ch4, t_start + 2u);
 
     if (L < kGdnConvKeep && t_start == 0u) {
         for (uint old_row = 0u; old_row < (kGdnConvKeep - L); ++old_row) {
@@ -1049,28 +620,17 @@ kernel void qwen4_gdn_prefill_prework(
     const uint t_end = min(L, t_start + 8u);
     for (uint row = t_start; row < t_end; ++row) {
         const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(qkv + size_t(row) * qkv_stride + ch4);
-        bfloat activated[4];
-        bfloat l2acc = bfloat(0.0f);
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            float acc = 0.0f;
-            acc += float(x0[i]) * float(w[i].x);
-            acc += float(x1[i]) * float(w[i].y);
-            acc += float(x2[i]) * float(w[i].z);
-            acc += float(x3[i]) * float(w[i].w);
-            const bfloat act = q4_silu_bf16(bfloat(acc));
-            activated[i] = act;
-            l2acc = bfloat(float(l2acc) + float(bfloat(float(act) * float(act))));
-        }
+        bfloat act[4], l2acc;
+        gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc);
         x0 = x1; x1 = x2; x2 = x3;
 
         if (is_q || is_k) {
             const size_t out_base = (size_t(row) * size_t(kGdnHK) + size_t(head)) * size_t(kGdnDK) + size_t(lane) * 4u;
             *reinterpret_cast<device vec<bfloat, 4>*>((is_q ? q_out : k_out) + out_base) =
-                gdn_l2_norm4(activated, l2acc, l2_eps_f, is_q, p.q_scale);
+                gdn_l2_norm4(act, l2acc, l2_eps_f, is_q, p.q_scale);
         } else {
             const size_t out_base = (size_t(row) * size_t(kGdnHV) + size_t(head)) * size_t(kGdnDV) + size_t(lane) * 4u;
-            *reinterpret_cast<device vec<bfloat, 4>*>(v_out + out_base) = vec<bfloat, 4>(activated[0], activated[1], activated[2], activated[3]);
+            *reinterpret_cast<device vec<bfloat, 4>*>(v_out + out_base) = vec<bfloat, 4>(act[0], act[1], act[2], act[3]);
             if (lane == 0u) {
                 const size_t ba_off = size_t(row) * ba_stride + size_t(head);
                 const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(head);
@@ -1110,7 +670,6 @@ kernel void qwen4_gdn_wy_solve16(
     const device bfloat* beta_b = beta + size_t(b_idx) * size_t(L) * size_t(kGdnHV);
     device float*        sol_b  = sol_out + size_t(b_idx) * size_t(kGdnHV) * size_t(n_blks) * sol_stride;
 
-    // 6 KiB total TG memory (5 TGs/core on Apple7): k_s is reused for c_s in Phase 2, zero stack spills, fast compile.
     union GdnSolveSmem {
         ushort4 k_s[16u * 32u];
         float c_s[2u][16u][16u];
@@ -1132,7 +691,6 @@ kernel void qwen4_gdn_wy_solve16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Load-balanced row assignment across 4 SGs (34 dots each), 2x unrolled for simd_sum ILP.
     const uint rows4[4] = { sg, 15u - sg, sg + 4u, 11u - sg };
     #pragma unroll
     for (uint ri = 0u; ri < 4u; ++ri) {
@@ -1205,7 +763,6 @@ kernel void qwen4_gdn_wy_solve16(
     }
 }
 
-// Keep all threadgroup_barrier()s exact for cos=1.000000 on gdn_prefill64.
 #pragma clang fp contract(off)
 static inline void gdn_wy_tri_mma(
     simdgroup_float8x8 r0, simdgroup_float8x8 r1, const threadgroup float mat_s[16u][kGdnSmallStride],
@@ -1280,28 +837,15 @@ kernel void qwen4_gdn_wy_scan16(
     threadgroup float* tg_ssm_rows = (sg < 2u) ? &k_s[sg * 8u][0u] : &smem.q_s[(sg - 2u) * 8u][0u];
 
     const size_t s_head = (size_t(b_idx) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) * size_t(kGdnDK);
-    const size_t row_off = (size_t(hv) * size_t(kGdnDV) + size_t(dv_sg)) * size_t(kGdnDK);
-    const size_t sc_off = size_t(hv) * size_t(kGdnDV) + size_t(dv_sg);
-    const bool ssm_i16 = (p.flags & GDN_WY_FLAG_SSM_INT16) != 0u;
     const bool ssm_f16 = (p.flags & GDN_WY_FLAG_SSM_FP16) != 0u;
     simdgroup_float8x8 s_mat[16];
 
     if ((p.flags & GDN_WY_FLAG_HAS_INIT_STATE) != 0u) {
-        if (ssm_i16 || ssm_f16) {
-            if (ssm_i16) {
-                const device float* st_b = state_in + size_t(b_idx) * gdn_ssm_f32_stride<GDN_SSM_MODE_INT16>();
-                const device short* q_in = reinterpret_cast<const device short*>(st_b) + row_off;
-                const float sc_lane = (lane < 8u) ? gdn_i16_scale_ptr(st_b, sc_off)[lane] : 0.0f;
-                for (uint r = 0u; r < 8u; ++r) {
-                    *reinterpret_cast<threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u) =
-                        float4(*reinterpret_cast<const device short4*>(q_in + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u)) * simd_shuffle(sc_lane, ushort(r));
-                }
-            } else {
-                const device half* h_in = reinterpret_cast<const device half*>(state_in) + s_head + size_t(dv_sg) * size_t(kGdnDK);
-                for (uint r = 0u; r < 8u; ++r) {
-                    *reinterpret_cast<threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u) =
-                        float4(*reinterpret_cast<const device half4*>(h_in + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u));
-                }
+        if (ssm_f16) {
+            const device half* h_in = reinterpret_cast<const device half*>(state_in) + s_head + size_t(dv_sg) * size_t(kGdnDK);
+            for (uint r = 0u; r < 8u; ++r) {
+                *reinterpret_cast<threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u) =
+                    float4(*reinterpret_cast<const device half4*>(h_in + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
@@ -1362,7 +906,6 @@ kernel void qwen4_gdn_wy_scan16(
         gdn_wy_store_pair16(m0, m1, my_w1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Coalesced 64-bit bfloat4 V reads: 2 lanes per token t read dv_sg + 0..3 and dv_sg + 4..7.
         const uint t_l = lane >> 1u, r4 = (lane & 1u) << 2u;
         const float d_t = sol[512u + t_l];
         const float4 vv = (t_l < B)
@@ -1406,19 +949,16 @@ kernel void qwen4_gdn_wy_scan16(
         if (blk + 1u < n_blks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (ssm_i16 || ssm_f16) {
+    if (ssm_f16) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint c = 0u; c < 16u; ++c) simdgroup_store(s_mat[c], tg_ssm_rows + c * 8u, kGdnDK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        device float* st_b = state_out + size_t(b_idx) * (ssm_i16 ? gdn_ssm_f32_stride<GDN_SSM_MODE_INT16>() : gdn_ssm_f32_stride<GDN_SSM_MODE_FP16>());
-        float sc_lane = 0.0f;
+        device half* h_out = reinterpret_cast<device half*>(state_out) + s_head + size_t(dv_sg) * size_t(kGdnDK);
         for (uint r = 0u; r < 8u; ++r) {
             const float4 s = *reinterpret_cast<const threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u);
-            if (ssm_i16) gdn_ssm_store_row<GDN_SSM_MODE_INT16>(st_b, row_off + size_t(lane) * 4u, r, lane, s, sc_lane);
-            else         gdn_ssm_store_row<GDN_SSM_MODE_FP16>(st_b, row_off + size_t(lane) * 4u, r, lane, s, sc_lane);
+            *reinterpret_cast<device half4*>(h_out + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u) = q4_clamp_h4(s);
         }
-        if (ssm_i16) gdn_ssm_flush_scale<GDN_SSM_MODE_INT16>(st_b, sc_off, lane, sc_lane);
     } else {
         device float* st_out = state_out + s_head + size_t(dv_sg) * size_t(kGdnDK);
         #pragma unroll
@@ -1430,7 +970,6 @@ kernel void qwen4_gdn_wy_scan16(
 // 7. qwen4_gdn_prefill_norm_gate
 // ============================================================================
 
-// 4 SGs/TG x 4 tokens/SG = 16 tokens/TG, hoisting norm_w once per SG (0-ULP bit-exact).
 #pragma clang fp contract(off)
 kernel void qwen4_gdn_prefill_norm_gate(
     const device bfloat* y [[buffer(0)]], const device bfloat* z [[buffer(1)]],

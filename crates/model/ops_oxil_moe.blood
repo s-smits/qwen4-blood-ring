@@ -35,6 +35,7 @@ priv fn oxil_dispatch_tiers(
     psos: [str; 4],
     ind_offs: [u64; 4],
     tg_sgs: [u64; 4],
+    close_group: bool = true,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let min_toks: [u32; 4] = [5u32, 3u32, 2u32, 1u32]
     cmd.begin_concurrent_group()?
@@ -50,8 +51,10 @@ priv fn oxil_dispatch_tiers(
             cmd.dispatch_indirect(ox_indirect.try_slice(ind_offs[i], 12u64)?, 32u64, tg_sgs[i], 1u64)?
         }
     }
-    cmd.end_concurrent_group()
-    cmd.memory_barrier_buffers()?
+    if close_group {
+        cmd.end_concurrent_group()
+        cmd.memory_barrier_buffers()?
+    }
 }
 
 /// Encodes OXIL Stages 2-5: `route_pack_256` (+ optional `se_down`), count-specialized
@@ -84,14 +87,11 @@ priv fn encode_oxil_moe_stages(
     let ox_indirect = scratch.alloc(96u64)?
     let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
 
-    // Stage 2: 1-TG route_pack_256 || se_down in parallel on concurrent encoders.
-    cmd.begin_concurrent_group()?
+    // Stage 2: 1-TG route_pack_256 (se_down deferred to Stage 4 so it never stalls Stage 3 GU!).
     cmd.set_pso(ctx, "qwen4_oxil_route_pack_256")?
     cmd.set_bufs(0u64, [logits, ox_active, ox_offsets, inds, scores, ox_num_active, ox_indirect])?
     cmd.set_bytes(7u64, zinc_params)?
     cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-    if run_se_down { encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)? }
-    cmd.end_concurrent_group()
     cmd.memory_barrier_buffers()?
 
     // Stage 3: 4-tier count-specialized LPT-ordered Gate+Up+SwiGLU (disjoint H slots -> zero inter-tier barrier).
@@ -106,7 +106,7 @@ priv fn encode_oxil_moe_stages(
         [4u64, 2u64, 2u64, 2u64],
     )?
 
-    // Stage 4: 4-tier count-specialized LPT-ordered Down projection (disjoint D_part slots -> zero inter-tier barrier).
+    // Stage 4: 4-tier count-specialized LPT-ordered Down projection || se_down (disjoint d_part / shared_y).
     let dn_bufs: [qwen4_metal.BufferRef; 9] = [
         h_mid, ox_active, ox_offsets, inds, ox_num_active,
         moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
@@ -116,7 +116,14 @@ priv fn encode_oxil_moe_stages(
         ["qwen4_oxil_down_pack256_m5", "qwen4_oxil_down_pack256_m3", "qwen4_oxil_down_pack256_c2", "qwen4_oxil_down_pack256_c1"],
         [12u64, 36u64, 60u64, 84u64],
         [4u64, 4u64, 2u64, 4u64],
+        !run_se_down,
     )?
+    if run_se_down {
+        errdefer cmd.end_concurrent_group()
+        encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)?
+        cmd.end_concurrent_group()
+        cmd.memory_barrier_buffers()?
+    }
 
     // Stage 5: Vectorized 128-bit 8-expert weighted sum + optional shared expert add.
     cmd.set_pso(ctx, "qwen4_oxil_reduce_bf16")?
@@ -154,6 +161,240 @@ pub fn encode_oxil_moe_pack256_routed_only(
     t_len: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     encode_moe_impl(mut cmd, ctx, mut scratch, lw, x, out, t_len, .RoutedOnly, .Oxil)?
+}
+
+/// Encodes OXIL GPU-fused MoE Stages 1–4 WITHOUT Stage 5 `qwen4_oxil_reduce_bf16`,
+/// returning `PendingOxilReduce` whose 4 small buffers (`d_part`, `scores`, `shared_y`, `shgate`, ~289 KiB at T=8)
+/// stay live in `scratch` so the caller can fuse Stage 5 directly into the next layer's `hc_oxil_reduce_write_norm`
+/// (or final `hc_oxil_reduce_write_only`), eliminating 12 dispatches + 12 barriers + 768 KiB DRAM/stage.
+pub fn encode_oxil_moe_gpu_pre_reduce(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    moe: MoeLayerWeights,
+    x: qwen4_metal.BufferRef,
+    num_tokens: u32,
+) -> PendingOxilReduce needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    if num_tokens == 0u32 || num_tokens > OXIL_MOE_MAX_TOKENS {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_oxil_moe_gpu_pre_reduce num_tokens out of range" }
+    }
+    if moe.sw_gate.bits != 4u32 || moe.sw_gate.gs != 64u32 || moe.sw_up.bits != 4u32 || moe.sw_up.gs != 64u32 || moe.sw_down.bits != 4u32 || moe.sw_down.gs != 64u32 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "MoE switch_mlp weights must be affine Q4 g64" }
+    }
+    let expert_lo = moe.expert_lo; let expert_hi = moe.expert_hi
+    if expert_lo >= expert_hi || expert_hi > 256u32 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid expert interval" }
+    }
+    let mode: SharedExpertMode = if moe.has_shared_expert { .GpuFused } else { .RoutedOnly }
+    let need_shgate = mode is .GpuFused
+    let sharded = expert_lo != 0u32 || expert_hi != 256u32
+    let se_n = moe.se_gate.n
+    let se_half = se_n == 256u32
+    let range_bits = (if sharded { 0x8000u32 | (expert_lo << 16u32) | ((expert_hi - 1u32) << 24u32) } else { 0u32 })
+        | (if se_half { ZN_FLAG_SE_HALF } else { 0u32 })
+    let zp = moe_params(moe, mode, num_tokens, cmd.independent_rows, range_bits)
+    let ox_flags = if need_shgate { ZN_FLAG_ADD_SHARED } else { 0u32 }
+    let t_u64 = num_tokens.to_u64()
+
+    // Allocate ONLY the 4 persistent reduce inputs first; everything else rewinds immediately after Stage 4!
+    let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
+    let scores = scratch.alloc(t_u64 * 32u64)?
+    let shared_y = if need_shgate { scratch.alloc(t_u64 * 4096u64)? } else { scores }
+    let out_shgate = if need_shgate { scratch.alloc(t_u64 * 4u64)? } else { scores }
+    let temp_mark = scratch.offset
+    defer { scratch.offset = temp_mark }
+
+    let join_shared = num_tokens <= 16u32 && need_shgate
+        && (se_n == 512u32 || se_n == 256u32)
+        && qlinear_matches(moe.se_router_gate, 1u32, 2048u32, 8u32, 64u32)
+        && qlinear_matches(moe.se_gate, se_n, 2048u32, 8u32, 128u32)
+        && qlinear_matches(moe.se_up, se_n, 2048u32, 8u32, 128u32)
+        && qlinear_matches(moe.se_down, 2048u32, se_n, 8u32, 128u32)
+    let overlap_sharded_se = !join_shared && need_shgate
+        && moe.se_gate.bits == 8u32 && moe.se_gate.gs == 128u32 && moe.se_up.bits == 8u32 && moe.se_up.gs == 128u32
+    if need_shgate && !join_shared && !overlap_sharded_se {
+        encode_shared_expert_gpu(mut cmd, ctx, mut scratch, moe, x, shared_y, num_tokens)?
+    }
+
+    let logits = scratch.alloc(t_u64 * 512u64)?
+    let inds = scratch.alloc(t_u64 * 32u64)?
+    let h_mid = scratch.alloc(t_u64 * 8192u64)?
+    let ox_active = scratch.alloc(256u64 * 4u64)?
+    let ox_offsets = scratch.alloc(257u64 * 4u64)?
+    let ox_num_active = scratch.alloc(20u64)?
+    let ox_indirect = scratch.alloc(96u64)?
+    let gate = moe.se_router_gate
+    let shw = if gate.w.handle.is_null() { moe.gate_bf16 } else { gate.w }
+    let shs = if gate.s.handle.is_null() { moe.gate_bf16 } else { gate.s }
+    let shb = if gate.b.handle.is_null() { moe.gate_bf16 } else { gate.b }
+    let se_h = if join_shared || overlap_sharded_se { scratch.alloc(t_u64 * se_n.to_u64() * 2u64)? } else { shared_y }
+
+    let route_only_mma = !join_shared && !overlap_sharded_se && !need_shgate && num_tokens >= 5u32 && num_tokens <= 16u32
+    let route_gu_mma = (join_shared || route_only_mma) && num_tokens >= 5u32 && num_tokens <= 16u32
+    let route_gu_mma16 = route_gu_mma && num_tokens > 8u32
+    let router = if route_gu_mma16 { "qwen4_zinc_route_gu_mma16" } else if route_gu_mma { "qwen4_zinc_route_gu_mma" }
+        else if join_shared { "qwen4_zinc_route_gu" } else { "qwen4_zinc_v3_rtr_multi" }
+
+    if join_shared {
+        let (gx, gy, tx, ty) = if route_gu_mma { (9u64 + (se_n.to_u64() / 16u64), ceil_div_u64(t_u64, if route_gu_mma16 { 16u64 } else { 8u64 }), 128u64, 1u64) }
+            else { (129u64 + (se_n.to_u64() / 4u64), 1u64, 32u64, 2u64) }
+        dispatch_k(mut cmd, ctx, router, [x, moe.gate_bf16, shw, shs, shb, logits, out_shgate, moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, se_h], zp, gx, gy, 1u64, tx, ty, 1u64)?
+    } else if route_only_mma {
+        let gy = ceil_div_u64(t_u64, if route_gu_mma16 { 16u64 } else { 8u64 })
+        dispatch_k(mut cmd, ctx, router, [x, moe.gate_bf16, shw, shs, shb, logits, logits, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, logits], zp, 8u64, gy, 1u64, 128u64, 1u64, 1u64)?
+    } else if overlap_sharded_se {
+        let inter_u64 = moe.se_gate.n.to_u64()
+        let se_params = pack_qlinear_params(num_tokens, moe.se_gate.n, moe.se_gate.k, 8u32, 128u32, moe.se_gate.w_stride(), moe.se_gate.g_stride(), 0u32)
+        let is_qmv = num_tokens <= 4u32
+        let (sgx, sgy, stx, sty) = if is_qmv { (ceil_div_u64(inter_u64, 4u64), 1u64, 32u64, 2u64) }
+            else { (ceil_div_u64(inter_u64, 32u64), ceil_div_u64(t_u64, 32u64), 128u64, 1u64) }
+        cmd.begin_concurrent_group()?
+        dispatch_k(mut cmd, ctx, if is_qmv { "qwen4_se_gu_swiglu_q8_g128" } else { "qwen4_se_gu_swiglu_qmm_q8_g128" },
+            [x, moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, se_h], se_params, sgx, sgy, 1u64, stx, sty, 1u64)?
+        dispatch_k(mut cmd, ctx, router, [x, moe.gate_bf16, shw, shs, shb, logits, out_shgate], zp, 1u64, 33u64, 1u64, 32u64, 8u64, 1u64)?
+        cmd.end_concurrent_group()
+    } else {
+        dispatch_k(mut cmd, ctx, router, [x, moe.gate_bf16, shw, shs, shb, logits, out_shgate], zp, 1u64, if need_shgate { 33u64 } else { 32u64 }, 1u64, 32u64, 8u64, 1u64)?
+    }
+    cmd.memory_barrier_buffers()?
+
+    // Stage 2: 1-TG route_pack_256
+    cmd.set_pso(ctx, "qwen4_oxil_route_pack_256")?
+    cmd.set_bufs(0u64, [logits, ox_active, ox_offsets, inds, scores, ox_num_active, ox_indirect])?
+    cmd.set_bytes(7u64, zp)?
+    cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    cmd.memory_barrier_buffers()?
+
+    // Stage 3: 4-tier LPT GU
+    let gu_bufs: [qwen4_metal.BufferRef; 12] = [
+        x, ox_active, ox_offsets, inds, ox_num_active,
+        moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid,
+    ]
+    oxil_dispatch_tiers(
+        mut cmd, ctx, gu_bufs, 12u64, zp, ox_indirect, num_tokens,
+        ["qwen4_oxil_gu_pack256_m5", "qwen4_oxil_gu_pack256_m3", "qwen4_oxil_gu_pack256_c2", "qwen4_oxil_gu_pack256_c1"],
+        [0u64, 24u64, 48u64, 72u64],
+        [4u64, 2u64, 2u64, 2u64],
+    )?
+
+    // Stage 4: 4-tier LPT Down || se_down
+    let run_se_down = join_shared || overlap_sharded_se
+    let dn_bufs: [qwen4_metal.BufferRef; 9] = [
+        h_mid, ox_active, ox_offsets, inds, ox_num_active,
+        moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
+    ]
+    oxil_dispatch_tiers(
+        mut cmd, ctx, dn_bufs, 9u64, zp, ox_indirect, num_tokens,
+        ["qwen4_oxil_down_pack256_m5", "qwen4_oxil_down_pack256_m3", "qwen4_oxil_down_pack256_c2", "qwen4_oxil_down_pack256_c1"],
+        [12u64, 36u64, 60u64, 84u64],
+        [4u64, 4u64, 2u64, 4u64],
+        !run_se_down,
+    )?
+    if run_se_down {
+        errdefer cmd.end_concurrent_group()
+        encode_qlinear(mut cmd, ctx, moe.se_down, se_h, shared_y, num_tokens)?
+        cmd.end_concurrent_group()
+        cmd.memory_barrier_buffers()?
+    }
+    PendingOxilReduce { d_part, scores, shared_y, shgate: out_shgate, ox_flags }
+}
+
+/// Encodes OXIL routed MoE Stages 1–4 (MMA/QMV router, `route_pack_256`, GU, Down) WITHOUT Stage 5 reduce,
+/// returning `(d_part, scores, zp_ane)` so the caller can split the CB, wait for ANE Shared Expert `sig_v`,
+/// and run `encode_oxil_moe_reduce_ane` to fuse the S=32 FP16 ANE output directly into `qwen4_oxil_reduce_bf16`.
+/// Caller owns `scratch` rewind after `encode_oxil_moe_reduce_ane`.
+pub fn encode_oxil_moe_routed_pre_reduce(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena,
+    moe: MoeLayerWeights,
+    x: qwen4_metal.BufferRef,
+    num_tokens: u32,
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, [u8; 32]) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    if num_tokens == 0u32 || num_tokens > OXIL_MOE_MAX_TOKENS {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_oxil_moe_routed_pre_reduce num_tokens out of range" }
+    }
+    if moe.sw_gate.bits != 4u32 || moe.sw_gate.gs != 64u32 || moe.sw_up.bits != 4u32 || moe.sw_up.gs != 64u32 || moe.sw_down.bits != 4u32 || moe.sw_down.gs != 64u32 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "MoE switch_mlp weights must be affine Q4 g64" }
+    }
+    let expert_lo = moe.expert_lo; let expert_hi = moe.expert_hi
+    if expert_lo >= expert_hi || expert_hi > 256u32 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid expert interval" }
+    }
+    let sharded = expert_lo != 0u32 || expert_hi != 256u32
+    let range_bits = if sharded { 0x8000u32 | (expert_lo << 16u32) | ((expert_hi - 1u32) << 24u32) } else { 0u32 }
+    let zp = moe_params(moe, .RoutedOnly, num_tokens, cmd.independent_rows, range_bits)
+    let zp_ane = moe_params(moe, .RoutedOnly, num_tokens, cmd.independent_rows, range_bits | ZN_FLAG_ANE_S32_OUT)
+    let t_u64 = num_tokens.to_u64()
+    let logits = scratch.alloc(t_u64 * 512u64)?
+    let inds = scratch.alloc(t_u64 * 32u64)?
+    let scores = scratch.alloc(t_u64 * 32u64)?
+    let h_mid = scratch.alloc(t_u64 * 8192u64)?
+    let ox_active = scratch.alloc(256u64 * 4u64)?
+    let ox_offsets = scratch.alloc(257u64 * 4u64)?
+    let ox_num_active = scratch.alloc(20u64)?
+    let ox_indirect = scratch.alloc(96u64)?
+    let d_part = scratch.alloc(t_u64 * 8u64 * 2048u64 * 2u64)?
+
+    // Stage 1: fast MMA router for 5..=16 tokens, scalar multi-router for 4 or 17..=32.
+    if num_tokens >= 5u32 && num_tokens <= 16u32 {
+        let mma16 = num_tokens > 8u32
+        let rtr = if mma16 { "qwen4_zinc_route_gu_mma16" } else { "qwen4_zinc_route_gu_mma" }
+        let gy = ceil_div_u64(t_u64, if mma16 { 16u64 } else { 8u64 })
+        dispatch_k(mut cmd, ctx, rtr, [x, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, logits, logits, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, logits], zp, 8u64, gy, 1u64, 128u64, 1u64, 1u64)?
+    } else {
+        dispatch_k(mut cmd, ctx, "qwen4_zinc_v3_rtr_multi", [x, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, logits, logits], zp, 1u64, 32u64, 1u64, 32u64, 8u64, 1u64)?
+    }
+    cmd.memory_barrier_buffers()?
+
+    // Stage 2: 1-TG route_pack_256
+    cmd.set_pso(ctx, "qwen4_oxil_route_pack_256")?
+    cmd.set_bufs(0u64, [logits, ox_active, ox_offsets, inds, scores, ox_num_active, ox_indirect])?
+    cmd.set_bytes(7u64, zp)?
+    cmd.dispatch_tg(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    cmd.memory_barrier_buffers()?
+
+    // Stage 3: 4-tier LPT GU
+    let gu_bufs: [qwen4_metal.BufferRef; 12] = [
+        x, ox_active, ox_offsets, inds, ox_num_active,
+        moe.sw_gate.w, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b, h_mid,
+    ]
+    oxil_dispatch_tiers(
+        mut cmd, ctx, gu_bufs, 12u64, zp, ox_indirect, num_tokens,
+        ["qwen4_oxil_gu_pack256_m5", "qwen4_oxil_gu_pack256_m3", "qwen4_oxil_gu_pack256_c2", "qwen4_oxil_gu_pack256_c1"],
+        [0u64, 24u64, 48u64, 72u64],
+        [4u64, 2u64, 2u64, 2u64],
+    )?
+
+    // Stage 4: 4-tier LPT Down
+    let dn_bufs: [qwen4_metal.BufferRef; 9] = [
+        h_mid, ox_active, ox_offsets, inds, ox_num_active,
+        moe.sw_down.w, moe.sw_down.s, moe.sw_down.b, d_part,
+    ]
+    oxil_dispatch_tiers(
+        mut cmd, ctx, dn_bufs, 9u64, zp, ox_indirect, num_tokens,
+        ["qwen4_oxil_down_pack256_m5", "qwen4_oxil_down_pack256_m3", "qwen4_oxil_down_pack256_c2", "qwen4_oxil_down_pack256_c1"],
+        [12u64, 36u64, 60u64, 84u64],
+        [4u64, 4u64, 2u64, 4u64],
+    )?
+    (d_part, scores, zp_ane)
+}
+
+/// Encodes OXIL Stage 5 reduce fused with S=32 FP16 ANE Shared Expert output (`OX_FLAG_ANE_S32_OUT`).
+pub fn encode_oxil_moe_reduce_ane(
+    mut cmd: qwen4_metal.CmdBatch,
+    ctx: qwen4_metal.MetalContext,
+    d_part: qwen4_metal.BufferRef,
+    scores: qwen4_metal.BufferRef,
+    ane_out_s32: qwen4_metal.BufferRef,
+    y: qwen4_metal.BufferRef,
+    num_tokens: u32,
+    zp_ane: [u8; 32],
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    cmd.set_pso(ctx, "qwen4_oxil_reduce_bf16")?
+    cmd.set_bufs(0u64, [d_part, scores, ane_out_s32, scores, y])?
+    cmd.set_bytes(5u64, zp_ane)?
+    cmd.dispatch_tg(2u64, num_tokens.to_u64(), 1u64, 128u64, 1u64, 1u64)?
 }
 
 // ============================================================================

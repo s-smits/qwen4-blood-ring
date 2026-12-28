@@ -329,6 +329,7 @@ pub fn DFlash2Weights.load(mut ctx: qwen4_metal.MetalContext, dflash_dir: str) -
     }
 
     let chunks = Vec.with_capacity<qwen4_metal.ObjcHandle>(sf.chunks.len())
+    let chunk_addrs = Vec.with_capacity<u64>(sf.chunks.len())
     let map_res: Result<(), ModelError> = try {
         for i in 0u64..sf.chunks.len() {
             let .Some(base_ptr) = sf.chunk_ptr(i.to_u32()) else {
@@ -337,15 +338,17 @@ pub fn DFlash2Weights.load(mut ctx: qwen4_metal.MetalContext, dflash_dir: str) -
             let h = try { ctx.map_nocopy_chunk(base_ptr, sf.chunks[i].byte_len)? }
                 catch { err => fail ModelError.Metal { err } }
             chunks.push(h)
+            chunk_addrs.push(qwen4_metal.mtl4_ensure_resident(ctx.mtl4_state, h))
         }
     }
     if map_res is .Err(e) {
+        for ch in chunks { qwen4_metal.mtl4_untrack(ctx.mtl4_state, ch) }
         df2_release_chunks(move chunks)
         qwen4_safetensors.close_safetensors(move sf)
         fail e
     }
 
-    let r = TensorResolver { sf: sf.clone(), chunks: chunks.clone() }
+    let r = TensorResolver { sf: sf.clone(), chunks: chunks.clone(), chunk_addrs: move chunk_addrs }
     let h = cfg.hidden_size
     let inter = cfg.intermediate_size
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim
@@ -383,6 +386,7 @@ pub fn DFlash2Weights.load(mut ctx: qwen4_metal.MetalContext, dflash_dir: str) -
     match move resolve_res {
         .Ok((fc, hidden_norm, layers, norm, hidden_proj)) => {
             if (try ctx.pin_handles(chunks.view_of())) is .Err(me) {
+                for ch in chunks { qwen4_metal.mtl4_untrack(ctx.mtl4_state, ch) }
                 df2_release_chunks(move chunks)
                 qwen4_safetensors.close_safetensors(move sf)
                 fail ModelError.Metal { err: me }
@@ -394,6 +398,7 @@ pub fn DFlash2Weights.load(mut ctx: qwen4_metal.MetalContext, dflash_dir: str) -
             }
         },
         .Err(we) => {
+            for ch in chunks { qwen4_metal.mtl4_untrack(ctx.mtl4_state, ch) }
             df2_release_chunks(move chunks)
             qwen4_safetensors.close_safetensors(move sf)
             fail ModelError.Weights { err: we }
@@ -829,6 +834,25 @@ priv fn df2_encode_qk_rope(
     } catch { err => fail ModelError.Metal { err } }
 }
 
+priv fn df2_encode_qk_rope_fused(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    q_buf: qwen4_metal.BufferRef, q_norm: qwen4_metal.BufferRef, pos_ids: qwen4_metal.BufferRef,
+    k_buf: qwen4_metal.BufferRef, k_norm: qwen4_metal.BufferRef,
+    n_rows: u32, hq: u32, hkv: u32, head_dim: u32, rms_eps: f32, rope_theta: f32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let p = params_48([
+        n_rows, hq, head_dim, DFLASH2_RING_CAP, 0u32, hkv, 0u32, 0u32,
+        std.f32.to_bits(rms_eps), std.f32.to_bits(rope_theta), 0u32, 0u32,
+    ])
+    try {
+        dispatch_k(
+            mut cmd, ctx, "dflash2_qk_norm_rope_ctx_bf16",
+            [q_buf, q_norm, pos_ids, q_buf, k_buf, k_norm], p,
+            (hq + hkv).to_u64(), n_rows.to_u64(), 1u64, (head_dim / 2u32).to_u64(), 1u64, 1u64,
+        )?
+    } catch { err => fail ModelError.Metal { err } }
+}
+
 priv fn df2_encode_blk_sdpa(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     q: qwen4_metal.BufferRef, kvs: [DFlash2KvCache], layer_idx: u64,
@@ -867,7 +891,7 @@ priv fn df2_encode_blk_sdpa(
     ])
     let pack2 = block_size <= 4u32 && (DFLASH2_HQ / DFLASH2_HKV) >= 8u32
     let n_tok_tiles = if pack2 { 1u64 } else { ceil_div_u64(block_size.to_u64(), 8u64) }
-    let gx_attn = if pack2 { DFLASH2_HQ.to_u64() / 8u64 } else { DFLASH2_HQ.to_u64() / 4u64 }
+    let gx_attn = if pack2 { DFLASH2_HQ.to_u64() / 4u64 } else { DFLASH2_HQ.to_u64() / 2u64 }
     let enc_res: Result<(), qwen4_metal.MetalError> = try {
         dispatch_k(
             mut cmd, ctx, "dflash_attn_128_blk_split",
@@ -996,7 +1020,9 @@ pub struct DFlash2Model {
     /// Auto-widens 65,536 -> 73,728 -> 98,304 -> 147,456 -> full and decays back after 64 ordinary tokens.
     pub vocab_subset_enabled: bool = true,
     pub seen_max_regular: u32 = 0u32,
+    pub seen_second_regular: u32 = 0u32,
     pub prev_max_regular: u32 = 0u32,
+    pub prev_second_regular: u32 = 0u32,
     pub seen_obs_cnt: u32 = 0u32,
     pub vocab_tail_start: u32 = DFLASH2_DEFAULT_TAIL_START,
 }
@@ -1041,30 +1067,41 @@ pub fn DFlash2Model.enable_vocab_subset(mut m: DFlash2Model, enabled: bool, tail
     m.vocab_tail_start = tail_start
 }
 
-/// Widens the active draft-only BPE prefix tier over a bounded 2-epoch sliding window (64 tokens/epoch)
-/// so one rare high-ID token never permanently pins later English/code requests to full 248k drafting.
+/// Widens the active draft-only BPE prefix tier over a bounded 2-epoch sliding window (64 tokens/epoch),
+/// tracking the 2nd-highest regular token ID so one isolated rare symbol never forces a full 248k scan
+/// across all concurrent requests while genuine non-Latin/high-ID scripts widen after 2 tokens.
 pub fn DFlash2Model.observe_verified_tokens(mut m: DFlash2Model, tokens: [i32]) {
     for tok in tokens {
         if m.seen_obs_cnt >= 64u32 {
             m.prev_max_regular = m.seen_max_regular
+            m.prev_second_regular = m.seen_second_regular
             m.seen_max_regular = 0u32
+            m.seen_second_regular = 0u32
             m.seen_obs_cnt = 0u32
         }
         m.seen_obs_cnt += 1u32
         if tok >= 0i32 {
             let u = tok.to_u32()
-            if u < m.vocab_tail_start && u > m.seen_max_regular { m.seen_max_regular = u }
+            if u < m.vocab_tail_start {
+                if u >= m.seen_max_regular {
+                    m.seen_second_regular = m.seen_max_regular
+                    m.seen_max_regular = u
+                } else if u > m.seen_second_regular {
+                    m.seen_second_regular = u
+                }
+            }
         }
     }
 }
 
-/// Returns `(prefix_rows, tail_start)` for draft-only Top-16 subsetting (`(0, 0)` = full vocab),
-/// factoring in `extra_max` (e.g. current batch anchors) so subsetting never clips active tokens.
+/// Returns `(prefix_rows, tail_start)` for draft-only Top-16 subsetting (`(0, 0)` = full vocab).
 pub fn DFlash2Model.active_draft_vocab_subset(m: DFlash2Model, vocab_n: u32, extra_max: u32 = 0u32) -> (u32, u32) {
     if !m.vocab_subset_enabled || vocab_n < 163_840u32 || m.vocab_tail_start >= vocab_n {
         return (0u32, 0u32)
     }
-    let hist = if m.seen_max_regular > m.prev_max_regular { m.seen_max_regular } else { m.prev_max_regular }
+    let cross = if m.seen_max_regular < m.prev_max_regular { m.seen_max_regular } else { m.prev_max_regular }
+    let s2 = if m.seen_second_regular > m.prev_second_regular { m.seen_second_regular } else { m.prev_second_regular }
+    let hist = if cross > s2 { cross } else { s2 }
     let seen = if extra_max > hist { extra_max } else { hist }
     let tail_len = vocab_n - m.vocab_tail_start
     let tiers: [u32; 4] = [65_536u32, 73_728u32, 98_304u32, 147_456u32]
@@ -1164,7 +1201,7 @@ priv fn df2_encode_body_layers(
     m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
     mut scratch: qwen4_metal.ScratchArena, embed_w: QLinearWeights,
     kvs: [DFlash2KvCache], anchors: [i32], block_size: u32,
-) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef)
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
 {
     let b_u64 = kvs.len()
@@ -1198,7 +1235,6 @@ priv fn df2_encode_body_layers(
 
     let tok_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
     let pos_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
-    let anc_buf = df2_alloc(mut scratch, b_u64 * 4u64)?
     let h_prop = df2_alloc(mut scratch, m_prop.to_u64() * h.to_u64() * 2u64)?
     let hp_buf = df2_alloc(mut scratch, m_prop.to_u64() * cfg.selector_rank.to_u64() * 2u64)?
     let layer_mark = scratch.offset
@@ -1207,7 +1243,6 @@ priv fn df2_encode_body_layers(
     try {
         scratch.buf.write_i32_slice(tok_buf.offset, block_ids.view_of())?
         scratch.buf.write_i32_slice(pos_buf.offset, pos_ids.view_of())?
-        scratch.buf.write_i32_slice(anc_buf.offset, anchors)?
         encode_embed(mut cmd, ctx, embed_w, tok_buf, x_buf, total_rows, false)?
     } catch { err => fail ModelError.Metal { err } }
 
@@ -1232,10 +1267,7 @@ priv fn df2_encode_body_layers(
             catch { err => fail ModelError.Metal { err } }
         df2_encode_grouped_conv(mut cmd, ctx, norm_buf, dyn_buf, lw.attn_base_kernel, x_buf, u_buf, b, l, h, cfg.conv_group_size, 0u32, false)?
         df2_qlinear_triple(mut cmd, ctx, lw.q_proj, lw.k_proj, lw.v_proj, u_buf, q_buf, k_blk, v_blk, total_rows)?
-        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
-        df2_encode_qk_rope(mut cmd, ctx, q_buf, lw.q_norm, pos_buf, q_buf, q_buf, q_buf, total_rows, cfg.num_attention_heads, cfg.head_dim, false, cfg.rms_norm_eps, cfg.rope_theta)?
-        df2_encode_qk_rope(mut cmd, ctx, k_blk, lw.k_norm, pos_buf, k_blk, k_blk, k_blk, total_rows, cfg.num_key_value_heads, cfg.head_dim, false, cfg.rms_norm_eps, cfg.rope_theta)?
-        cmd.end_concurrent_group()
+        df2_encode_qk_rope_fused(mut cmd, ctx, q_buf, lw.q_norm, pos_buf, k_blk, lw.k_norm, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta)?
         df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, li, k_blk, v_blk, sdpa_buf, b, l, past_lens, cfg.sliding_window)?
         try { encode_qlinear(mut cmd, ctx, lw.o_proj, sdpa_buf, u_buf, total_rows)? } catch { err => fail ModelError.Metal { err } }
         df2_encode_conv_res_norm(mut cmd, ctx, u_buf, dyn_buf, lw.attn_base_kernel, x_buf, lw.post_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, false, cfg.rms_norm_eps)?
@@ -1254,7 +1286,7 @@ priv fn df2_encode_body_layers(
     }
 
     scratch.offset = layer_mark
-    (anc_buf, h_prop, hp_buf)
+    (h_prop, hp_buf)
 }
 
 priv fn df2_encode_propose_body_and_top16(
@@ -1271,15 +1303,8 @@ priv fn df2_encode_propose_body_and_top16(
         fail ModelError.InvalidInput { msg: "DFlash2 propose_batch requires B in 1..4, L in 2..8, and B*L <= 16 (got B=$b_u64 L=$l)" }
     }
     let m_prop = b_u64.to_u32() * (l - 1u32)
-    let (_, h_prop, hp_buf) = df2_encode_body_layers(m, mut cmd, ctx, mut scratch, embed_w, kvs, anchors, block_size)?
-    let anc_max = 0u32
-    for a in anchors {
-        if a >= 0i32 {
-            let u = a.to_u32()
-            if u < m.vocab_tail_start && u > anc_max { anc_max = u }
-        }
-    }
-    let (sub_pfx, sub_tail) = m.active_draft_vocab_subset(lm_head.n, anc_max)
+    let (h_prop, hp_buf) = df2_encode_body_layers(m, mut cmd, ctx, mut scratch, embed_w, kvs, anchors, block_size)?
+    let (sub_pfx, sub_tail) = m.active_draft_vocab_subset(lm_head.n)
     let (cand_ids, unary_vals) = df2_encode_lm_head_top16(
         mut cmd, ctx, mut scratch, h_prop, lm_head, head_msb_opt, m_prop, use_msb4,
         .Some((m.weights.hidden_proj, hp_buf)), sub_pfx, sub_tail,
@@ -1478,7 +1503,6 @@ pub fn DFlash2Model.commit_and_propose_batch(
 pub struct Df2SplitBodyState {
     pub h_prop_raw: Vec<u8>,
     pub anchors: Vec<i32>,
-    pub anc_off: u64,
     pub h_prop_off: u64,
     pub hp_off: u64,
     pub scratch_after_body: u64,
@@ -1522,12 +1546,12 @@ pub fn DFlash2Model.commit_and_propose_body(
     let h = cfg.hidden_size
     let b = np.to_u32(); let edges = l - 1u32; let m_prop = b * edges
 
-    let body_res: Result<(u64, u64, u64), ModelError> = try {
+    let body_res: Result<(u64, u64), ModelError> = try {
         df2_encode_commits(m, mut cmd, ctx, mut scratch, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep)?
-        let (anc_buf, h_prop, hp_buf) = df2_encode_body_layers(m, mut cmd, ctx, mut scratch, embed_w, kvs[0u64..np], anchors, block_size)?
-        (anc_buf.offset, h_prop.offset, hp_buf.offset)
+        let (h_prop, hp_buf) = df2_encode_body_layers(m, mut cmd, ctx, mut scratch, embed_w, kvs[0u64..np], anchors, block_size)?
+        (h_prop.offset, hp_buf.offset)
     }
-    let (anc_off, h_prop_off, hp_off) = match body_res {
+    let (h_prop_off, hp_off) = match body_res {
         .Ok(t) => t,
         .Err(e) => { cmd.discard(); for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi] }; fail e },
     }
@@ -1541,7 +1565,7 @@ pub fn DFlash2Model.commit_and_propose_body(
     let anc_copy = Vec.with_capacity<i32>(np)
     for a in anchors { anc_copy.push(a) }
     Df2SplitBodyState {
-        h_prop_raw: move h_prop_raw, anchors: move anc_copy, anc_off, h_prop_off, hp_off,
+        h_prop_raw: move h_prop_raw, anchors: move anc_copy, h_prop_off, hp_off,
         scratch_after_body: scratch.offset, batch: b, edges, m_prop, gpu_ms,
     }
 }

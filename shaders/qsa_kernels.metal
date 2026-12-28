@@ -25,9 +25,11 @@ constant constexpr uint QSA_FLAG_SPARSE_PFX_ONLY    = 0x20000u;
 constant constexpr uint QSA_FLAG_SPARSE_SFX_ONLY    = 0x40000u;
 constant constexpr uint QSA_FLAG_UNION_VERIFY_BLOCKS = 0x80000u;
 constant constexpr uint QSA_FLAG_SPARSE_UNION4       = 0x100000u;
+constant constexpr uint QSA_FLAG_PREP_FUSE_KV        = 0x400000u;
 constant constexpr uint QSA_POOL_FLAG_BUILD_PAGE_BOUNDS = 0x100u;
 constant constexpr uint QSA_QUEST_PAGE_BLOCKS       = 16u;
 constant constexpr uint QSA_QUEST_PAGE_ELEMS        = 288u;
+constant constexpr uint QSA_KV_MODE_Q8              = 8u;
 constant constexpr uint QSA_KV_MODE_TQ4             = 44u;
 constant constexpr ulong QSA_TQ4_RADEMACHER         = 0xD2A9634E5C1B8735ul;
 
@@ -221,6 +223,94 @@ static inline void qsa_apply_mrope(
     }
 }
 
+static inline void qsa_store_q4_packed(device uint* dst_w, size_t tok_slot, uint sg, uint lane, uint q0, uint q1) {
+    const uint p0 = q0 | (q1 << 4u);
+    const uint p1 = simd_shuffle_down(p0, 1u), p2 = simd_shuffle_down(p0, 2u), p3 = simd_shuffle_down(p0, 3u);
+    if ((lane & 3u) == 0u) dst_w[tok_slot * 32ul + size_t(sg) * 8ul + (lane >> 2u)] = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+}
+
+template <uint BITS, bool IS_TQ4 = false>
+static inline void qsa_kv_quantize_g64_vals(
+    float x0, float x1, device uint* dst_w, device bfloat* dst_s, device bfloat* dst_b,
+    size_t tok_slot, uint g, uint lane
+) {
+    if (IS_TQ4) {
+        x0 = ((as_type<uint>(x0) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x0;
+        x1 = ((as_type<uint>(x1) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x1;
+        qsa_tq4_fwd64(x0, x1, lane);
+        const float max_a = simd_max(max(metal::abs(x0), metal::abs(x1)));
+        if (max_a <= 1e-30f) {
+            qsa_store_q4_packed(dst_w, tok_slot, g, lane, 8u, 8u);
+            if (lane == 0u) dst_s[tok_slot * 4ul + g] = bfloat(0.0f);
+            return;
+        }
+        const bool huge = (max_a > 1e30f);
+        const float prescale = huge ? 1.52587890625e-5f : 1.0f;
+        const float postscale = huge ? 65536.0f : 1.0f;
+        const float max_s = max_a * prescale;
+        const float inv_max = precise::divide(1.0f, max_s);
+        const float u0 = (x0 * prescale) * inv_max, u1 = (x1 * prescale) * inv_max;
+        const float sigma_u = metal::sqrt(simd_sum(fma(u0, u0, u1 * u1)) * 0.015625f);
+        const float cands[4] = { sigma_u * 0.88f, sigma_u, 0.36595318f, 0.30769231f };
+        float best_score = 0.0f;
+        uint best_q0 = 8u, best_q1 = 8u;
+        bfloat best_sc_bf = bfloat(0.0f);
+        #pragma unroll
+        for (uint ci = 0u; ci < 4u; ++ci) {
+            const float inv_c = precise::divide(1.0f, max(cands[ci], 1e-6f));
+            const uint q0 = qsa_tq4_quantize_scalar(u0 * inv_c);
+            const uint q1 = qsa_tq4_quantize_scalar(u1 * inv_c);
+            const float c0 = QSA_TQ4_CENT[q0], c1 = QSA_TQ4_CENT[q1];
+            const float uc = simd_sum(fma(u0, c0, u1 * c1));
+            const float cc = simd_sum(fma(c0, c0, c1 * c1));
+            const float sc_opt = (cc > 0.0f) ? ((precise::divide(uc, cc) * max_s) * postscale) : 0.0f;
+            const bfloat sc_bf = bfloat(sc_opt);
+            const float sc_u = (float(sc_bf) * prescale) * inv_max;
+            const float score = sc_u * fma(-sc_u, cc, 2.0f * uc);
+            if (ci == 0u || score > best_score) {
+                best_score = score; best_q0 = q0; best_q1 = q1; best_sc_bf = sc_bf;
+            }
+        }
+        qsa_store_q4_packed(dst_w, tok_slot, g, lane, best_q0, best_q1);
+        if (lane == 0u) dst_s[tok_slot * 4ul + g] = best_sc_bf;
+        return;
+    }
+
+    constexpr uint N_BINS = (1u << BITS) - 1u;
+    const float lo = simd_min(min(x0, x1)), hi = simd_max(max(x0, x1));
+    float scale_f = max(precise::divide(hi - lo, float(N_BINS)), 1e-7f);
+    const bool side = metal::abs(lo) > metal::abs(hi);
+    scale_f = side ? scale_f : -scale_f;
+    const float edge = side ? lo : hi, qzero = metal::round(precise::divide(edge, scale_f));
+    const bool at_zero = (qzero == 0.0f);
+    scale_f = at_zero ? scale_f : precise::divide(edge, qzero);
+    const float bias_f = at_zero ? 0.0f : edge;
+    const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bias_f, scale_f)), 0.0f, float(N_BINS)));
+    const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bias_f, scale_f)), 0.0f, float(N_BINS)));
+
+    if (BITS == 8u) {
+        const uint pair = q0 | (q1 << 8u), hi_p = simd_shuffle_down(pair, 1u);
+        if ((lane & 1u) == 0u) dst_w[tok_slot * 64ul + size_t(g) * 16ul + (lane >> 1u)] = pair | (hi_p << 16u);
+    } else {
+        qsa_store_q4_packed(dst_w, tok_slot, g, lane, q0, q1);
+    }
+    if (lane == 0u) { dst_s[tok_slot * 4ul + g] = bfloat(scale_f); dst_b[tok_slot * 4ul + g] = bfloat(bias_f); }
+}
+
+static inline void qsa_kv_quantize_dispatch_vals(
+    uint kv_mode, bool is_v, float x0, float x1,
+    device uint* dst_w, device bfloat* dst_s, device bfloat* dst_b,
+    size_t tok_slot, uint g, uint lane
+) {
+    if (kv_mode == QSA_KV_MODE_TQ4) {
+        qsa_kv_quantize_g64_vals<4u, true>(x0, x1, dst_w, dst_s, dst_b, tok_slot, g, lane);
+    } else if (kv_mode == QSA_KV_MODE_Q8 || (!is_v && kv_mode == Q4_KV_MODE_Q84)) {
+        qsa_kv_quantize_g64_vals<8u, false>(x0, x1, dst_w, dst_s, dst_b, tok_slot, g, lane);
+    } else {
+        qsa_kv_quantize_g64_vals<4u, false>(x0, x1, dst_w, dst_s, dst_b, tok_slot, g, lane);
+    }
+}
+
 // ============================================================================
 // 1-3. Q/K & Indexer Prep, Append, RingTail Block Pooling, Quest Page Bounds
 // ============================================================================
@@ -237,6 +327,10 @@ kernel void qwen4_attn_prep_qk(
     device bfloat* raw_k3 [[buffer(15)]], device int* raw_p3 [[buffer(16)]],
     constant QsaBatchMeta& bm [[buffer(17)]],
     const device bfloat* idx_q_norm_w [[buffer(18)]], device bfloat* iq_out [[buffer(19)]],
+    device bfloat* kv_v_b0 [[buffer(20)]],
+    device uint*   kv_k_w1 [[buffer(21)]], device bfloat* kv_k_s1 [[buffer(22)]], device bfloat* kv_k_b1 [[buffer(23)]],
+    device uint*   kv_v_w1 [[buffer(24)]], device bfloat* kv_v_s1 [[buffer(25)]], device bfloat* kv_v_b1 [[buffer(26)]],
+    constant QsaBatchMeta& kv_bm [[buffer(27)]],
     uint2 lid2 [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint2 tg_pos [[threadgroup_position_in_grid]]
 ) {
@@ -249,8 +343,33 @@ kernel void qwen4_attn_prep_qk(
     const float w_off = (p.flags & QSA_FLAG_NORM_ONES_CENTERED) ? 0.0f : 1.0f;
     const bool fuse_app = (p.flags & QSA_FLAG_FUSE_APPEND_IDX_K) != 0u;
     const bool fuse_iq  = (p.flags & QSA_FLAG_FUSE_PREP_IDX_Q) != 0u;
+    const bool fuse_kv  = (p.flags & QSA_FLAG_PREP_FUSE_KV) != 0u;
     const uint iq_start = hq + hkv + (fuse_app ? 1u : 0u);
-    if (t >= p.seq_len || h >= iq_start + (fuse_iq ? idx_hq : 0u)) return;
+    const uint v_start  = iq_start + (fuse_iq ? idx_hq : 0u);
+    if (t >= p.seq_len || h >= v_start + (fuse_kv ? hkv : 0u)) return;
+
+    if (fuse_kv && h >= v_start) {
+        // Fused V quantization directly from v_raw (reuses buffer(18) = idx_q_norm_w as v_raw;
+        // buffers 16,19,20 = v_w0,v_s0,v_b0; buffers 24,25,26 = v_w1,v_s1,v_b1).
+        const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+        const uint seq_l = multi ? kv_bm.seq_len : p.seq_len;
+        const uint b = multi ? (t / seq_l) : 0u, dst_l = multi ? (t % seq_l) : t;
+        if (multi && b >= kv_bm.batch) return;
+        const uint h_kv = h - v_start;
+        const uint past = kv_bm.past_lens[b], cap = kv_bm.kv_caps[b];
+        const size_t tok_slot = size_t(h_kv) * cap + size_t(past + dst_l);
+        const device bfloat* v_src = idx_q_norm_w + (size_t(t) * hkv + h_kv) * D;
+        device uint*   vw = (b == 0u) ? reinterpret_cast<device uint*>(raw_p3) : kv_v_w1;
+        device bfloat* vs = (b == 0u) ? iq_out : kv_v_s1;
+        device bfloat* vb = (b == 0u) ? kv_v_b0 : kv_v_b1;
+        #pragma unroll
+        for (uint iter = 0u; iter < 2u; ++iter) {
+            const uint g = sg + iter * 2u;
+            const vec<bfloat, 2> x01 = *reinterpret_cast<const device vec<bfloat, 2>*>(v_src + size_t(g) * 64ul + lane * 2u);
+            qsa_kv_quantize_dispatch_vals(p.kv_mode, true, float(x01.x), float(x01.y), vw, vs, vb, tok_slot, g, lane);
+        }
+        return;
+    }
 
     if (fuse_app && h == hq + hkv) {
         const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
@@ -303,6 +422,38 @@ kernel void qwen4_attn_prep_qk(
     const float inv_rms = metal::precise::rsqrt((local_sums[0] + local_sums[1]) / float(D) + eps);
     *reinterpret_cast<threadgroup bfloat4*>(&normed[base_d]) = bfloat4((q4_ld_bf16x4((is_q ? q_norm_w : k_norm_w) + base_d) + w_off) * (tx * inv_rms));
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!is_q && fuse_kv) {
+        // In-place mRoPE on normed[0..rot_dim) in SRAM, then quantize K directly to KV cache (0 k_out DRAM traffic!).
+        const uint half_dim = rot_dim >> 1u;
+        const float pos = float(pos_ids[t]);
+        for (uint slot = lid; slot < half_dim; slot += 64u) {
+            #pragma clang fp contract(off)
+            const uint d0 = slot, d1 = slot + half_dim;
+            const float angle = pos * qsa_inv_freq(slot, rot_dim, theta);
+            const float c = metal::cos(angle), s = metal::sin(angle);
+            const float xv = float(normed[d0]), xp = float(normed[d1]);
+            normed[d0] = bfloat(fma(xv, c, -xp * s));
+            normed[d1] = bfloat(fma(xp, c,  xv * s));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+        const uint seq_l = multi ? kv_bm.seq_len : p.seq_len;
+        const uint b = multi ? (t / seq_l) : 0u, dst_l = multi ? (t % seq_l) : t;
+        if (multi && b >= kv_bm.batch) return;
+        const uint h_kv = h - hq;
+        const uint past = kv_bm.past_lens[b], cap = kv_bm.kv_caps[b];
+        const size_t tok_slot = size_t(h_kv) * cap + size_t(past + dst_l);
+        device uint*   kw = (b == 0u) ? reinterpret_cast<device uint*>(raw_p2) : kv_k_w1;
+        device bfloat* ks = (b == 0u) ? raw_k2 : kv_k_s1;
+        device bfloat* kb = (b == 0u) ? raw_k3 : kv_k_b1;
+        #pragma unroll
+        for (uint iter = 0u; iter < 2u; ++iter) {
+            const uint g = sg + iter * 2u;
+            const uint off = g * 64u + lane * 2u;
+            qsa_kv_quantize_dispatch_vals(p.kv_mode, false, float(normed[off]), float(normed[off + 1u]), kw, ks, kb, tok_slot, g, lane);
+        }
+        return;
+    }
     qsa_apply_mrope<true>(normed, is_q ? (q_out + (size_t(t) * hq + h) * D) : (k_out + (size_t(t) * hkv + (h - hq)) * D),
         float(pos_ids[t]), D, rot_dim, theta, lid, 64u);
 }
@@ -432,12 +583,6 @@ kernel void qwen4_qsa_pool_idx_k(
 // 4. Online Affine G64 (Q8/Q4/Q84), TQ4 (kv_mode=44), and BF16 KV Write
 // ============================================================================
 
-static inline void qsa_store_q4_packed(device uint* dst_w, size_t tok_slot, uint sg, uint lane, uint q0, uint q1) {
-    const uint p0 = q0 | (q1 << 4u);
-    const uint p1 = simd_shuffle_down(p0, 1u), p2 = simd_shuffle_down(p0, 2u), p3 = simd_shuffle_down(p0, 3u);
-    if ((lane & 3u) == 0u) dst_w[tok_slot * 32ul + size_t(sg) * 8ul + (lane >> 2u)] = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
-}
-
 template <uint BITS, bool IS_TQ4 = false>
 static inline void qsa_kv_quantize_g64_impl(
     const device bfloat* src, device uint* dst_w, device bfloat* dst_s, device bfloat* dst_b,
@@ -447,69 +592,7 @@ static inline void qsa_kv_quantize_g64_impl(
     const size_t src_base = (size_t(src_l) * hkv + h_kv) * 256ul + size_t(sg) * 64ul;
     const size_t tok_slot = size_t(h_kv) * kv_cap + size_t(past_len + dst_l);
     const vec<bfloat, 2> x01 = *reinterpret_cast<const device vec<bfloat, 2>*>(src + src_base + lane * 2u);
-    float x0 = float(x01.x), x1 = float(x01.y);
-
-    if (IS_TQ4) {
-        x0 = ((as_type<uint>(x0) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x0;
-        x1 = ((as_type<uint>(x1) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x1;
-        qsa_tq4_fwd64(x0, x1, lane);
-        const float max_a = simd_max(max(metal::abs(x0), metal::abs(x1)));
-        if (max_a <= 1e-30f) {
-            qsa_store_q4_packed(dst_w, tok_slot, sg, lane, 8u, 8u);
-            if (lane == 0u) dst_s[tok_slot * 4ul + sg] = bfloat(0.0f);
-            return;
-        }
-        const bool huge = (max_a > 1e30f);
-        const float prescale = huge ? 1.52587890625e-5f : 1.0f;
-        const float postscale = huge ? 65536.0f : 1.0f;
-        const float max_s = max_a * prescale;
-        const float inv_max = precise::divide(1.0f, max_s);
-        const float u0 = (x0 * prescale) * inv_max, u1 = (x1 * prescale) * inv_max;
-        const float sigma_u = metal::sqrt(simd_sum(fma(u0, u0, u1 * u1)) * 0.015625f);
-        const float cands[4] = { sigma_u * 0.88f, sigma_u, 0.36595318f, 0.30769231f };
-        float best_score = 0.0f;
-        uint best_q0 = 8u, best_q1 = 8u;
-        bfloat best_sc_bf = bfloat(0.0f);
-        #pragma unroll
-        for (uint ci = 0u; ci < 4u; ++ci) {
-            const float inv_c = precise::divide(1.0f, max(cands[ci], 1e-6f));
-            const uint q0 = qsa_tq4_quantize_scalar(u0 * inv_c);
-            const uint q1 = qsa_tq4_quantize_scalar(u1 * inv_c);
-            const float c0 = QSA_TQ4_CENT[q0], c1 = QSA_TQ4_CENT[q1];
-            const float uc = simd_sum(fma(u0, c0, u1 * c1));
-            const float cc = simd_sum(fma(c0, c0, c1 * c1));
-            const float sc_opt = (cc > 0.0f) ? ((precise::divide(uc, cc) * max_s) * postscale) : 0.0f;
-            const bfloat sc_bf = bfloat(sc_opt);
-            const float sc_u = (float(sc_bf) * prescale) * inv_max;
-            const float score = sc_u * fma(-sc_u, cc, 2.0f * uc);
-            if (ci == 0u || score > best_score) {
-                best_score = score; best_q0 = q0; best_q1 = q1; best_sc_bf = sc_bf;
-            }
-        }
-        qsa_store_q4_packed(dst_w, tok_slot, sg, lane, best_q0, best_q1);
-        if (lane == 0u) dst_s[tok_slot * 4ul + sg] = best_sc_bf;
-        return;
-    }
-
-    constexpr uint N_BINS = (1u << BITS) - 1u;
-    const float lo = simd_min(min(x0, x1)), hi = simd_max(max(x0, x1));
-    float scale_f = max(precise::divide(hi - lo, float(N_BINS)), 1e-7f);
-    const bool side = metal::abs(lo) > metal::abs(hi);
-    scale_f = side ? scale_f : -scale_f;
-    const float edge = side ? lo : hi, qzero = metal::round(precise::divide(edge, scale_f));
-    const bool at_zero = (qzero == 0.0f);
-    scale_f = at_zero ? scale_f : precise::divide(edge, qzero);
-    const float bias_f = at_zero ? 0.0f : edge;
-    const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bias_f, scale_f)), 0.0f, float(N_BINS)));
-    const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bias_f, scale_f)), 0.0f, float(N_BINS)));
-
-    if (BITS == 8u) {
-        const uint pair = q0 | (q1 << 8u), hi_p = simd_shuffle_down(pair, 1u);
-        if ((lane & 1u) == 0u) dst_w[tok_slot * 64ul + size_t(sg) * 16ul + (lane >> 1u)] = pair | (hi_p << 16u);
-    } else {
-        qsa_store_q4_packed(dst_w, tok_slot, sg, lane, q0, q1);
-    }
-    if (lane == 0u) { dst_s[tok_slot * 4ul + sg] = bfloat(scale_f); dst_b[tok_slot * 4ul + sg] = bfloat(bias_f); }
+    qsa_kv_quantize_g64_vals<BITS, IS_TQ4>(float(x01.x), float(x01.y), dst_w, dst_s, dst_b, tok_slot, sg, lane);
 }
 
 template <uint BITS>
@@ -929,7 +1012,10 @@ static inline void qsa_union_verify_blocks_impl(
         if (tid == 0u) tg_base_out = min(tg_base_out + chunk_tot, max_u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) union_counts[b_idx] = tg_base_out;
+    if (tid == 0u) {
+        union_counts[b_idx] = tg_base_out;
+        union_counts[4u + b_idx] = past;
+    }
 }
 
 // Exact 2-pass 2048-bin FP32 order-key top-K (256 threads, 17.1 KiB SRAM) +
@@ -1926,7 +2012,7 @@ static inline void qsa_sdpa_union4_impl(
     const uint tile_bits = (1u << n_tok) - 1u;
     const float sc_q = ((p.attn_scale > 0.0f) ? p.attn_scale : 0.0625f) * Q4_LOG2E;
 
-    half4 qa[4], qb[4];
+    float4 qa[4], qb[4];
     float4 aa[4], ab[4];
     float m[4], l[4];
     #pragma clang loop unroll(full)
@@ -1937,17 +2023,17 @@ static inline void qsa_sdpa_union4_impl(
                 qsa_tq4_rot_q_row<false>(qp, &sg_buf[0][sg][0][0], sc_q, 0u, 4u, lane);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const threadgroup half4* qs4 = reinterpret_cast<const threadgroup half4*>(&sg_buf[0][sg][0][0]);
-                qa[j] = qs4[lane * 2u];
-                qb[j] = qs4[lane * 2u + 1u];
+                qa[j] = float4(qs4[lane * 2u]);
+                qb[j] = float4(qs4[lane * 2u + 1u]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             } else {
                 float4 f0, f1;
                 q4_ld_bf16x8(qp + lane * 8u, f0, f1);
-                qa[j] = q4_clamp_h4(f0 * sc_q);
-                qb[j] = q4_clamp_h4(f1 * sc_q);
+                qa[j] = f0 * sc_q;
+                qb[j] = f1 * sc_q;
             }
         } else {
-            qa[j] = half4(0.0h); qb[j] = half4(0.0h);
+            qa[j] = float4(0.0f); qb[j] = float4(0.0f);
             if (IS_TQ4) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2005,10 +2091,10 @@ static inline void qsa_sdpa_union4_impl(
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 4u; ++j) {
             if ((my_mask & (1u << j)) == 0u) continue;
-            const float s0 = simd_sum(float(dot(qa[j], ka0) + dot(qb[j], kb0)));
-            const float s1 = simd_sum(float(dot(qa[j], ka1) + dot(qb[j], kb1)));
-            const float s2 = simd_sum(float(dot(qa[j], ka2) + dot(qb[j], kb2)));
-            const float s3 = simd_sum(float(dot(qa[j], ka3) + dot(qb[j], kb3)));
+            const float s0 = simd_sum(dot(qa[j], float4(ka0)) + dot(qb[j], float4(kb0)));
+            const float s1 = simd_sum(dot(qa[j], float4(ka1)) + dot(qb[j], float4(kb1)));
+            const float s2 = simd_sum(dot(qa[j], float4(ka2)) + dot(qb[j], float4(kb2)));
+            const float s3 = simd_sum(dot(qa[j], float4(ka3)) + dot(qb[j], float4(kb3)));
             const float mt = max(max(s0, s1), max(s2, s3));
             const float mn = (l[j] == 0.0f) ? mt : max(m[j], mt);
             const float al = (l[j] == 0.0f) ? 0.0f : metal::fast::exp2(m[j] - mn);
@@ -2047,7 +2133,7 @@ static inline void qsa_sdpa_union4_impl(
                 half4 ka, kb, vah, vbh;
                 qsa_union_load_kv8_reg<K_BITS, IS_TQ4>(kv.kw, kv.ks, kv.kb, kv.k_bf, kh_w_base, sb_base, bf_base, tpos, lane, ka, kb);
                 qsa_union_load_kv8_reg<V_BITS, IS_TQ4>(kv.vw, kv.vs, kv.vb, kv.v_bf, vh_w_base, sb_base, bf_base, tpos, lane, vah, vbh);
-                const float sc = simd_sum(float(dot(qa[j], ka) + dot(qb[j], kb)));
+                const float sc = simd_sum(dot(qa[j], float4(ka)) + dot(qb[j], float4(kb)));
                 const float mn = (l[j] == 0.0f) ? sc : max(m[j], sc);
                 const float al = (l[j] == 0.0f) ? 0.0f : metal::fast::exp2(m[j] - mn);
                 const float pv = metal::fast::exp2(sc - mn);
@@ -2113,12 +2199,14 @@ kernel void qwen4_qsa_fused_sdpa_p1(
     threadgroup float a_diag[8][8]; threadgroup uint src_t_sh[64], rescale_sh[8];
     const uint cap = m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity;
     if ((p.flags & QSA_FLAG_SPARSE_UNION4) != 0u) {
+        const device uint* uc = reinterpret_cast<const device uint*>(row_lens);
+        const uint b_past = m ? uc[4u + b] : p.past_len;
         if (KB == 4u && VB == 4u && p.kv_mode == QSA_KV_MODE_TQ4) {
-            qsa_sdpa_union4_impl<4u, 4u, true>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
-                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+            qsa_sdpa_union4_impl<4u, 4u, true>(Q, kv, reinterpret_cast<const device uint2*>(idx), uc,
+                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, b_past, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
         } else {
-            qsa_sdpa_union4_impl<KB, VB, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
-                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+            qsa_sdpa_union4_impl<KB, VB, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), uc,
+                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, b_past, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
         }
         return;
     }
@@ -2152,8 +2240,10 @@ kernel void qwen4_qsa_fused_sdpa_p1_bf16(
     threadgroup float a_diag[8][8]; threadgroup uint src_t_sh[64], rescale_sh[8];
     const uint cap = m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity;
     if ((p.flags & QSA_FLAG_SPARSE_UNION4) != 0u) {
-        qsa_sdpa_union4_impl<16u, 16u, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
-            O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        const device uint* uc = reinterpret_cast<const device uint*>(row_lens);
+        const uint b_past = m ? uc[4u + b] : p.past_len;
+        qsa_sdpa_union4_impl<16u, 16u, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), uc,
+            O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, b_past, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
         return;
     }
     qsa_sdpa_mma64_impl<false, true, 16u, 16u>(Q, kv, idx, row_lens, nullptr, nullptr, O_part, M_part, L_part,

@@ -231,6 +231,35 @@ priv fn pread_and_dequant_one(
     dequant_q4_g32_row_bf16(raw_buf.view_of(), row_width, mut dst_bf16)
 }
 
+priv fn fetch_misses_dense(
+    store: PleStore, rids: [i64], primary_positions: [u64], mut out_bf16: [u16],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
+    let n_miss: u64 = primary_positions.len(); let w: u64 = store.row_width; let stride: u64 = store.row_stride
+    let max_chunks: u64 = std.num.min(n_miss, store.workers)
+    let rows_per_chunk: u64 = (n_miss + max_chunks - 1u64) / max_chunks
+    let tmp: Vec<u16> = Vec.filled<u16>(n_miss * w, 0u16)
+    let err_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    std.tasks.par_for_chunks_mut<u16>(mut tmp.view_of_mut(), rows_per_chunk * w, { chunk_idx, mut chunk_out =>
+        if err_flag.load(.Relaxed) != 0u64 { return }
+        let mi0: u64 = chunk_idx * rows_per_chunk; let chunk_rows: u64 = chunk_out.len() / w
+        let raw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stride)
+        for lr in 0u64..chunk_rows {
+            let pos: u64 = primary_positions[mi0 + lr]
+            if err_flag.load(.Relaxed) != 0u64 { return }
+            if (try pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut chunk_out[lr * w..(lr + 1u64) * w])).is_err() {
+                err_flag.store(pos + 1u64, .Release); return
+            }
+        }
+    })
+    let failed: u64 = err_flag.load(.Acquire)
+    if failed != 0u64 { fail PleError.Io { msg: "parallel pread failed for row_id=${rids[failed - 1u64]}" } }
+    let tmp_v: [u16] = tmp.view_of()
+    for k in 0u64..n_miss {
+        let pos: u64 = primary_positions[k]
+        let _ = std.slice.copy_from<u16>(mut out_bf16[pos * w..(pos + 1u64) * w], tmp_v[k * w..(k + 1u64) * w])
+    }
+}
+
 priv fn fetch_misses_parallel(
     store: PleStore, rids: [i64], miss_kind: [u8], mut out_bf16: [u16],
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
@@ -321,14 +350,14 @@ pub fn lookup_rows(store: PleStore, rids: [i64], mut out_bf16: [u16]) needs { st
                 pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut out_bf16[pos * w..(pos + 1u64) * w])?
             }
         } else {
-            // Primary positions are ordered. Partition only the span containing reads.
+            // Primary positions are ordered. Partition contiguous spans in-place, or compact sparse misses evenly.
             let lo = primary_positions[0u64]
             let hi = primary_positions[n_miss - 1u64] + 1u64
             let kinds = miss_kind.view_of()
-            if hi - lo <= store.workers || hi - lo == n_miss {
+            if hi - lo == n_miss {
                 fetch_misses_parallel(store, rids[lo..hi], kinds[lo..hi], mut out_bf16[lo * w..hi * w])?
             } else {
-                fetch_misses_parallel(store, rids, kinds, mut out_bf16)?
+                fetch_misses_dense(store, rids, primary_positions.view_of(), mut out_bf16)?
             }
         }
         if dup_hits > 0u64 {

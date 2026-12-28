@@ -122,7 +122,7 @@ priv fn restore_kv_stride(mut slot: Option<qwen4_metal.GpuBuffer>, hkv: u32, old
 }
 
 // ============================================================================
-// 1. GdnState — Gated DeltaNet Recurrent Conv1d + FP16/FP32 SSM + Lazy Rollback
+// 1. GdnState — Gated DeltaNet Recurrent Conv1d + FP16/FP32 SSM + In-Place Spec
 // ============================================================================
 
 pub const GDN_SSM_MODE_FP32: u32 = 0u32
@@ -156,8 +156,8 @@ pub fn gdn_ssm_mode_from_env() -> u32 needs { std.sys.Env } {
 pub fn gdn_ssm_fp16_env_enabled() -> bool needs { std.sys.Env } { gdn_ssm_mode_from_env() == GDN_SSM_MODE_FP16 }
 
 priv fn gdn_ssm_mode_bytes(hv: u32, dv: u32, dk: u32, mode: u32) -> u64 {
-    if mode == GDN_SSM_MODE_FP16 { hv.to_u64() * dv.to_u64() * dk.to_u64() * 2u64 }
-    else { hv.to_u64() * dv.to_u64() * dk.to_u64() * 4u64 }
+    let elems = hv.to_u64() * dv.to_u64() * dk.to_u64()
+    if mode == GDN_SSM_MODE_FP16 { elems * 2u64 } else { elems * 4u64 }
 }
 
 pub struct GdnState {
@@ -166,9 +166,11 @@ pub struct GdnState {
     pub snap_conv: Option<qwen4_metal.GpuBuffer>,
     pub snap_ssm: Option<qwen4_metal.GpuBuffer>,
     pub last_proj: Option<qwen4_metal.GpuBuffer>,
+    pub last_proj_alt: Option<qwen4_metal.GpuBuffer> = .None,
     pub conv_keep: u32, pub conv_dim: u32, pub hv: u32, pub dv: u32, pub dk: u32,
     pub proj_stride: u32, pub max_verify_steps: u32, pub pending_replay_keep: u32,
     pub ssm_mode: u32 = 0u32,
+    pub in_place_spec: bool = false,
     priv awaiting_candidate: bool = false,
 }
 
@@ -183,9 +185,10 @@ pub fn GdnState.new_with_ssm_mode(
     )?
     GdnState {
         conv_state: move conv_state, ssm_state: move ssm_state,
-        snap_conv: .None, snap_ssm: .None, last_proj: .None,
+        snap_conv: .None, snap_ssm: .None, last_proj: .None, last_proj_alt: .None,
         conv_keep, conv_dim, hv, dv, dk, proj_stride: conv_dim + hv * dv + 2u32 * hv,
         max_verify_steps: MAX_SPEC_VERIFY_STEPS, pending_replay_keep: 0u32, ssm_mode,
+        in_place_spec: false,
     }
 }
 
@@ -204,6 +207,7 @@ pub fn GdnState.set_ssm_mode(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, m
     replace_opt_buf(mut gdn.snap_ssm, .None)
     gdn.ssm_mode = mode
     gdn.pending_replay_keep = 0u32
+    gdn.in_place_spec = false
 }
 
 pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalContext) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
@@ -211,31 +215,59 @@ pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalCont
 }
 
 pub fn GdnState.prepare_decode(mut gdn: GdnState, ctx: qwen4_metal.MetalContext) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    if gdn.snap_ssm.is_some() && gdn.pending_replay_keep == 0u32 && !gdn.awaiting_candidate { gdn.release_verify_storage() }
+    if (gdn.snap_ssm.is_some() || gdn.last_proj_alt.is_some()) && gdn.pending_replay_keep == 0u32 && !gdn.awaiting_candidate {
+        gdn.release_verify_storage()
+    }
     gdn.ensure_conv_target(ctx)?
 }
 
-/// Lazily allocates speculative rollback buffers (`snap_conv`, `snap_ssm`, `last_proj`).
+priv fn gdn_ensure_proj_buf(
+    ctx: qwen4_metal.MetalContext, mut slot: Option<qwen4_metal.GpuBuffer>, need_bytes: u64, preserve_bytes: u64,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    if opt_buf_len(slot) < need_bytes {
+        let next_lp = alloc_shared_buf(ctx, need_bytes)?
+        if preserve_bytes > 0u64 && slot is .Some(old_lp) {
+            let keep_bytes = min_u64(preserve_bytes, old_lp.len)
+            if keep_bytes > 0u64 { qwen4_metal.copy_shared_bytes(old_lp, 0u64, next_lp, 0u64, keep_bytes) }
+        }
+        replace_opt_buf(mut slot, .Some(move next_lp))
+    }
+}
+
+priv fn gdn_compact_proj_row_bytes(gdn: GdnState) -> u64 {
+    (gdn.conv_dim.to_u64() + 2u64 * gdn.hv.to_u64()) * 2u64
+}
+
+/// Allocates zero-`snap_ssm` in-place speculative buffers (`snap_conv`, `last_proj`, `last_proj_alt`),
+/// sizing both ping-pong buffers for all `S` compact projection rows so `keep == S` replays without `state_out`.
+pub fn GdnState.ensure_inplace_spec_buffers(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, verify_steps: u32 = 0u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
+{
+    gdn.ensure_conv_target(ctx)?
+    if gdn.pending_replay_keep == 0u32 || gdn.in_place_spec { replace_opt_buf(mut gdn.snap_ssm, .None) }
+    let row_bytes = gdn_compact_proj_row_bytes(gdn)
+    let req_steps = if verify_steps == 0u32 { gdn.max_verify_steps } else { verify_steps }
+    let need_steps = if req_steps > gdn.pending_replay_keep { req_steps } else { gdn.pending_replay_keep }
+    let need_bytes = (if need_steps > 0u32 { need_steps } else { 1u32 }).to_u64() * row_bytes
+    gdn_ensure_proj_buf(ctx, mut gdn.last_proj, need_bytes, gdn.pending_replay_keep.to_u64() * row_bytes)?
+    gdn_ensure_proj_buf(ctx, mut gdn.last_proj_alt, need_bytes, 0u64)?
+    gdn.in_place_spec = true
+}
+
+/// Lazily allocates legacy speculative rollback buffers (`snap_conv`, `snap_ssm`, `last_proj`).
 /// Sizes `last_proj` to `max(1, pending_replay_keep, verify_steps - 1)` when `verify_steps > 0`
-/// (preserving pending replay rows on growth), avoiding 8-step over-allocation on 8 GB Airs.
+/// (preserving pending replay rows on growth), avoiding 8-step over-allocation on 8 GB hosts.
 pub fn GdnState.ensure_rollback_buffers(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, verify_steps: u32 = 0u32)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
 {
     gdn.ensure_conv_target(ctx)?
     ensure_opt_buf(ctx, mut gdn.snap_ssm, gdn.ssm_state.len, false)?
-    let row_bytes = (gdn.conv_dim.to_u64() + 2u64 * gdn.hv.to_u64()) * 2u64
+    let row_bytes = gdn_compact_proj_row_bytes(gdn)
     let req_steps = if verify_steps == 0u32 { gdn.max_verify_steps }
         else if verify_steps > 1u32 { verify_steps - 1u32 } else { 1u32 }
     let need_steps = if req_steps > gdn.pending_replay_keep { req_steps } else { gdn.pending_replay_keep }
     let need_bytes = (if need_steps > 0u32 { need_steps } else { 1u32 }).to_u64() * row_bytes
-    if opt_buf_len(gdn.last_proj) < need_bytes {
-        let next_lp = alloc_shared_buf(ctx, need_bytes)?
-        if gdn.pending_replay_keep > 0u32 && gdn.last_proj is .Some(old_lp) {
-            let keep_bytes = min_u64(gdn.pending_replay_keep.to_u64() * row_bytes, old_lp.len)
-            if keep_bytes > 0u64 { qwen4_metal.copy_shared_bytes(old_lp, 0u64, next_lp, 0u64, keep_bytes) }
-        }
-        replace_opt_buf(mut gdn.last_proj, .Some(move next_lp))
-    }
+    gdn_ensure_proj_buf(ctx, mut gdn.last_proj, need_bytes, gdn.pending_replay_keep.to_u64() * row_bytes)?
 }
 
 pub fn GdnState.exchange_conv(mut gdn: GdnState) {
@@ -243,11 +275,22 @@ pub fn GdnState.exchange_conv(mut gdn: GdnState) {
 }
 
 pub fn GdnState.exchange_candidate(mut gdn: GdnState) {
-    gdn.awaiting_candidate = false; gdn.exchange_conv()
+    gdn.awaiting_candidate = false
+    if gdn.in_place_spec {
+        if gdn.pending_replay_keep > 0u32 { gdn.exchange_conv() }
+        if std.mem.replace(mut gdn.last_proj_alt, .None) is .Some(next_lp) {
+            gdn.last_proj_alt = std.mem.replace(mut gdn.last_proj, .Some(move next_lp))
+        }
+        gdn.pending_replay_keep = 0u32
+        return
+    }
+    gdn.exchange_conv()
     if std.mem.replace(mut gdn.snap_ssm, .None) is .Some(next) { gdn.snap_ssm = .Some(std.mem.replace(mut gdn.ssm_state, move next)) }
 }
 
 pub fn GdnState.snapshot_for_spec(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, verify_steps: u32 = 0u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
+    gdn.in_place_spec = false
+    replace_opt_buf(mut gdn.last_proj_alt, .None)
     gdn.ensure_rollback_buffers(ctx, verify_steps)?; gdn.pending_replay_keep = 0u32
     if gdn.snap_conv is .Some(sc) { qwen4_metal.copy_shared_bytes(gdn.conv_state, 0u64, sc, 0u64, gdn.conv_state.len) }
     if gdn.snap_ssm is .Some(ss) { qwen4_metal.copy_shared_bytes(gdn.ssm_state, 0u64, ss, 0u64, gdn.ssm_state.len) }
@@ -255,6 +298,11 @@ pub fn GdnState.snapshot_for_spec(mut gdn: GdnState, ctx: qwen4_metal.MetalConte
 
 pub fn GdnState.commit_spec(mut gdn: GdnState, keep: u32, block_size: u32) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
+    if gdn.in_place_spec {
+        if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
+        gdn.pending_replay_keep = keep
+        return
+    }
     if keep == block_size { gdn.pending_replay_keep = 0u32; return }
     if keep == 0u32 {
         if gdn.snap_conv.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.snap_conv not initialized" } }
@@ -268,11 +316,12 @@ pub fn GdnState.commit_spec(mut gdn: GdnState, keep: u32, block_size: u32) needs
 }
 
 pub fn GdnState.reset(mut gdn: GdnState) needs { qwen4_metal.MetalSys, std.Unsafe } {
-    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32
+    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32; gdn.in_place_spec = false
 }
 
 priv fn GdnState.release_verify_storage(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
     replace_opt_buf(mut gdn.snap_ssm, .None); replace_opt_buf(mut gdn.last_proj, .None)
+    replace_opt_buf(mut gdn.last_proj_alt, .None); gdn.in_place_spec = false
 }
 
 pub fn GdnState.release_rollback_buffers(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
@@ -280,12 +329,14 @@ pub fn GdnState.release_rollback_buffers(mut gdn: GdnState) needs { qwen4_metal.
 }
 
 pub fn GdnState.total_bytes(gdn: GdnState) -> u64 {
-    gdn.conv_state.len + gdn.ssm_state.len + opt_buf_len(gdn.snap_conv) + opt_buf_len(gdn.snap_ssm) + opt_buf_len(gdn.last_proj)
+    gdn.conv_state.len + gdn.ssm_state.len + opt_buf_len(gdn.snap_conv) + opt_buf_len(gdn.snap_ssm)
+        + opt_buf_len(gdn.last_proj) + opt_buf_len(gdn.last_proj_alt)
 }
 
 pub fn GdnState.free(move gdn: GdnState) needs { qwen4_metal.MetalSys } {
     qwen4_metal.free_buffer(move gdn.conv_state); qwen4_metal.free_buffer(move gdn.ssm_state)
-    free_opt_buf(move gdn.snap_conv); free_opt_buf(move gdn.snap_ssm); free_opt_buf(move gdn.last_proj)
+    free_opt_buf(move gdn.snap_conv); free_opt_buf(move gdn.snap_ssm)
+    free_opt_buf(move gdn.last_proj); free_opt_buf(move gdn.last_proj_alt)
 }
 
 // ============================================================================
@@ -299,7 +350,7 @@ priv fn retain_buf(buf: qwen4_metal.GpuBuffer) -> qwen4_metal.GpuBuffer needs { 
         let _ = qwen4_metal.MetalSys.retain(buf.handle)
         qwen4_metal.mtl4_retain(buf.m4_state, buf.handle)
     }
-    qwen4_metal.GpuBuffer { handle: buf.handle, ptr: buf.ptr, len: buf.len, m4_state: buf.m4_state }
+    qwen4_metal.GpuBuffer { handle: buf.handle, ptr: buf.ptr, len: buf.len, m4_state: buf.m4_state, gpu_addr: buf.gpu_addr }
 }
 priv fn retain_opt_buf(opt: Option<qwen4_metal.GpuBuffer>) -> Option<qwen4_metal.GpuBuffer> needs { qwen4_metal.MetalSys } {
     match opt { .Some(b) => .Some(retain_buf(b)), .None => .None }
@@ -1442,7 +1493,15 @@ pub fn SequenceCache.begin_spec_tx(mut seq: SequenceCache, ctx: qwen4_metal.Meta
     }
     for g in mut seq.gdn_states {
         g.awaiting_candidate = candidate
-        if candidate { g.ensure_rollback_buffers(ctx, block_size)? } else { g.snapshot_for_spec(ctx, block_size)? }
+        if candidate {
+            if g.in_place_spec || g.pending_replay_keep == 0u32 {
+                g.ensure_inplace_spec_buffers(ctx, block_size)?
+            } else {
+                g.ensure_rollback_buffers(ctx, block_size)?
+            }
+        } else {
+            g.snapshot_for_spec(ctx, block_size)?
+        }
     }
     let qsa_starts = Vec.with_capacity<u32>(seq.qsa_caches.len())
     for q in seq.qsa_caches { qsa_starts.push(q.offset) }
@@ -1903,15 +1962,15 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         assert seq.gdn_states[0].total_bytes() < gdn_bytes_with_rollback && seq.total_bytes() < bytes_with_rollback
         if seq.ple is .Some(p_rst) { assert p_rst.snap_conv.is_none() && p_rst.spec_conv_inputs.is_none() } else { assert false }
         seq.begin_spec_tx(ctx, 2u32, true)?
-        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].snap_ssm.is_some()
-        assert seq.gdn_states[0].last_proj.is_some()
+        assert seq.gdn_states[0].in_place_spec && seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].snap_ssm.is_none()
+        assert seq.gdn_states[0].last_proj.is_some() && seq.gdn_states[0].last_proj_alt.is_some()
         seq.gdn_states[0].exchange_candidate()
         seq.commit_spec_tx(1u32)?
         assert seq.gdn_states[0].pending_replay_keep == 1u32
 
         let fp32_ssm_len = seq.gdn_states[0].ssm_state.len
         let lp_row_bytes = (seq.gdn_states[0].conv_dim.to_u64() + 2u64 * seq.gdn_states[0].hv.to_u64()) * 2u64
-        if seq.gdn_states[0].last_proj is .Some(lp_2) { assert lp_2.len == lp_row_bytes } else { assert false }
+        if seq.gdn_states[0].last_proj is .Some(lp_2) { assert lp_2.len == 2u64 * lp_row_bytes } else { assert false }
         seq.set_gdn_ssm_mode(ctx, GDN_SSM_MODE_FP16)?
         assert seq.gdn_states[0].ssm_mode == GDN_SSM_MODE_FP16 && seq.gdn_states[0].ssm_state.len == fp32_ssm_len / 2u64 && seq.gdn_states[0].snap_ssm.is_none()
         seq.gdn_states[0].ensure_rollback_buffers(ctx, 4u32)?

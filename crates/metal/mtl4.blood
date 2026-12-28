@@ -1,26 +1,28 @@
 namespace qwen4_metal
 
 // Native Metal 4.0 (macOS 26+) direct Blood `@objc` backend (zero `std.Unsafe` required by callers):
-// - `MTL4CommandQueue` + 8 rotating `(MTL4CommandAllocator, MTL4CommandBuffer, MTL4ArgumentTable, 128 KiB uniform ring)` slots
+// - `MTL4CommandQueue` + rotating `(MTL4CommandAllocator, MTL4CommandBuffer, MTL4ArgumentTable, 64 KiB uniform ring)` slots
+//   (`8` slots on 8 GB hosts to cap post-prefill allocator memory; `64` slots on >= 16 GB hosts for ANE depth-2 chains)
 // - Unified `MTL4ComputeCommandEncoder` (inline `copyFromBuffer`/`fillBuffer` with zero compute<->blit breaks)
 // - Auto-tracked `MTLResidencySet` + open-addressed `(MTLBuffer -> gpuAddress)` cache
-// - `MTLSharedEvent` yield-poll wait (<= 20 ms) eliminating Mach wakeup jitter across 44+ CBs/wave in TP=2 x PP=2.
+// - `MTLSharedEvent` yield-poll wait (<= 20 ms) eliminating macOS Mach wakeup jitter and P-state drop.
 
-priv const M4_SLOTS: u64 = 8u64
-priv const M4_TICKETS: u64 = 64u64
-priv const M4_UNI_CAP: u64 = 131_072u64
+priv const M4_SLOTS_8GB: u64 = 8u64
+priv const M4_SLOTS_16GB: u64 = 64u64
+priv const M4_EIGHT_GIB: u64 = 8_589_934_592u64
+priv const M4_TICKETS: u64 = 128u64
+priv const M4_UNI_CAP: u64 = 65_536u64
 priv const M4_RES_INIT_CAP: u64 = 4096u64
 priv const M4_POLL_LIMIT_NS: u64 = 20_000_000u64
 
-priv const M4_HDR_WORDS: u64 = 13u64
+priv const M4_HDR_WORDS: u64 = 15u64
 priv const M4_SLOT_WORDS: u64 = 7u64
-priv const M4_STATE_BYTES: u64 = (M4_HDR_WORDS + M4_SLOTS * M4_SLOT_WORDS) * 8u64
 
 @derive(Copy) priv struct Mtl4Hdr {
     q4: ObjcHandle, res_set: ObjcHandle, ev: ObjcHandle,
     ev_val: u64, slot_cur: u64, tkt_cur: u64,
     res_tab: u64, res_cap: u64, res_cnt: u64, res_dirty: u64,
-    tkt_ring: u64, uni_cap: u64, last_done_ns: u64,
+    tkt_ring: u64, uni_cap: u64, last_done_ns: u64, slot_count: u64, res_unpin_gen: u64,
 }
 @derive(Copy) priv struct Mtl4Slot {
     alloc: ObjcHandle, cb: ObjcHandle, arg_table: ObjcHandle,
@@ -30,19 +32,19 @@ priv const M4_STATE_BYTES: u64 = (M4_HDR_WORDS + M4_SLOTS * M4_SLOT_WORDS) * 8u6
 @derive(Copy) priv struct Mtl4Ticket { ev: ObjcHandle, ev_val: u64, start_ns: u64, state: u64 }
 
 @inline(always) priv fn m4_read_hdr(state: u64) -> Mtl4Hdr needs { MetalSys } {
-    let w: [u64; 13] = [0u64; 13]; let _ = MetalSys.read_u64_addr(mut w, state, 104u64)
+    let w: [u64; 15] = [0u64; 15]; let _ = MetalSys.read_u64_addr(mut w, state, 120u64)
     Mtl4Hdr {
         q4: ObjcHandle { raw: w[0] }, res_set: ObjcHandle { raw: w[1] }, ev: ObjcHandle { raw: w[2] },
         ev_val: w[3], slot_cur: w[4], tkt_cur: w[5], res_tab: w[6], res_cap: w[7],
-        res_cnt: w[8], res_dirty: w[9], tkt_ring: w[10], uni_cap: w[11], last_done_ns: w[12],
+        res_cnt: w[8], res_dirty: w[9], tkt_ring: w[10], uni_cap: w[11], last_done_ns: w[12], slot_count: w[13], res_unpin_gen: w[14],
     }
 }
 @inline(always) priv fn m4_write_hdr(state: u64, h: Mtl4Hdr) needs { MetalSys } {
-    let w: [u64; 13] = [
+    let w: [u64; 15] = [
         h.q4.raw_bits(), h.res_set.raw_bits(), h.ev.raw_bits(), h.ev_val, h.slot_cur, h.tkt_cur,
-        h.res_tab, h.res_cap, h.res_cnt, h.res_dirty, h.tkt_ring, h.uni_cap, h.last_done_ns,
+        h.res_tab, h.res_cap, h.res_cnt, h.res_dirty, h.tkt_ring, h.uni_cap, h.last_done_ns, h.slot_count, h.res_unpin_gen,
     ]
-    let _ = MetalSys.write_u64_addr(state, w, 104u64)
+    let _ = MetalSys.write_u64_addr(state, w, 120u64)
 }
 @inline(always) priv fn m4_slot_addr(state: u64, s: u64) -> u64 { state + (M4_HDR_WORDS + s * M4_SLOT_WORDS) * 8u64 }
 @inline(always) priv fn m4_read_slot(state: u64, s: u64) -> Mtl4Slot needs { MetalSys } {
@@ -79,6 +81,12 @@ pub fn mtl4_queue(state: u64) -> ObjcHandle needs { MetalSys } {
 }
 pub fn mtl4_residency_set(state: u64) -> ObjcHandle needs { MetalSys } {
     if state == 0u64 { ObjcHandle.zero() } else { m4_read_hdr(state).res_set }
+}
+pub fn mtl4_slot_count(state: u64) -> u64 needs { MetalSys } {
+    if state == 0u64 { 0u64 } else { m4_read_hdr(state).slot_count }
+}
+pub fn mtl4_unpin_gen(state: u64) -> u64 needs { MetalSys } {
+    if state == 0u64 { 0u64 } else { m4_read_hdr(state).res_unpin_gen }
 }
 
 priv fn m4_res_grow(mut h: Mtl4Hdr) -> Mtl4Hdr needs { MetalSys } {
@@ -163,7 +171,7 @@ pub fn mtl4_retain(state: u64, buf: ObjcHandle) needs { MetalSys } {
     m4_write_hdr(state, h)
 }
 
-pub fn mtl4_untrack(state: u64, buf: ObjcHandle) needs { MetalSys } {
+pub fn mtl4_untrack_deferred(state: u64, buf: ObjcHandle, bump_unpin_gen: bool = true) needs { MetalSys } {
     if state == 0u64 || buf.is_null() { return }
     let h = m4_read_hdr(state)
     if h.res_tab == 0u64 || h.res_cap == 0u64 { return }
@@ -192,9 +200,18 @@ pub fn mtl4_untrack(state: u64, buf: ObjcHandle) needs { MetalSys } {
     }
     m4_write_res(h.res_tab, empty, Mtl4ResEntry { key: 0u64, gpu_addr: 0u64, ref_cnt: 0u64 })
     h.res_cnt -= 1u64
-    MetalSys.residency_remove_alloc(h.res_set, buf); MetalSys.commit(h.res_set)
-    h.res_dirty = 0u64
+    MetalSys.residency_remove_alloc(h.res_set, buf)
+    h.res_dirty = 1u64
+    // Only explicit residency eviction (`unpin_handles` / `unpin_residency`) of still-live buffers
+    // can stale a cached `BufferRef.gpu_addr`; buffer destruction (`free_buffer`) must not poison
+    // the fast path for every subsequent bind in the process.
+    if bump_unpin_gen { h.res_unpin_gen += 1u64 }
     m4_write_hdr(state, h)
+}
+
+pub fn mtl4_untrack(state: u64, buf: ObjcHandle) needs { MetalSys } {
+    mtl4_untrack_deferred(state, buf, false)
+    mtl4_flush_residency(state)
 }
 
 pub fn mtl4_flush_residency(state: u64) needs { MetalSys } {
@@ -231,7 +248,9 @@ pub fn mtl4_init(dev: ObjcHandle) -> u64 needs { MetalSys } {
     let .Some(ev) = MetalSys.new_shared_event(dev) else {
         MetalSys.residency_end(rset); MetalSys.queue_remove_residency_set(q4, rset); MetalSys.release(rset); MetalSys.release(q4); return 0u64
     }
-    let state = MetalSys.calloc(1u64, M4_STATE_BYTES)
+    let slot_count = if MetalSys.recommended_max_working_set_size(dev) < M4_EIGHT_GIB { M4_SLOTS_8GB } else { M4_SLOTS_16GB }
+    let state_bytes = (M4_HDR_WORDS + slot_count * M4_SLOT_WORDS) * 8u64
+    let state = MetalSys.calloc(1u64, state_bytes)
     let res_tab = MetalSys.calloc(M4_RES_INIT_CAP, 24u64)
     let tkt_ring = MetalSys.calloc(M4_TICKETS, 32u64)
     if state == 0u64 || res_tab == 0u64 || tkt_ring == 0u64 {
@@ -240,12 +259,12 @@ pub fn mtl4_init(dev: ObjcHandle) -> u64 needs { MetalSys } {
     }
     m4_write_hdr(state, Mtl4Hdr {
         q4, res_set: rset, ev, ev_val: 0u64, slot_cur: 0u64, tkt_cur: 0u64,
-        res_tab, res_cap: M4_RES_INIT_CAP, res_cnt: 0u64, res_dirty: 0u64, tkt_ring, uni_cap: M4_UNI_CAP, last_done_ns: 0u64,
+        res_tab, res_cap: M4_RES_INIT_CAP, res_cnt: 0u64, res_dirty: 0u64, tkt_ring, uni_cap: M4_UNI_CAP, last_done_ns: 0u64, slot_count, res_unpin_gen: 0u64,
     })
     let .Some(atd) = MetalSys.new_objc(MetalSys.mtl4_arg_table_desc_cls()) else { mtl4_destroy(state); return 0u64 }
     defer MetalSys.release(atd)
     MetalSys.mtl4_set_max_buf_binds(atd, 31u64)
-    for s in 0u64..M4_SLOTS {
+    for s in 0u64..slot_count {
         let .Some(al) = MetalSys.new_cmd_allocator(dev) else { mtl4_destroy(state); return 0u64 }
         let .Some(cb) = MetalSys.new_mtl4_cmd_buf(dev) else { MetalSys.release(al); mtl4_destroy(state); return 0u64 }
         let aerr: Option<ObjcHandle> = .None
@@ -265,7 +284,7 @@ pub fn mtl4_destroy(state: u64) needs { MetalSys } {
     if !h.ev.is_null() && h.ev_val > 0u64 && MetalSys.event_signaled_value(h.ev) < h.ev_val {
         let _ = MetalSys.event_wait_until(h.ev, h.ev_val, 5_000u64)
     }
-    for s in 0u64..M4_SLOTS {
+    for s in 0u64..h.slot_count {
         let sl = m4_read_slot(state, s)
         release_nonnull(sl.uni_buf); release_nonnull(sl.arg_table); release_nonnull(sl.cb); release_nonnull(sl.alloc)
     }
@@ -284,7 +303,7 @@ pub fn mtl4_begin_slot(state: u64) -> (u64, ObjcHandle, ObjcHandle, ObjcHandle, 
 {
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let h = m4_read_hdr(state)
-    let slot = h.slot_cur & (M4_SLOTS - 1u64)
+    let slot = h.slot_cur & (h.slot_count - 1u64)
     h.slot_cur += 1u64; m4_write_hdr(state, h)
     let sl = m4_read_slot(state, slot)
     if sl.slot_ev > 0u64 && !mtl4_wait_event(h.ev, sl.slot_ev) {
@@ -295,6 +314,8 @@ pub fn mtl4_begin_slot(state: u64) -> (u64, ObjcHandle, ObjcHandle, ObjcHandle, 
     let .Some(enc) = MetalSys.compute_enc(sl.cb) else { MetalSys.mtl4_cb_end(sl.cb); fail MetalError.EncoderCreateFailed { kind: "mtl4_compute" } }
     let _ = MetalSys.retain(enc)
     MetalSys.mtl4_enc_set_arg_table(enc, sl.arg_table)
+    // Unconditional queue barrier: `stage_split_cmd_batch` begins `next_cmd` before committing
+    // `cmd`, so `h.ev_val` does not yet include `cmd` at `mtl4_begin_slot` time.
     MetalSys.mtl4_barrier_queue(enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
     (slot, sl.cb, enc, sl.arg_table, sl.uni_ptr, sl.uni_gpu, h.uni_cap)
 }

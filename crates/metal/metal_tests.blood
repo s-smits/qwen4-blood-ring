@@ -76,7 +76,7 @@ test "live metal ScratchArena + CmdBatch mixed compute, blit_copy, blit_zero + g
         let whole = arena.alloc(nbytes * 2u64)?; let first_half = whole.slice(0u64, nbytes); let second_half = whole.slice(nbytes, nbytes)
         assert first_half.offset == whole.offset && second_half.offset == whole.offset + nbytes
 
-        let sum = arena.alloc(nbytes)?; let b2 = begin_batch_unretained(ctx)?; let p2 = pack_affine_params(3.0f32, -2.0f32, count.to_u32())
+        let sum = arena.alloc(nbytes)?; let b2 = begin_batch(ctx)?; let p2 = pack_affine_params(3.0f32, -2.0f32, count.to_u32())
         b2.set_pso(ctx, "affine_f32")?; b2.set_bufs(0u64, [first_half, second_half])?; b2.set_bytes(2u64, p2.view_of())?
         b2.dispatch_threads(count, 1u64, 1u64, 64u64, 1u64, 1u64)?
         b2.set_buf(0u64, second_half)?; b2.set_bufs(1u64, [first_half, sum])?; b2.set_bytes(2u64, p2.view_of())?
@@ -172,7 +172,7 @@ test "live metal 4 queue-level MTLResidencySet pins shared and mmap weight buffe
         assert ctx.residency_allocated_size() >= base_sz + page_len * 5u64
 
         let count_bytes = pack_u32_le(page_len.to_u32())
-        let b = ctx.begin_batch_unretained()?
+        let b = ctx.begin_batch()?
         b.set_pso(ctx, "xor_u8_to_u32")?
         b.set_buf(0u64, BufferRef.new(w_handle, 0u64, page_len))?
         b.set_buf(1u64, out_buf.as_ref())?
@@ -304,7 +304,7 @@ priv fn encode_dep_chain_step(
     let scale = 1.0f32 + ((step & 3u64).to_f32() * 0.0625f32)
     let bias = ((step % 5u64).to_f32() - 2.0f32) * 0.25f32
     let p = pack_affine_params(scale, bias, count.to_u32())
-    let cb = ctx.begin_batch_unretained()?
+    let cb = ctx.begin_batch()?
     errdefer cb.discard()
     cb.set_pso(ctx, "affine_f32")?
     cb.set_bufs(0u64, [src, dst])?
@@ -394,5 +394,93 @@ test "live metal InFlightHandle depth-2 hazard-tracked parity, is_finished, and 
         let hp = InFlightHandle.from_cmd(cb_p.commit_async())
         let _ = hp.is_finished()
         assert hp.wait()? > 0.0f64
+    }
+}
+
+test "live metal 4 StorageModePrivate alloc_private compute/blit round-trip, fail-closed CPU guard, and PsoTable lookup" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32", "tg_sum_add_f32", "xor_u8_to_u32"])?
+
+        // 1. PsoTable O(1) resolution + equivalence with get_pso + microbench timing
+        let tbl = PsoTable.resolve(ctx, ["affine_f32", "tg_sum_add_f32", "xor_u8_to_u32"])?
+        assert tbl.get(0u64)? == ctx.get_pso("affine_f32")?
+        assert tbl.get(1u64)? == ctx.get_pso("tg_sum_add_f32")?
+        assert tbl.get(2u64)? == ctx.get_pso("xor_u8_to_u32")?
+        assert (try tbl.get(3u64)).is_err()
+        let opt_tbl = PsoTable.resolve_optional(ctx, ["affine_f32", "nonexistent_kernel"])
+        assert opt_tbl.get(0u64)? == ctx.get_pso("affine_f32")? && (try opt_tbl.get(1u64)).is_err()
+
+        let t0 = std.perf.now_ns()
+        let acc_str = 0u64
+        for i in 0u64..2500u64 {
+            let kn = if (i % 3u64) == 0u64 { "affine_f32" } else if (i % 3u64) == 1u64 { "tg_sum_add_f32" } else { "xor_u8_to_u32" }
+            acc_str = acc_str ^ ctx.get_pso(kn)?.raw_bits()
+        }
+        let t1 = std.perf.now_ns()
+        let acc_tbl = 0u64
+        for i in 0u64..2500u64 {
+            acc_tbl = acc_tbl ^ tbl.get_unchecked(i % 3u64).raw_bits()
+        }
+        let t2 = std.perf.now_ns()
+        assert acc_str == acc_tbl
+        let str_250_us = (t1 - t0).to_f64() / 10_000.0f64
+        let tbl_250_us = (t2 - t1).to_f64() / 10_000.0f64
+        std.sys.Stdio.eprintln("[bench-pso] 250 lookups: get_pso=${str_250_us}us PsoTable=${tbl_250_us}us")
+
+        // 2. StorageModePrivate allocation, residency, fail-closed CPU guards, GPU compute+blit parity, and zero leak
+        let base_alloc = ctx.current_allocated_size()
+        let count = 1024u64
+        let nbytes = count * 4u64
+        let shared_in = ctx.alloc_shared(nbytes)?
+        let shared_out = ctx.alloc_shared(nbytes)?
+        let priv_a = ctx.alloc_private(nbytes)?
+        let priv_arena = ScratchArena.new_private(ctx, 16384u64)?
+        assert !shared_in.is_private() && priv_a.is_private() && priv_arena.buf.is_private()
+        assert priv_a.ptr.raw() == 0u64 && priv_a.gpu_addr != 0u64 && priv_arena.buf.gpu_addr != 0u64
+        assert (try ctx.alloc_private(0u64)).is_err()
+
+        // Fail-closed CPU access checks on StorageModePrivate
+        let dummy_f32: [f32; 4] = [0.0f32; 4]
+        let dummy_u8: [u8; 4] = [0u8; 4]
+        assert (try priv_a.read_f32_slice(0u64, mut dummy_f32)).is_err()
+        assert (try priv_a.write_f32_slice(0u64, dummy_f32)).is_err()
+        assert (try priv_a.read_u8_slice(0u64, mut dummy_u8)).is_err()
+        assert (try priv_a.write_u8_slice(0u64, dummy_u8)).is_err()
+
+        let host_in = Vec.with_capacity<f32>(count)
+        for i in 0u64..count { host_in.push((i + 1u64).to_f32()) }
+        shared_in.write_f32_slice(0u64, host_in.view_of())?
+        shared_out.zero_cpu()
+
+        let priv_copy = priv_arena.alloc_aligned(nbytes, 256u64)?
+        let priv_zero = priv_arena.alloc_aligned(nbytes, 256u64)?
+        assert priv_copy.gpu_addr == priv_arena.buf.gpu_addr && priv_zero.offset == 4096u64
+
+        let p1 = pack_affine_params(2.5f32, 1.0f32, count.to_u32())
+        let cb = ctx.begin_batch()?
+        set_pso_handle(mut cb, tbl.get(0u64)?)?
+        cb.set_bufs(0u64, [shared_in.as_ref(), priv_a.as_ref()])?
+        cb.set_bytes(2u64, p1.view_of())?
+        cb.dispatch_threads(count, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        cb.blit_copy(priv_a.as_ref(), priv_copy, nbytes)?
+        cb.blit_zero(priv_zero, nbytes)?
+        set_pso_handle(mut cb, tbl.get(1u64)?)?
+        cb.set_bufs(0u64, [priv_copy, priv_zero, shared_out.as_ref()])?
+        cb.set_tg_mem(0u64, 256u64)?
+        cb.dispatch_tg(count / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        assert cb.commit_and_wait()? > 0.0f64
+
+        let host_out = Vec.filled<f32>(count, 0.0f32)
+        shared_out.read_f32_slice(0u64, mut host_out)?
+        for i in 0u64..count {
+            assert host_out[i] == ((i + 1u64).to_f32() * 2.5f32 + 1.0f32) * 2.0f32
+        }
+
+        priv_arena.free()
+        priv_a.free()
+        shared_out.free()
+        shared_in.free()
+        assert ctx.current_allocated_size() <= base_alloc
     }
 }

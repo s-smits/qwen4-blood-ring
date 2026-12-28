@@ -225,7 +225,7 @@ kernel void dflash2_qk_norm_rope_ctx_bf16(
     const device bfloat*   norm_w        [[buffer(1)]],
     const device int*      pos_ids       [[buffer(2)]],
     device bfloat*         out_or_k_ring [[buffer(3)]],
-    const device bfloat*   v_in          [[buffer(4)]],
+    device bfloat*         v_in          [[buffer(4)]],
     device bfloat*         v_ring        [[buffer(5)]],
     constant Df2QkRopeParams& p          [[buffer(6)]],
     uint3 gid                            [[threadgroup_position_in_grid]],
@@ -233,14 +233,18 @@ kernel void dflash2_qk_norm_rope_ctx_bf16(
     uint  sg                             [[simdgroup_index_in_threadgroup]],
     uint  lane                           [[thread_index_in_simdgroup]]
 ) {
-    const uint h   = gid.x;
     const uint row = gid.y;
     const uint half_d = p.head_dim >> 1u;
-    if (h >= p.n_heads || row >= p.n_rows || tid >= half_d) return;
+    const bool is_fused_k = (p.is_ctx_write == 0u) && (p._p0 != 0u) && (gid.x >= p.n_heads);
+    const uint h = is_fused_k ? (gid.x - p.n_heads) : gid.x;
+    const uint nh = is_fused_k ? p._p0 : p.n_heads;
+    if (h >= nh || row >= p.n_rows || tid >= half_d) return;
 
-    const ulong base_off = (ulong(row) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
-    const float x0 = float(qk_in[base_off + tid]);
-    const float x1 = float(qk_in[base_off + tid + half_d]);
+    const device bfloat* qk_src = is_fused_k ? v_in : qk_in;
+    const device bfloat* nw_src = is_fused_k ? v_ring : norm_w;
+    const ulong base_off = (ulong(row) * ulong(nh) + ulong(h)) * ulong(p.head_dim);
+    const float x0 = float(qk_src[base_off + tid]);
+    const float x1 = float(qk_src[base_off + tid + half_d]);
 
     threadgroup float tg_sq[2];
     const float s_sg = simd_sum(x0 * x0 + x1 * x1);
@@ -248,8 +252,8 @@ kernel void dflash2_qk_norm_rope_ctx_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt((tg_sq[0] + tg_sq[1]) / float(p.head_dim) + p.rms_eps);
 
-    const float nx0 = float(bfloat(x0 * inv * float(norm_w[tid])));
-    const float nx1 = float(bfloat(x1 * inv * float(norm_w[tid + half_d])));
+    const float nx0 = float(bfloat(x0 * inv * float(nw_src[tid])));
+    const float nx1 = float(bfloat(x1 * inv * float(nw_src[tid + half_d])));
 
     const int pos = pos_ids[row];
     const float pos_f = (pos > 0) ? float(pos) : 0.0f;
@@ -269,6 +273,9 @@ kernel void dflash2_qk_norm_rope_ctx_bf16(
         out_or_k_ring[r_off + tid + half_d] = rx1;
         v_ring[r_off + tid]                 = v_in[base_off + tid];
         v_ring[r_off + tid + half_d]        = v_in[base_off + tid + half_d];
+    } else if (is_fused_k) {
+        v_in[base_off + tid]                = rx0;
+        v_in[base_off + tid + half_d]       = rx1;
     } else {
         out_or_k_ring[base_off + tid]          = rx0;
         out_or_k_ring[base_off + tid + half_d] = rx1;
@@ -489,7 +496,7 @@ kernel void dflash_attn_128_blk_split(
     uint  sg                        [[simdgroup_index_in_threadgroup]],
     uint  lane                      [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint QH = 4u;
+    constexpr uint QH = 2u;
     constexpr uint TK = 16u;
     threadgroup uint4 tg_k_raw[TK * 16u]; // 4 KiB (bfloat[16][128])
     threadgroup uint4 tg_v_raw[TK * 16u]; // 4 KiB (bfloat[16][128])
@@ -499,7 +506,7 @@ kernel void dflash_attn_128_blk_split(
     const uint n_tok_tiles = pack2 ? 1u : ((p.block_size + 7u) >> 3u);
     const uint b           = gid.z / n_tok_tiles;
     const uint tok_base    = pack2 ? 0u : ((gid.z % n_tok_tiles) * 8u);
-    const uint h0          = pack2 ? (gid.x * 8u + (sg >> 2u) * QH) : (gid.x * QH);
+    const uint h0          = pack2 ? (gid.x * (2u * QH) + (sg >> 2u) * QH) : (gid.x * QH);
     const uint sp          = gid.y;
     if (b >= p.batch || h0 + QH - 1u >= p.hq || sp >= p.n_splits) return;
 
@@ -1010,7 +1017,34 @@ kernel void dflash2_lm_head_top16_from_logits(
 
     float tv = -INFINITY;
     int   ti = -1;
-    for (uint base = c_beg; base < c_end; base += 32u) {
+    uint base = c_beg;
+    // Coalesced 64-bit ushort4 loads (4 BF16/lane = 128 cols/iter) when 8-byte aligned.
+    if ((ulong(row_p + base) & 7ul) == 0ul) {
+        for (; base + 128u <= c_end; base += 128u) {
+            const uint col0 = base + lane * 4u;
+            const float4 v4 = q4_u16x4_to_f4(*reinterpret_cast<const device ushort4*>(row_p + col0));
+            const float fv = simd_broadcast(tv, 15u);
+            const float vmax = max(max(v4.x, v4.y), max(v4.z, v4.w));
+            if (uint(simd_vote::vote_t(simd_ballot(vmax >= fv))) == 0u) continue;
+            const int   fi = simd_broadcast(ti, 15u);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint  col = col0 + j;
+                const float v   = v4[j];
+                const int   tok_id = int((use_subset && col >= p.subset_prefix)
+                    ? (p.subset_tail_start + (col - p.subset_prefix))
+                    : col);
+                const bool cand = !isnan(v) && (v > fv || (v == fv && (fi < 0 || tok_id < fi)));
+                uint mask = uint(simd_vote::vote_t(simd_ballot(cand)));
+                while (mask != 0u) {
+                    const uint l = ctz(mask);
+                    mask &= (mask - 1u);
+                    df2_reg_top16_insert(tv, ti, simd_broadcast(v, l), simd_broadcast(tok_id, l), lane);
+                }
+            }
+        }
+    }
+    for (; base < c_end; base += 32u) {
         const uint col = base + lane;
         const bool in_b = (col < c_end);
         const float v = in_b ? float(row_p[col]) : -INFINITY;

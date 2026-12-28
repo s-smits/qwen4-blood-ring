@@ -228,7 +228,7 @@ case "$cmd" in
       fi
     fi
     [ -n "$DFLASH_TAPS" ] && EXTRA_WORKER="$EXTRA_WORKER --dflash-taps $DFLASH_TAPS"
-    EXTRA_COORD="$EXTRA_COORD --micro-batch-max $MICRO_BATCH_MAX --pipeline-slots $PIPELINE_SLOTS --adaptive-k0-at $ADAPTIVE_K0_AT --batch-draft-k $BATCH_DRAFT_K --prefill-chunk $PREFILL_CHUNK --default-draft-k $DEFAULT_DRAFT_K --mtp-prime-tail-tokens $MTP_PRIME_TAIL_TOKENS --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE"
+    EXTRA_COORD="$EXTRA_COORD --micro-batch-max $MICRO_BATCH_MAX --pipeline-slots $PIPELINE_SLOTS --adaptive-k0-at $ADAPTIVE_K0_AT --batch-draft-k $BATCH_DRAFT_K --prefill-chunk $PREFILL_CHUNK --default-draft-k $DEFAULT_DRAFT_K --mtp-prime-tail-tokens $MTP_PRIME_TAIL_TOKENS --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS"
 
     PLE_FLAGS="--no-ple-interleaved"
     [ "$PLE_INTERLEAVED" -eq 1 ] && PLE_FLAGS="--ple-interleaved --ple-cache-rows $PLE_CACHE_ROWS"
@@ -262,30 +262,34 @@ case "$cmd" in
       HOSTS=("$R3_SSH" "$R2_SSH" "$R0_SSH" "$R1_SSH")
       RANKS=(rank3 rank2 rank0 rank1)
       CMDS=(
-        "$WORKER_COMMON --rank 3 --kv-bits $R3_KV_BITS --ane off"
-        "$WORKER_COMMON --rank 2 --kv-bits $R2_KV_BITS --ane off"
-        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS $PLE_FLAGS$EXTRA_COORD"
+        "$WORKER_COMMON --rank 3 --kv-bits $R3_KV_BITS --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 2 --kv-bits $R2_KV_BITS --ane off --ane-decode off"
+        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE $PLE_FLAGS$EXTRA_COORD"
         "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R0_RING --next-port 19204 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
       )
     else
       CMDS=(
-        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS $PLE_FLAGS$EXTRA_COORD"
-        "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 --kv-bits $R3_KV_BITS --ane off"
-        "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 --kv-bits $R2_KV_BITS --ane off"
-        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
+        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS --ane $QWEN4_ANE --ane-decode ${QWEN4_R0_ANE_DECODE:-off} $PLE_FLAGS$EXTRA_COORD"
+        "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 --kv-bits $R3_KV_BITS --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 --kv-bits $R2_KV_BITS --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE $PLE_FLAGS"
       )
     fi
 
     SLOWSTART_CMD=""
     [ "$TCP_SLOWSTART" -gt 0 ] && SLOWSTART_CMD="sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=$TCP_SLOWSTART >/dev/null 2>&1 || true;"
+    GDN_ENV_CMD=""
+    [ -n "${QWEN4_GDN_SSM_INT8:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_INT8='$QWEN4_GDN_SSM_INT8';"
+    [ -n "${QWEN4_GDN_SSM_FP16:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_FP16='$QWEN4_GDN_SSM_FP16';"
+    [ -n "${QWEN4_GDN_SSM_FP32:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_FP32='$QWEN4_GDN_SSM_FP32';"
 
     for i in "${!HOSTS[@]}"; do
       host="${HOSTS[$i]}"
       rank="${RANKS[$i]}"
       cmd_args="${CMDS[$i]}"
-      WIRED_CMD="RAM_MB=\$(( \$(sysctl -n hw.memsize) / 1048576 )); W_MB=\$(( RAM_MB - $QWEN4_OS_RESERVE_MB )); [ \"\$W_MB\" -lt 2048 ] && W_MB=2048; if sudo -n sysctl -w iogpu.wired_limit_mb=\$W_MB >/dev/null 2>&1; then ACTUAL_W=\$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo ?); echo \"[$rank] iogpu.wired_limit_mb=\$ACTUAL_W (requested=\$W_MB, RAM=\$RAM_MB MiB)\"; fi;"
+      WIRED_CMD="RAM_MB=\$(( \$(sysctl -n hw.memsize) / 1048576 )); RES_MB=$QWEN4_OS_RESERVE_MB; [ \"\$RAM_MB\" -gt 8192 ] && [ \"\$RES_MB\" -lt 2048 ] && RES_MB=2048; W_MB=\$(( RAM_MB - RES_MB )); [ \"\$W_MB\" -lt 2048 ] && W_MB=2048; if sudo -n sysctl -w iogpu.wired_limit_mb=\$W_MB >/dev/null 2>&1; then ACTUAL_W=\$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo ?); echo \"[$rank] iogpu.wired_limit_mb=\$ACTUAL_W (requested=\$W_MB, RAM=\$RAM_MB MiB)\"; fi;"
       nohup ssh -n "${SSH_OPTS[@]}" -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$host" \
-        "{ cd $REMOTE_DIR && mkdir -p pids logs; echo \$\$ > pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; $SLOWSTART_CMD $WIRED_CMD exec caffeinate -i -s ./$cmd_args; } > $REMOTE_DIR/logs/$rank.log 2>&1" \
+        "{ cd $REMOTE_DIR && mkdir -p pids logs; echo \$\$ > pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; $SLOWSTART_CMD $WIRED_CMD $GDN_ENV_CMD exec caffeinate -i -s ./$cmd_args; } > $REMOTE_DIR/logs/$rank.log 2>&1" \
         >/dev/null 2>&1 < /dev/null &
       echo $! > "$PID_DIR/ssh_$rank.pid"
       printf "[%-10s %s] ssh_pid=%s\n" "$host" "$rank" "$!"

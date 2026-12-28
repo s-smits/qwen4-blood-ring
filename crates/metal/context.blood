@@ -1,24 +1,28 @@
 namespace qwen4_metal
 
 @derive(Copy, Eq, Show)
-pub struct BufferRef { pub handle: ObjcHandle, pub offset: u64, pub len: u64 }
+pub struct BufferRef { pub handle: ObjcHandle, pub offset: u64, pub len: u64, pub gpu_addr: u64 = 0u64 }
 @inline(always)
-pub fn BufferRef.new(handle: ObjcHandle, offset: u64, len: u64) -> BufferRef { BufferRef { handle, offset, len } }
+pub fn BufferRef.new(handle: ObjcHandle, offset: u64, len: u64) -> BufferRef { BufferRef { handle, offset, len, gpu_addr: 0u64 } }
+@inline(always)
+pub fn BufferRef.with_addr(handle: ObjcHandle, offset: u64, len: u64, gpu_addr: u64) -> BufferRef { BufferRef { handle, offset, len, gpu_addr } }
 @inline(always)
 pub fn BufferRef.slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRef requires rel_off <= r.len && sub_len <= r.len - rel_off {
-    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
+    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len, gpu_addr: r.gpu_addr }
 }
 pub fn BufferRef.try_slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRef fails { MetalError } {
     if rel_off > r.len || sub_len > r.len - rel_off { fail MetalError.OutOfBounds { offset: rel_off, len: sub_len, capacity: r.len } }
-    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
+    BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len, gpu_addr: r.gpu_addr }
 }
 
-pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64, pub m4_state: u64 = 0u64 }
+pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64, pub m4_state: u64 = 0u64, pub gpu_addr: u64 = 0u64 }
 @inline(always)
-pub fn GpuBuffer.as_ref(buf: GpuBuffer) -> BufferRef { BufferRef { handle: buf.handle, offset: 0u64, len: buf.len } }
+pub fn GpuBuffer.is_private(buf: GpuBuffer) -> bool { buf.ptr.raw() == 0u64 && !buf.handle.is_null() }
+@inline(always)
+pub fn GpuBuffer.as_ref(buf: GpuBuffer) -> BufferRef { BufferRef { handle: buf.handle, offset: 0u64, len: buf.len, gpu_addr: buf.gpu_addr } }
 @inline(always)
 pub fn GpuBuffer.slice(buf: GpuBuffer, offset: u64, sub_len: u64) -> BufferRef requires offset <= buf.len && sub_len <= buf.len - offset {
-    BufferRef { handle: buf.handle, offset, len: sub_len }
+    BufferRef { handle: buf.handle, offset, len: sub_len, gpu_addr: buf.gpu_addr }
 }
 
 pub struct ScratchArena { pub buf: GpuBuffer, pub offset: u64, pub peak_offset: u64 }
@@ -120,6 +124,39 @@ pub fn MetalContext.get_pso(ctx: MetalContext, name: str) -> ObjcHandle fails { 
     let .Some(pso) = ctx.psos.get_view_str(name) else { fail MetalError.PsoNotFound { name: name.clone() } }; pso
 }
 
+/// Pre-resolved dense integer-indexed PSO handle table (`O(1)` lookup, zero per-dispatch string hashing).
+pub struct PsoTable { pub handles: Vec<ObjcHandle> }
+
+pub fn PsoTable.resolve(ctx: MetalContext, names: [str]) -> PsoTable fails { MetalError } {
+    let handles = Vec.with_capacity<ObjcHandle>(names.len())
+    for name in names { handles.push(ctx.get_pso(name)?) }
+    PsoTable { handles: move handles }
+}
+
+pub fn PsoTable.resolve_optional(ctx: MetalContext, names: [str]) -> PsoTable {
+    let handles = Vec.with_capacity<ObjcHandle>(names.len())
+    for name in names {
+        match (try ctx.get_pso(name)) {
+            .Ok(pso) => handles.push(pso),
+            .Err(_) => handles.push(ObjcHandle.zero()),
+        }
+    }
+    PsoTable { handles: move handles }
+}
+
+@inline(always)
+pub fn PsoTable.get(tbl: PsoTable, id: u64) -> ObjcHandle fails { MetalError } {
+    if id >= tbl.handles.len() || tbl.handles[id].is_null() {
+        fail MetalError.PsoNotFound { name: "pso_id:$id" }
+    }
+    tbl.handles[id]
+}
+
+@inline(always)
+pub fn PsoTable.get_unchecked(tbl: PsoTable, id: u64) -> ObjcHandle requires id < tbl.handles.len() {
+    tbl.handles[id]
+}
+
 pub fn MetalContext.destroy(move ctx: MetalContext) needs { MetalSys } {
     mtl4_destroy(ctx.mtl4_state)
     for pso in ctx.psos.values_view() { release_nonnull(pso) }
@@ -164,13 +201,17 @@ pub fn MetalContext.pin_weight_chunks(mut ctx: MetalContext) needs { MetalSys } 
     ctx.pin_handles(ctx.weight_chunks.view_of())?
 }
 
-/// Removes allocations from the queue-level `MTLResidencySet` and commits the update.
+/// Removes allocations from the queue-level `MTLResidencySet` in one batched commit.
 pub fn MetalContext.unpin_handles(ctx: MetalContext, handles: [ObjcHandle]) needs { MetalSys } {
-    for h in handles { mtl4_untrack(ctx.mtl4_state, h) }
+    if handles.is_empty() { return }
+    for h in handles { mtl4_untrack_deferred(ctx.mtl4_state, h) }
+    mtl4_flush_residency(ctx.mtl4_state)
 }
 
 pub fn MetalContext.unpin_residency(ctx: MetalContext, bufs: [BufferRef]) needs { MetalSys } {
-    for b in bufs { mtl4_untrack(ctx.mtl4_state, b.handle) }
+    if bufs.is_empty() { return }
+    for b in bufs { mtl4_untrack_deferred(ctx.mtl4_state, b.handle) }
+    mtl4_flush_residency(ctx.mtl4_state)
 }
 
 pub fn MetalContext.request_residency(ctx: MetalContext) needs { MetalSys } {
@@ -184,7 +225,8 @@ pub fn MetalContext.end_residency(ctx: MetalContext) needs { MetalSys } {
 pub fn MetalContext.residency_count(ctx: MetalContext) -> u64 needs { MetalSys } {
     if ctx.residency_set.is_null() { return 0u64 }
     let tot = MetalSys.residency_allocation_count(ctx.residency_set)
-    if tot > M4_SLOTS { tot - M4_SLOTS } else { 0u64 }
+    let slots = mtl4_slot_count(ctx.mtl4_state)
+    if tot > slots { tot - slots } else { 0u64 }
 }
 
 pub fn MetalContext.residency_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } {
@@ -453,17 +495,29 @@ pub fn MetalContext.register_weight_chunk(mut ctx: MetalContext, base_ptr: u64, 
 pub fn alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } {
     if bytes == 0u64 { fail MetalError.BufferAllocFailed { bytes: 0u64 } }
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(handle) = MetalSys.new_buffer(ctx.device, bytes, STORAGE_SHARED) else { fail MetalError.BufferAllocFailed { bytes } }
+    let .Some(handle) = MetalSys.new_buffer(ctx.device, bytes, STORAGE_SHARED | HAZARD_TRACKING_UNTRACKED) else { fail MetalError.BufferAllocFailed { bytes } }
     let .Some(ptr) = MetalSys.buffer_contents(handle) else { MetalSys.release(handle); fail MetalError.BufferAllocFailed { bytes } }
-    GpuBuffer { handle, ptr, len: bytes, m4_state: ctx.mtl4_state }
+    let gpu_addr = mtl4_ensure_resident(ctx.mtl4_state, handle)
+    GpuBuffer { handle, ptr, len: bytes, m4_state: ctx.mtl4_state, gpu_addr }
+}
+
+/// Allocates a GPU-only `StorageModePrivate | HAZARD_TRACKING_UNTRACKED` buffer (`ptr` is null).
+pub fn alloc_private(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } {
+    if bytes == 0u64 { fail MetalError.BufferAllocFailed { bytes: 0u64 } }
+    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
+    let .Some(handle) = MetalSys.new_buffer(ctx.device, bytes, STORAGE_PRIVATE | HAZARD_TRACKING_UNTRACKED) else { fail MetalError.BufferAllocFailed { bytes } }
+    let gpu_addr = mtl4_ensure_resident(ctx.mtl4_state, handle)
+    GpuBuffer { handle, ptr: std.ffi.MutPtr.null<u8>(), len: bytes, m4_state: ctx.mtl4_state, gpu_addr }
 }
 
 pub fn MetalContext.alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } { alloc_shared(ctx, bytes)? }
+pub fn MetalContext.alloc_private(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } { alloc_private(ctx, bytes)? }
 pub fn free_buffer(move buf: GpuBuffer) needs { MetalSys } { mtl4_untrack(buf.m4_state, buf.handle); release_nonnull(buf.handle) }
 pub fn GpuBuffer.free(move buf: GpuBuffer) needs { MetalSys } { mtl4_untrack(buf.m4_state, buf.handle); release_nonnull(buf.handle) }
 
 @inline(always)
 priv fn checked_addr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Option<u64> fails { MetalError } {
+    if buf.ptr.raw() == 0u64 { fail MetalError.InvalidArgument { detail: "CPU access attempted on StorageModePrivate buffer" } }
     if elem_size > 1u64 && count > std.u64.MAX / elem_size { fail MetalError.OutOfBounds { offset: off, len: std.u64.MAX, capacity: buf.len } }
     let byte_len = count * elem_size
     if off > buf.len || byte_len > buf.len - off { fail MetalError.OutOfBounds { offset: off, len: byte_len, capacity: buf.len } }
@@ -472,6 +526,7 @@ priv fn checked_addr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Op
 
 @inline(always)
 priv fn checked_ptr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Option<std.ffi.MutPtr<u8>> needs { std.Unsafe } fails { MetalError } {
+    if buf.ptr.raw() == 0u64 { fail MetalError.InvalidArgument { detail: "CPU access attempted on StorageModePrivate buffer" } }
     if elem_size > 1u64 && count > std.u64.MAX / elem_size { fail MetalError.OutOfBounds { offset: off, len: std.u64.MAX, capacity: buf.len } }
     let byte_len = count * elem_size
     if off > buf.len || byte_len > buf.len - off { fail MetalError.OutOfBounds { offset: off, len: byte_len, capacity: buf.len } }
@@ -488,10 +543,12 @@ pub fn read_f32_slice(buf: GpuBuffer, off: u64, mut dst: [f32]) needs { MetalSys
 pub fn write_f32_slice(buf: GpuBuffer, off: u64, src: [f32]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, src.len(), 4u64)? is .Some(p) { let _ = MetalSys.write_f32(p, src, src.len() * 4u64) } }
 
 pub fn copy_shared_bytes(src: GpuBuffer, src_off: u64, dst: GpuBuffer, dst_off: u64, n: u64) needs { std.Unsafe, MetalSys } {
+    assert src.ptr.raw() != 0u64 && dst.ptr.raw() != 0u64
     assert src_off <= src.len && n <= src.len - src_off && dst_off <= dst.len && n <= dst.len - dst_off
     if n > 0u64 { let _ = MetalSys.move_bytes(dst.ptr.byte_add(dst_off), src.ptr.byte_add(src_off), n) }
 }
 pub fn zero_shared_bytes(buf: GpuBuffer, offset: u64, n: u64) needs { std.Unsafe, MetalSys } {
+    assert buf.ptr.raw() != 0u64
     assert offset <= buf.len && n <= buf.len - offset
     if n > 0u64 { let _ = MetalSys.fill(buf.ptr.byte_add(offset), 0i32, n) }
 }
@@ -510,6 +567,9 @@ pub fn GpuBuffer.zero_cpu(buf: GpuBuffer) needs { std.Unsafe, MetalSys } { zero_
 pub fn ScratchArena.new(ctx: MetalContext, capacity_bytes: u64) -> ScratchArena needs { MetalSys } fails { MetalError } {
     ScratchArena { buf: alloc_shared(ctx, capacity_bytes)?, offset: 0u64, peak_offset: 0u64 }
 }
+pub fn ScratchArena.new_private(ctx: MetalContext, capacity_bytes: u64) -> ScratchArena needs { MetalSys } fails { MetalError } {
+    ScratchArena { buf: alloc_private(ctx, capacity_bytes)?, offset: 0u64, peak_offset: 0u64 }
+}
 pub fn alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } {
     let eff = if align == 0u64 { DEFAULT_SCRATCH_ALIGN } else { align }
     let pad = if (eff & (eff - 1u64)) == 0u64 {
@@ -523,7 +583,7 @@ pub fn alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferR
     if pad > avail || bytes > avail - pad { fail MetalError.ScratchOverflow { requested: bytes, remaining: if pad > avail { avail } else { avail - pad } } }
     let aligned = arena.offset + pad; arena.offset = aligned + bytes
     if arena.offset > arena.peak_offset { arena.peak_offset = arena.offset }
-    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes }
+    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes, gpu_addr: arena.buf.gpu_addr }
 }
 pub fn ScratchArena.alloc_aligned(mut arena: ScratchArena, bytes: u64, align: u64) -> BufferRef fails { MetalError } { alloc_aligned(mut arena, bytes, align)? }
 @inline(always)
@@ -534,7 +594,7 @@ pub fn ScratchArena.alloc(mut arena: ScratchArena, bytes: u64) -> BufferRef fail
     if pad > avail || bytes > avail - pad { fail MetalError.ScratchOverflow { requested: bytes, remaining: if pad > avail { avail } else { avail - pad } } }
     let aligned = arena.offset + pad; arena.offset = aligned + bytes
     if arena.offset > arena.peak_offset { arena.peak_offset = arena.offset }
-    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes }
+    BufferRef { handle: arena.buf.handle, offset: aligned, len: bytes, gpu_addr: arena.buf.gpu_addr }
 }
 @inline(always)
 pub fn ScratchArena.reset(mut arena: ScratchArena) { arena.offset = 0u64 }

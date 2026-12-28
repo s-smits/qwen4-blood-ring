@@ -115,6 +115,7 @@ pub struct PairWaveDesc {
     pub tap_in_cols: u32 = 0u32, pub tap_out_cols: u32 = 0u32,
     pub tap_buf_opt: Option<qwen4_metal.BufferRef> = .None,
     pub ple_emb_opt: Option<qwen4_metal.BufferRef> = .None,
+    pub ple_wait_opt: Option<(qwen4_metal.ObjcHandle, u64)> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -295,7 +296,7 @@ priv fn pe_step_wave(
                     if !can_gpu || eng.link.is_tx_busy(w.h_idx) { return false }
                     let (pl, pp, pi): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) =
                         if w.layer > 0u64 { (.Some(mtx), .Some(mrx), .Some(inj_m_r)) } else { (.None, .None, .None) }
-                    let h = try { model.tp_submit_ple_step(w.bank, mut caches, w.layer, h_r, pl, pp, pi, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.ple_emb_opt)? }
+                    let h = try { model.tp_submit_ple_step(w.bank, mut caches, w.layer, h_r, pl, pp, pi, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.ple_emb_opt, w.desc.ple_wait_opt)? }
                         catch { err => fail RuntimeError.Model { err } }
                     if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }
                     w.gpu_start_ns = std.perf.now_ns(); w.rx_done = true; w.phase = .PleGpuRunning; return true
@@ -396,9 +397,11 @@ pub fn PairEngine.run_single_wave(
     let w = pe_make_active(0u8, 0u8, move desc, n_layers); errdefer aw_abort(move w)
     while !(w.phase is .Done) {
         let progressed = pe_step_wave(mut eng, mut model, mut w, mut caches, true)?
-        while eng.link.try_recv_event() is .Some(ev) {
-            if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) } else { pe_apply_ev(mut w, ev)? }
-            progressed = true
+        if w.gpu.is_none() || !w.rx_done || !eng.link.tx_q.is_empty() {
+            while eng.link.try_recv_event() is .Some(ev) {
+                if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) } else { pe_apply_ev(mut w, ev)? }
+                progressed = true
+            }
         }
         pe_check_alive(eng)?
         if !progressed && !(w.phase is .Done) {
@@ -435,11 +438,13 @@ pub fn PairEngine.run_alternating_pair(
     let turn = 0u8
     while !(w0.phase is .Done) || !(w1.phase is .Done) {
         let progressed = false
-        while eng.link.try_recv_event() is .Some(ev) {
-            if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
-            else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
-            else { pe_apply_ev(mut w1, ev)? }
-            progressed = true
+        if (w0.gpu.is_none() && w1.gpu.is_none()) || !w0.rx_done || !w1.rx_done || !eng.link.tx_q.is_empty() {
+            while eng.link.try_recv_event() is .Some(ev) {
+                if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
+                else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
+                else { pe_apply_ev(mut w1, ev)? }
+                progressed = true
+            }
         }
         pe_check_alive(eng)?
         if turn == 0u8 {
@@ -746,22 +751,32 @@ priv fn pe_helper_run_wave(
         for c in move c1_vec { c.free_all() }
     }
     let turn = 0u8
+    let w1_gpu_busy = false
+    let w1_rx_done = true
     loop {
         if (w0.phase is .Done) && w1_done { break }
         let progressed = false
-        while eng.link.try_recv_event() is .Some(ev) {
-            if ev.tag == PE_TAG_SLOT1_START {
-                pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1_opt)?
-                w1_done = false
-            } else if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 {
-                eng.idle_evs.push(ev)
-            } else if ((ev.tag >> 60u64) & 3u64) == 0u64 {
-                pe_apply_ev(mut w0, ev)?
-            } else if std.mem.replace(mut w1_opt, .None) is .Some(w1) {
-                let r = try pe_apply_ev(mut w1, ev)
-                w1_done = w1.phase is .Done; pe_put_w1(mut w1_opt, move w1); r?
+        let poll_net = if !w1_done {
+            (w0.gpu.is_none() && !w1_gpu_busy) || !w0.rx_done || !w1_rx_done || !eng.link.tx_q.is_empty()
+        } else {
+            w0.gpu.is_none() || !w0.rx_done || !eng.link.tx_q.is_empty() || (can_pair && w0.layer <= 4u64)
+        }
+        if poll_net {
+            while eng.link.try_recv_event() is .Some(ev) {
+                if ev.tag == PE_TAG_SLOT1_START {
+                    pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1_opt)?
+                    w1_done = false; w1_gpu_busy = false; w1_rx_done = true
+                } else if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 {
+                    eng.idle_evs.push(ev)
+                } else if ((ev.tag >> 60u64) & 3u64) == 0u64 {
+                    pe_apply_ev(mut w0, ev)?
+                } else if std.mem.replace(mut w1_opt, .None) is .Some(w1) {
+                    let r = try pe_apply_ev(mut w1, ev)
+                    w1_done = w1.phase is .Done; w1_gpu_busy = w1.gpu.is_some(); w1_rx_done = w1.rx_done
+                    pe_put_w1(mut w1_opt, move w1); r?
+                }
+                progressed = true
             }
-            progressed = true
         }
         pe_check_alive(eng)?
         match std.mem.replace(mut w1_opt, .None) {
@@ -778,7 +793,7 @@ priv fn pe_helper_run_wave(
                     p
                 }
                 let both_idle = w0.gpu.is_none() && w1.gpu.is_none()
-                w1_done = w1.phase is .Done
+                w1_done = w1.phase is .Done; w1_gpu_busy = w1.gpu.is_some(); w1_rx_done = w1.rx_done
                 let still_running = !(w0.phase is .Done) || !w1_done
                 pe_put_w1(mut w1_opt, move w1)
                 if step_res? { progressed = true }
@@ -787,7 +802,7 @@ priv fn pe_helper_run_wave(
                         if eng.link.wait_event(2_000_000u64, true) is .Some(ev) {
                             if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
                             else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
-                            else if std.mem.replace(mut w1_opt, .None) is .Some(w1b) { let r = try pe_apply_ev(mut w1b, ev); w1_done = w1b.phase is .Done; pe_put_w1(mut w1_opt, move w1b); r? }
+                            else if std.mem.replace(mut w1_opt, .None) is .Some(w1b) { let r = try pe_apply_ev(mut w1b, ev); w1_done = w1b.phase is .Done; w1_gpu_busy = w1b.gpu.is_some(); w1_rx_done = w1b.rx_done; pe_put_w1(mut w1_opt, move w1b); r? }
                         }
                         pe_check_alive(eng)?
                     } else { let _ = qwen4_metal.MetalSys.sched_yield() }
@@ -800,7 +815,7 @@ priv fn pe_helper_run_wave(
                         if eng.link.wait_event(2_000_000u64, true) is .Some(ev) {
                             if ev.tag == PE_TAG_SLOT1_START {
                                 pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1_opt)?
-                                w1_done = false
+                                w1_done = false; w1_gpu_busy = false; w1_rx_done = true
                             } else if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
                             else { pe_apply_ev(mut w0, ev)? }
                         }
@@ -834,7 +849,7 @@ priv fn pe_helper_run_wave(
 }
 
 pub fn run_tp_helper_server(
-    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut split_head: Option<qwen4_model.SplitHeadRunner>, stop: Shared<Atomic<bool>>,
+    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut split_head: Option<qwen4_model.SharedSplitHead>, stop: Shared<Atomic<bool>>,
 ) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
     let by_req = Map.new<u32, qwen4_model.SequenceCache>()
     let snaps = Map.new<u32, qwen4_model.SequenceSharedPrefix>()
@@ -888,17 +903,16 @@ pub fn run_tp_helper_server(
             if ev.hdr.rows > 0u32 && ev.hdr.rows <= 16u32 {
                 match move split_head {
                     .Some(runner) => {
-                        let x_in = Vec.filled<u8>(ev.hdr.payload_bytes, 0u8)
-                        if (try eng.arena.wire_bufs[in_buf.to_u64()].read_u8_slice(0u64, mut x_in)).is_ok() {
-                            let use_msb4 = (ev.hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8
-                            let eval_res = if is_top16 { try runner.eval_top16(x_in.view_of(), ev.hdr.rows, use_msb4) } else { try runner.eval_greedy(x_in.view_of(), ev.hdr.rows, use_msb4) }
-                            if move eval_res is .Ok((ids, scores, _)) {
-                                let pb = ids.len() * 8u64
-                                if pb <= 2048u64 {
-                                    let packed: [u8; 2048] = [0u8; 2048]
-                                    if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut packed[0u64..pb])).is_ok()
-                                        && (try eng.arena.wire_bufs[out_buf.to_u64()].write_u8_slice(0u64, packed[0u64..pb])).is_ok() { out_b = pb }
-                                }
+                        let use_msb4 = (ev.hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8
+                        let x_buf = eng.arena.wire_bufs[in_buf.to_u64()].as_ref()
+                        let eval_res = if is_top16 { try runner.eval_top16_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) }
+                            else { try runner.eval_greedy_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) }
+                        if move eval_res is .Ok((ids, scores, _)) {
+                            let pb = ids.len() * 8u64
+                            if pb <= 2048u64 {
+                                let packed: [u8; 2048] = [0u8; 2048]
+                                if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut packed[0u64..pb])).is_ok()
+                                    && (try eng.arena.wire_bufs[out_buf.to_u64()].write_u8_slice(0u64, packed[0u64..pb])).is_ok() { out_b = pb }
                             }
                         }
                         split_head = .Some(move runner)
