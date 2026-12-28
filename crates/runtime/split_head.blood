@@ -1,0 +1,394 @@
+namespace qwen4_runtime
+
+// Dedicated USB4 R0<->R3 Split `lm_head` client & server (Phase 1, reused in Phase 2 TP=2 x PP=2).
+// - R3 (`SplitHeadServer`) listens on a dedicated USB4 TCP port (default 19230), holding its own
+//   `SplitHeadRunner` (zero-copy 197 MiB upper Q6 shard + optional 121 MiB MSB-4 + 4 MiB scratch)
+//   so remote head calls never lock or block R3's layer worker.
+// - R0 (`SplitHeadClient`) sends `[rows, 2048]` BF16 (24-64 KiB) over USB4 before launching R0's
+//   local lower-half head CB, then merges the 64 B (greedy) or 768 B (Top-16) reply bit-for-bit.
+
+pub const SPLIT_HEAD_DEFAULT_OFFSET: u32 = 124_160u32
+
+pub linear struct SplitHeadClient {
+    pub host: str,
+    pub port: u16,
+    pub vocab_offset: u32,
+    pub spin_us: u64,
+    priv sock: Option<std.os.Fd>,
+    priv rx_buf: Vec<u8>,
+    priv next_seq: u32 = 1u32,
+    priv in_flight: bool = false,
+    priv next_retry_ns: u64 = 0u64,
+    priv last_op: u8 = 0u8,
+    priv last_flags: u8 = 0u8,
+    priv last_rows: u32 = 0u32,
+    priv last_seq: u32 = 0u32,
+    pub calls: u64,
+    pub fallbacks: u64,
+}
+
+pub fn SplitHeadClient.new(host: str, port: u16, vocab_offset: u32 = SPLIT_HEAD_DEFAULT_OFFSET) -> SplitHeadClient {
+    SplitHeadClient {
+        host: host.clone(), port, vocab_offset, spin_us: qwen4_wire.DEFAULT_PAIR_SPIN_US,
+        sock: .None, rx_buf: Vec.filled<u8>(4096u64, 0u8), calls: 0u64, fallbacks: 0u64,
+    }
+}
+
+pub fn SplitHeadClient.close(move cli: SplitHeadClient) needs { std.os.Libc } {
+    let SplitHeadClient { sock, .. } = move cli
+    if move sock is .Some(fd) { rt_close_fd_quiet(move fd) }
+}
+
+priv fn sh_ensure_connected(mut cli: SplitHeadClient) -> bool needs { std.os.Libc, qwen4_wire.WireSys } {
+    if cli.sock.is_some() { return true }
+    if cli.host.is_empty() || cli.port == 0u16 { return false }
+    let now_ns = std.perf.now_ns()
+    if cli.next_retry_ns > 0u64 && now_ns < cli.next_retry_ns { return false }
+    match (try qwen4_wire.connect_tcp(cli.host, cli.port, qwen4_wire.USB4_TCP_BUF_KB, "vo", 50u64)) {
+        .Ok(fd) => {
+            // Verify remote shard vocab_offset via PING handshake before using it.
+            let ping_h = qwen4_wire.PairHeader {
+                op: qwen4_wire.PAIR_OP_PING, flags: 0u8, slot: 0u8,
+                rows: 0u32, layer: cli.vocab_offset, seq_tag: 0u32, payload_bytes: 0u64,
+            }
+            let ok = match (try {
+                qwen4_wire.pair_send_bytes(fd.borrow(), ping_h, b"")?
+                let hbuf: [u8; 24] = [0u8; 24]
+                qwen4_wire.recv_exact_timeout(fd.borrow(), mut hbuf, cli.spin_us, 200u64, 250u64)?
+                let rh = qwen4_wire.unpack_pair_header(hbuf)?
+                rh.op == qwen4_wire.PAIR_OP_PING && rh.layer == cli.vocab_offset && rh.rows > 0u32
+            }) {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            if !ok {
+                rt_close_fd_quiet(move fd)
+                cli.next_retry_ns = std.perf.now_ns() + 2_000_000_000u64
+                return false
+            }
+            if std.mem.replace(mut cli.sock, .Some(move fd)) is .Some(o) { rt_close_fd_quiet(move o) }
+            cli.in_flight = false
+            cli.next_retry_ns = 0u64
+            true
+        },
+        .Err(_) => {
+            cli.next_retry_ns = std.perf.now_ns() + 2_000_000_000u64
+            false
+        },
+    }
+}
+
+priv fn sh_drop_conn(mut cli: SplitHeadClient) needs { std.os.Libc } {
+    if std.mem.replace(mut cli.sock, .None) is .Some(fd) { rt_close_fd_quiet(move fd) }
+    cli.in_flight = false
+    cli.next_retry_ns = std.perf.now_ns() + 2_000_000_000u64
+    cli.fallbacks += 1u64
+}
+
+/// Dispatches `[rows, 2048]` BF16 input over USB4 before R0 commits its local lower-half Metal CB.
+/// Returns `true` if sent cleanly; on disconnect returns `false` so R0 falls back to full 248k head.
+pub fn SplitHeadClient.send_request(
+    mut cli: SplitHeadClient, op: u8, flags: u8, rows: u32, x_raw_bf16: [u8],
+) -> bool needs { std.os.Libc, qwen4_wire.WireSys } {
+    if cli.in_flight { sh_drop_conn(mut cli) }
+    if !sh_ensure_connected(mut cli) { cli.fallbacks += 1u64; return false }
+    let seq = cli.next_seq
+    cli.next_seq = cli.next_seq.wrapping_add(1u32)
+    let hdr = qwen4_wire.PairHeader {
+        op, flags, slot: 0u8, rows, layer: 0u32, seq_tag: seq, payload_bytes: x_raw_bf16.len(),
+    }
+    let ok = match cli.sock {
+        .Some(fd) => (try qwen4_wire.pair_send_bytes(fd.borrow(), hdr, x_raw_bf16)).is_ok(),
+        .None => false,
+    }
+    if !ok { sh_drop_conn(mut cli); return false }
+    cli.in_flight = true
+    cli.last_op = op; cli.last_flags = flags; cli.last_rows = rows; cli.last_seq = seq
+    true
+}
+
+/// Receives `count` `(token_id, score)` picks after R0's local lower-half Metal CB completes.
+pub fn SplitHeadClient.recv_picks(
+    mut cli: SplitHeadClient, count: u64,
+) -> Option<(Vec<i32>, Vec<f32>)> needs { std.os.Libc, qwen4_wire.WireSys } {
+    cli.in_flight = false
+    let expect_b = count * 8u64
+    let rx = std.mem.replace(mut cli.rx_buf, [])
+    let res: Result<(), qwen4_wire.WireError> = match cli.sock {
+        .Some(fd) => try {
+            let hbuf: [u8; 24] = [0u8; 24]
+            qwen4_wire.recv_exact_timeout(fd.borrow(), mut hbuf, cli.spin_us, 200u64, 2000u64)?
+            let rh = qwen4_wire.unpack_pair_header(hbuf)?
+            if rh.op != cli.last_op || rh.flags != cli.last_flags || rh.rows != cli.last_rows || rh.seq_tag != cli.last_seq {
+                fail qwen4_wire.WireError.InvalidShape { reason: "split_head reply header mismatch" }
+            }
+            if rh.payload_bytes != expect_b { fail qwen4_wire.WireError.LengthMismatch { expected: expect_b, actual: rh.payload_bytes } }
+            if rx.len() < expect_b { rx = Vec.filled<u8>(expect_b, 0u8) }
+            if expect_b > 0u64 { qwen4_wire.recv_exact_timeout(fd.borrow(), mut rx[0u64..expect_b], cli.spin_us, 200u64, 2000u64)? }
+        },
+        .None => .Err(qwen4_wire.WireError.PeerClosed),
+    }
+    if res.is_err() {
+        cli.rx_buf = move rx
+        sh_drop_conn(mut cli)
+        return .None
+    }
+    let ids = Vec.filled<i32>(count, 0i32)
+    let scores = Vec.filled<f32>(count, 0.0f32)
+    let upk = try qwen4_wire.unpack_split_head_picks(rx.view_of()[0u64..expect_b], count, mut ids.view_of_mut(), mut scores.view_of_mut())
+    cli.rx_buf = move rx
+    if upk.is_err() { sh_drop_conn(mut cli); return .None }
+    cli.calls += 1u64
+    .Some((move ids, move scores))
+}
+
+priv linear struct SplitHeadServerStart {
+    listener: std.os.Fd,
+    runner: qwen4_model.SplitHeadRunner,
+    stop: Shared<Atomic<bool>>,
+    spin_us: u64,
+}
+
+priv fn sh_server_drop(move st: SplitHeadServerStart)
+    needs { std.os.Libc, std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+{
+    let SplitHeadServerStart { listener, runner, stop, .. } = move st
+    rt_close_fd_quiet(move listener)
+    runner.close()
+    Shared.release_atomic(move stop)
+}
+
+priv fn sh_serve_conn(
+    fd: std.os.BorrowedFd, mut runner: qwen4_model.SplitHeadRunner,
+    stop: view Shared<Atomic<bool>>, spin_us: u64,
+    mut rx_buf: Vec<u8>, mut tx_buf: Vec<u8>,
+) needs { std.os.Libc, qwen4_wire.WireSys, qwen4_metal.MetalSys } {
+    loop {
+        if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { return }
+        let rdy = rt_poll_readable(fd.raw_fd(), 50i32)
+        if rdy == 0i32 { continue }
+        if rdy < 0i32 { return }
+        let .Ok(hdr) = (try qwen4_wire.pair_recv_header(fd, spin_us)) else { return }
+        if hdr.op == qwen4_wire.PAIR_OP_SHUTDOWN { return }
+        if hdr.op == qwen4_wire.PAIR_OP_PING {
+            let pong = qwen4_wire.PairHeader {
+                op: qwen4_wire.PAIR_OP_PING, flags: if runner.head_msb.is_some() { qwen4_wire.PAIR_FLAG_MSB4 } else { 0u8 },
+                slot: 0u8, rows: runner.head_w.n, layer: runner.vocab_offset, seq_tag: hdr.seq_tag, payload_bytes: 0u64,
+            }
+            let _ = try qwen4_wire.pair_send_bytes(fd, pong, b"")
+            continue
+        }
+        if hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY && hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16 { return }
+        let expect_in_b = hdr.rows.to_u64() * runner.head_w.k.to_u64() * 2u64
+        if hdr.rows == 0u32 || hdr.rows > 16u32 || hdr.payload_bytes != expect_in_b { return }
+        if (try qwen4_wire.pair_recv_payload_into(fd, hdr.payload_bytes, mut rx_buf, spin_us)).is_err() { return }
+        let use_msb4 = (hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8
+        let eval_res: Result<(Vec<i32>, Vec<f32>, f64), qwen4_model.ModelError> = if hdr.op == qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16 {
+            try runner.eval_top16(rx_buf.view_of()[0u64..hdr.payload_bytes], hdr.rows, use_msb4)
+        } else {
+            try runner.eval_greedy(rx_buf.view_of()[0u64..hdr.payload_bytes], hdr.rows, use_msb4)
+        }
+        let .Ok((ids, scores, _)) = move eval_res else { return }
+        let out_b = ids.len() * 8u64
+        if tx_buf.len() < out_b { tx_buf = Vec.filled<u8>(out_b, 0u8) }
+        if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut tx_buf[0u64..out_b])).is_err() { return }
+        let rhdr = qwen4_wire.PairHeader { payload_bytes: out_b, ..hdr }
+        if (try qwen4_wire.pair_send_bytes(fd, rhdr, tx_buf.view_of()[0u64..out_b])).is_err() { return }
+    }
+}
+
+priv fn sh_server_loop(move st: SplitHeadServerStart) -> qwen4_model.SplitHeadRunner
+    needs { std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_metal.MetalSys, SysmonSys }
+{
+    let _ = pin_thread_for_role(.NetHot)
+    let SplitHeadServerStart { listener, runner, stop, spin_us } = move st
+    let rx_buf = Vec.filled<u8>(65_536u64, 0u8)
+    let tx_buf = Vec.filled<u8>(4096u64, 0u8)
+    loop {
+        if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        let rdy = rt_poll_readable(listener.borrow().raw_fd(), 50i32)
+        if rdy <= 0i32 { continue }
+        let .Ok(cfd) = (try qwen4_wire.accept_tcp(listener, qwen4_wire.USB4_TCP_BUF_KB, "vo")) else { continue }
+        sh_serve_conn(cfd.borrow(), mut runner, stop, spin_us, mut rx_buf, mut tx_buf)
+        rt_close_fd_quiet(move cfd)
+    }
+    rt_close_fd_quiet(move listener)
+    Shared.release_atomic(move stop)
+    move runner
+}
+
+pub linear struct SplitHeadServerHandle {
+    pub bound_port: u16,
+    priv stop: Shared<Atomic<bool>>,
+    priv thread: std.sys.Thread<qwen4_model.SplitHeadRunner>,
+}
+
+pub fn SplitHeadServerHandle.start(
+    bind_host: str, port: u16, weights_dir: str, shader_dir: str,
+    hidden_size: u32, vocab_offset: u32, build_msb4: bool, move stop: Shared<Atomic<bool>>,
+) -> Option<SplitHeadServerHandle>
+    needs { std.os.Libc, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Threads, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, SysmonSys }
+    fails { RuntimeError }
+{
+    let runner_opt = try { qwen4_model.SplitHeadRunner.load(weights_dir, shader_dir, hidden_size, vocab_offset, build_msb4)? }
+        catch { err => { Shared.release_atomic(move stop); fail RuntimeError.Model { err } } }
+    let .Some(runner) = move runner_opt else { Shared.release_atomic(move stop); return .None }
+    let (listener, bound_port) = match (try qwen4_wire.listen_tcp(bind_host, port, 4i32)) {
+        .Ok((lfd, bp)) => (move lfd, bp),
+        .Err(we) => { runner.close(); Shared.release_atomic(move stop); fail RuntimeError.Wire { err: we } },
+    }
+    let st = SplitHeadServerStart { listener: move listener, runner: move runner, stop: stop.share(), spin_us: qwen4_wire.DEFAULT_PAIR_SPIN_US }
+    match std.sys.Thread.spawn(move st, std.sys.Thread.Options { name: .Some("qwen4.split_head") }, { move s => sh_server_loop(move s) }) {
+        .Ok(th) => {
+            std.sys.Stdio.eprintln("[split_head] Listening on $bind_host:$bound_port (offset=$vocab_offset, msb4=$build_msb4)")
+            .Some(SplitHeadServerHandle { bound_port, stop: move stop, thread: move th })
+        },
+        .Err(err) => {
+            sh_server_drop(move err.arg)
+            Shared.release_atomic(move stop)
+            fail RuntimeError.Io { msg: "failed to spawn split_head server thread: ${err.error.kind}" }
+        },
+    }
+}
+
+pub fn SplitHeadServerHandle.shutdown(move h: SplitHeadServerHandle)
+    needs { std.Unsafe, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+{
+    let SplitHeadServerHandle { stop, thread, .. } = move h
+    Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+    let runner = std.sys.Thread.join(move thread)
+    runner.close()
+    Shared.release_atomic(move stop)
+}
+
+// ============================================================================
+// Live Loopback TCP + Apple Silicon Metal GPU End-to-End Parity Test
+// ============================================================================
+
+test "live loopback TCP + Metal GPU: SplitHeadClient <-> SplitHeadServerHandle 0-mismatch Q6 greedy & MSB-4/Q6 Top-16 parity" {
+    provide {
+        std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live,
+        std.sys.Threads.Live, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_split_head_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let full_n: u64 = 256u64; let half_n: u64 = 128u64; let k_dim: u64 = 2048u64
+        let wc: u64 = (k_dim * 6u64) / 32u64; let gc: u64 = k_dim / 64u64
+        let w_row_b = wc * 4u64; let s_row_b = gc * 2u64
+        let full_w = Vec.with_capacity<u8>(full_n * w_row_b)
+        let full_s = Vec.with_capacity<u8>(full_n * s_row_b)
+        let full_b = Vec.with_capacity<u8>(full_n * s_row_b)
+        let st_rng: u64 = 0x51A7_E2E1_0000_0001u64
+        for r in 0u64..full_n {
+            for j in 0u64..wc {
+                st_rng = st_rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let u = (st_rng >> 32u64).to_u32()
+                full_w.push((u & 0xFFu32).to_u8()); full_w.push(((u >> 8u32) & 0xFFu32).to_u8())
+                full_w.push(((u >> 16u32) & 0xFFu32).to_u8()); full_w.push(((u >> 24u32) & 0xFFu32).to_u8())
+            }
+            for j in 0u64..gc {
+                let sb: u16 = if ((r + j) & 1u64) == 0u64 { 0x3C00u16 } else { 0x3B80u16 }
+                let bb: u16 = if ((r * 3u64 + j) & 1u64) == 0u64 { 0xBD00u16 } else { 0xBC80u16 }
+                full_s.push((sb & 0xFFu16).to_u8()); full_s.push((sb >> 8u16).to_u8())
+                full_b.push((bb & 0xFFu16).to_u8()); full_b.push((bb >> 8u16).to_u8())
+            }
+        }
+        for is_upper in [false, true] {
+            let (nrows, r0) = if is_upper { (half_n, half_n) } else { (full_n, 0u64) }
+            let hdr = std.bytes.Bytes.with_capacity(512u64); hdr.push_byte('{'); let off = 0u64
+            wk_test_append_st(mut hdr, mut off, "language_model.lm_head.weight", "U32", "[$nrows,$wc]", nrows * w_row_b)
+            wk_test_append_st(mut hdr, mut off, "language_model.lm_head.scales", "BF16", "[$nrows,$gc]", nrows * s_row_b)
+            wk_test_append_st(mut hdr, mut off, "language_model.lm_head.biases", "BF16", "[$nrows,$gc]", nrows * s_row_b)
+            hdr.push_byte('}'); while ((8u64 + hdr.len()) & 63u64) != 0u64 { hdr.push_byte(' ') }
+            let file_b = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + off)
+            file_b.push_u64_le(hdr.len()); file_b.push_bytes(hdr.view_of())
+            file_b.push_bytes(full_w.view_of()[(r0 * w_row_b)..((r0 + nrows) * w_row_b)])
+            file_b.push_bytes(full_s.view_of()[(r0 * s_row_b)..((r0 + nrows) * s_row_b)])
+            file_b.push_bytes(full_b.view_of()[(r0 * s_row_b)..((r0 + nrows) * s_row_b)])
+            std.sys.Fs.write(std.path.join(td.path(), if is_upper { "lm_head_upper.safetensors" } else { "lm_head_full.safetensors" }), file_b.into_vec())?
+        }
+
+        // Start real SplitHeadServerHandle (simulating R3) on loopback ephemeral port
+        let stop = Shared.new_atomic<bool>(false)
+        defer Shared.release_atomic(move stop)
+        let srv_opt = SplitHeadServerHandle.start("127.0.0.1", 0u16, td.path(), "shaders", k_dim.to_u32(), half_n.to_u32(), true, stop.share())?
+        let .Some(srv) = move srv_opt else { assert false; return }
+        defer srv.shutdown()
+        let port = srv.bound_port
+        let cli = SplitHeadClient.new("127.0.0.1", port, half_n.to_u32())
+        defer cli.close()
+
+        // Local R0 context holding full [0..256) + lower slice [0..128)
+        let ctx = qwen4_metal.MetalContext.init()?
+        let (sf_full, hw_full) = qwen4_model.load_upper_lm_head(mut ctx, std.path.join(td.path(), "lm_head_full.safetensors"), k_dim.to_u32())?
+        ctx.load_shader_dir(
+            "shaders",
+            ["qlinear.metal", "embed_ple_mtp.metal", "dflash2.metal"],
+            [
+                ["qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy", "qwen4_q6_greedy", "qwen4_q6_greedy_pair", "qwen4_q6_greedy_3", "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy"],
+                ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2"],
+                ["dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_msb4_m16", "dflash2_lm_head_top16_stage1_q6_m8", "dflash2_lm_head_top16_stage1_q6_m16", "dflash2_lm_head_top16_stage2"],
+            ],
+        )?
+        let msb_full = ctx.alloc_shared(full_n * 1024u64)?
+        let pcmd = ctx.begin_batch()?
+        pcmd.set_pso(ctx, "qwen4_head_pack_msb4")?
+        pcmd.set_bufs(0u64, [hw_full.w, msb_full.as_ref()])?
+        let pbytes = Vec.filled<u8>(16u64, 0u8)
+        let n_chunks = full_n.to_u32() * 128u32
+        pbytes[0u64] = (n_chunks & 0xFFu32).to_u8(); pbytes[1u64] = ((n_chunks >> 8u32) & 0xFFu32).to_u8()
+        pbytes[2u64] = ((n_chunks >> 16u32) & 0xFFu32).to_u8(); pbytes[3u64] = ((n_chunks >> 24u32) & 0xFFu32).to_u8()
+        pcmd.set_bytes(2u64, pbytes.view_of())?
+        pcmd.dispatch_tg(full_n / 2u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        let _ = pcmd.commit_and_wait()?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 4u64 * 1_048_576u64)?
+        let hw_lo = hw_full.slice_rows(0u32, half_n.to_u32())?
+        let msb_lo = msb_full.as_ref().slice(0u64, half_n * 1024u64)
+
+        // Generate 16 deterministic BF16 rows
+        let x16 = Vec.with_capacity<u8>(16u64 * k_dim * 2u64)
+        for i in 0u64..(16u64 * k_dim) {
+            st_rng = st_rng.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let f = (((st_rng >> 48u64) & 0xFFu64).to_f32() - 128.0f32) * 0.015f32
+            let bf = qwen4_sampler.f32_to_bf16_rne(f)
+            x16.push((bf & 0xFFu16).to_u8()); x16.push((bf >> 8u16).to_u8())
+        }
+
+        // 1) Target Q6 Greedy parity over live loopback TCP for M = 1, 4, 8, 16
+        for m_rows in [1u32, 4u32, 8u32, 16u32] {
+            let xb = x16.view_of()[0u64..(m_rows.to_u64() * k_dim * 2u64)]
+            let (ref_ids, ref_sc, _) = qwen4_model.eval_head_greedy_scored(ctx, mut scratch, hw_full, xb, m_rows, .None)?
+            assert cli.send_request(qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, 0u8, m_rows, xb)
+            let (lo_ids, lo_sc, _) = qwen4_model.eval_head_greedy_scored(ctx, mut scratch, hw_lo, xb, m_rows, .None)?
+            let .Some((hi_ids, hi_sc)) = cli.recv_picks(m_rows.to_u64()) else { assert false; break }
+            for r in 0u64..m_rows.to_u64() {
+                let p = qwen4_wire.merge_split_head_pick(lo_ids[r], lo_sc[r], hi_ids[r], hi_sc[r], half_n.to_i32())
+                assert p.token_id == ref_ids[r] && p.score.to_bits() == ref_sc[r].to_bits()
+            }
+        }
+
+        // 2) DFlash 2 MSB-4 & Q6 Top-16 parity over live loopback TCP for M = 4, 6, 8
+        for use_msb in [true, false] {
+            let fl = if use_msb { qwen4_wire.PAIR_FLAG_MSB4 } else { 0u8 }
+            for m_rows in [4u32, 6u32, 8u32] {
+                let xb = x16.view_of()[0u64..(m_rows.to_u64() * k_dim * 2u64)]
+                let (ref_ids, ref_sc, _) = qwen4_model.eval_head_top16_scored(ctx, mut scratch, hw_full, xb, m_rows, .Some(msb_full.as_ref()), use_msb)?
+                assert cli.send_request(qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16, fl, m_rows, xb)
+                let (lo_ids, lo_sc, _) = qwen4_model.eval_head_top16_scored(ctx, mut scratch, hw_lo, xb, m_rows, .Some(msb_lo), use_msb)?
+                let .Some((hi_ids, hi_sc)) = cli.recv_picks(m_rows.to_u64() * 16u64) else { assert false; break }
+                let m_ids = Vec.filled<i32>(m_rows.to_u64() * 16u64, 0i32)
+                let m_sc = Vec.filled<f32>(m_rows.to_u64() * 16u64, 0.0f32)
+                qwen4_wire.merge_split_head_topk(
+                    m_rows.to_u64(), 16u64, lo_ids.view_of(), lo_sc.view_of(), hi_ids.view_of(), hi_sc.view_of(),
+                    half_n.to_i32(), mut m_ids.view_of_mut(), mut m_sc.view_of_mut(),
+                )
+                for i in 0u64..(m_rows.to_u64() * 16u64) {
+                    assert m_ids[i] == ref_ids[i] && m_sc[i].to_bits() == ref_sc[i].to_bits()
+                }
+            }
+        }
+
+        assert cli.calls == 10u64 && cli.fallbacks == 0u64
+        msb_full.free(); scratch.free(); ctx.destroy(); qwen4_safetensors.close_safetensors(move sf_full)
+    }
+}

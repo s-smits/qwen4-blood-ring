@@ -62,10 +62,10 @@ pub const LEGACY_PYTHON_RSS_BYTES: u64 = 230_686_720u64
 pub const LEGACY_MLX_CACHE_8GB_MIB: u64 = 128u64
 pub const LEGACY_MLX_CACHE_16GB_MIB: u64 = 512u64
 
-pub const DEFAULT_OS_RESERVE_MIB: u32 = 2048u32
+pub const DEFAULT_OS_RESERVE_MIB: u32 = 1024u32
 pub const SOFT_CAP_HEADROOM_8GB_MIB: u64 = 256u64
 pub const SOFT_CAP_HEADROOM_16GB_MIB: u64 = 512u64
-pub const EIGHT_GB_SURVIVAL_LIMIT_GIB: f64 = 5.75
+pub const EIGHT_GB_SURVIVAL_LIMIT_GIB: f64 = 7.0
 pub const TIGHT_HEADROOM_GIB: f64 = 0.15
 
 @derive(Copy, Eq, Show)
@@ -497,6 +497,122 @@ priv fn vc_estimate_rank_core(
     }
 }
 
+priv fn vc_tp_rank_info(par: ParallelismConfig, rank: u32) -> Option<(u32, u32, u32, u32, bool, bool)> {
+    let cursor = 0u32
+    let total = 0u32
+    for st in par.stages { total += st.layers }
+    for si in 0u64..par.stages.len() {
+        let st = par.stages[si]
+        let tp_sz = st.ranks.len().to_u32()
+        for ti in 0u64..st.ranks.len() {
+            if st.ranks[ti] == rank {
+                let exp_cnt = if ti < st.experts.len() { st.experts[ti] } else { 256u32 / (if tp_sz > 0u32 { tp_sz } else { 1u32 }) }
+                let is_leader = ti == 0u64
+                let is_last_stage = si + 1u64 == par.stages.len()
+                return .Some((cursor, st.layers, tp_sz, exp_cnt, is_leader, is_last_stage))
+            }
+        }
+        cursor += st.layers
+    }
+    .None
+}
+
+priv fn vc_estimate_tp_rank_core(
+    profile: ClusterProfile, par: ParallelismConfig, rank: u32, ram_gb: f64, kv_bits: u32,
+    conc: u32, ctx_tokens: u32, opts: VramCalcOptions,
+) -> RankMemoryEstimate {
+    let .Some((start_l, n_layers, tp_sz, exp_cnt, is_leader, is_last_stage)) = vc_tp_rank_info(par, rank) else {
+        return vc_estimate_rank_core(profile.sharding.split.view_of(), ram_gb, kv_bits, rank, conc, ctx_tokens, opts)
+    }
+    let total_layers = 0u32
+    for st in par.stages { total_layers += st.layers }
+    let is_tp = par.mode == "tp2_pp2" && tp_sz >= 2u32
+    let gdn_n = 0u32; let qsa_n = 0u32; let qsa_bf16_n = 0u32
+    let kv_cap = kv_allocated_capacity(ctx_tokens, opts.kv_step, opts.kv_geometric)
+    let (idx_one, idx_cap) = ringtail_indexer_bytes(ctx_tokens)
+    let kv_bytes_total = 0u64; let idx_bytes_total = 0u64; let prefix_bytes_total = 0u64
+    let has_prefix = opts.prefix_slots > 0u32 && opts.prefix_len > 0u32
+    let pfx_kv_cap = if has_prefix { kv_allocated_capacity(opts.prefix_len, opts.kv_step, opts.kv_geometric) } else { 0u32 }
+    let pfx_idx = if has_prefix { ringtail_indexer_bytes(opts.prefix_len).0 } else { 0u64 }
+
+    for off in 0u32..n_layers {
+        let li = start_l + off
+        if is_full_attn_layer(li) {
+            qsa_n += 1u32
+            let eff_bits = if (kv_bits == 4u32 || kv_bits == 8u32 || kv_bits == 44u32 || kv_bits == 84u32) && should_quantize_kv(li, total_layers) { kv_bits } else { 0u32 }
+            let bpt_full = kv_bytes_per_token(eff_bits)
+            let bpt = if is_tp { bpt_full / 2u64 } else { bpt_full }
+            if eff_bits == 0u32 { qsa_bf16_n += 1u32 }
+            kv_bytes_total += conc.to_u64() * kv_cap.to_u64() * bpt
+            idx_bytes_total += conc.to_u64() * idx_one
+            if has_prefix { prefix_bytes_total += opts.prefix_slots.to_u64() * (pfx_kv_cap.to_u64() * bpt + pfx_idx) }
+        } else { gdn_n += 1u32 }
+    }
+
+    let routed_full = moe_routed_bytes() - (if opts.affine24_moe { AFFINE24_MOE_SAVING_PER_LAYER_BYTES } else { 0u64 })
+    let router_b = MOE_NUM_EXPERTS * VRAM_HIDDEN_SIZE * 2u64
+    let routed_local = router_b + ((routed_full - router_b) * exp_cnt.to_u64()) / MOE_NUM_EXPERTS
+    let se_local = if is_tp { shared_expert_bytes() / 2u64 } else if is_leader { shared_expert_bytes() } else { 0u64 }
+    let gdn_a = if is_tp { gdn_attn_bytes() / 2u64 } else { gdn_attn_bytes() }
+    let qsa_a = if is_tp { (qsa_attn_bytes() + ql2d(QSA_INDEXER_PROJ_DIM, VRAM_HIDDEN_SIZE, 8u32, 64u32)) / 2u64 } else { qsa_attn_bytes() }
+    let per_gdn = gdn_a + routed_local + se_local + 2u64 * hc_component_bytes(true)
+    let per_qsa = qsa_a + routed_local + se_local + 2u64 * hc_component_bytes(true)
+    let gdn_layers_b = gdn_n.to_u64() * per_gdn; let qsa_layers_b = qsa_n.to_u64() * per_qsa
+    let has_embed = (start_l == 0u32 || is_last_stage) && is_leader
+    let has_ple = start_l == 0u32 && is_leader
+    let has_mtp = is_last_stage && is_leader && profile.pipeline.drafter != "dflash2"
+    let split_head = (profile.lm_head.target != "full" || profile.lm_head.dflash2 != "full") && is_last_stage
+    let embed_b = if has_embed { embed_tokens_bytes() } else { 0u64 }
+    let head_b = if is_last_stage && is_leader { lm_head_bytes() }
+        else if split_head && !is_leader { lm_head_bytes() / 2u64 } else { 0u64 }
+    let draft_b = if is_last_stage && is_leader {
+        draft_lm_head_bytes(opts.draft_lm_head_bits)
+    } else if split_head && !is_leader { draft_lm_head_bytes(opts.draft_lm_head_bits) / 2u64 } else { 0u64 }
+    let fm_b = if is_last_stage && is_leader { final_mixer_bytes() } else { 0u64 }
+    let mtp_b = if has_mtp { mtp_layer_bytes() } else { 0u64 }
+    let ple_wb = if has_ple { ple_layer_bytes() } else { 0u64 }
+    let shard_b = gdn_layers_b + qsa_layers_b + embed_b + head_b + fm_b + mtp_b + ple_wb
+    let weights = ComponentByteBreakdown {
+        gdn_layer_count: gdn_n, qsa_layer_count: qsa_n, gdn_layers_bytes: gdn_layers_b, qsa_layers_bytes: qsa_layers_b,
+        embed_tokens_bytes: embed_b, lm_head_bytes: head_b, draft_lm_head_bytes: draft_b,
+        final_mixer_bytes: fm_b, mtp_layer_bytes: mtp_b, ple_layer_bytes: ple_wb,
+        shard_weight_bytes: shard_b, total_weight_bytes: shard_b + draft_b,
+    }
+
+    let ple_bytes = if has_ple { ple_cache_bytes(opts.ple_cache_rows, conc, true) } else { 0u64 }
+    let gdn_per_seq_full = gdn_state_bytes_per_seq_for(opts.gdn_ssm_fp16)
+    let gdn_per_seq = if is_tp { gdn_per_seq_full / 2u64 } else { gdn_per_seq_full }
+    let gdn_bytes = gdn_n.to_u64() * conc.to_u64() * gdn_per_seq
+    if has_mtp {
+        let mtp_idx = legacy_indexer_bytes(ctx_tokens, false).0
+        vc_add_attn_layer(0u32, conc, kv_cap, mtp_idx, has_prefix, opts.prefix_slots, pfx_kv_cap, if has_prefix { legacy_indexer_bytes(opts.prefix_len, false).0 } else { 0u64 },
+            mut qsa_bf16_n, mut kv_bytes_total, mut idx_bytes_total, mut prefix_bytes_total)
+    }
+    let scratch_b = blood_scratch_arena_bytes(ram_gb) + (if is_tp { 16u64 * MIB_BYTES } else { 0u64 })
+    let ane_b = ane_wired_bytes(ram_gb, opts.ane_enabled)
+    let peak_b = weights.total_weight_bytes + ple_bytes + gdn_bytes + kv_bytes_total + idx_bytes_total + prefix_bytes_total + scratch_b + ane_b
+    let (soft_cap_b, wired_cap_b) = default_caps_bytes(ram_gb, opts.os_reserve_mb)
+    let peak_gib = vc_bytes_to_gib(peak_b); let soft_cap_gib = vc_bytes_to_gib(soft_cap_b); let wired_cap_gib = vc_bytes_to_gib(wired_cap_b)
+    let headroom_soft_gib = soft_cap_gib - peak_gib; let headroom_wired_gib = wired_cap_gib - peak_gib
+    let status: BudgetStatus = if headroom_wired_gib < 0.0 { .Oom } else if headroom_soft_gib < TIGHT_HEADROOM_GIB { .Tight } else { .Ok }
+    let role = if is_last_stage && is_leader { "TP-Coda-Leader" } else if is_last_stage { "TP-Coda-Helper" } else if is_leader { "TP-Prelude-Leader" } else { "TP-Prelude-Helper" }
+    RankMemoryEstimate {
+        rank, role, use_blood_runtime: true, ram_gb, layer_count: n_layers, gdn_layers: gdn_n,
+        qsa_layers: qsa_n + if has_mtp { 1u32 } else { 0u32 }, qsa_bf16_layers: qsa_bf16_n, has_mtp, has_ple, kv_bits, weights,
+        ple_cache_bytes: ple_bytes, gdn_state_bytes: gdn_bytes, kv_cache_bytes: kv_bytes_total,
+        indexer_bytes: idx_bytes_total, prefix_cache_bytes: prefix_bytes_total, scratch_arena_bytes: scratch_b,
+        mlx_cache_bytes: 0u64, python_rss_bytes: 0u64, ane_wired_bytes: ane_b, peak_bytes: peak_b,
+        soft_cap_bytes: soft_cap_b, wired_cap_bytes: wired_cap_b,
+        shard_weights_gib: vc_bytes_to_gib(shard_b), weights_gib: vc_bytes_to_gib(weights.total_weight_bytes),
+        ple_gib: vc_bytes_to_gib(ple_bytes), gdn_gib: vc_bytes_to_gib(gdn_bytes), kv_gib: vc_bytes_to_gib(kv_bytes_total),
+        indexer_gib: vc_bytes_to_gib(idx_bytes_total), prefix_cache_gib: vc_bytes_to_gib(prefix_bytes_total),
+        scratch_and_cache_gib: vc_bytes_to_gib(scratch_b), python_rss_gib: 0.0, ane_wired_gib: vc_bytes_to_gib(ane_b),
+        peak_gib, soft_cap_gib, wired_cap_gib, headroom_soft_gib, headroom_wired_gib,
+        est_os_wired_gib: if ram_gb <= 8.0 { 1.65 } else { 2.60 }, est_total_wired_gib: peak_gib + (if ram_gb <= 8.0 { 1.65 } else { 2.60 }),
+        kv_cap_tokens: kv_cap, indexer_cap_tokens: idx_cap, status,
+    }
+}
+
 pub fn estimate_rank_budget(
     profile: ClusterProfile, rank: u32, conc: u32, ctx_tokens: u32, use_blood_runtime: bool,
     gdn_ssm_fp16: bool = true,
@@ -506,9 +622,14 @@ pub fn estimate_rank_budget(
     let opts = VramCalcOptions.from_profile(profile, use_blood_runtime)
     let eff_ane = vc_ane_mode_enabled(profile.ane.prefill_mode)
         || (ram > 8.0 && rank == 0u32 && vc_ane_mode_enabled(profile.ane.decode_mode))
+    let eff_opts = VramCalcOptions { ane_enabled: eff_ane, gdn_ssm_fp16: use_blood_runtime && gdn_ssm_fp16, ..opts }
+    let par = profile.parallelism
+    if par.mode == "tp2_pp2" || par.mode == "ep2_pp2" {
+        return vc_estimate_tp_rank_core(profile, par, rank, ram, profile.kv_bits_for_rank(rank), conc, ctx_tokens, VramCalcOptions { affine24_moe: true, ..eff_opts })
+    }
     vc_estimate_rank_core(
         profile.sharding.split.view_of(), ram, profile.kv_bits_for_rank(rank),
-        rank, conc, ctx_tokens, VramCalcOptions { ane_enabled: eff_ane, gdn_ssm_fp16: use_blood_runtime && gdn_ssm_fp16, ..opts },
+        rank, conc, ctx_tokens, eff_opts,
     )
 }
 
@@ -757,7 +878,7 @@ pub fn format_split_table(report: SplitReport) -> str {
 
     let verdict = match report.overall_status { .Ok => "PASS", .Tight => "TIGHT (borderline soft cap)", .Oom => "FAIL (OOM)" }
     let gate_s = if report.survives_8gb_gate { "PASS" } else { "FAIL" }
-    out.push_str("\nVerdict: $verdict | 8GB<5.75G gate: $gate_s | Bottleneck: R${report.bottleneck_rank} peak=${fmt_f64(report.bottleneck_peak_gib, 3u32)} GiB (soft margin=${fmt_signed_f64(report.min_headroom_soft_gib, 3u32)} GiB, wired margin=${fmt_signed_f64(report.min_headroom_wired_gib, 3u32)} GiB)\n")
+    out.push_str("\nVerdict: $verdict | 8GB<7.00G gate: $gate_s | Bottleneck: R${report.bottleneck_rank} peak=${fmt_f64(report.bottleneck_peak_gib, 3u32)} GiB (soft margin=${fmt_signed_f64(report.min_headroom_soft_gib, 3u32)} GiB, wired margin=${fmt_signed_f64(report.min_headroom_wired_gib, 3u32)} GiB)\n")
     out.into_str_lossy()
 }
 

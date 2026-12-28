@@ -219,8 +219,12 @@ static inline void gdn_save_compact_proj_step(
     const device uint4* src_qkv = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride);
     device uint4* dst_row = reinterpret_cast<device uint4*>(saved_proj_row + size_t(t) * size_t(kGdnCompactProjDim));
     dst_row[qkv_u4_off] = src_qkv[qkv_u4_off];
-    if (hv == 0u && lane < 8u) {
-        dst_row[1024u + lane] = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride + size_t(kGdnBOff))[lane];
+    constexpr uint QKV_VEC = kGdnC / 8u;
+    constexpr uint BA_VEC  = (2u * kGdnHV) / 8u;
+    static_assert(kGdnC == kGdnHV * 32u * 8u && kGdnHV % 4u == 0u && BA_VEC <= 32u,
+                  "one SIMD per value head, vector-aligned BA tail");
+    if (hv == 0u && lane < BA_VEC) {
+        dst_row[QKV_VEC + lane] = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride + size_t(kGdnBOff))[lane];
     }
 }
 

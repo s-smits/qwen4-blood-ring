@@ -1,6 +1,8 @@
 namespace qwen4_cli
 
-// Pure-Blood Qwen4-35B-A3B checkpoint sharder (`qwen4-blood shard --src <dir> --out <dir>`).
+// Pure-Blood Qwen4-35B-A3B checkpoint sharder & resharder (`qwen4-blood shard --src <dir> --out <dir>`).
+// Supports PP=4 (Topology F/A), TP=2 x PP=2, EP=2 x PP=2, Split lm_head upper extraction,
+// and direct resharding from existing rank{0..3}_weights.safetensors (preserving affine24 losslessly).
 
 priv const SHARD_NUM_LAYERS: u32 = 40u32
 
@@ -13,9 +15,25 @@ pub struct ShardOpts {
 priv struct StageSpec {
     topology: str, prelude: Vec<u32>, coda: Vec<u32>, layers: Vec<u32>,
     has_embed: bool, has_head: bool, has_mtp: bool, has_ple: bool,
+    parallelism: str = "pp4", stage_index: u32 = 0u32, tp_ranks: Vec<u32> = [],
+    rank_part: u32 = 0u32, tp_size: u32 = 1u32, leader_rank: u32 = 0u32,
+    expert_lo: u32 = 0u32, expert_hi: u32 = 256u32, owns_shared_expert: bool = true,
+    gdn_hk: u32 = 0u32, gdn_hv: u32 = 0u32, qsa_hq: u32 = 0u32, qsa_hkv: u32 = 0u32,
 }
 
-priv struct ShardEntry { key: str, src_file: str, data_offset: u64, byte_len: u64, dtype: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4] }
+@derive(Copy, Eq, Show)
+priv enum SliceOp {
+    CopyFull,
+    RowSlice { start_row: u64, count_rows: u64 },
+    RowSpans3 { s0: u64, c0: u64, s1: u64, c1: u64, s2: u64, c2: u64 },
+    ColSlice { start_col: u64, count_cols: u64 },
+    Affine24Slice { start_e: u64, count_e: u64 },
+}
+
+priv struct ShardEntry {
+    key: str, src_path: str, data_offset: u64, src_byte_len: u64, out_byte_len: u64,
+    dtype: qwen4_safetensors.DType, ndim: u8, src_shape: [u64; 4], out_shape: [u64; 4], op: SliceOp,
+}
 
 priv fn sh_range(start: u32, count: u32) -> Vec<u32> {
     let out = Vec.with_capacity<u32>(count.to_u64())
@@ -24,6 +42,16 @@ priv fn sh_range(start: u32, count: u32) -> Vec<u32> {
 }
 
 priv fn sh_contains(xs: [u32], val: u32) -> bool { for x in xs { if x == val { return true } }; false }
+
+priv fn sh_dtype_bytes(dt: qwen4_safetensors.DType) -> u64 {
+    match dt { .BF16 | .F16 => 2u64, .F32 | .U32 | .I32 => 4u64, .I64 => 8u64, .U8 | .I8 => 1u64 }
+}
+
+priv fn sh_row_bytes(dt: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4]) -> u64 {
+    let elems = 1u64
+    for d in 1u64..ndim.to_u64() { elems *= shape[d] }
+    elems * sh_dtype_bytes(dt)
+}
 
 priv fn sh_build_stage_specs(topology: str, custom_split: str) -> Vec<StageSpec> fails { CliError } {
     let is_a = topology == "a" || topology == "A"
@@ -49,11 +77,75 @@ priv fn sh_build_stage_specs(topology: str, custom_split: str) -> Vec<StageSpec>
     ]
 }
 
+/// Builds per-rank `StageSpec`s from a declarative `ParallelismConfig` (`tp2_pp2`, `ep2_pp2`, or `pp4`).
+priv fn sh_build_parallel_specs(par: qwen4_config.ParallelismConfig, mc: qwen4_safetensors.ModelTextConfig) -> Vec<StageSpec> fails { CliError } {
+    let is_tp = par.mode == "tp2_pp2"
+    let is_ep = par.mode == "ep2_pp2"
+    if !is_tp && !is_ep && par.mode != "pp4" {
+        fail CliError.InvalidValue { flag: "--config", detail: "unsupported parallelism.mode '${par.mode}'" }
+    }
+    let specs: Vec<StageSpec> = [
+        StageSpec { topology: "F", prelude: [], coda: [], layers: [], has_embed: true, has_head: true, has_mtp: true, has_ple: false },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: [], has_embed: true, has_head: false, has_mtp: false, has_ple: true },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: [], has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+        StageSpec { topology: "F", prelude: [], coda: [], layers: [], has_embed: false, has_head: false, has_mtp: false, has_ple: false },
+    ]
+    let cur_l = 0u32
+    for si in 0u64..par.stages.len() {
+        let st = par.stages[si]
+        let stage_layers = sh_range(cur_l, st.layers)
+        cur_l += st.layers
+        let tp_sz = st.ranks.len().to_u32()
+        let leader = if !st.ranks.is_empty() { st.ranks[0u64] } else { 0u32 }
+        let exp_lo = 0u32
+        for pi in 0u64..st.ranks.len() {
+            let r = st.ranks[pi]
+            if r >= 4u32 { fail CliError.InvalidValue { flag: "--config", detail: "rank $r out of range in parallelism.stages[$si]" } }
+            let e_cnt: u32 = if !st.experts.is_empty() && pi < st.experts.len() { st.experts[pi] }
+                else if tp_sz == 2u32 { if pi == 0u64 { mc.num_experts / 2u32 } else { mc.num_experts - mc.num_experts / 2u32 } }
+                else { mc.num_experts }
+            let exp_hi = exp_lo + e_cnt
+            let is_leader = pi == 0u64
+            let is_r0 = r == 0u32
+            let is_r1 = r == 1u32
+            let coda_v: Vec<u32> = if is_r0 { stage_layers.clone() } else { [] }
+            let lay_v: Vec<u32> = if is_r0 { [] } else { stage_layers.clone() }
+            specs[r.to_u64()] = StageSpec {
+                topology: "F", prelude: [], coda: move coda_v, layers: move lay_v,
+                has_embed: is_r0 || is_r1, has_head: is_r0, has_mtp: is_r0, has_ple: is_r1,
+                parallelism: par.mode.clone(), stage_index: si.to_u32(), tp_ranks: st.ranks.clone(),
+                rank_part: pi.to_u32(), tp_size: tp_sz, leader_rank: leader,
+                expert_lo: exp_lo, expert_hi: exp_hi, owns_shared_expert: is_leader || is_tp,
+                gdn_hk: if is_tp { mc.linear_num_key_heads / 2u32 } else { mc.linear_num_key_heads },
+                gdn_hv: if is_tp { mc.linear_num_value_heads / 2u32 } else { mc.linear_num_value_heads },
+                qsa_hq: if is_tp { mc.num_attention_heads / 2u32 } else { mc.num_attention_heads },
+                qsa_hkv: if is_tp { mc.num_key_value_heads / 2u32 } else { mc.num_key_value_heads },
+            }
+            exp_lo = exp_hi
+        }
+    }
+    if cur_l != mc.num_hidden_layers {
+        fail CliError.InvalidValue { flag: "--config", detail: "parallelism.stages sum $cur_l != num_hidden_layers ${mc.num_hidden_layers}" }
+    }
+    move specs
+}
+
 priv fn sh_extract_layer_idx(key: str) -> Option<u32> {
     let idx = try { key.find(".layers.")? } catch { NotFound => return .None }
     let start = idx + 8u64; let bs: [u8] = key; let pos = start
     while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 { pos += 1u64 }
     if pos == start { .None } else { .Some((try_parse_u64_opt(slice_owned_str(key, start, pos)) ?? return .None).to_u32()) }
+}
+
+priv fn sh_layer_suffix(key: str) -> str {
+    let idx = try { key.find(".layers.")? } catch { NotFound => return "" }
+    let bs: [u8] = key; let pos = idx + 8u64
+    while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 { pos += 1u64 }
+    if pos < bs.len() && bs[pos] == '.' { slice_owned_str(key, pos + 1u64, bs.len()) } else { "" }
+}
+
+priv fn sh_spec_owns_layer(spec: StageSpec, li: u32) -> bool {
+    sh_contains(spec.prelude.view_of(), li) || sh_contains(spec.coda.view_of(), li) || sh_contains(spec.layers.view_of(), li)
 }
 
 /// Returns bucket indices: `0..=3` for `rank0..rank3`, `4` for `ple`.
@@ -62,12 +154,153 @@ priv fn sh_classify_tensor(key: str, specs: [StageSpec]) -> Vec<u64> fails { Cli
     if (try key.find(".ngram_embedding.")).is_ok() { return [4u64] }
     if key.starts_with("mtp.") { return [0u64] }
     if sh_extract_layer_idx(key) is .Some(li) {
-        if sh_contains(specs[0u64].prelude.view_of(), li) || sh_contains(specs[0u64].coda.view_of(), li) { return [0u64] }
-        for r in 1u64..4u64 { if sh_contains(specs[r].layers.view_of(), li) { return [r] } }
-        fail CliError.InvalidValue { flag: "src", detail: "unassigned layer $li for $key" }
+        let out: Vec<u64> = []
+        for r in 0u64..specs.len() { if sh_spec_owns_layer(specs[r], li) { out.push(r) } }
+        if out.is_empty() { fail CliError.InvalidValue { flag: "src", detail: "unassigned layer $li for $key" } }
+        return move out
     }
-    if key.starts_with("language_model.model.embed_tokens.") { return if specs[1u64].has_embed { [0u64, 1u64] } else { [0u64] } }
+    if key.starts_with("language_model.model.embed_tokens.") {
+        let out: Vec<u64> = []
+        for r in 0u64..specs.len() { if specs[r].has_embed { out.push(r) } }
+        return move out
+    }
     if key.starts_with("language_model.") { [0u64] } else { [] }
+}
+
+priv fn sh_make_entry(
+    key: str, src_path: str, data_offset: u64, byte_len: u64,
+    dtype: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4], op: SliceOp,
+) -> ShardEntry fails { CliError } {
+    let out_shape = shape
+    let out_len = byte_len
+    match op {
+        .CopyFull => {},
+        .RowSlice { start_row, count_rows } => {
+            if ndim == 0u8 || start_row + count_rows > shape[0u64] {
+                fail CliError.InvalidValue { flag: "shard", detail: "RowSlice [$start_row..+$count_rows] OOB for $key (dim0=${shape[0u64]})" }
+            }
+            out_shape[0u64] = count_rows
+            out_len = count_rows * sh_row_bytes(dtype, ndim, shape)
+        },
+        .RowSpans3 { s0, c0, s1, c1, s2, c2 } => {
+            if ndim == 0u8 || s0 + c0 > shape[0u64] || s1 + c1 > shape[0u64] || s2 + c2 > shape[0u64] {
+                fail CliError.InvalidValue { flag: "shard", detail: "RowSpans3 OOB for $key (dim0=${shape[0u64]})" }
+            }
+            let total_rows = c0 + c1 + c2
+            out_shape[0u64] = total_rows
+            out_len = total_rows * sh_row_bytes(dtype, ndim, shape)
+        },
+        .ColSlice { start_col, count_cols } => {
+            if ndim != 2u8 || start_col + count_cols > shape[1u64] {
+                fail CliError.InvalidValue { flag: "shard", detail: "ColSlice [$start_col..+$count_cols] OOB for $key (ndim=$ndim dim1=${shape[1u64]})" }
+            }
+            out_shape[1u64] = count_cols
+            out_len = shape[0u64] * count_cols * sh_dtype_bytes(dtype)
+        },
+        .Affine24Slice { start_e, count_e } => {
+            if ndim != 4u8 || shape[3u64] != 3u64 || start_e + count_e > shape[0u64] {
+                fail CliError.InvalidValue { flag: "shard", detail: "Affine24Slice [$start_e..+$count_e] OOB for $key" }
+            }
+            out_shape[0u64] = count_e
+            out_len = count_e * shape[1u64] * shape[2u64] * 3u64
+        },
+    }
+    ShardEntry {
+        key: key.clone(), src_path: src_path.clone(), data_offset, src_byte_len: byte_len, out_byte_len: out_len,
+        dtype, ndim, src_shape: shape, out_shape, op,
+    }
+}
+
+/// Computes the exact slice operation for a layer tensor on `spec` (returning `.None` if omitted on this rank).
+priv fn sh_plan_layer_slice(
+    key: str, ti: view qwen4_safetensors.TensorInfo, spec: StageSpec, mc: qwen4_safetensors.ModelTextConfig,
+) -> Option<SliceOp> fails { CliError } {
+    let sfx = sh_layer_suffix(key)
+    if sfx.starts_with("ple.") { return if spec.has_ple { .Some(.CopyFull) } else { .None } }
+    if spec.tp_size <= 1u32 { return .Some(.CopyFull) }
+    if sfx.starts_with("mlp.shared_expert_gate.") {
+        return if spec.owns_shared_expert { .Some(.CopyFull) } else { .None }
+    }
+    if sfx.starts_with("mlp.shared_expert.") {
+        if !spec.owns_shared_expert { return .None }
+        if spec.parallelism != "tp2_pp2" { return .Some(.CopyFull) }
+        let p = spec.rank_part.to_u64()
+        if sfx.starts_with("mlp.shared_expert.gate_proj.") || sfx.starts_with("mlp.shared_expert.up_proj.") {
+            if ti.shape[0u64] % 2u64 != 0u64 {
+                fail CliError.InvalidValue { flag: "shard", detail: "$key rows=${ti.shape[0u64]} not divisible by 2" }
+            }
+            let hr = ti.shape[0u64] / 2u64
+            return .Some(.RowSlice { start_row: p * hr, count_rows: hr })
+        }
+        if sfx.starts_with("mlp.shared_expert.down_proj.") {
+            if ti.ndim != 2u8 || ti.shape[1u64] % 2u64 != 0u64 {
+                fail CliError.InvalidValue { flag: "shard", detail: "$key cols=${ti.shape[1u64]} not divisible by 2" }
+            }
+            let hc = ti.shape[1u64] / 2u64
+            return .Some(.ColSlice { start_col: p * hc, count_cols: hc })
+        }
+        return .Some(.CopyFull)
+    }
+    if sfx.starts_with("mlp.switch_mlp.") {
+        let start_e = spec.expert_lo.to_u64()
+        let count_e = (spec.expert_hi - spec.expert_lo).to_u64()
+        if sfx.ends_with(".affine24") { return .Some(.Affine24Slice { start_e, count_e }) }
+        return .Some(.RowSlice { start_row: start_e, count_rows: count_e })
+    }
+    if spec.parallelism != "tp2_pp2" { return .Some(.CopyFull) }
+    let p = spec.rank_part.to_u64()
+    if sfx.starts_with("linear_attn.") {
+        let hk = mc.linear_num_key_heads.to_u64()
+        let hv = mc.linear_num_value_heads.to_u64()
+        let dk = mc.linear_key_head_dim.to_u64()
+        let dv = mc.linear_value_head_dim.to_u64()
+        if hk % 2u64 != 0u64 || hv % 2u64 != 0u64 {
+            fail CliError.InvalidValue { flag: "shard", detail: "GDN heads (hk=$hk, hv=$hv) must be even for TP=2" }
+        }
+        let qk_span = hk * dk; let qk_half = (hk / 2u64) * dk; let v_half = (hv / 2u64) * dv
+        if sfx.starts_with("linear_attn.in_proj_qkv.") || sfx == "linear_attn.conv1d.weight" {
+            return .Some(.RowSpans3 {
+                s0: p * qk_half, c0: qk_half,
+                s1: qk_span + p * qk_half, c1: qk_half,
+                s2: 2u64 * qk_span + p * v_half, c2: v_half,
+            })
+        }
+        if sfx.starts_with("linear_attn.in_proj_z.") {
+            return .Some(.RowSlice { start_row: p * v_half, count_rows: v_half })
+        }
+        if sfx.starts_with("linear_attn.in_proj_b.") || sfx.starts_with("linear_attn.in_proj_a.")
+            || sfx == "linear_attn.A_log" || sfx == "linear_attn.dt_bias"
+        {
+            let hv_half = hv / 2u64
+            return .Some(.RowSlice { start_row: p * hv_half, count_rows: hv_half })
+        }
+        if sfx.starts_with("linear_attn.out_proj.") {
+            if ti.ndim != 2u8 || ti.shape[1u64] % 2u64 != 0u64 {
+                fail CliError.InvalidValue { flag: "shard", detail: "$key cols=${ti.shape[1u64]} not divisible by 2" }
+            }
+            let hc = ti.shape[1u64] / 2u64
+            return .Some(.ColSlice { start_col: p * hc, count_cols: hc })
+        }
+        return .Some(.CopyFull)
+    }
+    if sfx.starts_with("self_attn.") {
+        if sfx.starts_with("self_attn.q_proj.") || sfx.starts_with("self_attn.k_proj.") || sfx.starts_with("self_attn.v_proj.") {
+            if ti.shape[0u64] % 2u64 != 0u64 {
+                fail CliError.InvalidValue { flag: "shard", detail: "$key rows=${ti.shape[0u64]} not divisible by 2" }
+            }
+            let hr = ti.shape[0u64] / 2u64
+            return .Some(.RowSlice { start_row: p * hr, count_rows: hr })
+        }
+        if sfx.starts_with("self_attn.o_proj.") {
+            if ti.ndim != 2u8 || ti.shape[1u64] % 2u64 != 0u64 {
+                fail CliError.InvalidValue { flag: "shard", detail: "$key cols=${ti.shape[1u64]} not divisible by 2" }
+            }
+            let hc = ti.shape[1u64] / 2u64
+            return .Some(.ColSlice { start_col: p * hc, count_cols: hc })
+        }
+        return .Some(.CopyFull)
+    }
+    .Some(.CopyFull)
 }
 
 priv fn sh_f16_to_f32(bits: u16) -> f32 {
@@ -80,15 +313,65 @@ priv fn sh_f16_to_f32(bits: u16) -> f32 {
     if exp == 31u32 { std.f32.from_bits(sign | 0x7F80_0000u32 | (mant << 13u32)) } else { std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32)) }
 }
 
-priv fn sh_write_safetensors_stream(out_path: str, entries: [ShardEntry], src_dir: str) -> u64
+priv fn sh_write_entry_payload(
+    af: std.sys.AtomicFile, out_path: str, base_ptr: std.ffi.Ptr<u8>, e: ShardEntry, mut copy_buf: [u8],
+) needs { std.Unsafe, std.sys.Fs } fails { CliError } {
+    match e.op {
+        .CopyFull => st_af_copy_mmap(af, out_path, base_ptr, e.data_offset, e.out_byte_len, mut copy_buf)?,
+        .RowSlice { start_row, count_rows } => {
+            let rb = sh_row_bytes(e.dtype, e.ndim, e.src_shape)
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + start_row * rb, count_rows * rb, mut copy_buf)?
+        },
+        .RowSpans3 { s0, c0, s1, c1, s2, c2 } => {
+            let rb = sh_row_bytes(e.dtype, e.ndim, e.src_shape)
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + s0 * rb, c0 * rb, mut copy_buf)?
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + s1 * rb, c1 * rb, mut copy_buf)?
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + s2 * rb, c2 * rb, mut copy_buf)?
+        },
+        .ColSlice { start_col, count_cols } => {
+            let eb = sh_dtype_bytes(e.dtype)
+            let src_rb = e.src_shape[1u64] * eb
+            let col_off = start_col * eb
+            let out_rb = count_cols * eb
+            let fill = 0u64
+            for r in 0u64..e.src_shape[0u64] {
+                if fill + out_rb > copy_buf.len() {
+                    if fill > 0u64 { st_af_write(af, out_path, copy_buf[0u64..fill])?; fill = 0u64 }
+                }
+                if out_rb > copy_buf.len() {
+                    st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + r * src_rb + col_off, out_rb, mut copy_buf)?
+                } else {
+                    let src_pos = e.data_offset + r * src_rb + col_off
+                    for k in 0u64..out_rb { copy_buf[fill + k] = base_ptr.read_at(src_pos + k) }
+                    fill += out_rb
+                }
+            }
+            if fill > 0u64 { st_af_write(af, out_path, copy_buf[0u64..fill])? }
+        },
+        .Affine24Slice { start_e, count_e } => {
+            let per_e = e.src_shape[1u64] * e.src_shape[2u64]
+            let total_elems = e.src_shape[0u64] * per_e
+            // Plane 0: u16 scale words (2 bytes/elem), Plane 1: u8 bias-low bytes (1 byte/elem).
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + start_e * per_e * 2u64, count_e * per_e * 2u64, mut copy_buf)?
+            st_af_copy_mmap(af, out_path, base_ptr, e.data_offset + total_elems * 2u64 + start_e * per_e, count_e * per_e, mut copy_buf)?
+        },
+    }
+}
+
+priv fn sh_write_safetensors_stream(out_path: str, entries: [ShardEntry], metadata_json: str = "") -> u64
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError }
 {
-    let hdr = std.bytes.Bytes.with_capacity(entries.len() * 96u64 + 128u64); hdr.push_byte('{')
+    let hdr = std.bytes.Bytes.with_capacity(entries.len() * 96u64 + 256u64); hdr.push_byte('{')
+    let first = true
+    if !metadata_json.is_empty() {
+        hdr.push_str("\"__metadata__\":$metadata_json")
+        first = false
+    }
     let cursor = 0u64
     for i in 0u64..entries.len() {
         let e = entries[i]
-        st_push_hdr_entry(mut hdr, i == 0u64, e.key, e.dtype, e.ndim, e.shape, cursor, cursor + e.byte_len)
-        cursor += e.byte_len
+        st_push_hdr_entry(mut hdr, first && i == 0u64, e.key, e.dtype, e.ndim, e.out_shape, cursor, cursor + e.out_byte_len)
+        cursor += e.out_byte_len
     }
     st_finish_hdr(mut hdr)
     let af = st_af_open(out_path)?; let copy_buf = Vec.filled<u8>(4_194_304u64, 0u8)
@@ -96,11 +379,11 @@ priv fn sh_write_safetensors_stream(out_path: str, entries: [ShardEntry], src_di
         st_af_write_hdr(af, out_path, hdr.view_of())?
         let i = 0u64
         while i < entries.len() {
-            let fn_cur = entries[i].src_file.clone()
-            let sf = st_open_sf(std.path.join(src_dir, fn_cur))?; defer qwen4_safetensors.close_safetensors(sf)
+            let p_cur = entries[i].src_path.clone()
+            let sf = st_open_sf(p_cur.clone())?; defer qwen4_safetensors.close_safetensors(sf)
             let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
-            while i < entries.len() && entries[i].src_file == fn_cur {
-                st_af_copy_mmap(af, out_path, base_ptr, entries[i].data_offset, entries[i].byte_len, mut copy_buf)?; i += 1u64
+            while i < entries.len() && entries[i].src_path == p_cur {
+                sh_write_entry_payload(af, out_path, base_ptr, entries[i], mut copy_buf)?; i += 1u64
             }
         }
     }
@@ -118,7 +401,50 @@ priv fn sh_format_manifest_json(rank: u64, spec: StageSpec, ones_centered: bool,
     let mid = if rank == 0u64 {
         ",\n  \"prelude\": ${sh_u32_json(spec.prelude.view_of())},\n  \"coda\": ${sh_u32_json(spec.coda.view_of())},\n  \"has_head\": ${spec.has_head},\n  \"has_mtp\": ${spec.has_mtp}"
     } else { ",\n  \"layers\": ${sh_u32_json(spec.layers.view_of())}" }
-    "{\n  \"rank\": $rank,\n  \"rmsnorm_ones_centered\": $ones_centered,\n  \"hc_norm_median\": ${fmt_f64(hc_med, 4u32)},\n  \"topology\": \"${spec.topology}\"$mid,\n  \"has_embed\": ${spec.has_embed},\n  \"has_ple\": ${spec.has_ple}\n}\n"
+    let tp_tail = if spec.tp_size > 1u32 {
+        ",\n  \"parallelism\": \"${spec.parallelism}\",\n  \"stage_index\": ${spec.stage_index},\n  \"tp_ranks\": ${sh_u32_json(spec.tp_ranks.view_of())},\n  \"rank_part\": ${spec.rank_part},\n  \"tp_size\": ${spec.tp_size},\n  \"leader_rank\": ${spec.leader_rank},\n  \"expert_range\": [${spec.expert_lo},${spec.expert_hi}],\n  \"owns_shared_expert\": ${spec.owns_shared_expert},\n  \"gdn_hk\": ${spec.gdn_hk},\n  \"gdn_hv\": ${spec.gdn_hv},\n  \"qsa_hq\": ${spec.qsa_hq},\n  \"qsa_hkv\": ${spec.qsa_hkv}"
+    } else { "" }
+    "{\n  \"rank\": $rank,\n  \"rmsnorm_ones_centered\": $ones_centered,\n  \"hc_norm_median\": ${fmt_f64(hc_med, 4u32)},\n  \"topology\": \"${spec.topology}\"$mid,\n  \"has_embed\": ${spec.has_embed},\n  \"has_ple\": ${spec.has_ple}$tp_tail\n}\n"
+}
+
+/// Discovers source safetensors paths and the metadata directory (`config.json`, tokenizer, etc.).
+/// Supports both HF checkpoints (`model.safetensors.index.json`) and existing PP=4 stage directories.
+priv fn sh_discover_sources(src_dir: str) -> (Vec<str>, str) needs { std.sys.Fs } fails { CliError } {
+    let idx_path = std.path.join(src_dir, "model.safetensors.index.json")
+    if path_exists(idx_path) {
+        let idx_txt = st_read_text(idx_path)?
+        let file_set = Set.new<str>(); let src_paths: Vec<str> = []
+        let _ = try {
+            let wm = std.json.Cursor.new(idx_txt).field("weight_map")?
+            while wm.next_field()? is .Some(fld) {
+                let fn_s = fld.value.as_str()?.clone()
+                if fn_s != "ple_ngram.safetensors" && !file_set.contains(fn_s) {
+                    let _ = file_set.insert(fn_s.clone())
+                    src_paths.push(std.path.join(src_dir, fn_s))
+                }
+            }
+        } catch { std.json.Bad { .. } => fail CliError.IoFailed { path: idx_path.clone(), detail: "failed to parse weight_map JSON" } }
+        if !src_paths.is_empty() {
+            src_paths.sort_by { a, b => a.cmp(b) }
+            return (move src_paths, src_dir.clone())
+        }
+    }
+    let stage_paths: Vec<str> = []
+    for r in 0u32..4u32 {
+        let cand_a = std.path.join(src_dir, "rank${r}_weights.safetensors")
+        let cand_b = std.path.join(std.path.join(src_dir, "stage-$r"), "rank${r}_weights.safetensors")
+        let cand_c = std.path.join(std.path.join(src_dir, "weights"), "rank${r}_weights.safetensors")
+        if path_exists(cand_a) { stage_paths.push(move cand_a) }
+        else if path_exists(cand_b) { stage_paths.push(move cand_b) }
+        else if path_exists(cand_c) { stage_paths.push(move cand_c) }
+    }
+    if stage_paths.is_empty() {
+        fail CliError.IoFailed { path: src_dir.clone(), detail: "no model.safetensors.index.json or rank{0..3}_weights.safetensors found" }
+    }
+    let meta_dir = if path_exists(std.path.join(src_dir, "config.json")) { src_dir.clone() }
+        else if path_exists(std.path.join(std.path.join(src_dir, "stage-0"), "config.json")) { std.path.join(src_dir, "stage-0") }
+        else { std.path.join(src_dir, "weights") }
+    (move stage_paths, move meta_dir)
 }
 
 pub fn parse_shard_args(args: [str]) -> ShardOpts fails { CliError } {
@@ -137,37 +463,47 @@ pub fn parse_shard_args(args: [str]) -> ShardOpts fails { CliError } {
         else { fail CliError.UnknownFlag { flag: fl.clone() } }
         i += 1u64
     }
-    if opts.src.is_empty() || opts.out.is_empty() { fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood shard --src <hf-dir> --out <shards-dir>" } }
+    if opts.src.is_empty() || opts.out.is_empty() { fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood shard --src <hf-or-stages-dir> --out <shards-dir> [--config <cfg.json>]" } }
     move opts
 }
 
 pub fn run_shard_cmd(opts: ShardOpts) -> u8
     needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env, qwen4_safetensors.SafetensorsSys } fails { CliError }
 {
-    let topo = opts.topology.clone(); let split = opts.custom_split.clone()
-    if !opts.profile.is_empty() || !opts.config_path.is_empty() {
-        let cfg = resolve_profile(CommonOpts { profile: if opts.profile.is_empty() { "wifi" } else { opts.profile.clone() }, config_path: opts.config_path.clone() })?
-        if topo.is_empty() { topo = cfg.topology.clone() }; if split.is_empty() { split = cfg.sharding.custom_split.clone() }
-        out_line("Loaded profile '${cfg.profile}': topology=$topo split=$split")
-    }
-    let specs = sh_build_stage_specs(topo, split)?
-    let idx_path = std.path.join(opts.src, "model.safetensors.index.json")
-    let idx_txt = st_read_text(idx_path)?
-    let file_set = Set.new<str>(); let src_files: Vec<str> = []
-    let _ = try {
-        let wm = std.json.Cursor.new(idx_txt).field("weight_map")?
-        while wm.next_field()? is .Some(fld) {
-            let fn_s = fld.value.as_str()?.clone()
-            if !file_set.contains(fn_s) { let _ = file_set.insert(fn_s.clone()); src_files.push(move fn_s) }
-        }
-    } catch { std.json.Bad { .. } => fail CliError.IoFailed { path: idx_path.clone(), detail: "failed to parse weight_map JSON" } }
+    let (src_paths, meta_dir) = sh_discover_sources(opts.src)?
+    let cfg_path = std.path.join(meta_dir, "config.json")
+    let mc = try { qwen4_safetensors.load_model_config(cfg_path)? }
+        catch { e => fail CliError.IoFailed { path: cfg_path.clone(), detail: "load_model_config: ${std.text.show(e)}" } }
 
-    let buckets: Vec<Vec<ShardEntry>> = [[], [], [], [], []]; let hc_means: Vec<f64> = []; let skipped_vision = 0u64
-    src_files.sort_by { a, b => a.cmp(b) }
-    for fn_cur in src_files {
-        let sf = st_open_sf(std.path.join(opts.src, fn_cur))?; defer qwen4_safetensors.close_safetensors(sf)
+    let topo = opts.topology.clone(); let split = opts.custom_split.clone()
+    let emit_upper_head = false
+    let specs: Vec<StageSpec> = if !opts.profile.is_empty() || !opts.config_path.is_empty() {
+        let cfg = resolve_profile(CommonOpts { profile: if opts.profile.is_empty() { "usb4_2x2" } else { opts.profile.clone() }, config_path: opts.config_path.clone() })?
+        emit_upper_head = cfg.lm_head.target == "split_r0_r3" || cfg.lm_head.dflash2 == "split_r0_r3"
+        if !cfg.parallelism.stages.is_empty() {
+            out_line("Loaded profile '${cfg.profile}': parallelism=${cfg.parallelism.mode} stages=${cfg.parallelism.stages.len()} split_head=$emit_upper_head")
+            sh_build_parallel_specs(cfg.parallelism, mc)?
+        } else {
+            if topo.is_empty() { topo = cfg.topology.clone() }; if split.is_empty() { split = cfg.sharding.custom_split.clone() }
+            out_line("Loaded profile '${cfg.profile}': topology=$topo split=$split")
+            sh_build_stage_specs(topo, split)?
+        }
+    } else {
+        sh_build_stage_specs(topo, split)?
+    }
+
+    // Buckets: 0..3 = rank0..rank3, 4 = ple_ngram, 5 = lm_head_upper (for R3 split head)
+    let buckets: Vec<Vec<ShardEntry>> = [[], [], [], [], [], []]
+    let seen_keys = Set.new<str>(); let hc_means: Vec<f64> = []; let skipped_vision = 0u64
+    let vocab_half = mc.vocab_size.to_u64() / 2u64
+    let vocab_upper = mc.vocab_size.to_u64() - vocab_half
+
+    for spath in src_paths {
+        let sf = st_open_sf(spath.clone())?; defer qwen4_safetensors.close_safetensors(sf)
         for key in sf.tensors.keys_view() {
+            if seen_keys.contains(key) { continue }
             let .Some(ti) = sf.tensors.get_view(key) else { continue }
+            let _ = seen_keys.insert(key.clone())
             if key.ends_with(".attn_hyper_connection.hc_norm.weight") {
                 let n = match ti.dtype { .BF16 | .F16 => ti.byte_len / 2u64, .F32 => ti.byte_len / 4u64, _ => 0u64 }
                 if n > 0u64 {
@@ -177,9 +513,24 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
                     hc_means.push(sum / n.to_f64())
                 }
             }
+            if emit_upper_head && key.starts_with("language_model.lm_head.") {
+                buckets[5u64].push(sh_make_entry(
+                    key.clone(), spath.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape,
+                    .RowSlice { start_row: vocab_half, count_rows: vocab_upper },
+                )?)
+            }
             let targets = sh_classify_tensor(key, specs.view_of())?
             if targets.is_empty() { skipped_vision += 1u64; continue }
-            for b in targets { buckets[b].push(ShardEntry { key: key.clone(), src_file: fn_cur.clone(), data_offset: ti.data_offset, byte_len: ti.byte_len, dtype: ti.dtype, ndim: ti.ndim, shape: ti.shape }) }
+            let is_layer = !key.starts_with("mtp.") && sh_extract_layer_idx(key).is_some()
+            for b in targets {
+                if b < 4u64 && is_layer {
+                    if sh_plan_layer_slice(key, ti, specs[b], mc)? is .Some(op) {
+                        buckets[b].push(sh_make_entry(key.clone(), spath.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape, op)?)
+                    }
+                } else {
+                    buckets[b].push(sh_make_entry(key.clone(), spath.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape, .CopyFull)?)
+                }
+            }
         }
     }
 
@@ -195,24 +546,34 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
 
     let ple_rank = if specs[0u64].has_ple { 0u64 } else { 1u64 }
     let meta_all: [str; 4] = ["config.json", "generation_config.json", "tokenizer_config.json", "tiktoken.model"]
-    for r_u32 in parse_u32_csv("--ranks", opts.ranks)? {
-        let rank = r_u32.to_u64()
+    let rank_strs = split_nonempty_csv(opts.ranks)
+    if rank_strs.is_empty() { fail CliError.InvalidValue { flag: "--ranks", detail: "expected at least one rank in 0..=3" } }
+    for rs in rank_strs {
+        let rank = parse_u32_flag("--ranks", rs)?.to_u64()
         if rank >= 4u64 { fail CliError.InvalidValue { flag: "--ranks", detail: "rank must be in 0..=3" } }
         let sdir = std.path.join(opts.out, if rank == ple_rank { "weights" } else { "stage-$rank" })
         st_mkdir(sdir)?
         for mi in 0u64..(if rank == 0u64 { 4u64 } else { 1u64 }) {
-            let msrc = std.path.join(opts.src, meta_all[mi])
+            let msrc = std.path.join(meta_dir, meta_all[mi])
             if path_exists(msrc) { st_write_atomic(std.path.join(sdir, meta_all[mi]), st_read_bytes(msrc)?.view_of())? }
         }
         let out_w = std.path.join(sdir, "rank${rank}_weights.safetensors")
         out_line("Writing Rank $rank weights -> $out_w (${buckets[rank].len()} tensors) ...")
-        let sz = sh_write_safetensors_stream(out_w, buckets[rank].view_of(), opts.src)?
+        let sz = sh_write_safetensors_stream(out_w, buckets[rank].view_of())?
         out_line("  wrote ${fmt_f64(sz.to_f64() / 1_073_741_824.0, 3u32)} GiB")
+
+        if rank == 3u64 && emit_upper_head && !buckets[5u64].is_empty() {
+            let out_uh = std.path.join(sdir, "lm_head_upper.safetensors")
+            let meta_uh = "{\"vocab_offset\":\"$vocab_half\",\"vocab_size\":\"$vocab_upper\"}"
+            out_line("Writing Rank 3 upper lm_head -> $out_uh (${buckets[5u64].len()} tensors, offset=$vocab_half rows=$vocab_upper) ...")
+            let sz_uh = sh_write_safetensors_stream(out_uh, buckets[5u64].view_of(), meta_uh)?
+            out_line("  wrote ${fmt_f64(sz_uh.to_f64() / 1_048_576.0, 2u32)} MiB")
+        }
 
         if rank == ple_rank && !opts.skip_ple && !buckets[4u64].is_empty() {
             let out_ple = std.path.join(sdir, "ple_ngram.safetensors")
             out_line("Writing PLE table on Rank $rank -> $out_ple (${buckets[4u64].len()} tensors) ...")
-            let sz_ple = sh_write_safetensors_stream(out_ple, buckets[4u64].view_of(), opts.src)?
+            let sz_ple = sh_write_safetensors_stream(out_ple, buckets[4u64].view_of())?
             out_line("  wrote ${fmt_f64(sz_ple.to_f64() / 1_073_741_824.0, 3u32)} GiB")
             let idx_b = std.bytes.Bytes.with_capacity(buckets[4u64].len() * 80u64 + 64u64)
             idx_b.push_str("{\"metadata\":{\"total_size\":$sz_ple},\"weight_map\":{")
@@ -224,6 +585,10 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
     }
     0u8
 }
+
+// ============================================================================
+// Unit Tests (PP=4 + Mandatory Test A: Exact TP=2 Inverse Weight Reconstruction)
+// ============================================================================
 
 test "shard topology F and A layer splits and tensor classification match contract" {
     let specs_f = sh_build_stage_specs("F", "10,12,9,9")?
@@ -239,4 +604,242 @@ test "shard topology F and A layer splits and tensor classification match contra
     assert specs_a[0u64].prelude.len() == 3u64 && specs_a[0u64].coda.len() == 13u64
     assert sh_classify_tensor("language_model.model.embed_tokens.weight", specs_a.view_of())? == [0u64]
     assert sh_classify_tensor("language_model.model.layers.2.mlp.router.weight", specs_a.view_of())? == [0u64]
+}
+
+priv fn sh_test_read_tensor(sf: qwen4_safetensors.SafetensorsFile, name: str) -> Vec<u8> needs { std.Unsafe } {
+    let .Some(ti) = sf.tensors.get_view(name) else { return [] }
+    let p = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr + ti.data_offset)
+    let out = Vec.filled<u8>(ti.byte_len, 0u8)
+    for k in 0u64..ti.byte_len { out[k] = p.read_at(k) }
+    move out
+}
+
+priv fn sh_test_push_pattern(mut hdr: std.bytes.Bytes, mut pay: std.bytes.Bytes, mut first: bool, name: str, dt: str, shape: str, nbytes: u64, seed: u64) {
+    if !first { hdr.push_byte(',') }
+    first = false
+    let s = pay.len()
+    hdr.push_str("\"$name\":{\"dtype\":\"$dt\",\"shape\":$shape,\"data_offsets\":[$s,${s + nbytes}]}")
+    for k in 0u64..nbytes { pay.push_byte(((k * 131u64 + seed * 17u64 + (k >> 8u64)) & 0xFFu64).to_u8()) }
+}
+
+priv fn sh_test_push_qlinear(mut hdr: std.bytes.Bytes, mut pay: std.bytes.Bytes, mut first: bool, pfx: str, outer: u64, n: u64, k: u64, bits: u64, gs: u64, seed: u64, affine24: bool) {
+    let wc = (k * bits) / 32u64; let gc = k / gs
+    let o = if outer > 0u64 { outer } else { 1u64 }
+    let ws = if outer > 0u64 { "[$outer,$n,$wc]" } else { "[$n,$wc]" }
+    let gs_s = if outer > 0u64 { "[$outer,$n,$gc]" } else { "[$n,$gc]" }
+    sh_test_push_pattern(mut hdr, mut pay, mut first, "$pfx.weight", "U32", ws, o * n * wc * 4u64, seed)
+    if affine24 {
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$pfx.affine24", "U8", "[$outer,$n,$gc,3]", o * n * gc * 3u64, seed + 1u64)
+    } else {
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$pfx.scales", "BF16", gs_s.clone(), o * n * gc * 2u64, seed + 1u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$pfx.biases", "BF16", gs_s, o * n * gc * 2u64, seed + 2u64)
+    }
+}
+
+test "TP=2 auto-sharding reconstructs every GDN/QSA/MoE/affine24 tensor byte-for-byte across asymmetric expert splits" {
+    provide { std.Unsafe, std.sys.Host, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_tp2_shard_gate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src_dir = td.join("src")?; st_mkdir(src_dir.clone())?
+
+        let h = 128u64; let hc = 4u64; let lr = 64u64; let vocab = 32u64
+        let hk = 4u64; let hv = 8u64; let dk = 32u64; let dv = 32u64
+        let conv_dim = 2u64 * hk * dk + hv * dv
+        let hq = 4u64; let hkv = 2u64; let hd = 64u64; let idx_d = 32u64
+        let e = 256u64; let inter = 128u64
+
+        let cfg_json = r#"{"text_config":{"vocab_size":32,"hidden_size":128,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":64,"head_dim":64,"num_attention_heads":4,"num_key_value_heads":2,"linear_num_key_heads":4,"linear_num_value_heads":8,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":16,"indexer_compress_ratio":4,"layer_types":["linear_attention","qwen_sparse_attention"],"ple_layer_ids":[],"eos_token_id":[1]}}"#
+        st_write_atomic(std.path.join(src_dir.clone(), "config.json"), cfg_json)?
+        let mc = qwen4_safetensors.parse_model_config(cfg_json)?
+
+        let hdr = std.bytes.Bytes.new(); let pay = std.bytes.Bytes.new(); let first = true
+        hdr.push_byte('{')
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "language_model.model.embed_tokens", 0u64, vocab, h, 8u64, 64u64, 1u64, false)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "language_model.model.hyper_connection_mixer.hc_norm.weight", "BF16", "[512]", 1024u64, 2u64)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "language_model.model.hyper_connection_mixer.input_mix_weight_down", 0u64, lr, hc * h, 8u64, 64u64, 3u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "language_model.model.hyper_connection_mixer.input_mix_weight_up", 0u64, hc * h, lr, 8u64, 64u64, 4u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "language_model.lm_head", 0u64, vocab, h, 6u64, 64u64, 5u64, false)
+
+        // Layer 0: GDN + MoE (affine24 on down_proj, standard on gate/up)
+        let l0 = "language_model.model.layers.0"
+        for sub in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.$sub.hc_norm.weight", "BF16", "[512]", 1024u64, 10u64)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.$sub.input_mix_weight_down", 0u64, lr, hc * h, 8u64, 64u64, 11u64, false)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.$sub.input_mix_weight_up", 0u64, hc * h, lr, 8u64, 64u64, 12u64, false)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.$sub.block_inject_weight", 0u64, hc, hc * h, 8u64, 64u64, 13u64, false)
+        }
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_qkv", 0u64, conv_dim, h, 8u64, 64u64, 20u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_z", 0u64, hv * dv, h, 8u64, 64u64, 21u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_b", 0u64, hv, h, 8u64, 64u64, 22u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_a", 0u64, hv, h, 8u64, 64u64, 23u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.linear_attn.out_proj", 0u64, h, hv * dv, 8u64, 64u64, 24u64, false)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.linear_attn.conv1d.weight", "BF16", "[$conv_dim,4,1]", conv_dim * 8u64, 25u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.linear_attn.A_log", "F32", "[$hv]", hv * 4u64, 26u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.linear_attn.dt_bias", "BF16", "[$hv]", hv * 2u64, 27u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.linear_attn.norm.weight", "BF16", "[$dv]", dv * 2u64, 28u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l0.mlp.gate.weight", "BF16", "[$e,$h]", e * h * 2u64, 29u64)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.switch_mlp.gate_proj", e, inter, h, 4u64, 64u64, 30u64, true)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.switch_mlp.up_proj", e, inter, h, 4u64, 64u64, 31u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.switch_mlp.down_proj", e, h, inter, 4u64, 64u64, 32u64, true)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.shared_expert.gate_proj", 0u64, inter, h, 8u64, 64u64, 33u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.shared_expert.up_proj", 0u64, inter, h, 8u64, 64u64, 34u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.shared_expert.down_proj", 0u64, h, inter, 8u64, 64u64, 35u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l0.mlp.shared_expert_gate", 0u64, 1u64, h, 8u64, 64u64, 36u64, false)
+
+        // Layer 1: QSA + MoE
+        let l1 = "language_model.model.layers.1"
+        for sub in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.$sub.hc_norm.weight", "BF16", "[512]", 1024u64, 40u64)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.$sub.input_mix_weight_down", 0u64, lr, hc * h, 8u64, 64u64, 41u64, false)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.$sub.input_mix_weight_up", 0u64, hc * h, lr, 8u64, 64u64, 42u64, false)
+            sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.$sub.block_inject_weight", 0u64, hc, hc * h, 8u64, 64u64, 43u64, false)
+        }
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.self_attn.q_proj", 0u64, 2u64 * hq * hd, h, 8u64, 64u64, 50u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.self_attn.k_proj", 0u64, hkv * hd, h, 8u64, 64u64, 51u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.self_attn.v_proj", 0u64, hkv * hd, h, 8u64, 64u64, 52u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.self_attn.indexer.index_qk_proj", 0u64, 5u64 * idx_d, h, 8u64, 64u64, 53u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.self_attn.o_proj", 0u64, h, hq * hd, 8u64, 64u64, 54u64, false)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.self_attn.q_norm.weight", "BF16", "[$hd]", hd * 2u64, 55u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.self_attn.k_norm.weight", "BF16", "[$hd]", hd * 2u64, 56u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.self_attn.indexer.q_layernorm.weight", "BF16", "[$idx_d]", idx_d * 2u64, 57u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.self_attn.indexer.k_layernorm.weight", "BF16", "[$idx_d]", idx_d * 2u64, 58u64)
+        sh_test_push_pattern(mut hdr, mut pay, mut first, "$l1.mlp.gate.weight", "BF16", "[$e,$h]", e * h * 2u64, 59u64)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.switch_mlp.gate_proj", e, inter, h, 4u64, 64u64, 60u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.switch_mlp.up_proj", e, inter, h, 4u64, 64u64, 61u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.switch_mlp.down_proj", e, h, inter, 4u64, 64u64, 62u64, true)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.shared_expert.gate_proj", 0u64, inter, h, 8u64, 64u64, 63u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.shared_expert.up_proj", 0u64, inter, h, 8u64, 64u64, 64u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.shared_expert.down_proj", 0u64, h, inter, 8u64, 64u64, 65u64, false)
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "$l1.mlp.shared_expert_gate", 0u64, 1u64, h, 8u64, 64u64, 66u64, false)
+
+        st_finish_hdr(mut hdr)
+        let st_all = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + pay.len())
+        st_all.push_u64_le(hdr.len()); st_all.push_bytes(hdr); st_all.push_bytes(pay)
+        let src_st = std.path.join(src_dir.clone(), "rank0_weights.safetensors")
+        st_write_atomic(src_st.clone(), st_all.view_of())?
+
+        let sf_orig = st_open_sf(src_st.clone())?; defer qwen4_safetensors.close_safetensors(sf_orig)
+
+        // Test 4 asymmetric expert splits: [1,255], [112,144], [128,128], [152,104]
+        let splits: [(u32, u32); 4] = [(1u32, 255u32), (112u32, 144u32), (128u32, 128u32), (152u32, 104u32)]
+        for si in 0u64..4u64 {
+            let (e0, e1) = splits[si]
+            let par = qwen4_config.ParallelismConfig {
+                mode: "tp2_pp2",
+                stages: [
+                    qwen4_config.StageSpec { ranks: [1u32, 2u32], layers: 1u32, experts: [e0, e1] },
+                    qwen4_config.StageSpec { ranks: [0u32, 3u32], layers: 1u32, experts: [e0, e1] },
+                ],
+            }
+            let specs = sh_build_parallel_specs(par, mc)?
+            let buckets: Vec<Vec<ShardEntry>> = [[], [], [], []]
+            for key in sf_orig.tensors.keys_view() {
+                let .Some(ti) = sf_orig.tensors.get_view(key) else { continue }
+                let targets = sh_classify_tensor(key, specs.view_of())?
+                let is_l = sh_extract_layer_idx(key).is_some()
+                for b in targets {
+                    if b < 4u64 && is_l {
+                        if sh_plan_layer_slice(key, ti, specs[b], mc)? is .Some(op) {
+                            buckets[b].push(sh_make_entry(key.clone(), src_st.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape, op)?)
+                        }
+                    } else if b < 4u64 {
+                        buckets[b].push(sh_make_entry(key.clone(), src_st.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape, .CopyFull)?)
+                    }
+                }
+            }
+            let out_dir = td.join("out_$si")?; st_mkdir(out_dir.clone())?
+            let p1 = std.path.join(out_dir.clone(), "rank1_weights.safetensors")
+            let p2 = std.path.join(out_dir.clone(), "rank2_weights.safetensors")
+            let p0 = std.path.join(out_dir.clone(), "rank0_weights.safetensors")
+            let p3 = std.path.join(out_dir.clone(), "rank3_weights.safetensors")
+            let _ = sh_write_safetensors_stream(p1.clone(), buckets[1u64].view_of())?
+            let _ = sh_write_safetensors_stream(p2.clone(), buckets[2u64].view_of())?
+            let _ = sh_write_safetensors_stream(p0.clone(), buckets[0u64].view_of())?
+            let _ = sh_write_safetensors_stream(p3.clone(), buckets[3u64].view_of())?
+
+            let sf1 = st_open_sf(p1)?; defer qwen4_safetensors.close_safetensors(sf1)
+            let sf2 = st_open_sf(p2)?; defer qwen4_safetensors.close_safetensors(sf2)
+            let sf0 = st_open_sf(p0)?; defer qwen4_safetensors.close_safetensors(sf0)
+            let sf3 = st_open_sf(p3)?; defer qwen4_safetensors.close_safetensors(sf3)
+
+            // 1. Verify helper ranks omit embed_tokens and carry 50/50 split shared_expert
+            assert sf2.tensors.get_view("language_model.model.embed_tokens.weight").is_none()
+            assert sf2.tensors.get_view("$l0.mlp.shared_expert.gate_proj.weight").is_some()
+            assert sf3.tensors.get_view("$l1.mlp.shared_expert.gate_proj.weight").is_some()
+            let orig_seg = sh_test_read_tensor(sf_orig, "$l0.mlp.shared_expert.gate_proj.weight")
+            let seg1 = sh_test_read_tensor(sf1, "$l0.mlp.shared_expert.gate_proj.weight")
+            let seg2 = sh_test_read_tensor(sf2, "$l0.mlp.shared_expert.gate_proj.weight")
+            let rec_seg: Vec<u8> = []
+            for b in seg1 { rec_seg.push(b) }
+            for b in seg2 { rec_seg.push(b) }
+            assert rec_seg == orig_seg
+
+            // 2. Verify GDN 3-span in_proj_qkv.weight exact inverse reconstruction
+            let orig_qkv = sh_test_read_tensor(sf_orig, "$l0.linear_attn.in_proj_qkv.weight")
+            let qkv1 = sh_test_read_tensor(sf1, "$l0.linear_attn.in_proj_qkv.weight")
+            let qkv2 = sh_test_read_tensor(sf2, "$l0.linear_attn.in_proj_qkv.weight")
+            let rb_qkv = 32u64 * 4u64
+            let qk_h = 64u64 * rb_qkv; let v_h = 128u64 * rb_qkv
+            let rec_qkv: Vec<u8> = []
+            for b in qkv1[0u64..qk_h] { rec_qkv.push(b) }
+            for b in qkv2[0u64..qk_h] { rec_qkv.push(b) }
+            for b in qkv1[qk_h..(2u64 * qk_h)] { rec_qkv.push(b) }
+            for b in qkv2[qk_h..(2u64 * qk_h)] { rec_qkv.push(b) }
+            for b in qkv1[(2u64 * qk_h)..(2u64 * qk_h + v_h)] { rec_qkv.push(b) }
+            for b in qkv2[(2u64 * qk_h)..(2u64 * qk_h + v_h)] { rec_qkv.push(b) }
+            assert rec_qkv == orig_qkv
+
+            // 3. Verify GDN out_proj.weight & QSA o_proj.weight exact column-slice reconstruction
+            let orig_out = sh_test_read_tensor(sf_orig, "$l0.linear_attn.out_proj.weight")
+            let out1 = sh_test_read_tensor(sf1, "$l0.linear_attn.out_proj.weight")
+            let out2 = sh_test_read_tensor(sf2, "$l0.linear_attn.out_proj.weight")
+            let half_rb = (hv * dv / 8u64) * 4u64
+            let rec_out: Vec<u8> = []
+            for r in 0u64..h {
+                for b in out1[(r * half_rb)..((r + 1u64) * half_rb)] { rec_out.push(b) }
+                for b in out2[(r * half_rb)..((r + 1u64) * half_rb)] { rec_out.push(b) }
+            }
+            assert rec_out == orig_out
+
+            let orig_o = sh_test_read_tensor(sf_orig, "$l1.self_attn.o_proj.weight")
+            let o0 = sh_test_read_tensor(sf0, "$l1.self_attn.o_proj.weight")
+            let o3 = sh_test_read_tensor(sf3, "$l1.self_attn.o_proj.weight")
+            let rec_o: Vec<u8> = []
+            for r in 0u64..h {
+                for b in o0[(r * half_rb)..((r + 1u64) * half_rb)] { rec_o.push(b) }
+                for b in o3[(r * half_rb)..((r + 1u64) * half_rb)] { rec_o.push(b) }
+            }
+            assert rec_o == orig_o
+
+            // 4. Verify planar affine24 exact plane-by-plane inverse reconstruction!
+            let orig_a24 = sh_test_read_tensor(sf_orig, "$l0.mlp.switch_mlp.down_proj.affine24")
+            let a1 = sh_test_read_tensor(sf1, "$l0.mlp.switch_mlp.down_proj.affine24")
+            let a2 = sh_test_read_tensor(sf2, "$l0.mlp.switch_mlp.down_proj.affine24")
+            let per_e = h * (inter / 64u64)
+            let e0_u = e0.to_u64(); let e1_u = e1.to_u64()
+            let rec_a24: Vec<u8> = []
+            for b in a1[0u64..(e0_u * per_e * 2u64)] { rec_a24.push(b) }
+            for b in a2[0u64..(e1_u * per_e * 2u64)] { rec_a24.push(b) }
+            for b in a1[(e0_u * per_e * 2u64)..(e0_u * per_e * 3u64)] { rec_a24.push(b) }
+            for b in a2[(e1_u * per_e * 2u64)..(e1_u * per_e * 3u64)] { rec_a24.push(b) }
+            assert rec_a24 == orig_a24
+
+            // 5. Verify load_stage_weights loads both leader (R1) and helper (R2) with zero errors on Metal!
+            if si == 3u64 {
+                st_write_atomic(std.path.join(out_dir.clone(), "config.json"), cfg_json)?
+                let ctx = qwen4_metal.MetalContext.init()?
+                st_write_atomic(std.path.join(out_dir.clone(), "stage_manifest.json"), sh_format_manifest_json(1u64, specs[1u64], false, 0.0))?
+                let sw1 = qwen4_model.load_stage_weights(mut ctx, out_dir.clone(), 1u32)?
+                assert sw1.manifest.is_tp() && sw1.layers[0u64].moe.has_shared_expert
+                assert sw1.layers[0u64].moe.expert_lo == 0u32 && sw1.layers[0u64].moe.expert_hi == 152u32
+                sw1.free(mut ctx)
+                st_write_atomic(std.path.join(out_dir.clone(), "stage_manifest.json"), sh_format_manifest_json(2u64, specs[2u64], false, 0.0))?
+                let sw2 = qwen4_model.load_stage_weights(mut ctx, out_dir.clone(), 2u32)?
+                assert sw2.manifest.is_tp() && sw2.layers[0u64].moe.has_shared_expert
+                assert sw2.layers[0u64].moe.expert_lo == 152u32 && sw2.layers[0u64].moe.expert_hi == 256u32
+                sw2.free(mut ctx)
+                ctx.destroy()
+            }
+        }
+    }
 }

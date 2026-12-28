@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Config-driven controller for the pure-Blood Qwen4-35B-A3B Metal + ANE pipeline ring.
-# Supports 3-Air Wi-Fi, 4-Air Wi-Fi, 4-Air 2.5 GbE + 2x2 USB4, and 5-Air topologies.
+# Supports 4-Air 2.5 GbE + 2x2 USB4 (PP=4 and TP=2 x PP=2) topologies.
 # Reads node SSH aliases, LAN/Ethernet/USB4 IPs, and runtime defaults from ./cluster.env.
 set -euo pipefail
 
@@ -59,6 +59,7 @@ load_profile_defaults() {
   fi
   PROFILE="$CFG_PROFILE"
   TOPOLOGY="${TOPOLOGY:-$CFG_TOPOLOGY}"
+  PARALLELISM="${PARALLELISM:-${CFG_PARALLELISM:-pp4}}"
   WIRE_MODE="${WIRE_MODE:-$CFG_WIRE_MODE}"
   KV_BITS="${KV_BITS:-$CFG_R0_KV_BITS}"
   R1_KV_BITS="${R1_KV_BITS:-$CFG_R1_KV_BITS}"
@@ -97,7 +98,7 @@ stop_host() {
   local host="$1"
   ssh_node "$host" "
     mkdir -p $REMOTE_DIR/pids
-    for r in rank0 rank1 rank2 rank3 rank4; do
+    for r in rank0 rank1 rank2 rank3; do
       pf=\"$REMOTE_DIR/pids/\$r.pid\"
       if [ -f \"\$pf\" ]; then
         pid=\$(cat \"\$pf\")
@@ -111,41 +112,6 @@ stop_host() {
       fi
     done
   "
-}
-
-toggle_awdl() {
-  local mode="$1"
-  for host in "${ALL_HOSTS[@]}"; do
-    [ "$mode" = "disable" ] && echo "--- $host ---"
-    if [ "$mode" = "disable" ]; then
-      ssh_node "$host" '
-        defaults write com.apple.sharingd DiscoverableMode -string "Off"
-        defaults write com.apple.NetworkBrowser DisableAirDrop -bool true
-        defaults -currentHost write com.apple.coreservices.useractivityd ActivityAdvertisingAllowed -bool false
-        defaults -currentHost write com.apple.coreservices.useractivityd ActivityReceivingAllowed -bool false
-        defaults write com.apple.controlcenter AirplayRecieverEnabled -bool false
-        defaults write com.apple.universalcontrol Disable -bool true
-        defaults write com.apple.universalcontrol DisableMagicEdges -bool true
-        for proc in sharingd useractivityd rapportd AirPlayUIAgent; do
-          pid=$(pgrep -x "$proc" | head -n 1 || true)
-          [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-        done
-      '
-    else
-      ssh_node "$host" '
-        for kv in \
-          "com.apple.sharingd DiscoverableMode" \
-          "com.apple.NetworkBrowser DisableAirDrop" \
-          "com.apple.controlcenter AirplayRecieverEnabled" \
-          "com.apple.universalcontrol Disable" \
-          "com.apple.universalcontrol DisableMagicEdges"; do
-          defaults delete $kv 2>/dev/null || true
-        done
-        defaults -currentHost delete com.apple.coreservices.useractivityd ActivityAdvertisingAllowed 2>/dev/null || true
-        defaults -currentHost delete com.apple.coreservices.useractivityd ActivityReceivingAllowed 2>/dev/null || true
-      '
-    fi
-  done
 }
 
 cmd="${1:-status}"
@@ -197,6 +163,9 @@ case "$cmd" in
         *) i=$((i+1)) ;;
       esac
     done
+    if [ -z "$CONFIG_PATH" ] && [ -f "$REPO_ROOT/configs/$PROFILE.json" ]; then
+      CONFIG_PATH="$REPO_ROOT/configs/$PROFILE.json"
+    fi
     load_profile_defaults "$PROFILE" "$CONFIG_PATH"
 
     NO_MTP=0
@@ -268,22 +237,44 @@ case "$cmd" in
     R1_RING="${R1_RING_IP:-$R1_IP}"
     R2_RING="${R2_RING_IP:-$R2_IP}"
     R3_RING="${R3_RING_IP:-$R3_IP}"
-    R1_TO_R2="${R2_USB4_IP:-$R2_RING}"
-    R3_TO_R0="${R0_USB4_IP:-$R0_RING}"
+    if [ "$USB4_ENABLED" -eq 1 ]; then
+      R1_TO_R2="${R2_USB4_IP:-$R2_RING}"
+      R3_TO_R0="${R0_USB4_IP:-$R0_RING}"
+    else
+      R1_TO_R2="$R2_RING"
+      R3_TO_R0="$R0_RING"
+    fi
 
     echo "Starting 4-node pure-Blood Qwen4-35B-A3B ring [Profile=$PROFILE, split=$CFG_SPLIT, wire=$WIRE_MODE, conns=$QWEN4_TCP_CONNS, qos=$QWEN4_TCP_QOS, usb4=$USB4_ENABLED, slots=${PIPELINE_SLOTS}xB${MICRO_BATCH_MAX}, chunk=$PREFILL_CHUNK, kv=$KV_BITS/$R1_KV_BITS/$R2_KV_BITS/$R3_KV_BITS]..."
     echo "  R0=$R0_SSH ($R0_RING) -> R1=$R1_SSH ($R1_RING) -> R2=$R2_SSH ($R1_TO_R2) -> R3=$R3_SSH ($R3_RING) -> R0 ($R3_TO_R0)"
 
     STAGE_DIR="${STAGE_DIR:-\$HOME/.qwen4-cluster/weights$CFG_STAGE_SUFFIX}"
-    WORKER_COMMON="bin/qwen4-blood worker --profile $PROFILE --stage-dir $STAGE_DIR --shaders-dir shaders --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS$EXTRA_WORKER"
+    CFG_SEL="--profile $PROFILE"
+    if [ -n "$CONFIG_PATH" ]; then
+      CFG_REL="${CONFIG_PATH#$REPO_ROOT/}"
+      CFG_SEL="--config $CFG_REL"
+    fi
+    WORKER_COMMON="bin/qwen4-blood worker $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS$EXTRA_WORKER"
     HOSTS=("$R0_SSH" "$R3_SSH" "$R2_SSH" "$R1_SSH")
     RANKS=(rank0 rank3 rank2 rank1)
-    CMDS=(
-      "bin/qwen4-blood coordinator --profile $PROFILE --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS $PLE_FLAGS$EXTRA_COORD"
-      "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 --kv-bits $R3_KV_BITS --ane off"
-      "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 --kv-bits $R2_KV_BITS --ane off"
-      "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
-    )
+    if [ "$PARALLELISM" = "tp2_pp2" ]; then
+      echo "  [TP=2 x PP=2] Stage 0: R1=$R1_SSH <-> R2=$R2_SSH (USB4 $R1_TO_R2) | Stage 1: R0=$R0_SSH <-> R3=$R3_SSH (USB4 ${R3_USB4_IP:-10.10.20.13}) | Ring: R0 -> R1 -> R0 ($R0_RING)"
+      HOSTS=("$R3_SSH" "$R2_SSH" "$R0_SSH" "$R1_SSH")
+      RANKS=(rank3 rank2 rank0 rank1)
+      CMDS=(
+        "$WORKER_COMMON --rank 3 --kv-bits $R3_KV_BITS --ane off"
+        "$WORKER_COMMON --rank 2 --kv-bits $R2_KV_BITS --ane off"
+        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS $PLE_FLAGS$EXTRA_COORD"
+        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R0_RING --next-port 19204 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
+      )
+    else
+      CMDS=(
+        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS $PLE_FLAGS$EXTRA_COORD"
+        "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 --kv-bits $R3_KV_BITS --ane off"
+        "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 --kv-bits $R2_KV_BITS --ane off"
+        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
+      )
+    fi
 
     SLOWSTART_CMD=""
     [ "$TCP_SLOWSTART" -gt 0 ] && SLOWSTART_CMD="sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=$TCP_SLOWSTART >/dev/null 2>&1 || true;"
@@ -344,17 +335,8 @@ case "$cmd" in
     echo ""
     ;;
 
-  disable-awdl)
-    echo "Disabling passive AirDrop, Handoff, AirPlay Receiver, and Universal Control across all 4 nodes..."
-    toggle_awdl disable
-    ;;
-
-  enable-awdl)
-    toggle_awdl enable
-    ;;
-
   *)
-    echo "Usage: $0 {sync|build-all|start [--profile ethernet|wifi|three_air_live] [--usb4] [--config <path>] [--wire-mode raw|wht644|wht665] [--prefill-chunk N] [--pipeline-slots N]|stop|restart|status|health|config [ethernet|wifi|compare]|disable-awdl|enable-awdl}"
+    echo "Usage: $0 {sync|build-all|start [--profile usb4_2x2|ethernet] [--usb4] [--config configs/pp4_split_c8_df2.json|configs/tp2_pp2_c8_df2.json] [--prefill-chunk N] [--pipeline-slots N] [--micro-batch-max N]|stop|restart|status|health|config [usb4_2x2|ethernet|compare]}"
     exit 1
     ;;
 esac

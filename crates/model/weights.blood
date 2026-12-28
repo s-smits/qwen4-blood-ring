@@ -74,6 +74,14 @@ pub struct MoeLayerWeights {
     pub se_up: QLinearWeights,
     pub se_down: QLinearWeights,
     pub se_router_gate: QLinearWeights,
+    pub has_shared_expert: bool = true,
+    pub expert_lo: u32 = 0u32,
+    pub expert_hi: u32 = 256u32,
+}
+
+pub fn empty_qlinear() -> QLinearWeights {
+    let empty = qwen4_metal.BufferRef.new(qwen4_metal.ObjcHandle.zero(), 0u64, 0u64)
+    QLinearWeights { w: empty, s: empty, b: empty, n: 0u32, k: 0u32, bits: 16u32, gs: 0u32 }
 }
 
 @derive(Eq, Show)
@@ -154,18 +162,8 @@ priv struct TensorResolver {
     chunks: Vec<qwen4_metal.ObjcHandle>,
 }
 
-priv fn resolver_require(r: TensorResolver, name: str) -> view qwen4_safetensors.TensorInfo from { r } fails { WeightsError } {
-    let .Some(info) = r.sf.get_tensor_view(name) else { fail .MissingTensor { name: name.clone() } }
-    info
-}
-
-priv fn resolver_to_ref(r: TensorResolver, info: view qwen4_safetensors.TensorInfo) -> qwen4_metal.BufferRef fails { WeightsError } {
-    let cidx = info.chunk_idx.to_u64()
-    if cidx >= r.chunks.len() {
-        fail shape_err(info.name, "chunk index $cidx out of bounds (${r.chunks.len()} chunks)")
-    }
-    qwen4_metal.BufferRef.new(r.chunks[cidx], info.chunk_rel_offset, info.byte_len)
-}
+priv fn resolver_require(r: TensorResolver, name: str) -> view qwen4_safetensors.TensorInfo from { r } fails { WeightsError } { r.require(name)? }
+priv fn resolver_to_ref(r: TensorResolver, info: view qwen4_safetensors.TensorInfo) -> qwen4_metal.BufferRef fails { WeightsError } { r.to_ref(info)? }
 
 priv fn resolver_bf16_3d(r: TensorResolver, name: str, d0: u32, d1: u32, d2: u32) -> qwen4_metal.BufferRef fails { WeightsError } {
     let info = resolver_require(r, name)?
@@ -384,11 +382,10 @@ priv fn TensorResolver.hc(r: TensorResolver, prefix: str, cfg: qwen4_safetensors
     }
 }
 
-priv fn TensorResolver.gdn(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig) -> GdnLayerWeights fails { WeightsError } {
-    let hv = cfg.linear_num_value_heads
+priv fn TensorResolver.gdn(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig, hk: u32, hv: u32) -> GdnLayerWeights fails { WeightsError } {
     let dv = cfg.linear_value_head_dim
     let val_dim = hv * dv
-    let conv_dim = 2u32 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + val_dim
+    let conv_dim = 2u32 * hk * cfg.linear_key_head_dim + val_dim
     let h = cfg.hidden_size
     GdnLayerWeights {
         in_proj_qkv: r.q2d("$prefix.in_proj_qkv", conv_dim, h)?,
@@ -403,9 +400,9 @@ priv fn TensorResolver.gdn(r: TensorResolver, prefix: str, cfg: qwen4_safetensor
     }
 }
 
-priv fn TensorResolver.qsa(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig) -> QsaLayerWeights fails { WeightsError } {
-    let q_out = cfg.num_attention_heads * cfg.head_dim
-    let kv_out = cfg.num_key_value_heads * cfg.head_dim
+priv fn TensorResolver.qsa(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig, hq: u32, hkv: u32) -> QsaLayerWeights fails { WeightsError } {
+    let q_out = hq * cfg.head_dim
+    let kv_out = hkv * cfg.head_dim
     let h = cfg.hidden_size
     let idx_k_info = r.require("$prefix.indexer.k_layernorm.weight")?
     check_dtype(idx_k_info, .BF16)?
@@ -430,10 +427,27 @@ priv fn TensorResolver.qsa(r: TensorResolver, prefix: str, cfg: qwen4_safetensor
     }
 }
 
-priv fn TensorResolver.moe(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig) -> MoeLayerWeights fails { WeightsError } {
+priv fn TensorResolver.moe(
+    r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig,
+    expert_lo: u32, expert_hi: u32, owns_shared_expert: bool,
+) -> MoeLayerWeights fails { WeightsError } {
+    let local_e = expert_hi - expert_lo
     let gate_bf16 = r.dense("$prefix.gate.weight", false, 2u8, cfg.num_experts, cfg.hidden_size)?
-    let (sw_gate, sw_up, sw_down) = r.swiglu("$prefix.switch_mlp", cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size)?
-    let (se_gate, se_up, se_down) = r.swiglu("$prefix.shared_expert", 0u32, cfg.shared_expert_intermediate_size, cfg.hidden_size)?
+    let (sw_gate, sw_up, sw_down) = r.swiglu("$prefix.switch_mlp", local_e, cfg.moe_intermediate_size, cfg.hidden_size)?
+    if !owns_shared_expert {
+        let z = empty_qlinear()
+        return MoeLayerWeights {
+            gate_bf16, sw_gate, sw_up, sw_down,
+            se_gate: z, se_up: z, se_down: z, se_router_gate: z,
+            has_shared_expert: false, expert_lo, expert_hi,
+        }
+    }
+    let g_info = r.require("$prefix.shared_expert.gate_proj.weight")?
+    let se_inter = check_u32_dim("$prefix.shared_expert.gate_proj.weight", "N", g_info.shape[0u64])?
+    if se_inter != cfg.shared_expert_intermediate_size && se_inter * 2u32 != cfg.shared_expert_intermediate_size {
+        fail shape_err("$prefix.shared_expert.gate_proj.weight", "expected N=${cfg.shared_expert_intermediate_size} or half, got $se_inter")
+    }
+    let (se_gate, se_up, se_down) = r.swiglu("$prefix.shared_expert", 0u32, se_inter, cfg.hidden_size)?
     let se_router_gate = r.q2d("$prefix.shared_expert_gate", 1u32, cfg.hidden_size)?
     let ok = (se_router_gate.bits == 16u32 && se_router_gate.gs == 0u32)
         || (se_router_gate.bits == 8u32 && se_router_gate.gs == 64u32)
@@ -443,7 +457,10 @@ priv fn TensorResolver.moe(r: TensorResolver, prefix: str, cfg: qwen4_safetensor
             "zinc MoE requires BF16 or Q8 g64 shared_expert_gate (got bits=${se_router_gate.bits} gs=${se_router_gate.gs})",
         )
     }
-    MoeLayerWeights { gate_bf16, sw_gate, sw_up, sw_down, se_gate, se_up, se_down, se_router_gate }
+    MoeLayerWeights {
+        gate_bf16, sw_gate, sw_up, sw_down, se_gate, se_up, se_down, se_router_gate,
+        has_shared_expert: true, expert_lo, expert_hi,
+    }
 }
 
 priv fn TensorResolver.ple(r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig) -> PleLayerWeights fails { WeightsError } {
@@ -468,8 +485,8 @@ priv fn TensorResolver.mtp(r: TensorResolver, cfg: qwen4_safetensors.ModelTextCo
         attn_hc: r.hc("mtp.layers.0.attn_hyper_connection", cfg, true)?,
         mlp_hc: r.hc("mtp.layers.0.mlp_hyper_connection", cfg, true)?,
         final_mixer: r.hc("mtp.hyper_connection_mixer", cfg, false)?,
-        qsa: r.qsa("mtp.layers.0.self_attn", cfg)?,
-        moe: r.moe("mtp.layers.0.mlp", cfg)?,
+        qsa: r.qsa("mtp.layers.0.self_attn", cfg, cfg.num_attention_heads, cfg.num_key_value_heads)?,
+        moe: r.moe("mtp.layers.0.mlp", cfg, 0u32, cfg.num_experts, true)?,
     }
 }
 
@@ -504,6 +521,12 @@ priv fn resolve_all_stage_tensors(
     } else { .None }
     let mtp: Option<MtpWeights> = if manifest.has_mtp { .Some(r.mtp(config)?) } else { .None }
 
+    let gdn_hk = manifest.effective_gdn_hk(config)
+    let gdn_hv = manifest.effective_gdn_hv(config)
+    let qsa_hq = manifest.effective_qsa_hq(config)
+    let qsa_hkv = manifest.effective_qsa_hkv(config)
+    let (expert_lo, expert_hi) = manifest.effective_expert_range(config)
+    let owns_se = manifest.owns_shared_expert
     let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(manifest.layers.len())
     for layer_idx in manifest.layers {
         let li_u64 = layer_idx.to_u64()
@@ -512,41 +535,59 @@ priv fn resolve_all_stage_tensors(
         }
         let is_linear = config.layer_types[li_u64]
         let lp = "language_model.model.layers.$layer_idx"
-        let gdn: Option<GdnLayerWeights> = if is_linear { .Some(r.gdn("$lp.linear_attn", config)?) } else { .None }
-        let qsa: Option<QsaLayerWeights> = if !is_linear { .Some(r.qsa("$lp.self_attn", config)?) } else { .None }
+        let gdn: Option<GdnLayerWeights> = if is_linear { .Some(r.gdn("$lp.linear_attn", config, gdn_hk, gdn_hv)?) } else { .None }
+        let qsa: Option<QsaLayerWeights> = if !is_linear { .Some(r.qsa("$lp.self_attn", config, qsa_hq, qsa_hkv)?) } else { .None }
         let ple_hit = has_u32(config.ple_layer_ids.view_of(), layer_idx + 1u32) || r.sf.get_tensor_view("$lp.ple.key_proj.weight").is_some()
         let ple: Option<PleLayerWeights> = if manifest.has_ple && ple_hit { .Some(r.ple("$lp.ple", config)?) } else { .None }
         layers.push(LayerWeights {
             layer_idx, is_linear,
             attn_hc: r.hc("$lp.attn_hyper_connection", config, true)?,
             mlp_hc: r.hc("$lp.mlp_hyper_connection", config, true)?,
-            gdn, qsa, moe: r.moe("$lp.mlp", config)?, ple,
+            gdn, qsa, moe: r.moe("$lp.mlp", config, expert_lo, expert_hi, owns_se)?, ple,
         })
     }
     (embed_tokens, final_mixer, lm_head, mtp, move layers)
 }
 
-/// Zero-copy maps `rank<rank>_weights.safetensors` chunks into `ctx.weight_chunks` and resolves all tensors.
-pub fn load_stage_weights(mut ctx: qwen4_metal.MetalContext, weights_dir: str, rank: u32) -> StageWeights
+/// Zero-copy row slice `[start_row .. start_row + count)` of a row-major quantized or dense matrix.
+pub fn QLinearWeights.slice_rows(w: QLinearWeights, start_row: u32, count: u32) -> QLinearWeights fails { WeightsError } {
+    if w.affine24 {
+        fail .InvalidQuantFormat { name: "slice_rows", msg: "affine24 planar weights require plane-by-plane slicing" }
+    }
+    if count == 0u32 || start_row > w.n || count > w.n - start_row {
+        fail .InvalidTensorShape { name: "slice_rows", msg: "row slice [$start_row..+${count}] out of bounds for n=${w.n}" }
+    }
+    if w.bits == 16u32 && w.gs == 0u32 {
+        let row_b = w.k.to_u64() * 2u64
+        return QLinearWeights {
+            w: w.w.slice(start_row.to_u64() * row_b, count.to_u64() * row_b),
+            s: w.s, b: w.b, n: count, k: w.k, bits: w.bits, gs: w.gs, affine24: false,
+        }
+    }
+    let w_row_b = w.w_stride().to_u64() * 4u64
+    let g_row_b = w.g_stride().to_u64() * 2u64
+    QLinearWeights {
+        w: w.w.slice(start_row.to_u64() * w_row_b, count.to_u64() * w_row_b),
+        s: w.s.slice(start_row.to_u64() * g_row_b, count.to_u64() * g_row_b),
+        b: w.b.slice(start_row.to_u64() * g_row_b, count.to_u64() * g_row_b),
+        n: count, k: w.k, bits: w.bits, gs: w.gs, affine24: false,
+    }
+}
+
+priv fn open_and_register_sf(
+    mut ctx: qwen4_metal.MetalContext, path: str,
+) -> (TensorResolver, u64)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
     fails { WeightsError }
 {
-    let manifest = try { qwen4_safetensors.load_stage_manifest(std.path.join(weights_dir, "stage_manifest.json"))? }
-        catch { err => fail .Safetensors { err } }
-    if manifest.rank != rank {
-        fail .InvalidConfig { msg: "stage_manifest rank ${manifest.rank} != requested rank $rank" }
-    }
-    let config = try { qwen4_safetensors.load_model_config(std.path.join(weights_dir, "config.json"))? }
-        catch { err => fail .Safetensors { err } }
     let max_chunk = min_u64(ctx.max_buffer_len, MAX_WEIGHT_CHUNK_BYTES)
     let mmap_opts = if ctx.recommended_working_set < EIGHT_GIB_BYTES {
         qwen4_safetensors.MmapOptions.default_8gb()
     } else {
         qwen4_safetensors.MmapOptions.default_16gb()
     }
-    let sf = try { qwen4_safetensors.open_safetensors_with(std.path.join(weights_dir, "rank${rank}_weights.safetensors"), max_chunk, mmap_opts)? }
+    let sf = try { qwen4_safetensors.open_safetensors_with(path, max_chunk, mmap_opts)? }
         catch { err => fail .Safetensors { err } }
-
     let prev_chunk_len = ctx.weight_chunks.len()
     let local_chunks = Vec.with_capacity<qwen4_metal.ObjcHandle>(sf.chunks.len())
     let reg_res = try {
@@ -564,8 +605,43 @@ pub fn load_stage_weights(mut ctx: qwen4_metal.MetalContext, weights_dir: str, r
         qwen4_safetensors.close_safetensors(move sf)
         fail err
     }
+    (TensorResolver { sf: move sf, chunks: move local_chunks }, prev_chunk_len)
+}
 
-    let resolver = TensorResolver { sf: move sf, chunks: move local_chunks }
+/// Zero-copy maps an upper vocabulary shard (`lm_head_upper.safetensors`) into `ctx.weight_chunks`
+/// and resolves its `language_model.lm_head` QLinearWeights (arbitrary row count `n`, e.g. 124,160).
+pub fn load_upper_lm_head(
+    mut ctx: qwen4_metal.MetalContext, path: str, expected_k: u32,
+) -> (qwen4_safetensors.SafetensorsFile, QLinearWeights)
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { WeightsError }
+{
+    let (resolver, prev_chunk_len) = open_and_register_sf(mut ctx, path)?
+    let w_res = try resolver.q2d("language_model.lm_head", 0u32, expected_k)
+    let TensorResolver { sf: sf_out, .. } = move resolver
+    match move w_res {
+        .Ok(lw) => (move sf_out, lw),
+        .Err(err) => {
+            release_chunks_from(mut ctx, prev_chunk_len)
+            qwen4_safetensors.close_safetensors(move sf_out)
+            fail err
+        },
+    }
+}
+
+/// Zero-copy maps `rank<rank>_weights.safetensors` chunks into `ctx.weight_chunks` and resolves all tensors.
+pub fn load_stage_weights(mut ctx: qwen4_metal.MetalContext, weights_dir: str, rank: u32) -> StageWeights
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { WeightsError }
+{
+    let manifest = try { qwen4_safetensors.load_stage_manifest(std.path.join(weights_dir, "stage_manifest.json"))? }
+        catch { err => fail .Safetensors { err } }
+    if manifest.rank != rank {
+        fail .InvalidConfig { msg: "stage_manifest rank ${manifest.rank} != requested rank $rank" }
+    }
+    let config = try { qwen4_safetensors.load_model_config(std.path.join(weights_dir, "config.json"))? }
+        catch { err => fail .Safetensors { err } }
+    let (resolver, prev_chunk_len) = open_and_register_sf(mut ctx, std.path.join(weights_dir, "rank${rank}_weights.safetensors"))?
     let res = try resolve_all_stage_tensors(resolver, manifest, config)
     let TensorResolver { sf: sf_out, .. } = move resolver
     match move res {

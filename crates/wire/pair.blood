@@ -1,0 +1,150 @@
+namespace qwen4_wire
+
+// Low-latency USB4 pair framing & Split `lm_head` merge helpers (reused by `WiredLink` & `SplitHeadClient`).
+
+pub const PAIR_MAGIC: u32 = 0x5134_5032u32
+pub const PAIR_HDR_LEN: u64 = 24u64
+pub const PAIR_MAX_PAYLOAD_BYTES: u64 = 33_554_432u64
+pub const DEFAULT_PAIR_SPIN_US: u64 = 550u64
+pub const DEFAULT_PAIR_PORT_A: u16 = 19230u16
+pub const DEFAULT_PAIR_PORT_B: u16 = 19231u16
+
+pub const PAIR_OP_PING: u8 = 0u8
+pub const PAIR_OP_ALLREDUCE_BF16: u8 = 1u8
+pub const PAIR_OP_SPLIT_HEAD_GREEDY: u8 = 2u8
+pub const PAIR_OP_SPLIT_HEAD_TOP16: u8 = 3u8
+pub const PAIR_OP_SHUTDOWN: u8 = 4u8
+pub const PAIR_OP_HELLO: u8 = 5u8
+pub const PAIR_OP_START: u8 = 6u8
+pub const PAIR_OP_BODY_DONE: u8 = 7u8
+pub const PAIR_OP_CONTROL: u8 = 8u8
+pub const PAIR_OP_ACK: u8 = 9u8
+pub const PAIR_OP_ERROR: u8 = 10u8
+pub const PAIR_OP_SYNC_H: u8 = 11u8
+
+pub const PAIR_FLAG_MSB4: u8 = 1u8
+pub const PAIR_FLAG_MOE: u8 = 2u8
+pub const PAIR_FLAG_UNTILED_EMBED: u8 = 4u8
+pub const PAIR_FLAG_REPLY: u8 = 128u8
+
+pub const PAIR_ANY_SLOT: u8 = 0xFFu8
+pub const PAIR_ANY_LAYER: u32 = 0xFFFF_FFFFu32
+pub const PAIR_ANY_SEQ: u32 = 0u32
+
+@derive(Copy, Eq, Show)
+pub struct PairHeader {
+    pub op: u8, pub flags: u8, pub slot: u8,
+    pub rows: u32, pub layer: u32, pub seq_tag: u32, pub payload_bytes: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SplitHeadPick { pub token_id: i32, pub score: f32 }
+
+pub fn pack_pair_header_into(hdr: PairHeader, mut dst: [u8]) fails { WireError } {
+    if dst.len() < PAIR_HDR_LEN { fail .Truncated { expected: PAIR_HDR_LEN, actual: dst.len() } }
+    std.bytes.store_u32_le_slice(mut dst, 0u64, PAIR_MAGIC)
+    dst[4u64] = hdr.op; dst[5u64] = hdr.flags; dst[6u64] = hdr.slot; dst[7u64] = 0u8
+    std.bytes.store_u32_le_slice(mut dst, 8u64, hdr.rows)
+    std.bytes.store_u32_le_slice(mut dst, 12u64, hdr.layer)
+    std.bytes.store_u32_le_slice(mut dst, 16u64, hdr.seq_tag)
+    std.bytes.store_u32_le_slice(mut dst, 20u64, hdr.payload_bytes.to_u32())
+}
+
+pub fn unpack_pair_header(src: [u8]) -> PairHeader fails { WireError } {
+    if src.len() < PAIR_HDR_LEN { fail .Truncated { expected: PAIR_HDR_LEN, actual: src.len() } }
+    if std.bytes.load_u32_le(src, 0u64) != PAIR_MAGIC { fail .InvalidShape { reason: "invalid pair header magic" } }
+    let payload_bytes = std.bytes.load_u32_le(src, 20u64).to_u64()
+    if payload_bytes > PAIR_MAX_PAYLOAD_BYTES { fail .FrameTooLarge { len: payload_bytes, max: PAIR_MAX_PAYLOAD_BYTES } }
+    PairHeader {
+        op: src[4u64], flags: src[5u64], slot: src[6u64],
+        rows: std.bytes.load_u32_le(src, 8u64), layer: std.bytes.load_u32_le(src, 12u64),
+        seq_tag: std.bytes.load_u32_le(src, 16u64), payload_bytes,
+    }
+}
+
+pub fn pair_send_raw_ptr(fd: std.os.BorrowedFd, hdr: PairHeader, payload_ptr: u64, payload_len: u64) needs { WireSys } fails { WireError } {
+    if payload_len > PAIR_MAX_PAYLOAD_BYTES { fail .FrameTooLarge { len: payload_len, max: PAIR_MAX_PAYLOAD_BYTES } }
+    let hbuf: [u8; 24] = [0u8; 24]
+    pack_pair_header_into(PairHeader { payload_bytes: payload_len, ..hdr }, mut hbuf)?
+    let b0 = WireSys.slice_addr(hbuf, hbuf, 0u64)
+    defer keep_bytes(hbuf)
+    writev5_raw_all(fd, b0, PAIR_HDR_LEN, payload_ptr, payload_len, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+}
+
+pub fn pair_send_bytes(fd: std.os.BorrowedFd, hdr: PairHeader, payload: [u8]) needs { WireSys } fails { WireError } {
+    let p_ptr = if !payload.is_empty() { WireSys.slice_addr(payload, payload, 0u64) } else { 0u64 }
+    defer keep_bytes(payload)
+    pair_send_raw_ptr(fd, hdr, p_ptr, payload.len())?
+}
+
+pub fn pair_recv_header(fd: std.os.BorrowedFd, spin_us: u64 = DEFAULT_PAIR_SPIN_US) -> PairHeader needs { std.os.Libc, WireSys } fails { WireError } {
+    let hbuf: [u8; 24] = [0u8; 24]
+    recv_exact(fd, mut hbuf, spin_us, spin_us)?
+    unpack_pair_header(hbuf)?
+}
+
+pub fn pair_recv_payload_into(fd: std.os.BorrowedFd, payload_bytes: u64, mut dst: Vec<u8>, spin_us: u64 = DEFAULT_PAIR_SPIN_US) needs { std.os.Libc, WireSys } fails { WireError } {
+    if payload_bytes > PAIR_MAX_PAYLOAD_BYTES { fail .FrameTooLarge { len: payload_bytes, max: PAIR_MAX_PAYLOAD_BYTES } }
+    if dst.len() < payload_bytes { dst = Vec.filled<u8>(payload_bytes, 0u8) }
+    if payload_bytes > 0u64 { recv_exact(fd, mut dst[0u64..payload_bytes], spin_us, spin_us)? }
+}
+
+pub fn pack_split_head_picks(ids: [i32], scores: [f32], mut dst: [u8]) fails { WireError } {
+    let n = ids.len()
+    if scores.len() != n || dst.len() < n * 8u64 { fail .LengthMismatch { expected: n * 8u64, actual: dst.len() } }
+    for i in 0u64..n {
+        let off = i * 8u64
+        std.bytes.store_u32_le_slice(mut dst, off, ids[i].to_u32())
+        std.bytes.store_u32_le_slice(mut dst, off + 4u64, std.f32.to_bits(scores[i]))
+    }
+}
+
+pub fn unpack_split_head_picks(src: [u8], n: u64, mut ids: [i32], mut scores: [f32]) fails { WireError } {
+    if src.len() < n * 8u64 || ids.len() < n || scores.len() < n { fail .Truncated { expected: n * 8u64, actual: src.len() } }
+    for i in 0u64..n {
+        let off = i * 8u64
+        ids[i] = std.bytes.load_u32_le(src, off).to_i32()
+        scores[i] = std.f32.from_bits(std.bytes.load_u32_le(src, off + 4u64))
+    }
+}
+
+@inline(always)
+pub fn merge_split_head_pick(local_id: i32, local_score: f32, remote_id: i32, remote_score: f32, remote_vocab_offset: i32) -> SplitHeadPick {
+    let rem_gid = if remote_id >= 0i32 { remote_id + remote_vocab_offset } else { -1i32 }
+    let loc_ok = local_id >= 0i32 && local_score == local_score
+    let rem_ok = rem_gid >= 0i32 && remote_score == remote_score
+    if !loc_ok && !rem_ok { return SplitHeadPick { token_id: 0i32, score: std.f32.from_bits(0x7FC0_0000u32) } }
+    if !rem_ok { return SplitHeadPick { token_id: local_id, score: local_score } }
+    if !loc_ok { return SplitHeadPick { token_id: rem_gid, score: remote_score } }
+    if remote_score > local_score || (remote_score == local_score && rem_gid < local_id) {
+        SplitHeadPick { token_id: rem_gid, score: remote_score }
+    } else {
+        SplitHeadPick { token_id: local_id, score: local_score }
+    }
+}
+
+pub fn merge_split_head_topk(
+    rows: u64, k: u64, local_ids: [i32], local_scores: [f32], remote_ids: [i32], remote_scores: [f32],
+    remote_vocab_offset: i32, mut out_ids: [i32], mut out_scores: [f32],
+) {
+    let neg_inf = std.f32.from_bits(0xFF80_0000u32)
+    for r in 0u64..rows {
+        let (base, li, ri) = (r * k, 0u64, 0u64)
+        for oi in 0u64..k {
+            while li < k && (local_ids[base + li] < 0i32 || local_scores[base + li] != local_scores[base + li]) { li += 1u64 }
+            while ri < k && (remote_ids[base + ri] < 0i32 || remote_scores[base + ri] != remote_scores[base + ri]) { ri += 1u64 }
+            if li >= k && ri >= k { out_ids[base + oi] = -1i32; out_scores[base + oi] = neg_inf; continue }
+            let take_rem = li >= k || (ri < k && {
+                let (ls, rs) = (local_scores[base + li], remote_scores[base + ri])
+                let rgid = remote_ids[base + ri] + remote_vocab_offset
+                rs > ls || (rs == ls && rgid < local_ids[base + li])
+            })
+            if take_rem {
+                out_ids[base + oi] = remote_ids[base + ri] + remote_vocab_offset
+                out_scores[base + oi] = remote_scores[base + ri]; ri += 1u64
+            } else {
+                out_ids[base + oi] = local_ids[base + li]; out_scores[base + oi] = local_scores[base + li]; li += 1u64
+            }
+        }
+    }
+}

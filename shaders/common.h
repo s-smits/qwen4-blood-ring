@@ -16,14 +16,18 @@ constant constexpr uint Q4_HC_COUNT         = 4u;
 constant constexpr uint Q4_STREAM_WIDTH     = 8192u;
 constant constexpr uint Q4_HC_LOWRANK       = 256u;
 
-constant constexpr uint Q4_GDN_HK           = 16u;
-constant constexpr uint Q4_GDN_HV           = 32u;
+#ifndef Q4_GDN_HK
+#define Q4_GDN_HK 16u
+#endif
+#ifndef Q4_GDN_HV
+#define Q4_GDN_HV 32u
+#endif
 constant constexpr uint Q4_GDN_DK           = 128u;
 constant constexpr uint Q4_GDN_DV           = 128u;
 constant constexpr uint Q4_GDN_CONV_K       = 4u;
-constant constexpr uint Q4_GDN_QKV_DIM      = 8192u;
-constant constexpr uint Q4_GDN_Z_DIM        = 4096u;
-constant constexpr uint Q4_GDN_TOTAL_PROJ   = 12352u;
+constant constexpr uint Q4_GDN_QKV_DIM      = (2u * Q4_GDN_HK * Q4_GDN_DK + Q4_GDN_HV * Q4_GDN_DV);
+constant constexpr uint Q4_GDN_Z_DIM        = (Q4_GDN_HV * Q4_GDN_DV);
+constant constexpr uint Q4_GDN_TOTAL_PROJ   = (Q4_GDN_QKV_DIM + Q4_GDN_Z_DIM + 2u * Q4_GDN_HV);
 constant constexpr uint Q4_GDN_SOL_FLOATS   = 544u;
 
 constant constexpr uint Q4_QSA_HQ           = 16u;
@@ -281,6 +285,80 @@ struct alignas(16) ZincParams {
     uint32_t num_tokens, hidden_size, inter_size, num_experts, top_k, group_size, num_pairs, flags;
 };
 static_assert(sizeof(ZincParams) == 32u, "ZincParams must be 32 bytes");
+
+// Zinc flags bit 15 enables [lo, hi). Bits 16..23 hold lo, 24..31 hold hi-1.
+static inline uint2 q4_expert_range(uint flags) {
+    return (flags & 0x8000u) ? uint2((flags >> 16u) & 255u, (flags >> 24u) + 1u)
+                             : uint2(0u, Q4_MOE_EXPERTS);
+}
+static inline bool q4_owns(uint2 range, uint e) {
+    return e >= range.x && e < range.y;
+}
+static inline void q4_load_part(const device bfloat* p, float score, thread float4& a, thread float4& b) {
+    if (score == 0.0f) { a = float4(0.0f); b = float4(0.0f); return; }
+    q4_ld_bf16x8(p, a, b);
+}
+
+// Exact MLX BF16 softmax + top-8 selection (register-only, 1 simdgroup over 256 logits).
+static inline void q4_exact_topk8(
+    const device bfloat* row_logits, uint lane, thread uint* sel_i, thread float* sel_p
+) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    float ld[2][4];
+    #pragma unroll
+    for (uint s = 0u; s < 2u; ++s) {
+        const float4 v = q4_ld_bf16x4(row_logits + (s * 32u + lane) * 4u);
+        ld[s][0] = v.x; ld[s][1] = v.y; ld[s][2] = v.z; ld[s][3] = v.w;
+    }
+    float lane_max = -INFINITY;
+    #pragma unroll
+    for (uint s = 0u; s < 2u; ++s) {
+        float m = -numeric_limits<float>::max();
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) m = (m < ld[s][i]) ? ld[s][i] : m;
+        m = simd_max(m);
+        lane_max = (lane == s) ? m : lane_max;
+    }
+    const float maxval = simd_max(lane_max);
+
+    float lane_sum = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 2u; ++s) {
+        float n = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float e = fast::exp(ld[s][i] - maxval);
+            ld[s][i] = e;
+            n += e;
+        }
+        n = simd_sum(n);
+        lane_sum = (lane == s) ? n : lane_sum;
+    }
+    const float normalizer = precise::divide(1.0f, simd_sum(lane_sum));
+
+    uint key[8];
+    #pragma unroll
+    for (uint s = 0u; s < 2u; ++s)
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint expert = (s * 32u + lane) * 4u + i;
+            const float val = float(bfloat(ld[s][i] * normalizer));
+            key[s * 4u + i] = isnan(val) ? 0u : ((((as_type<uint>(val) >> 16u) + 1u) << 16u) | expert);
+        }
+
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint best = 0u;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) best = max(best, key[k]);
+        const uint sel = simd_max(best);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) key[k] = (key[k] == sel) ? 0u : key[k];
+        sel_p[j] = (sel == 0u) ? -INFINITY : as_type<float>(((sel >> 16u) - 1u) << 16u);
+        sel_i[j] = (sel == 0u) ? Q4_MOE_EXPERTS : (sel & 0xffffu);
+    }
+}
 
 struct alignas(16) HcParams {
     uint32_t rows, hidden_size, hc_count, hc_lowrank, bits_down, gs_down, bits_up, gs_up;

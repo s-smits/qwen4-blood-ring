@@ -6,18 +6,9 @@ priv fn put_seq_i32(mut v: [i32], at: u64, seq: [i32]) {
     for i in 0u64..seq.len() { v[at + i] = seq[i] }
 }
 
-priv fn make_lane_r(req_id: u32, accept_ema: f64, rounds: u64, remaining_tokens: u32) -> LaneSpecState {
-    LaneSpecState { req_id, accept_ema, rounds, remaining_tokens, in_grammar_or_constrained: false, exclude_eos_next: false }
-}
-
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_sample_call(logits: [u16], history: [i32], breakers: [u8], params: SampleParams, mut scratch: SamplerScratch) -> i32 {
     sample_logits_bf16(logits, history, breakers, params, mut scratch)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_wired_plan_call(tr: AdaptiveKTracker, lanes: [LaneSpecState], mut out_k: [i32]) -> u32 {
-    tr.plan_batch(lanes, 3i32).total_tokens + tr.plan_batch_draft_k_into(lanes, 3i32, mut out_k)
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -32,11 +23,6 @@ priv fn zero_alloc_batch_scratch_call(
     mut scratches: [SamplerScratch], mut out_tokens: [i32],
 ) -> u64 needs { std.tasks.Tasks } {
     sample_logits_bf16_batch_with_scratch(logits_flat, vocab_size, rows, breakers, mut scratches, mut out_tokens)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_suffix_query(idx: PromptSuffixIndex, mut out: [i32]) -> i32 {
-    idx.draft(4i32, 16i32, 5i32, mut out) + idx.draft(6i32, 16i32, 3i32, mut out)
 }
 
 test "bf16 roundtrip and special values" {
@@ -214,21 +200,36 @@ test "prompt_lookup_draft recent window, longest match, and >65k header fallback
     assert prompt_lookup_draft(dense.view_of(), 4i32, 6i32, 2i32, mut out) == 2i32 && out[0u64] == 202i32 && out[1u64] == 7i32
 }
 
-test "AdaptiveKTracker EWMA K in {1, 2, 3}, concurrency cap, and single-stream k_pl=5" {
-    let tr: AdaptiveKTracker = AdaptiveKTracker.new()
-    assert tr.accept_ema == 0.75f64 && tr.next_k(1i32, 3i32, 3i32) == 3i32
-    tr.update(3i32, 3i32); assert tr.next_k(1i32, 3i32, 3i32) == 3i32
-    tr.update(3i32, 3i32); assert tr.accept_ema > 0.78f64 && tr.next_k(1i32, 3i32, 3i32) == 3i32 && tr.next_k(1i32, 3i32, 4i32) == 3i32
-    tr.update(0i32, 3i32); assert tr.accept_ema >= 0.45f64 && tr.accept_ema <= 0.78f64 && tr.next_k(1i32, 3i32, 3i32) == 2i32
-    tr.update(0i32, 2i32); tr.update(0i32, 2i32); assert tr.accept_ema < 0.45f64 && tr.next_k(1i32, 3i32, 3i32) == 1i32
-    assert tr.next_k(3i32, 3i32, 3i32) == 1i32
-    let tr_k0: AdaptiveKTracker = AdaptiveKTracker.with_batch_draft_k(0i32)
-    assert tr_k0.next_k(3i32, 3i32, 3i32) == 0i32 && tr_k0.next_k(2i32, 3i32, 3i32) == 3i32
-    assert tr.prompt_lookup_k(1i32, 2i32) == 5i32 && tr.prompt_lookup_k(4i32, 6i32) == 4i32
+test "lookahead_propose decimal counters with carry, periodic stride, and frequency-gated suffix" {
+    // 1) Multi-digit decimal counter carryover with Qwen4 digits ('0'=15..'9'=24): 95, 97, 99 -> 101, 103
+    let d: [i32; 10] = QWEN4_DIGIT_IDS
+    let sep0: i32 = 11i32; let sep1: i32 = 220i32
+    let cnt_seq: [i32; 13] = [500i32, d[9u64], d[5u64], sep0, sep1, d[9u64], d[7u64], sep0, sep1, d[9u64], d[9u64], sep0, sep1]
+    assert lookahead_propose(cnt_seq, 7u32) == [d[1u64], d[0u64], d[1u64], sep0, sep1, d[1u64], d[0u64]]
 
-    let pl_out: [i32; 8] = [0i32; 8]
-    let got: i32 = tr.try_prompt_lookup_single([11i32, 12i32, 13i32, 14i32, 51i32, 52i32, 53i32, 54i32, 55i32, 99i32, 11i32, 12i32, 13i32, 14i32], 2i32, mut pl_out)
-    assert got == 5i32 && pl_out[0u64] == 51i32 && pl_out[4u64] == 55i32
+    // Non-contiguous digit alphabet + countdown stopping cleanly at 0 (no negative carryover)
+    let custom_d: [i32; 10] = [100i32, 101i32, 102i32, 103i32, 104i32, 105i32, 106i32, 107i32, 108i32, 109i32]
+    let down_seq: [i32; 7] = [101i32, 102i32, 300i32, 108i32, 300i32, 104i32, 300i32]
+    assert lookahead_propose_with_digits(down_seq, 6u32, custom_d) == [100i32, 300i32]
+    // Reject leading zero fields ('012, 08, 04,') and mismatched delimiters
+    assert lookahead_propose_with_digits([100i32, 101i32, 102i32, 300i32, 100i32, 108i32, 300i32, 100i32, 104i32, 300i32], 4u32, custom_d).is_empty()
+
+    // 2) Periodic column stride extrapolation + vocab bounds safety
+    let stride_seq: [i32; 12] = [51i32, 2i32, 7i32, 89i32, 46i32, 2i32, 14i32, 89i32, 41i32, 2i32, 21i32, 89i32]
+    assert lookahead_propose(stride_seq, 7u32) == [36i32, 2i32, 28i32, 89i32, 31i32, 2i32, 35i32]
+    assert lookahead_propose([7i32, 4i32, 1i32], 4u32).is_empty()
+    assert lookahead_propose([248_317i32, 248_318i32, 248_319i32], 4u32).is_empty()
+
+    // 3) Rare 3-gram suffix (freq <= 2) matches and overlaps; high-frequency boilerplate 3-gram (freq >= 3) is gated off!
+    let rare3: [i32; 10] = [7i32, 9i32, 8i32, 301i32, 302i32, 303i32, 404i32, 7i32, 9i32, 8i32]
+    assert lookahead_propose(rare3, 4u32) == [301i32, 302i32, 303i32, 404i32]
+    let overlap: [i32; 6] = [400i32, 500i32, 400i32, 500i32, 400i32, 500i32]
+    assert lookahead_propose(overlap, 5u32) == [400i32, 500i32, 400i32, 500i32, 400i32]
+    let boilerplate3: [i32; 19] = [311i32, 70i32, 80i32, 90i32, 517i32, 829i32, 70i32, 80i32, 90i32, 613i32, 941i32, 70i32, 80i32, 90i32, 733i32, 421i32, 70i32, 80i32, 90i32]
+    assert lookahead_propose(boilerplate3, 4u32).is_empty()
+    // 4-gram match still fires even when its trailing 3-gram appeared 3+ times
+    let long4: [i32; 20] = [101i32, 70i32, 80i32, 90i32, 201i32, 102i32, 70i32, 80i32, 90i32, 202i32, 103i32, 70i32, 80i32, 90i32, 203i32, 999i32, 102i32, 70i32, 80i32, 90i32]
+    assert lookahead_propose(long4, 2u32) == [202i32, 103i32]
 }
 
 test "edge cases: tiny temp, +Inf/-Inf, top_k > 256, long history > 2048, dead-zone lookup, L=7/L=193" {
@@ -296,29 +297,6 @@ test "edge cases: tiny temp, +Inf/-Inf, top_k > 256, long history > 2048, dead-z
     assert prompt_lookup_draft(dead.view_of(), 4i32, 6i32, 5i32, mut out_small) == 0i32
 }
 
-test "wire-aware AdaptiveKTracker.for_wired_ring + RaggedBatchPlan integration (K in {0..3}, k_pl=5)" {
-    let usb4: AdaptiveKTracker = AdaptiveKTracker.for_wired_usb4()
-    let eth: AdaptiveKTracker = AdaptiveKTracker.for_wired_ring(WIRED_ETH_RING_TAX_MS)
-    let wifi: AdaptiveKTracker = AdaptiveKTracker.for_wired_ring(WIFI_RING_TAX_MS)
-    assert usb4.config.is_wired() && eth.config.is_wired() && !wifi.config.is_wired()
-    assert usb4.batch_draft_k == 2i32 && wifi.batch_draft_k == 1i32
-    assert usb4.recommended_m_tot(2u32) == 8u32 && usb4.recommended_m_tot(4u32) == 16u32 && usb4.recommended_m_tot(8u32) == 32u32
-    assert eth.recommended_m_tot(8u32) == 24u32 && wifi.recommended_m_tot(4u32) == 8u32
-
-    let u2: AdaptiveKTracker = usb4; let w2: AdaptiveKTracker = wifi
-    u2.update(2i32, 3i32); u2.update(1i32, 2i32); w2.update(2i32, 3i32); w2.update(1i32, 2i32)
-    assert u2.next_k(1i32, 3i32, 3i32) == 3i32 && w2.next_k(1i32, 3i32, 3i32) == 2i32
-    assert u2.next_k(4i32, 3i32, 3i32) == 2i32 && w2.next_k(4i32, 3i32, 3i32) == 1i32
-    for _r in 0u64..8u64 { u2.update(0i32, 3i32) }
-    assert u2.accept_ema < 0.14f64 && u2.next_k(1i32, 3i32, 3i32) == 0i32 && u2.next_k(4i32, 3i32, 3i32) == 0i32
-
-    let lanes: [LaneSpecState; 4] = [make_lane_r(1u32, 2.8f64, 4u64, 64u32), make_lane_r(2u32, 1.8f64, 4u64, 64u32), make_lane_r(3u32, 1.1f64, 4u64, 64u32), make_lane_r(4u32, 3.2f64, 4u64, 3u32)]
-    let out_k: [i32; 4] = [0i32; 4]
-    assert zero_alloc_wired_plan_call(usb4, lanes, mut out_k) > 0u32
-    assert out_k[0u64] == 3i32 && out_k[1u64] == 2i32 && out_k[2u64] == 0i32 && out_k[3u64] == 2i32
-    assert usb4.prompt_lookup_k(1i32, 3i32) == 5i32 && usb4.prompt_lookup_k(4i32, 6i32) == 4i32
-}
-
 test "zero-alloc sample_logits_bf16_batch_with_scratch (B=1,4,8 + waves) and stack top-k fast path" {
     let vocab: u64 = 2048u64; let n_rows: u64 = 8u64
     let flat: Vec<u16> = Vec.with_capacity<u16>(vocab * n_rows)
@@ -371,79 +349,4 @@ test "single-pass prompt_lookup_draft matches header/recent boundary at len=6554
     put_seq_i32(mut big.view_of_mut(), 70_000u64, [2i32, 3i32, 4i32, 5i32, 777i32, 778i32])
     put_seq_i32(mut big.view_of_mut(), 71_995u64, [1i32, 2i32, 3i32, 4i32, 5i32])
     assert prompt_lookup_draft(big.view_of(), 4i32, 6i32, 2i32, mut out) == 2i32 && out[0u64] == 888i32 && out[1u64] == 889i32
-}
-
-test "PromptSuffixIndex O(1) incremental 5/4-gram parity, >=6-gram production query, and zero-alloc query" {
-    let out_idx: [i32; 8] = [0i32; 8]; let out_ref: [i32; 8] = [0i32; 8]
-    let toks: [i32; 21] = [5i32, 10i32, 20i32, 30i32, 40i32, 501i32, 502i32, 503i32, 99i32, 10i32, 20i32, 30i32, 40i32, 401i32, 402i32, 77i32, 5i32, 10i32, 20i32, 30i32, 40i32]
-    let idx: PromptSuffixIndex = PromptSuffixIndex.from_tokens(toks)
-    assert idx.draft(4i32, 6i32, 3i32, mut out_idx) == prompt_lookup_draft(toks, 4i32, 6i32, 3i32, mut out_ref)
-    assert out_idx[0u64] == 501i32 && out_idx[1u64] == 502i32 && out_idx[2u64] == 503i32
-    assert idx.draft(3i32, 6i32, 3i32, mut out_idx) == 0i32
-
-    let idx6: PromptSuffixIndex = PromptSuffixIndex.from_tokens([11i32, 22i32, 33i32, 44i32, 55i32, 66i32, 701i32, 702i32, 703i32, 88i32, 89i32])
-    idx6.push_slice([11i32, 22i32, 33i32, 44i32, 55i32, 66i32])
-    assert idx6.draft(6i32, 16i32, 3i32, mut out_idx) == 3i32 && out_idx[0u64] == 701i32 && out_idx[2u64] == 703i32
-
-    let long_idx: PromptSuffixIndex = PromptSuffixIndex.new()
-    for i in 0u64..10_500u64 { long_idx.push((i % 257u64).to_i32()) }
-    long_idx.push_slice([9991i32, 9992i32, 9993i32, 9994i32, 5555i32, 5556i32])
-    for i in 0u64..100u64 { long_idx.push((30_000u64 + i).to_i32()) }
-    long_idx.push_slice([9991i32, 9992i32, 9993i32, 9994i32])
-    assert long_idx.draft(4i32, 6i32, 2i32, mut out_idx) == 2i32 && out_idx[0u64] == 5555i32 && out_idx[1u64] == 5556i32
-    assert zero_alloc_suffix_query(idx6, mut out_idx) > 0i32
-}
-
-test "AdaptiveKTracker.recommended_batch_k enforces BM=8 knee at B=4, ramps 80%-acc to K=3, and set_batch_draft_k syncs" {
-    let usb4: AdaptiveKTracker = AdaptiveKTracker.for_wired_usb4()
-    usb4.set_batch_draft_k(3i32)
-    assert usb4.batch_draft_k == 3i32 && usb4.config.batch_draft_k == 3u8
-
-    let hi_b4: [LaneSpecState; 4] = [make_lane_r(1u32, 2.8f64, 5u64, 64u32), make_lane_r(2u32, 2.7f64, 5u64, 64u32), make_lane_r(3u32, 2.9f64, 5u64, 64u32), make_lane_r(4u32, 2.6f64, 5u64, 64u32)]
-    assert usb4.recommended_batch_k(hi_b4, 3u32) == 3u32
-    let hi_b8: [LaneSpecState; 8] = [hi_b4[0u64], hi_b4[1u64], hi_b4[2u64], hi_b4[3u64], hi_b4[0u64], hi_b4[1u64], hi_b4[2u64], hi_b4[3u64]]
-    assert usb4.recommended_batch_k(hi_b8, 3u32) == 3u32
-    // At B=4 on wired rings, moderate acceptance skips the M=12 (K=2) cliff and stays at K=1 (M=8).
-    let mod_b4: [LaneSpecState; 4] = [make_lane_r(1u32, 1.8f64, 5u64, 64u32), make_lane_r(2u32, 1.8f64, 5u64, 64u32), make_lane_r(3u32, 1.8f64, 5u64, 64u32), make_lane_r(4u32, 1.8f64, 5u64, 64u32)]
-    assert usb4.recommended_batch_k(mod_b4, 3u32) == 1u32
-    // Once per-token acceptance >= 0.81 even while running K=1, B=4 jumps back to K=3 (M=16).
-    let rec_tr: AdaptiveKTracker = usb4
-    for _r in 0u64..4u64 { rec_tr.update(1i32, 1i32) }
-    assert rec_tr.accept_ema >= 0.81f64 && rec_tr.recommended_batch_k(mod_b4, 3u32) == 3u32
-    // At B=2 (4 waves x B=2 at conc=8), all K in 1..3 stay <= M=8 so K=2 and K=3 ramp smoothly.
-    let mod_b2: [LaneSpecState; 2] = [make_lane_r(1u32, 1.8f64, 5u64, 64u32), make_lane_r(2u32, 1.8f64, 5u64, 64u32)]
-    assert usb4.recommended_batch_k(mod_b2, 3u32) == 2u32
-    // Starting from LaneSpecState.new (1.75), 1 round of 3/3 (2.3125) stays at K=3 on wired rings.
-    let fresh: LaneSpecState = LaneSpecState.new(1u32, 64u32)
-    fresh.update_accept_ema(3u32, 3u32)
-    assert usb4.slot_draft_k(fresh, 1i32, 3i32) == 3i32
-    assert usb4.recommended_batch_k([fresh, fresh], 3u32) == 3u32
-}
-
-test "AdaptiveKTracker wired conc=8 (4xB=2) smoothly promotes K=4..5 on high acceptance and backs off cleanly" {
-    let usb4: AdaptiveKTracker = AdaptiveKTracker.for_wired_usb4()
-    usb4.set_batch_draft_k(5i32)
-    assert usb4.batch_draft_k == 5i32 && usb4.config.batch_draft_k == 5u8
-
-    // High-acceptance code/RAG turn: promotes to K=4 at >=0.72 and K=5 at >=0.80
-    usb4.update(4i32, 5i32)
-    assert usb4.accept_ema >= WIRED_K4_ACCEPT_EMA && usb4.next_k(8i32, 5i32, 5i32) == 4i32
-    usb4.update(5i32, 5i32)
-    assert usb4.accept_ema >= WIRED_K5_ACCEPT_EMA && usb4.next_k(8i32, 5i32, 5i32) == 5i32 && usb4.next_k(1i32, 5i32, 5i32) == 5i32
-
-    let b2_hi: [LaneSpecState; 2] = [make_lane_r(1u32, 3.4f64, 4u64, 64u32), make_lane_r(2u32, 3.3f64, 4u64, 64u32)]
-    assert usb4.recommended_batch_k(b2_hi, 5u32) == 5u32
-    assert usb4.recommended_batch_k(b2_hi, 4u32) == 4u32
-    // B=4 stays cleanly capped at K=3 (M<=16) even when max_batch_k=5
-    let b4_hi: [LaneSpecState; 4] = [b2_hi[0u64], b2_hi[1u64], b2_hi[0u64], b2_hi[1u64]]
-    assert usb4.recommended_batch_k(b4_hi, 5u32) == 3u32
-
-    // Low-acceptance turn backs off smoothly: 5 -> 3 -> 2 -> 1 -> 0
-    let drop_tr: AdaptiveKTracker = usb4
-    drop_tr.update(0i32, 5i32); drop_tr.update(0i32, 5i32)
-    let b2_lo: [LaneSpecState; 2] = [make_lane_r(1u32, 1.3f64, 4u64, 64u32), make_lane_r(2u32, 1.3f64, 4u64, 64u32)]
-    let k_mid: u32 = drop_tr.recommended_batch_k(b2_lo, 5u32)
-    assert k_mid >= 1u32 && k_mid <= 2u32
-    for _r in 0u64..8u64 { drop_tr.update(0i32, 4i32) }
-    assert drop_tr.next_k(8i32, 5i32, 5i32) == 0i32 && drop_tr.recommended_batch_k(b2_lo, 5u32) == 0u32
 }

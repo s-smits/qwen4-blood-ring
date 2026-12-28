@@ -13,7 +13,7 @@ pub fn BufferRef.try_slice(r: BufferRef, rel_off: u64, sub_len: u64) -> BufferRe
     BufferRef { handle: r.handle, offset: r.offset + rel_off, len: sub_len }
 }
 
-pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64 }
+pub struct GpuBuffer { pub handle: ObjcHandle, pub ptr: std.ffi.MutPtr<u8>, pub len: u64, pub m4_state: u64 = 0u64 }
 @inline(always)
 pub fn GpuBuffer.as_ref(buf: GpuBuffer) -> BufferRef { BufferRef { handle: buf.handle, offset: 0u64, len: buf.len } }
 @inline(always)
@@ -26,12 +26,15 @@ pub struct ScratchArena { pub buf: GpuBuffer, pub offset: u64, pub peak_offset: 
 pub struct MetalContext {
     pub device: ObjcHandle, pub queue: ObjcHandle, pub residency_set: ObjcHandle,
     pub shared_event: ObjcHandle, pub next_event_val: u64,
+    pub mtl4_state: u64 = 0u64,
     pub psos: Map<str, ObjcHandle>, pub libs: Vec<ObjcHandle>, pub weight_chunks: Vec<ObjcHandle>,
     pub max_buffer_len: u64, pub recommended_working_set: u64,
     priv pso_hashes: Vec<u64> = [],
     priv pso_handles: Vec<ObjcHandle> = [],
     priv pso_names: Vec<str> = [],
 }
+
+@inline(always) pub fn MetalContext.is_mtl4(ctx: MetalContext) -> bool { ctx.mtl4_state != 0u64 }
 
 @inline(always)
 @overflow(wrap)
@@ -84,14 +87,11 @@ pub fn MetalContext.init() -> MetalContext needs { MetalSys } fails { MetalError
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let .Some(dev) = MetalSys.default_device() else { fail MetalError.NoDevice }
     errdefer MetalSys.release(dev)
-    let q_opt: Option<ObjcHandle> = match MetalSys.new_queue_with_max_cbs(dev, 256u64) {
-        .Some(qh) => .Some(qh),
-        .None => MetalSys.new_queue(dev),
-    }
-    let .Some(q) = q_opt else { fail MetalError.QueueCreateFailed }
+    let m4 = mtl4_init(dev)
+    if m4 == 0u64 { fail MetalError.QueueCreateFailed }
     MetalContext {
-        device: dev, queue: q, residency_set: ObjcHandle.zero(),
-        shared_event: ObjcHandle.zero(), next_event_val: 0u64,
+        device: dev, queue: mtl4_queue(m4), residency_set: mtl4_residency_set(m4),
+        shared_event: ObjcHandle.zero(), next_event_val: 0u64, mtl4_state: m4,
         psos: Map.new<str, ObjcHandle>(), libs: [], weight_chunks: [],
         max_buffer_len: MetalSys.max_buffer_length(dev), recommended_working_set: MetalSys.recommended_max_working_set_size(dev),
     }
@@ -121,18 +121,12 @@ pub fn MetalContext.get_pso(ctx: MetalContext, name: str) -> ObjcHandle fails { 
 }
 
 pub fn MetalContext.destroy(move ctx: MetalContext) needs { MetalSys } {
-    if !ctx.residency_set.is_null() {
-        MetalSys.queue_remove_residency_set(ctx.queue, ctx.residency_set)
-        MetalSys.residency_end(ctx.residency_set)
-        MetalSys.residency_remove_all(ctx.residency_set)
-        MetalSys.commit(ctx.residency_set)
-        MetalSys.release(ctx.residency_set)
-    }
+    mtl4_destroy(ctx.mtl4_state)
     for pso in ctx.psos.values_view() { release_nonnull(pso) }
     for chunk in ctx.weight_chunks { release_nonnull(chunk) }
     for lib in ctx.libs { release_nonnull(lib) }
     release_nonnull(ctx.shared_event)
-    release_nonnull(ctx.queue); release_nonnull(ctx.device)
+    release_nonnull(ctx.device)
 }
 
 pub fn MetalContext.ensure_shared_event(mut ctx: MetalContext) -> ObjcHandle needs { MetalSys } fails { MetalError } {
@@ -151,37 +145,18 @@ pub fn MetalContext.alloc_event_val(mut ctx: MetalContext) -> u64 {
     ctx.next_event_val
 }
 
-priv fn MetalContext.ensure_residency_set(mut ctx: MetalContext, initial_cap: u64) -> ObjcHandle needs { MetalSys } fails { MetalError } {
-    if !ctx.residency_set.is_null() { return ctx.residency_set }
-    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(desc) = MetalSys.new_objc(MetalSys.residency_set_desc_cls()) else {
-        fail MetalError.ResidencySetFailed { detail: "MTLResidencySetDescriptor new returned nil" }
-    }
-    defer MetalSys.release(desc)
-    if initial_cap > 0u64 { MetalSys.set_initial_capacity(desc, initial_cap) }
-    let err: Option<ObjcHandle> = .None
-    let .Some(set) = MetalSys.new_residency_set(ctx.device, desc, mut err) else {
-        fail MetalError.ResidencySetFailed { detail: nserror_description(err) }
-    }
-    MetalSys.queue_add_residency_set(ctx.queue, set)
-    ctx.residency_set = set
-    set
-}
-
-/// Pins Metal buffer/heap allocations into the context's queue-level Metal 3.2 `MTLResidencySet`.
+/// Pins Metal buffer/heap allocations into the queue-level Metal 4 `MTLResidencySet`.
 pub fn MetalContext.pin_handles(mut ctx: MetalContext, handles: [ObjcHandle]) needs { MetalSys } fails { MetalError } {
     if handles.is_empty() { return }
-    let set = ctx.ensure_residency_set(handles.len())?
-    for h in handles { if !h.is_null() { MetalSys.residency_add_alloc(set, h) } }
-    MetalSys.commit(set)
+    for h in handles { let _ = mtl4_ensure_resident(ctx.mtl4_state, h) }
+    mtl4_flush_residency(ctx.mtl4_state)
 }
 
-/// Pins `BufferRef` backing allocations into the queue-level `MTLResidencySet`.
+/// Pins `BufferRef` backing allocations into the queue-level Metal 4 `MTLResidencySet`.
 pub fn MetalContext.pin_residency(mut ctx: MetalContext, bufs: [BufferRef]) needs { MetalSys } fails { MetalError } {
     if bufs.is_empty() { return }
-    let set = ctx.ensure_residency_set(bufs.len())?
-    for b in bufs { if !b.handle.is_null() { MetalSys.residency_add_alloc(set, b.handle) } }
-    MetalSys.commit(set)
+    for b in bufs { let _ = mtl4_ensure_resident(ctx.mtl4_state, b.handle) }
+    mtl4_flush_residency(ctx.mtl4_state)
 }
 
 /// Pins all registered mmap weight chunks into the queue-level `MTLResidencySet`.
@@ -191,15 +166,11 @@ pub fn MetalContext.pin_weight_chunks(mut ctx: MetalContext) needs { MetalSys } 
 
 /// Removes allocations from the queue-level `MTLResidencySet` and commits the update.
 pub fn MetalContext.unpin_handles(ctx: MetalContext, handles: [ObjcHandle]) needs { MetalSys } {
-    if ctx.residency_set.is_null() || handles.is_empty() { return }
-    for h in handles { if !h.is_null() { MetalSys.residency_remove_alloc(ctx.residency_set, h) } }
-    MetalSys.commit(ctx.residency_set)
+    for h in handles { mtl4_untrack(ctx.mtl4_state, h) }
 }
 
 pub fn MetalContext.unpin_residency(ctx: MetalContext, bufs: [BufferRef]) needs { MetalSys } {
-    if ctx.residency_set.is_null() || bufs.is_empty() { return }
-    for b in bufs { if !b.handle.is_null() { MetalSys.residency_remove_alloc(ctx.residency_set, b.handle) } }
-    MetalSys.commit(ctx.residency_set)
+    for b in bufs { mtl4_untrack(ctx.mtl4_state, b.handle) }
 }
 
 pub fn MetalContext.request_residency(ctx: MetalContext) needs { MetalSys } {
@@ -211,19 +182,22 @@ pub fn MetalContext.end_residency(ctx: MetalContext) needs { MetalSys } {
 }
 
 pub fn MetalContext.residency_count(ctx: MetalContext) -> u64 needs { MetalSys } {
-    if ctx.residency_set.is_null() { 0u64 } else { MetalSys.residency_allocation_count(ctx.residency_set) }
+    if ctx.residency_set.is_null() { return 0u64 }
+    let tot = MetalSys.residency_allocation_count(ctx.residency_set)
+    if tot > M4_SLOTS { tot - M4_SLOTS } else { 0u64 }
 }
 
 pub fn MetalContext.residency_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } {
     if ctx.residency_set.is_null() { 0u64 } else { MetalSys.residency_allocated_size(ctx.residency_set) }
 }
 
-/// Compiles MSL source at runtime (Metal 3.2 + MTLMathModeFast) and registers each named kernel PSO.
+/// Compiles MSL source at runtime (Metal 4.0 + MTLMathModeFast) and registers each named kernel PSO.
 pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names: [str]) needs { MetalSys, std.sys.Stdio } fails { MetalError } {
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let .Some(opts) = MetalSys.new_objc(MetalSys.compile_options_cls()) else { fail MetalError.CompileOptionsFailed }
     defer MetalSys.release(opts)
-    MetalSys.set_math_mode(opts, MTL_MATH_MODE_FAST); MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_2)
+    MetalSys.set_math_mode(opts, MTL_MATH_MODE_FAST)
+    MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_4_0)
 
     let lib_err: Option<ObjcHandle> = .None
     let .Some(lib) = MetalSys.new_library_src(ctx.device, nsstring_from_str(source)?, .Some(opts), mut lib_err) else {
@@ -301,7 +275,7 @@ priv fn par_lib_worker(ctx_addr: u64, file_idx: u64) {
         }
         defer MetalSys.release(opts)
         MetalSys.set_math_mode(opts, MTL_MATH_MODE_FAST)
-        MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_3_2)
+        MetalSys.set_language_version(opts, MTL_LANGUAGE_VERSION_4_0)
 
         let lib_err: Option<ObjcHandle> = .None
         let .Some(lib) = MetalSys.new_library_src(dev, src_ns, .Some(opts), mut lib_err) else {
@@ -481,12 +455,20 @@ pub fn alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let .Some(handle) = MetalSys.new_buffer(ctx.device, bytes, STORAGE_SHARED) else { fail MetalError.BufferAllocFailed { bytes } }
     let .Some(ptr) = MetalSys.buffer_contents(handle) else { MetalSys.release(handle); fail MetalError.BufferAllocFailed { bytes } }
-    GpuBuffer { handle, ptr, len: bytes }
+    GpuBuffer { handle, ptr, len: bytes, m4_state: ctx.mtl4_state }
 }
 
 pub fn MetalContext.alloc_shared(ctx: MetalContext, bytes: u64) -> GpuBuffer needs { MetalSys } fails { MetalError } { alloc_shared(ctx, bytes)? }
-pub fn free_buffer(move buf: GpuBuffer) needs { MetalSys } { release_nonnull(buf.handle) }
-pub fn GpuBuffer.free(move buf: GpuBuffer) needs { MetalSys } { release_nonnull(buf.handle) }
+pub fn free_buffer(move buf: GpuBuffer) needs { MetalSys } { mtl4_untrack(buf.m4_state, buf.handle); release_nonnull(buf.handle) }
+pub fn GpuBuffer.free(move buf: GpuBuffer) needs { MetalSys } { mtl4_untrack(buf.m4_state, buf.handle); release_nonnull(buf.handle) }
+
+@inline(always)
+priv fn checked_addr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Option<u64> fails { MetalError } {
+    if elem_size > 1u64 && count > std.u64.MAX / elem_size { fail MetalError.OutOfBounds { offset: off, len: std.u64.MAX, capacity: buf.len } }
+    let byte_len = count * elem_size
+    if off > buf.len || byte_len > buf.len - off { fail MetalError.OutOfBounds { offset: off, len: byte_len, capacity: buf.len } }
+    if count == 0u64 { .None } else { .Some(buf.ptr.raw() + off) }
+}
 
 @inline(always)
 priv fn checked_ptr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Option<std.ffi.MutPtr<u8>> needs { std.Unsafe } fails { MetalError } {
@@ -497,12 +479,12 @@ priv fn checked_ptr(buf: GpuBuffer, off: u64, count: u64, elem_size: u64) -> Opt
 }
 
 pub fn read_u8_slice(buf: GpuBuffer, off: u64, mut dst: [u8]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, dst.len(), 1u64)? is .Some(p) { let _ = MetalSys.read_u8(mut dst, p, dst.len()) } }
-pub fn write_u8_slice(buf: GpuBuffer, off: u64, src: [u8]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, src.len(), 1u64)? is .Some(p) { let _ = MetalSys.write_u8(p, src, src.len()) } }
+pub fn write_u8_slice(buf: GpuBuffer, off: u64, src: [u8]) needs { MetalSys } fails { MetalError } { if checked_addr(buf, off, src.len(), 1u64)? is .Some(p) { let _ = MetalSys.write_u8_addr(p, src, src.len()) } }
 pub fn read_u16_slice(buf: GpuBuffer, off: u64, mut dst: [u16]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, dst.len(), 2u64)? is .Some(p) { let _ = MetalSys.read_u16(mut dst, p, dst.len() * 2u64) } }
 pub fn write_u16_slice(buf: GpuBuffer, off: u64, src: [u16]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, src.len(), 2u64)? is .Some(p) { let _ = MetalSys.write_u16(p, src, src.len() * 2u64) } }
-pub fn read_i32_slice(buf: GpuBuffer, off: u64, mut dst: [i32]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, dst.len(), 4u64)? is .Some(p) { let _ = MetalSys.read_i32(mut dst, p, dst.len() * 4u64) } }
+pub fn read_i32_slice(buf: GpuBuffer, off: u64, mut dst: [i32]) needs { MetalSys } fails { MetalError } { if checked_addr(buf, off, dst.len(), 4u64)? is .Some(p) { let _ = MetalSys.read_i32_addr(mut dst, p, dst.len() * 4u64) } }
 pub fn write_i32_slice(buf: GpuBuffer, off: u64, src: [i32]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, src.len(), 4u64)? is .Some(p) { let _ = MetalSys.write_i32(p, src, src.len() * 4u64) } }
-pub fn read_f32_slice(buf: GpuBuffer, off: u64, mut dst: [f32]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, dst.len(), 4u64)? is .Some(p) { let _ = MetalSys.read_f32(mut dst, p, dst.len() * 4u64) } }
+pub fn read_f32_slice(buf: GpuBuffer, off: u64, mut dst: [f32]) needs { MetalSys } fails { MetalError } { if checked_addr(buf, off, dst.len(), 4u64)? is .Some(p) { let _ = MetalSys.read_f32_addr(mut dst, p, dst.len() * 4u64) } }
 pub fn write_f32_slice(buf: GpuBuffer, off: u64, src: [f32]) needs { std.Unsafe, MetalSys } fails { MetalError } { if checked_ptr(buf, off, src.len(), 4u64)? is .Some(p) { let _ = MetalSys.write_f32(p, src, src.len() * 4u64) } }
 
 pub fn copy_shared_bytes(src: GpuBuffer, src_off: u64, dst: GpuBuffer, dst_off: u64, n: u64) needs { std.Unsafe, MetalSys } {
@@ -515,14 +497,14 @@ pub fn zero_shared_bytes(buf: GpuBuffer, offset: u64, n: u64) needs { std.Unsafe
 }
 pub fn zero_cpu(buf: GpuBuffer) needs { std.Unsafe, MetalSys } { zero_shared_bytes(buf, 0u64, buf.len) }
 
-pub fn GpuBuffer.write_u8_slice(buf: GpuBuffer, off: u64, src: [u8]) needs { std.Unsafe, MetalSys } fails { MetalError } { write_u8_slice(buf, off, src)? }
+pub fn GpuBuffer.write_u8_slice(buf: GpuBuffer, off: u64, src: [u8]) needs { MetalSys } fails { MetalError } { write_u8_slice(buf, off, src)? }
 pub fn GpuBuffer.read_u8_slice(buf: GpuBuffer, off: u64, mut dst: [u8]) needs { std.Unsafe, MetalSys } fails { MetalError } { read_u8_slice(buf, off, mut dst)? }
 pub fn GpuBuffer.write_u16_slice(buf: GpuBuffer, off: u64, src: [u16]) needs { std.Unsafe, MetalSys } fails { MetalError } { write_u16_slice(buf, off, src)? }
 pub fn GpuBuffer.read_u16_slice(buf: GpuBuffer, off: u64, mut dst: [u16]) needs { std.Unsafe, MetalSys } fails { MetalError } { read_u16_slice(buf, off, mut dst)? }
 pub fn GpuBuffer.write_i32_slice(buf: GpuBuffer, off: u64, src: [i32]) needs { std.Unsafe, MetalSys } fails { MetalError } { write_i32_slice(buf, off, src)? }
-pub fn GpuBuffer.read_i32_slice(buf: GpuBuffer, off: u64, mut dst: [i32]) needs { std.Unsafe, MetalSys } fails { MetalError } { read_i32_slice(buf, off, mut dst)? }
+pub fn GpuBuffer.read_i32_slice(buf: GpuBuffer, off: u64, mut dst: [i32]) needs { MetalSys } fails { MetalError } { read_i32_slice(buf, off, mut dst)? }
 pub fn GpuBuffer.write_f32_slice(buf: GpuBuffer, off: u64, src: [f32]) needs { std.Unsafe, MetalSys } fails { MetalError } { write_f32_slice(buf, off, src)? }
-pub fn GpuBuffer.read_f32_slice(buf: GpuBuffer, off: u64, mut dst: [f32]) needs { std.Unsafe, MetalSys } fails { MetalError } { read_f32_slice(buf, off, mut dst)? }
+pub fn GpuBuffer.read_f32_slice(buf: GpuBuffer, off: u64, mut dst: [f32]) needs { MetalSys } fails { MetalError } { read_f32_slice(buf, off, mut dst)? }
 pub fn GpuBuffer.zero_cpu(buf: GpuBuffer) needs { std.Unsafe, MetalSys } { zero_cpu(buf) }
 
 pub fn ScratchArena.new(ctx: MetalContext, capacity_bytes: u64) -> ScratchArena needs { MetalSys } fails { MetalError } {

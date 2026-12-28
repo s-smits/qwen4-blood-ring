@@ -1,92 +1,55 @@
 namespace qwen4_metal
 
-@derive(Copy, Eq, Show) priv enum ActiveEncoder { None, Compute { enc: ObjcHandle }, Blit { enc: ObjcHandle } }
 pub struct OpTiming { pub name: str, pub gpu_ms: f64 }
 
-/// Single-command-buffer stage encoder with lazy compute <-> blit switching, bitmask slot caching, and batched buffer binding.
+/// Pure Metal 4 (macOS 26+) unified compute + inline blit command encoder.
+/// Zero Metal 3 shims, zero compute<->blit encoder breaks, zero per-CB ObjC allocation.
 pub struct CmdBatch {
     pub cmd: ObjcHandle, pub independent_rows: bool = false,
     pub auto_barrier: bool = false,
     priv concurrent: bool = false,
     priv group_concurrent: bool = false,
     priv needs_barrier: bool = false,
-    priv active: ActiveEncoder, priv comp_enc: ObjcHandle, priv current_pso: ObjcHandle,
+    priv comp_enc: ObjcHandle, priv current_pso: ObjcHandle,
     priv bound_mask: u32 = 0u32,
     priv bound: [ObjcHandle; 32] = [ObjcHandle.zero(); 32], priv offsets: [u64; 32] = [0u64; 32],
     priv tg_mem_mask: u8 = 0u8, priv tg_mem: [u64; 8] = [0u64; 8],
-    priv trace_queue: ObjcHandle, priv trace_name: str = "", priv trace_phase: str = "", priv samples: Vec<OpTiming> = [],
+    priv tracing: bool = false, priv trace_name: str = "", priv trace_phase: str = "", priv samples: Vec<OpTiming> = [],
+    priv m4_state: u64, priv m4_slot: u64, priv m4_at: ObjcHandle,
+    priv m4_uni_ptr: u64, priv m4_uni_gpu: u64, priv m4_uni_cap: u64, priv m4_uni_cur: u64 = 0u64,
+    priv m4_pre_ev: ObjcHandle = ObjcHandle.zero(), priv m4_pre_val: u64 = 0u64,
+    priv m4_post_ev: ObjcHandle = ObjcHandle.zero(), priv m4_post_val: u64 = 0u64,
 }
 
-priv fn open_batch(ctx: MetalContext, unretained: bool, concurrent: bool = false) -> CmdBatch needs { MetalSys } fails { MetalError } {
-    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(cmd) = (if unretained { MetalSys.cmd_buf_unretained(ctx.queue) } else { MetalSys.cmd_buf(ctx.queue) }) else { fail MetalError.CommandBufferFailed }
-    let _ = MetalSys.retain(cmd)
-    CmdBatch { cmd, concurrent, active: .None, comp_enc: ObjcHandle.zero(), current_pso: ObjcHandle.zero(), trace_queue: ObjcHandle.zero() }
+priv fn open_batch(ctx: MetalContext, concurrent: bool = false) -> CmdBatch needs { MetalSys } fails { MetalError } {
+    let (slot, cb, enc, at, uptr, ugpu, ucap) = mtl4_begin_slot(ctx.mtl4_state)?
+    CmdBatch {
+        cmd: cb, concurrent, comp_enc: enc, current_pso: ObjcHandle.zero(),
+        m4_state: ctx.mtl4_state, m4_slot: slot, m4_at: at,
+        m4_uni_ptr: uptr, m4_uni_gpu: ugpu, m4_uni_cap: ucap,
+    }
 }
 
 pub fn begin_batch(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, false)? }
-pub fn begin_batch_unretained(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, true)? }
+pub fn begin_batch_unretained(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, false)? }
 pub fn MetalContext.begin_batch(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, false)? }
-pub fn MetalContext.begin_batch_unretained(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, true)? }
-pub fn MetalContext.begin_batch_concurrent(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, false, true)? }
-pub fn MetalContext.begin_batch_unretained_concurrent(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, true, true)? }
+pub fn MetalContext.begin_batch_unretained(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, false)? }
+pub fn MetalContext.begin_batch_concurrent(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, true)? }
+pub fn MetalContext.begin_batch_unretained_concurrent(ctx: MetalContext) -> CmdBatch needs { MetalSys } fails { MetalError } { open_batch(ctx, true)? }
 
-priv fn end_active_encoder(mut b: CmdBatch) needs { MetalSys } {
-    match b.active {
-        .None => {}
-        .Compute { enc } | .Blit { enc } => {
-            MetalSys.end_enc(enc); MetalSys.release(enc)
-            b.active = .None; b.comp_enc = ObjcHandle.zero(); b.current_pso = ObjcHandle.zero()
-            b.bound_mask = 0u32; b.tg_mem_mask = 0u8; b.needs_barrier = false; b.group_concurrent = false
-        }
-    }
-}
-
-priv fn ensure_encoder(mut b: CmdBatch, want_blit: bool) -> ObjcHandle needs { MetalSys } fails { MetalError } {
-    match (b.active, want_blit) { (.Compute { enc }, false) | (.Blit { enc }, true) => return enc, _ => {} }
-    end_active_encoder(mut b)
-    let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(enc) = (if want_blit {
-        MetalSys.blit_enc(b.cmd)
-    } else if b.concurrent {
-        MetalSys.compute_enc_type(b.cmd, MTL_DISPATCH_TYPE_CONCURRENT)
-    } else {
-        MetalSys.compute_enc(b.cmd)
-    }) else {
-        fail MetalError.EncoderCreateFailed { kind: if want_blit { "blit" } else { "compute" } }
-    }
-    let _ = MetalSys.retain(enc)
-    if want_blit {
-        b.active = .Blit { enc }
-        b.comp_enc = ObjcHandle.zero()
-    } else {
-        b.active = .Compute { enc }
-        b.comp_enc = enc
-    }
-    b.current_pso = ObjcHandle.zero()
-    enc
-}
-
-@inline(always)
-priv fn fast_compute_enc(mut b: CmdBatch) -> ObjcHandle needs { MetalSys } fails { MetalError } {
-    if !b.comp_enc.is_null() { return b.comp_enc }
-    ensure_encoder(mut b, false)?
-}
-
-pub fn CmdBatch.start_trace(mut b: CmdBatch, ctx: MetalContext) { b.trace_queue = ctx.queue }
-@inline(always)
-pub fn CmdBatch.is_tracing(b: CmdBatch) -> bool { !b.trace_queue.is_null() }
-pub fn CmdBatch.phase(mut b: CmdBatch, name: str) { if !b.trace_queue.is_null() { b.trace_phase = name.clone() } }
+pub fn CmdBatch.start_trace(mut b: CmdBatch, _ctx: MetalContext) { b.tracing = true }
+@inline(always) pub fn CmdBatch.is_tracing(b: CmdBatch) -> bool { b.tracing }
+pub fn CmdBatch.phase(mut b: CmdBatch, name: str) { if b.tracing { b.trace_phase = name.clone() } }
 
 priv fn trace_boundary(mut b: CmdBatch, name: str) needs { MetalSys } fails { MetalError } {
     if !b.trace_name.is_empty() {
-        let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-        let .Some(next) = MetalSys.cmd_buf(b.trace_queue) else { fail MetalError.CommandBufferFailed }
-        let _ = MetalSys.retain(next)
-        end_active_encoder(mut b)
-        let old = std.mem.replace(mut b.cmd, next)
-        MetalSys.commit(old)
-        b.samples.push(OpTiming { name: b.trace_name.clone(), gpu_ms: wait_cmd(old)? })
+        let tk = mtl4_commit_slot(b.m4_state, b.m4_slot, b.cmd, b.comp_enc, b.m4_pre_ev, b.m4_pre_val, b.m4_post_ev, b.m4_post_val)
+        b.samples.push(OpTiming { name: b.trace_name.clone(), gpu_ms: mtl4_ticket_wait(tk)? })
+        let (slot, cb, enc, at, uptr, ugpu, ucap) = mtl4_begin_slot(b.m4_state)?
+        b.cmd = cb; b.comp_enc = enc; b.current_pso = ObjcHandle.zero()
+        b.bound_mask = 0u32; b.tg_mem_mask = 0u8; b.needs_barrier = false; b.group_concurrent = false
+        b.m4_slot = slot; b.m4_at = at; b.m4_uni_ptr = uptr; b.m4_uni_gpu = ugpu; b.m4_uni_cap = ucap; b.m4_uni_cur = 0u64
+        b.m4_pre_ev = ObjcHandle.zero(); b.m4_pre_val = 0u64; b.m4_post_ev = ObjcHandle.zero(); b.m4_post_val = 0u64
     }
     b.trace_name = "${b.trace_phase}/$name"
 }
@@ -100,133 +63,88 @@ pub fn CmdBatch.finish_trace(move b: CmdBatch, mut dst: Vec<OpTiming>) -> f64 ne
 }
 
 pub fn set_pso(mut b: CmdBatch, ctx: MetalContext, name: str) needs { MetalSys } fails { MetalError } {
-    if !b.trace_queue.is_null() { trace_boundary(mut b, name)? }
+    if b.tracing { trace_boundary(mut b, name)? }
     set_pso_handle(mut b, ctx.get_pso(name)?)?
 }
 pub fn set_pso_handle(mut b: CmdBatch, pso: ObjcHandle) needs { MetalSys } fails { MetalError } {
-    let enc = fast_compute_enc(mut b)?
-    if b.current_pso != pso { MetalSys.set_pso(enc, pso); b.current_pso = pso }
+    if b.current_pso != pso { MetalSys.set_pso(b.comp_enc, pso); b.current_pso = pso }
 }
 
 @inline(always)
-priv fn bind_buffer(mut b: CmdBatch, enc: ObjcHandle, idx: u64, r: BufferRef) needs { MetalSys } {
-    if idx < 32u64 {
-        let bit = 1u32 << idx.to_u32()
-        if !r.handle.is_null() && (b.bound_mask & bit) != 0u32 && b.bound[idx] == r.handle {
-            if b.offsets[idx] != r.offset { MetalSys.set_buffer_offset(enc, r.offset, idx); b.offsets[idx] = r.offset }
-            return
-        }
-        b.bound_mask = if r.handle.is_null() { b.bound_mask & (bit ^ 0xFFFF_FFFFu32) } else { b.bound_mask | bit }
-        b.bound[idx] = r.handle
-        b.offsets[idx] = r.offset
-    }
-    MetalSys.set_buffer(enc, if r.handle.is_null() { .None } else { .Some(r.handle) }, r.offset, idx)
+priv fn bind_buffer(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } {
+    if idx >= 31u64 { fail MetalError.OutOfBounds { offset: idx, len: 1u64, capacity: 31u64 } }
+    let bit = 1u32 << idx.to_u32()
+    if !r.handle.is_null() && (b.bound_mask & bit) != 0u32 && b.bound[idx] == r.handle && b.offsets[idx] == r.offset { return }
+    b.bound_mask = if r.handle.is_null() { b.bound_mask & (bit ^ 0xFFFF_FFFFu32) } else { b.bound_mask | bit }
+    b.bound[idx] = r.handle; b.offsets[idx] = r.offset
+    let gpu = if r.handle.is_null() { 0u64 } else { mtl4_ensure_resident(b.m4_state, r.handle) + r.offset }
+    MetalSys.mtl4_at_set_addr(b.m4_at, gpu, idx)
 }
 
-pub fn set_buf(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } { bind_buffer(mut b, fast_compute_enc(mut b)?, idx, r) }
+pub fn set_buf(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } { bind_buffer(mut b, idx, r)? }
 pub fn CmdBatch.set_bufs(mut b: CmdBatch, start: u64, refs: [BufferRef]) needs { MetalSys } fails { MetalError } {
-    let n = refs.len()
-    if n == 0u64 { return }
-    let enc = fast_compute_enc(mut b)?
-    if n == 1u64 {
-        bind_buffer(mut b, enc, start, refs[0u64])
-        return
-    }
-    if start + n > 31u64 {
-        for i in 0u64..n { bind_buffer(mut b, enc, start + i, refs[i]) }
-        return
-    }
-    let lo = n
-    let hi = 0u64
-    let changed = 0u64
-    let dirty_bits = 0u32
-    let same_h_bits = 0u32
-    for i in 0u64..n {
-        let slot = start + i
-        let r = refs[i]
-        let sbit = 1u32 << slot.to_u32()
-        let ibit = 1u32 << i.to_u32()
-        if !r.handle.is_null() && (b.bound_mask & sbit) != 0u32 && b.bound[slot] == r.handle {
-            if b.offsets[slot] == r.offset { continue }
-            same_h_bits = same_h_bits | ibit
-        } else {
-            b.bound_mask = if r.handle.is_null() { b.bound_mask & (sbit ^ 0xFFFF_FFFFu32) } else { b.bound_mask | sbit }
-            b.bound[slot] = r.handle
-        }
-        b.offsets[slot] = r.offset
-        dirty_bits = dirty_bits | ibit
-        if lo == n { lo = i }
-        hi = i + 1u64
-        changed += 1u64
-    }
-    if changed == 0u64 { return }
-    if changed == 1u64 {
-        let r = refs[lo]
-        if (same_h_bits & (1u32 << lo.to_u32())) != 0u32 { MetalSys.set_buffer_offset(enc, r.offset, start + lo) }
-        else { MetalSys.set_buffer(enc, if r.handle.is_null() { .None } else { .Some(r.handle) }, r.offset, start + lo) }
-        return
-    }
-    let span = hi - lo
-    if span <= changed + 2u64 {
-        let first = start + lo
-        let end = start + hi
-        MetalSys.set_buffers(enc, b.bound[first..end], b.offsets[first..end], move NsRange { location: first, length: span })
-    } else {
-        for i in lo..hi {
-            let ibit = 1u32 << i.to_u32()
-            if (dirty_bits & ibit) != 0u32 {
-                let r = refs[i]
-                if (same_h_bits & ibit) != 0u32 { MetalSys.set_buffer_offset(enc, r.offset, start + i) }
-                else { MetalSys.set_buffer(enc, if r.handle.is_null() { .None } else { .Some(r.handle) }, r.offset, start + i) }
-            }
-        }
-    }
+    for i in 0u64..refs.len() { bind_buffer(mut b, start + i, refs[i])? }
 }
+
 pub fn set_bytes(mut b: CmdBatch, idx: u64, bytes: [u8]) needs { MetalSys } fails { MetalError } {
+    if idx >= 31u64 { fail MetalError.OutOfBounds { offset: idx, len: 1u64, capacity: 31u64 } }
     let n = bytes.len()
     if n == 0u64 || n > 4096u64 { fail MetalError.OutOfBounds { offset: 0u64, len: n, capacity: 4096u64 } }
-    MetalSys.set_bytes(fast_compute_enc(mut b)?, bytes, n, idx)
-    if idx < 32u64 { b.bound_mask = b.bound_mask & ((1u32 << idx.to_u32()) ^ 0xFFFF_FFFFu32) }
+    let aligned = (n + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    if b.m4_uni_cur + aligned > b.m4_uni_cap {
+        fail MetalError.ScratchOverflow { requested: aligned, remaining: b.m4_uni_cap - b.m4_uni_cur }
+    }
+    let off = b.m4_uni_cur; b.m4_uni_cur += aligned
+    let _ = MetalSys.write_u8_addr(b.m4_uni_ptr + off, bytes, n)
+    MetalSys.mtl4_at_set_addr(b.m4_at, b.m4_uni_gpu + off, idx)
+    b.bound_mask = b.bound_mask & ((1u32 << idx.to_u32()) ^ 0xFFFF_FFFFu32)
 }
+
 pub fn set_tg_mem(mut b: CmdBatch, idx: u64, bytes: u64) needs { MetalSys } fails { MetalError } {
     let aligned = if bytes == 0u64 { 0u64 } else { (bytes + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
-    let enc = fast_compute_enc(mut b)?
     if idx < 8u64 {
         let bit = (1u32 << idx.to_u32()).to_u8()
         if (b.tg_mem_mask & bit) != 0u8 && b.tg_mem[idx] == aligned { return }
-        b.tg_mem_mask = b.tg_mem_mask | bit
-        b.tg_mem[idx] = aligned
+        b.tg_mem_mask = b.tg_mem_mask | bit; b.tg_mem[idx] = aligned
     }
-    MetalSys.set_tg_mem(enc, aligned, idx)
+    MetalSys.set_tg_mem(b.comp_enc, aligned, idx)
 }
+
 @inline(always)
-priv fn prep_compute_dispatch(mut b: CmdBatch) -> ObjcHandle needs { MetalSys } fails { MetalError } {
-    let enc = fast_compute_enc(mut b)?
-    if b.concurrent && b.auto_barrier && !b.group_concurrent && b.needs_barrier {
-        MetalSys.enc_memory_barrier(enc, MTL_BARRIER_SCOPE_BUFFERS)
+priv fn prep_dispatch(mut b: CmdBatch) -> ObjcHandle needs { MetalSys } {
+    if b.needs_barrier && (!b.concurrent || (b.auto_barrier && !b.group_concurrent)) {
+        MetalSys.mtl4_barrier_enc(b.comp_enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
     }
     b.needs_barrier = true
-    enc
+    b.comp_enc
 }
+
 pub fn dispatch_tg(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } {
-    MetalSys.dispatch_tg(prep_compute_dispatch(mut b)?, move MtlSize { width: gx, height: gy, depth: gz }, move MtlSize { width: tx, height: ty, depth: tz })
+    MetalSys.dispatch_tg(prep_dispatch(mut b), move MtlSize { width: gx, height: gy, depth: gz }, move MtlSize { width: tx, height: ty, depth: tz })
 }
 pub fn CmdBatch.dispatch_indirect(mut b: CmdBatch, grid: BufferRef, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } {
     if grid.len < 12u64 || grid.offset % 4u64 != 0u64 { fail MetalError.InvalidArgument { detail: "invalid indirect dispatch grid" } }
-    MetalSys.dispatch_indirect(prep_compute_dispatch(mut b)?, grid.handle, grid.offset, move MtlSize { width: tx, height: ty, depth: tz })
+    let addr = mtl4_ensure_resident(b.m4_state, grid.handle) + grid.offset
+    MetalSys.mtl4_dispatch_indirect(prep_dispatch(mut b), addr, move MtlSize { width: tx, height: ty, depth: tz })
 }
 pub fn dispatch_threads(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } {
-    MetalSys.dispatch_threads(prep_compute_dispatch(mut b)?, move MtlSize { width: gx, height: gy, depth: gz }, move MtlSize { width: tx, height: ty, depth: tz })
+    MetalSys.dispatch_threads(prep_dispatch(mut b), move MtlSize { width: gx, height: gy, depth: gz }, move MtlSize { width: tx, height: ty, depth: tz })
 }
 
 priv fn prep_blit(mut b: CmdBatch, dst: BufferRef, size: u64) -> ObjcHandle needs { MetalSys } fails { MetalError } {
     if size > dst.len { fail MetalError.OutOfBounds { offset: dst.offset, len: size, capacity: dst.len } }
-    if !b.trace_queue.is_null() { trace_boundary(mut b, "blit")? }
-    ensure_encoder(mut b, true)?
+    if b.tracing { trace_boundary(mut b, "blit")? }
+    if b.needs_barrier {
+        MetalSys.mtl4_barrier_enc(b.comp_enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
+    }
+    let _ = mtl4_ensure_resident(b.m4_state, dst.handle)
+    b.needs_barrier = true
+    b.comp_enc
 }
 pub fn blit_copy(mut b: CmdBatch, src: BufferRef, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } {
     if size == 0u64 { return }
     if size > src.len { fail MetalError.OutOfBounds { offset: src.offset, len: size, capacity: src.len } }
+    let _ = mtl4_ensure_resident(b.m4_state, src.handle)
     MetalSys.blit_copy(prep_blit(mut b, dst, size)?, src.handle, src.offset, dst.handle, dst.offset, size)
 }
 pub fn blit_zero(mut b: CmdBatch, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } { blit_fill(mut b, dst, size, 0u8)? }
@@ -236,66 +154,39 @@ pub fn blit_fill(mut b: CmdBatch, dst: BufferRef, size: u64, value: u8) needs { 
 }
 
 pub fn commit_async(move b: CmdBatch) -> ObjcHandle needs { MetalSys } {
-    end_active_encoder(mut b); MetalSys.commit(b.cmd); b.cmd
+    mtl4_commit_slot(b.m4_state, b.m4_slot, b.cmd, b.comp_enc, b.m4_pre_ev, b.m4_pre_val, b.m4_post_ev, b.m4_post_val)
 }
-pub fn wait_cmd(cmd: ObjcHandle) -> f64 needs { MetalSys } fails { MetalError } {
-    defer release_nonnull(cmd)
-    MetalSys.wait_completed(cmd)
-    let st = MetalSys.cmd_status(cmd)
-    if st != MTL_CMD_STATUS_COMPLETED {
-        let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-        fail MetalError.CommandExecutionFailed { status: st, detail: nserror_description(MetalSys.cmd_error(cmd)) }
-    }
-    let t0 = MetalSys.gpu_start_time(cmd); let t1 = MetalSys.gpu_end_time(cmd)
-    if t1 > t0 { (t1 - t0) * 1000.0f64 } else { 0.0f64 }
-}
+pub fn wait_cmd(cmd: ObjcHandle) -> f64 needs { MetalSys } fails { MetalError } { mtl4_ticket_wait(cmd)? }
 pub fn commit_and_wait(move b: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } { wait_cmd(commit_async(move b))? }
-pub fn discard_batch(move b: CmdBatch) needs { MetalSys } { end_active_encoder(mut b); release_nonnull(b.cmd) }
+pub fn discard_batch(move b: CmdBatch) needs { MetalSys } { mtl4_discard_slot(b.cmd, b.comp_enc) }
 
 pub fn memory_barrier_buffers(mut b: CmdBatch) needs { MetalSys } fails { MetalError } {
     if b.concurrent && (!b.auto_barrier || b.needs_barrier) {
-        MetalSys.enc_memory_barrier(fast_compute_enc(mut b)?, MTL_BARRIER_SCOPE_BUFFERS)
+        MetalSys.mtl4_barrier_enc(b.comp_enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
         b.needs_barrier = false
     }
 }
 pub fn CmdBatch.begin_concurrent_group(mut b: CmdBatch) needs { MetalSys } fails { MetalError } {
     if b.concurrent && b.auto_barrier && !b.group_concurrent {
         if b.needs_barrier {
-            MetalSys.enc_memory_barrier(fast_compute_enc(mut b)?, MTL_BARRIER_SCOPE_BUFFERS)
+            MetalSys.mtl4_barrier_enc(b.comp_enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
             b.needs_barrier = false
         }
         b.group_concurrent = true
     }
 }
-pub fn CmdBatch.end_concurrent_group(mut b: CmdBatch) {
-    if b.group_concurrent {
-        b.group_concurrent = false
-        b.needs_barrier = true
-    }
-}
-pub fn signal_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } {
-    end_active_encoder(mut b)
-    MetalSys.cmd_signal_event(b.cmd, ev, val)
-}
-pub fn wait_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } {
-    end_active_encoder(mut b)
-    MetalSys.cmd_wait_event(b.cmd, ev, val)
-}
+pub fn CmdBatch.end_concurrent_group(mut b: CmdBatch) { if b.group_concurrent { b.group_concurrent = false; b.needs_barrier = true } }
+pub fn signal_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } { b.m4_post_ev = ev; b.m4_post_val = val }
+pub fn wait_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } { b.m4_pre_ev = ev; b.m4_pre_val = val }
 pub fn CmdBatch.signal_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } { signal_event(mut b, ev, val) }
 pub fn CmdBatch.wait_event(mut b: CmdBatch, ev: ObjcHandle, val: u64) needs { MetalSys } { wait_event(mut b, ev, val) }
 pub fn CmdBatch.memory_barrier_buffers(mut b: CmdBatch) needs { MetalSys } fails { MetalError } { memory_barrier_buffers(mut b)? }
-@inline(always)
-pub fn CmdBatch.set_pso(mut b: CmdBatch, ctx: MetalContext, name: str) needs { MetalSys } fails { MetalError } { set_pso(mut b, ctx, name)? }
-@inline(always)
-pub fn CmdBatch.set_buf(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } { set_buf(mut b, idx, r)? }
-@inline(always)
-pub fn CmdBatch.set_bytes(mut b: CmdBatch, idx: u64, bytes: [u8]) needs { MetalSys } fails { MetalError } { set_bytes(mut b, idx, bytes)? }
-@inline(always)
-pub fn CmdBatch.set_tg_mem(mut b: CmdBatch, idx: u64, bytes: u64) needs { MetalSys } fails { MetalError } { set_tg_mem(mut b, idx, bytes)? }
-@inline(always)
-pub fn CmdBatch.dispatch_tg(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } { dispatch_tg(mut b, gx, gy, gz, tx, ty, tz)? }
-@inline(always)
-pub fn CmdBatch.dispatch_threads(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } { dispatch_threads(mut b, gx, gy, gz, tx, ty, tz)? }
+@inline(always) pub fn CmdBatch.set_pso(mut b: CmdBatch, ctx: MetalContext, name: str) needs { MetalSys } fails { MetalError } { set_pso(mut b, ctx, name)? }
+@inline(always) pub fn CmdBatch.set_buf(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } { set_buf(mut b, idx, r)? }
+@inline(always) pub fn CmdBatch.set_bytes(mut b: CmdBatch, idx: u64, bytes: [u8]) needs { MetalSys } fails { MetalError } { set_bytes(mut b, idx, bytes)? }
+@inline(always) pub fn CmdBatch.set_tg_mem(mut b: CmdBatch, idx: u64, bytes: u64) needs { MetalSys } fails { MetalError } { set_tg_mem(mut b, idx, bytes)? }
+@inline(always) pub fn CmdBatch.dispatch_tg(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } { dispatch_tg(mut b, gx, gy, gz, tx, ty, tz)? }
+@inline(always) pub fn CmdBatch.dispatch_threads(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { MetalError } { dispatch_threads(mut b, gx, gy, gz, tx, ty, tz)? }
 pub fn CmdBatch.blit_copy(mut b: CmdBatch, src: BufferRef, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } { blit_copy(mut b, src, dst, size)? }
 pub fn CmdBatch.blit_zero(mut b: CmdBatch, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } { blit_zero(mut b, dst, size)? }
 pub fn CmdBatch.commit_async(move b: CmdBatch) -> ObjcHandle needs { MetalSys } { commit_async(move b) }
@@ -303,36 +194,20 @@ pub fn CmdBatch.commit_and_wait(move b: CmdBatch) -> f64 needs { MetalSys } fail
 pub fn CmdBatch.commit_wait(move b: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } { commit_and_wait(move b)? }
 pub fn CmdBatch.discard(move b: CmdBatch) needs { MetalSys } { discard_batch(move b) }
 
-// ============================================================================
-// Async In-Flight MTLCommandBuffer Handle (Linear Ownership)
-// ============================================================================
-
-/// Retained, already-committed `MTLCommandBuffer` handle wrapping `commit_async`.
-/// Linear ownership prevents handle leaks across normal and error paths.
 pub linear struct InFlightHandle { priv cmd: ObjcHandle }
-
 pub fn InFlightHandle.from_cmd(cmd: ObjcHandle) -> InFlightHandle { InFlightHandle { cmd } }
-
-/// Non-blocking completion probe (`true` once GPU status reaches COMPLETED or ERROR).
 @inline(always)
 pub fn InFlightHandle.is_finished(h: InFlightHandle) -> bool needs { MetalSys } {
     if h.cmd.is_null() { return true }
-    MetalSys.cmd_status(h.cmd) >= MTL_CMD_STATUS_COMPLETED
+    mtl4_ticket_is_finished(h.cmd)
 }
-
 pub fn InFlightHandle.wait(move h: InFlightHandle) -> f64 needs { MetalSys } fails { MetalError } {
     let InFlightHandle { cmd } = move h
     if cmd.is_null() { return 0.0f64 }
-    wait_cmd(cmd)?
+    mtl4_ticket_wait(cmd)?
 }
-
-/// Infallible error-path cleanup: waits until GPU finishes touching unretained buffers, then releases.
 pub fn InFlightHandle.abort(move h: InFlightHandle) needs { MetalSys } {
     let InFlightHandle { cmd } = move h
-    if !cmd.is_null() {
-        MetalSys.wait_completed(cmd)
-        MetalSys.release(cmd)
-    }
+    if !cmd.is_null() { mtl4_ticket_abort(cmd) }
 }
-
 pub fn InFlightHandle.raw_handle(h: InFlightHandle) -> ObjcHandle { h.cmd }

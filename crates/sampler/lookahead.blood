@@ -1,0 +1,211 @@
+namespace qwen4_sampler
+
+/// Canonical Qwen4 BPE single-digit token IDs `'0'..'9'`.
+pub const QWEN4_DIGIT_IDS: [i32; 10] = [15i32, 16i32, 17i32, 18i32, 19i32, 20i32, 21i32, 22i32, 23i32, 24i32]
+
+priv const LOOKAHEAD_WINDOW: u64 = 4096u64
+priv const LOOKAHEAD_MAX_PERIOD: u64 = 32u64
+priv const LOOKAHEAD_MAX_SUFFIX: u64 = 32u64
+priv const I64_MAX_VAL: i64 = 9_223_372_036_854_775_807i64
+
+@inline
+priv fn digit_pos(id: i32, digits: [i32; 10]) -> i64 {
+    for d in 0u64..10u64 { if digits[d] == id { return d.to_i64() } }
+    -1i64
+}
+
+/// Multi-digit decimal counter extrapolation with exact carryover (`95, 97, 99 -> 101, 103`).
+/// Matches three consecutive decimal fields separated by identical non-empty literal delimiters.
+@overflow(wrap)
+priv fn lookahead_counters(win: [i32], digits: [i32; 10], cap: u64) -> Vec<i32> {
+    let n: u64 = win.len()
+    let scan: u64 = if n < 33u64 { n } else { 33u64 }
+    let sep_len: u64 = 0u64
+    let found_digit: bool = false
+    for k in 0u64..scan {
+        if digit_pos(win[n - 1u64 - k], digits) >= 0i64 { sep_len = k; found_digit = true; break }
+    }
+    if !found_digit || sep_len == 0u64 { return [] }
+    let sep_start: u64 = n - sep_len
+
+    let cur_len: u64 = n
+    let vals: [i64; 3] = [0i64; 3]
+    for fi in 0u64..3u64 {
+        if cur_len < sep_len { return [] }
+        for s in 0u64..sep_len {
+            if win[cur_len - sep_len + s] != win[sep_start + s] { return [] }
+        }
+        cur_len -= sep_len
+        let d_len: u64 = 0u64
+        while d_len < 20u64 && d_len < cur_len && digit_pos(win[cur_len - 1u64 - d_len], digits) >= 0i64 {
+            d_len += 1u64
+        }
+        if d_len == 0u64 || d_len > 19u64 { return [] }
+        let f_start: u64 = cur_len - d_len
+        if d_len > 1u64 && win[f_start] == digits[0u64] { return [] }
+        let v: i64 = 0i64
+        for j in 0u64..d_len {
+            let dig: i64 = digit_pos(win[f_start + j], digits)
+            if dig < 0i64 || v > (I64_MAX_VAL - dig) / 10i64 { return [] }
+            v = v * 10i64 + dig
+        }
+        vals[fi] = v
+        cur_len = f_start
+    }
+
+    let last: i64 = vals[0u64]; let mid: i64 = vals[1u64]; let first: i64 = vals[2u64]
+    let step: i64 = last - mid
+    if step == 0i64 || step != mid - first { return [] }
+
+    let out: Vec<i32> = Vec.with_capacity<i32>(cap)
+    let dbuf: [u8; 20] = [0u8; 20]
+    while out.len() < cap {
+        if (step > 0i64 && last > I64_MAX_VAL - step) || (step < 0i64 && last + step < 0i64) { break }
+        let next: i64 = last + step
+        let tmp: i64 = next
+        let nd: u64 = 0u64
+        if tmp == 0i64 { dbuf[0u64] = 0u8; nd = 1u64 }
+        else { while tmp > 0i64 { dbuf[nd] = (tmp % 10i64).to_u8(); tmp /= 10i64; nd += 1u64 } }
+        while nd > 0u64 && out.len() < cap { nd -= 1u64; out.push(digits[dbuf[nd].to_u64()]) }
+        for s in 0u64..sep_len { if out.len() >= cap { break }; out.push(win[sep_start + s]) }
+        last = next
+    }
+    out
+}
+
+/// Periodic column-wise arithmetic extrapolation (`ids[i] - ids[i-p] == ids[i-p] - ids[i-2p]`).
+@overflow(wrap)
+priv fn lookahead_stride(win: [i32], cap: u64, vocab_limit: i64) -> Vec<i32> {
+    let n: u64 = win.len()
+    let max_p: u64 = if (n / 3u64) < LOOKAHEAD_MAX_PERIOD { n / 3u64 } else { LOOKAHEAD_MAX_PERIOD }
+    if max_p < 2u64 { return [] }
+    for p in 2u64..(max_p + 1u64) {
+        let last: u64 = n - p
+        let ok: bool = true
+        let has_const: bool = false
+        let has_step: bool = false
+        for i in last..n {
+            let d1: i64 = win[i].to_i64() - win[i - p].to_i64()
+            let d0: i64 = win[i - p].to_i64() - win[i - 2u64 * p].to_i64()
+            if d1 != d0 { ok = false; break }
+            if d1 == 0i64 { has_const = true } else { has_step = true }
+        }
+        if !ok || !has_const || !has_step { continue }
+        let ring: Vec<i32> = Vec.with_capacity<i32>(2u64 * p + cap)
+        for i in (n - 2u64 * p)..n { ring.push(win[i]) }
+        let out: Vec<i32> = Vec.with_capacity<i32>(cap)
+        for k in 0u64..cap {
+            let a: i64 = ring[p + k].to_i64()
+            let b: i64 = ring[k].to_i64()
+            let tok: i64 = a + (a - b)
+            if tok < 0i64 || tok >= vocab_limit { break }
+            let t32: i32 = tok.to_i32()
+            ring.push(t32); out.push(t32)
+        }
+        return out
+    }
+    []
+}
+
+/// Single-pass backwards suffix lookup (`min_n >= 3`, max_n <= 32) over `win` with `freq <= 2`
+/// boilerplate gating on 3-gram matches and overlapping continuation copy.
+@overflow(wrap)
+priv fn lookahead_suffix(win: [i32], cap: u64) -> Vec<i32> {
+    let n: u64 = win.len()
+    if n < 4u64 { return [] }
+    let t0: i32 = win[n - 1u64]; let t1: i32 = win[n - 2u64]; let t2: i32 = win[n - 3u64]
+    let max_n: u64 = if n - 1u64 < LOOKAHEAD_MAX_SUFFIX { n - 1u64 } else { LOOKAHEAD_MAX_SUFFIX }
+    let best_len: u64 = 0u64; let best_end: u64 = 0u64; let freq3: u32 = 0u32
+
+    let ep: u64 = n - 1u64
+    while ep > 2u64 {
+        ep -= 1u64
+        if win[ep] == t0 && win[ep - 1u64] == t1 && win[ep - 2u64] == t2 {
+            freq3 += 1u32
+            let mcap: u64 = if ep + 1u64 < max_n { ep + 1u64 } else { max_n }
+            let mlen: u64 = 3u64
+            while mlen < mcap && win[ep - mlen] == win[n - 1u64 - mlen] { mlen += 1u64 }
+            if mlen > best_len { best_len = mlen; best_end = ep }
+        }
+    }
+    if best_len < 3u64 || (best_len == 3u64 && freq3 > 2u32) { return [] }
+
+    let out: Vec<i32> = Vec.with_capacity<i32>(cap)
+    let start: u64 = best_end + 1u64
+    for j in 0u64..cap {
+        let idx: u64 = start + j
+        let tok: i32 = if idx < n { win[idx] } else { out[idx - n] }
+        out.push(tok)
+    }
+    out
+}
+
+/// Stateless zero-table speculative lookahead over the last `<= 4096` tokens using `digits`
+/// (`counters` -> `stride` -> frequency-gated `suffix`).
+pub fn lookahead_propose_with_digits(tokens: [i32], max_k: u32, digits: [i32; 10]) -> Vec<i32> {
+    if max_k == 0u32 || tokens.len() < 3u64 { return [] }
+    let cap: u64 = max_k.to_u64()
+    let lo: u64 = if tokens.len() > LOOKAHEAD_WINDOW { tokens.len() - LOOKAHEAD_WINDOW } else { 0u64 }
+    let win: [i32] = tokens[lo..tokens.len()]
+    let c: Vec<i32> = lookahead_counters(win, digits, cap)
+    if !c.is_empty() { return c }
+    let sf: Vec<i32> = lookahead_suffix(win, cap)
+    if !sf.is_empty() { return sf }
+    lookahead_stride(win, cap, QWEN4_VOCAB_SIZE.to_i64())
+}
+
+/// Stateless zero-table speculative lookahead over the last `<= 4096` tokens (Qwen4 digit alphabet).
+pub fn lookahead_propose(tokens: [i32], max_k: u32) -> Vec<i32> {
+    lookahead_propose_with_digits(tokens, max_k, QWEN4_DIGIT_IDS)
+}
+
+/// Bounded backwards suffix matcher kept for golden CLI compatibility (recent 65,536 + head 8,192).
+@overflow(wrap)
+pub fn prompt_lookup_draft(tokens: [i32], min_n: i32, max_n: i32, k_out: i32, mut out: [i32]) -> i32 {
+    if k_out <= 0i32 || min_n < 2i32 || out.len() == 0u64 { return 0i32 }
+    let len: u64 = tokens.len(); let min_u: u64 = min_n.to_u64()
+    if len < min_u + 1u64 { return 0i32 }
+    let eff_max: i32 = if max_n < min_n { min_n } else if max_n > 16i32 { 16i32 } else { max_n }
+    let max_u: u64 = if eff_max.to_u64() > len - 1u64 { len - 1u64 } else { eff_max.to_u64() }
+    let t_last: i32 = tokens[len - 1u64]; let t_prev: i32 = tokens[len - 2u64]
+    let best_len: u64 = 0u64; let best_end: u64 = 0u64
+
+    let rec_lo: u64 = if len > 65_537u64 + max_u { len - 65_538u64 } else { min_u - 1u64 }
+    let head_hi: u64 = if len > 65_537u64 + min_u {
+        let h0: u64 = len - 65_538u64; let h1: u64 = 8_192u64 + max_u
+        if h0 < h1 { h0 } else { h1 }
+    } else { 0u64 }
+
+    let ranges: [(u64, u64, bool); 2] = [(rec_lo, len - 1u64, false), (min_u - 1u64, head_hi, true)]
+    for ri in 0u64..2u64 {
+        let (r_lo, r_hi, is_hdr) = ranges[ri]
+        if best_len == max_u || r_lo >= r_hi { continue }
+        let ep: u64 = r_hi
+        while ep > r_lo {
+            ep -= 1u64
+            if tokens[ep] != t_last || ep == 0u64 || tokens[ep - 1u64] != t_prev { continue }
+            let cap: u64 = if ep + 1u64 < max_u { ep + 1u64 } else { max_u }
+            if cap < min_u || cap <= best_len { continue }
+            let mlen: u64 = 2u64
+            while mlen < cap && tokens[ep - mlen] == tokens[len - 1u64 - mlen] { mlen += 1u64 }
+            let l: u64 = mlen
+            while l >= min_u && l > best_len {
+                let cur: u64 = ep + 1u64 - l
+                let hi_l: u64 = len - l - 1u64
+                let lo_l: u64 = if hi_l > 65_536u64 { hi_l - 65_536u64 } else { 0u64 }
+                let valid: bool = if !is_hdr { cur >= lo_l && cur <= hi_l }
+                    else { lo_l > 0u64 && cur <= (if lo_l - 1u64 > 8_192u64 { 8_192u64 } else { lo_l - 1u64 }) }
+                if valid { best_len = l; best_end = ep; break }
+                l -= 1u64
+            }
+            if best_len == max_u { break }
+        }
+    }
+    if best_len == 0u64 { return 0i32 }
+    let start: u64 = best_end + 1u64
+    let avail: u64 = len - start
+    let k_eff: u64 = if k_out.to_u64() < out.len() { k_out.to_u64() } else { out.len() }
+    let take: u64 = if avail < k_eff { avail } else { k_eff }
+    for j in 0u64..take { out[j] = tokens[start + j] }
+    take.to_i32()
+}

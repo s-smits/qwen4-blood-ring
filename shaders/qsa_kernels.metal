@@ -2,9 +2,10 @@
 #include <metal_atomic>
 #include <metal_simdgroup>
 
-// Qwen4-35B-A3B Standalone Metal 3.2 QSA Attention, RingTail Indexer, Quest-RoPE,
-// Online Affine/TQ4 KV Quantization, 3-Pass Radix Top-512, and Dense/Direct/Sparse SDPA.
-// All internal helpers/constants use `qsa_`/`QSA_`; uniform threadgroup_barrier only (Apple7+).
+// Qwen4-35B-A3B Standalone Metal 4 (Apple7) QSA Attention, RingTail Indexer, Quest-RoPE,
+// Online Affine/TQ4 KV Quantization, 2-Pass fast_bin Top-512, Union-Block 4-Token SRAM
+// Verify SDPA, and Dense/Direct/Sparse MMA64 SDPA.
+// All internal helpers/constants use `qsa_`/`QSA_`; uniform threadgroup_barrier only.
 
 constant constexpr uint QSA_FLAG_NORM_ONES_CENTERED = 0x08u;
 constant constexpr uint QSA_FLAG_Q_INTERLEAVED_GATE = 0x10u;
@@ -22,6 +23,8 @@ constant constexpr uint QSA_FLAG_CASCADE_PREFIX     = 0x8000u;
 constant constexpr uint QSA_FLAG_SPLIT_OFFSET       = 0x10000u;
 constant constexpr uint QSA_FLAG_SPARSE_PFX_ONLY    = 0x20000u;
 constant constexpr uint QSA_FLAG_SPARSE_SFX_ONLY    = 0x40000u;
+constant constexpr uint QSA_FLAG_UNION_VERIFY_BLOCKS = 0x80000u;
+constant constexpr uint QSA_FLAG_SPARSE_UNION4       = 0x100000u;
 constant constexpr uint QSA_POOL_FLAG_BUILD_PAGE_BOUNDS = 0x100u;
 constant constexpr uint QSA_QUEST_PAGE_BLOCKS       = 16u;
 constant constexpr uint QSA_QUEST_PAGE_ELEMS        = 288u;
@@ -823,16 +826,114 @@ kernel void qwen4_qsa_tiled_score_matmul(
     }
 }
 
-static inline uint qsa_tg_prefix_exc(uint my_val, uint sg, uint lane, threadgroup uint* sg_totals, thread uint& carry) {
-    const uint s = simd_sum(my_val);
-    if (lane == 0u) sg_totals[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint tv = sg_totals[lane];
-    const uint off = carry + simd_shuffle(simd_prefix_exclusive_sum(tv), sg) + simd_prefix_exclusive_sum(my_val);
-    carry += simd_sum(tv);
-    return off;
+// Monotonic 2048-bin bucketizer for non-negative FP32 order keys (qsa_order_key = as_type<uint>(score),
+// 128 sub-bins per octave across [2^-7 = 0x3C000000 .. ~508 = 0x43FE0000)).
+// Cuts QSA top-K score-array DRAM traffic by 33% (2 passes vs 3) with 0-DRAM SRAM tie-break.
+static inline uint qsa_fast_bin(uint ord) {
+    if (ord < 0x3C000000u) return 0u;
+    if (ord >= 0x43FE0000u) return 2047u;
+    return 1u + ((ord - 0x3C000000u) >> 16u);
 }
 
+static inline void qsa_emit_topk_idx(
+    device int* out_row, uint pos, uint idx_e, uint R, bool is_page_topk, bool is_cand_topk,
+    const device int* page_ids, uint row, uint k_pages
+) {
+    if (is_page_topk) {
+        out_row[pos] = int(idx_e);
+    } else {
+        const uint blk_id = is_cand_topk
+            ? ((uint(page_ids[size_t(row) * k_pages + (idx_e >> 4u)]) << 4u) | (idx_e & 15u))
+            : idx_e;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r < R) out_row[pos * R + r] = int(blk_id * R + r);
+        }
+    }
+}
+
+// Deduplicate top-K blocks across span (2..=16) verify tokens into strictly ascending
+// uint2(block_id, tok_mask16) entries via chunked 16-bit SRAM bitmap (BM_WORDS=4096 = 16 KiB SRAM).
+static inline void qsa_union_verify_blocks_impl(
+    const device int* sel_tokens, device uint2* union_entries, device uint* union_counts,
+    constant QsaParams& p, constant QsaBatchMeta& bm,
+    threadgroup atomic_uint* ht, threadgroup uint* sg_cnt, threadgroup uint& tg_base_out,
+    uint tid, uint lane, uint sg, uint b_idx
+) {
+    constexpr uint BM_WORDS = 4096u; // 16 KiB SRAM -> 8,192 blocks (32,768 tokens) per chunk
+    constexpr uint CHUNK_BLKS = BM_WORDS * 2u;
+    const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+    const uint span = p.seq_len;
+    const uint R = p.compress_ratio ? p.compress_ratio : Q4_QSA_IDX_RATIO;
+    const uint K = p.block_topk ? p.block_topk : Q4_QSA_IDX_TOPK;
+    const uint max_sel = p.max_sel ? p.max_sel : (K * R + R - 1u);
+    const uint past = multi ? bm.past_lens[b_idx] : p.past_len;
+    const uint max_cb = (past + span) / R;
+    const uint max_u = p.max_blocks;
+
+    device uint2* out_entries = union_entries + size_t(b_idx) * max_u;
+    if (tid == 0u) tg_base_out = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint c_start = 0u; c_start < max_cb; c_start += CHUNK_BLKS) {
+        const uint c_len = min(CHUNK_BLKS, max_cb - c_start);
+        const uint n_words = (c_len + 1u) >> 1u;
+        for (uint i = tid; i < n_words; i += 256u) {
+            atomic_store_explicit(&ht[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = 0u; t < span; ++t) {
+            const uint complete_blocks = (past + t + 1u) / R;
+            const bool use_sparse = (complete_blocks > K);
+            const uint n_blks = use_sparse ? K : complete_blocks;
+            const device int* tok_row = sel_tokens + size_t(b_idx * span + t) * max_sel;
+            const uint bit = 1u << t;
+            for (uint bk = tid; bk < n_blks; bk += 256u) {
+                const uint blk = use_sparse ? (uint(tok_row[bk * R]) >> 2u) : bk;
+                if (blk >= c_start && blk < c_start + c_len) {
+                    const uint rel = blk - c_start;
+                    atomic_fetch_or_explicit(&ht[rel >> 1u], bit << ((rel & 1u) << 4u), memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint per_t = (n_words + 255u) >> 8u;
+        const uint w_beg = tid * per_t;
+        const uint w_end = min(w_beg + per_t, n_words);
+        uint my_cnt = 0u;
+        for (uint w = w_beg; w < w_end; ++w) {
+            const uint word = atomic_load_explicit(&ht[w], memory_order_relaxed);
+            my_cnt += uint((word & 0xFFFFu) != 0u) + uint((word >> 16u) != 0u);
+        }
+        const uint sg_sum = simd_sum(my_cnt);
+        if (lane == 0u) sg_cnt[sg] = sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_before = 0u, chunk_tot = 0u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) {
+            if (k < sg) sg_before += sg_cnt[k];
+            chunk_tot += sg_cnt[k];
+        }
+        uint pos = tg_base_out + sg_before + simd_prefix_exclusive_sum(my_cnt);
+        for (uint w = w_beg; w < w_end; ++w) {
+            const uint word = atomic_load_explicit(&ht[w], memory_order_relaxed);
+            const uint lo = word & 0xFFFFu;
+            const uint hi = word >> 16u;
+            if (lo != 0u && pos < max_u) out_entries[pos++] = uint2(c_start + (w << 1u), lo);
+            if (hi != 0u && pos < max_u) out_entries[pos++] = uint2(c_start + (w << 1u) + 1u, hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) tg_base_out = min(tg_base_out + chunk_tot, max_u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) union_counts[b_idx] = tg_base_out;
+}
+
+// Exact 2-pass 2048-bin FP32 order-key top-K (256 threads, 17.1 KiB SRAM) +
+// optional union-block deduplication mode (`QSA_FLAG_UNION_VERIFY_BLOCKS`).
 kernel void qwen4_qsa_radix_keys(
     const device uint* order_keys [[buffer(0)]], device int* tokens [[buffer(1)]],
     device int* row_lens [[buffer(2)]],          constant QsaParams& p [[buffer(3)]],
@@ -840,8 +941,27 @@ kernel void qwen4_qsa_radix_keys(
     uint2 tid2 [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint2 tg_pos [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint TG = 1024u, SHIFTS[3] = {21u, 10u, 0u}, BITS[3] = {11u, 11u, 10u};
+    constexpr uint TG = 256u;
     const uint tid = tid2.x, row = tg_pos.y;
+    threadgroup uint smem[4096];
+    threadgroup atomic_uint h256[256];
+    threadgroup uint tg_sg[8];
+    threadgroup uint tg_p0, tg_cp0, tg_rem, tg_pfx;
+    threadgroup atomic_uint out_cnt, cand_cnt;
+
+    if ((p.flags & QSA_FLAG_UNION_VERIFY_BLOCKS) != 0u) {
+        const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
+        if (row >= (multi ? bm.batch : 1u)) return;
+        qsa_union_verify_blocks_impl(
+            reinterpret_cast<const device int*>(order_keys),
+            reinterpret_cast<device uint2*>(tokens),
+            reinterpret_cast<device uint*>(row_lens),
+            p, bm, reinterpret_cast<threadgroup atomic_uint*>(smem), tg_sg, tg_p0,
+            tid, lane, sg, row
+        );
+        return;
+    }
+
     const bool multi = (p.flags & QSA_FLAG_BATCH_MULTI) != 0u;
     const bool is_page_topk = (p.flags & QSA_FLAG_QUEST_PAGE_TOPK) != 0u;
     const bool is_cand_topk = (p.flags & QSA_FLAG_QUEST_CAND_TOPK) != 0u;
@@ -855,6 +975,7 @@ kernel void qwen4_qsa_radix_keys(
     const uint n_blk_row = key_tokens / R, tail = is_page_topk ? 0u : (key_tokens - n_blk_row * R);
     const uint n = is_page_topk ? ((n_blk_row + QSA_QUEST_PAGE_BLOCKS - 1u) / QSA_QUEST_PAGE_BLOCKS)
                                 : (is_cand_topk ? max_b : n_blk_row);
+    const uint k_pages = bm._pad0 ? bm._pad0 : 128u;
     device int* out_row = tokens + size_t(row) * max_sel;
 
     if (n <= K) {
@@ -868,82 +989,298 @@ kernel void qwen4_qsa_radix_keys(
     }
 
     const device uint* rkeys = order_keys + size_t(row) * max_b;
-    threadgroup atomic_uint hist[2048];
-    threadgroup uint sg_totals[32], decided[3];
-    uint prefix = 0u, remaining = K, shift_done = 0u, bucket_cnt = n;
+    threadgroup atomic_uint* hist2048 = reinterpret_cast<threadgroup atomic_uint*>(smem);
 
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        const uint shift = SHIFTS[pass], bits = BITS[pass], n_bins = 1u << bits, mask = n_bins - 1u;
-        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-        if (n_bins > 1024u) atomic_store_explicit(&hist[tid + 1024u], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (pass == 0u) {
-            for (uint base = 0u; base < n; base += TG) {
-                const uint e = base + tid; const bool in_b = (e < n);
-                const uint bkt = in_b ? (rkeys[e] >> 21u) : 0xFFFFu, b0 = simd_broadcast_first(bkt);
-                if (simd_all(in_b && bkt == b0)) { if (lane == 0u) atomic_fetch_add_explicit(&hist[b0], 32u, memory_order_relaxed); }
-                else if (in_b) atomic_fetch_add_explicit(&hist[bkt], 1u, memory_order_relaxed);
-            }
-        } else {
-            const uint p_shift = shift + bits;
-            for (uint e = tid; e < n; e += TG) { const uint kv = rkeys[e]; if ((kv >> p_shift) == prefix) atomic_fetch_add_explicit(&hist[(kv >> shift) & mask], 1u, memory_order_relaxed); }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint per_lane = (n_bins > 1024u) ? 2u : 1u, b_lo = (sg * 32u + lane) * per_lane;
-        const uint v0 = atomic_load_explicit(&hist[b_lo], memory_order_relaxed), v1 = (per_lane == 2u) ? atomic_load_explicit(&hist[b_lo + 1u], memory_order_relaxed) : 0u;
-        const uint owned_l = v0 + v1, sg_sum = simd_sum(owned_l);
-        if (lane == 0u) sg_totals[sg] = sg_sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint tv = sg_totals[lane], my_sg_above = simd_shuffle(simd_sum(tv) - simd_prefix_inclusive_sum(tv), sg);
-        if (my_sg_above < remaining && remaining <= my_sg_above + sg_sum) {
-            const uint lane_above = my_sg_above + (sg_sum - simd_prefix_inclusive_sum(owned_l));
-            if (lane_above < remaining && remaining <= lane_above + owned_l) {
-                const bool pick_hi = (per_lane == 2u) && (lane_above + v1 >= remaining);
-                decided[0] = (prefix << bits) | (b_lo + (pick_hi ? 1u : 0u));
-                decided[1] = remaining - (pick_hi ? lane_above : ((per_lane == 2u) ? (lane_above + v1) : lane_above));
-                decided[2] = pick_hi ? v1 : v0;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix = decided[0]; remaining = decided[1]; bucket_cnt = decided[2]; shift_done = shift;
-        if (bucket_cnt == remaining) break;
+    for (uint i = tid; i < 2048u; i += TG) {
+        atomic_store_explicit(&hist2048[i], 0u, memory_order_relaxed);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint threshold = prefix << shift_done, skip = bucket_cnt - remaining;
-    uint tie_carry = 0u, out_carry = 0u;
-    constexpr uint MACRO_SPAN = TG * 32u;
-    for (uint m_base = 0u; m_base < n; m_base += MACRO_SPAN) {
-        const uint m_n = min(MACRO_SPAN, n - m_base), chunk = (m_n + TG - 1u) / TG;
-        const uint e_beg = m_base + tid * chunk, e_end = min(e_beg + chunk, m_base + m_n), my_len = (e_beg < e_end) ? (e_end - e_beg) : 0u;
-        uint hit_mask = 0u;
-        if (skip == 0u) {
-            for (uint k = 0u; k < my_len; ++k) if (rkeys[e_beg + k] >= threshold) hit_mask |= (1u << k);
-        } else {
-            uint gt_mask = 0u, eq_mask = 0u;
-            for (uint k = 0u; k < my_len; ++k) {
-                const uint kv = rkeys[e_beg + k];
-                if (kv > threshold) gt_mask |= (1u << k); else if (kv == threshold) eq_mask |= (1u << k);
+    // Pass 1: 2048-bin monotonic histogram (uint4 coalesced when 16B aligned).
+    const bool aligned4 = ((max_b & 3u) == 0u);
+    const uint n4 = aligned4 ? (n >> 2u) : 0u;
+    if (aligned4) {
+        const device uint4* rk4 = reinterpret_cast<const device uint4*>(rkeys);
+        for (uint i4 = tid; i4 < n4; i4 += TG) {
+            const uint4 v = rk4[i4];
+            atomic_fetch_add_explicit(&hist2048[qsa_fast_bin(v.x)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist2048[qsa_fast_bin(v.y)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist2048[qsa_fast_bin(v.z)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist2048[qsa_fast_bin(v.w)], 1u, memory_order_relaxed);
+        }
+    }
+    for (uint e = (n4 << 2u) + tid; e < n; e += TG) {
+        atomic_fetch_add_explicit(&hist2048[qsa_fast_bin(rkeys[e])], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Descending prefix sum over 2048 bins to locate cutoff bin p0.
+    const uint my_top = 2047u - tid * 8u;
+    uint my_sum = 0u;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+        my_sum += atomic_load_explicit(&hist2048[my_top - j], memory_order_relaxed);
+    }
+    const uint sg_tot = simd_sum(my_sum);
+    if (lane == 0u) tg_sg[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_before = 0u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+        if (k < sg) sg_before += tg_sg[k];
+    }
+    const uint lane_before = sg_before + simd_prefix_exclusive_sum(my_sum);
+    if (lane_before < K && lane_before + my_sum >= K) {
+        uint rem = K - lane_before;
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint bin = my_top - j;
+            const uint c = atomic_load_explicit(&hist2048[bin], memory_order_relaxed);
+            if (c >= rem) {
+                tg_p0 = bin;
+                tg_cp0 = c;
+                tg_rem = rem;
+                break;
             }
-            const uint my_ties = popcount(eq_mask), t_start = qsa_tg_prefix_exc(my_ties, sg, lane, sg_totals, tie_carry);
+            rem -= c;
+        }
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint p0 = tg_p0;
+    const uint cp0 = tg_cp0;
+    const bool mid_bin = (p0 >= 1u && p0 <= 2046u);
+
+    if (cp0 <= 1792u && K <= 512u) {
+        // Pass 2: Collect bin > p0 into out_blks[512] and bin == p0 candidates in 16 KiB SRAM.
+        threadgroup uint* tg_k = smem;
+        threadgroup uint* tg_b = smem + 1792u;
+        threadgroup uint* out_blks = smem + 3584u;
+        if (aligned4) {
+            const device uint4* rk4 = reinterpret_cast<const device uint4*>(rkeys);
+            for (uint i4 = tid; i4 < n4; i4 += TG) {
+                const uint4 v = rk4[i4];
+                const uint b0 = i4 << 2u;
+                const uint ks[4] = { v.x, v.y, v.z, v.w };
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint bin = qsa_fast_bin(ks[j]);
+                    if (bin > p0) {
+                        const uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                        if (pos < K) out_blks[pos] = b0 + j;
+                    } else if (bin == p0) {
+                        const uint ci = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+                        if (ci < 1792u) { tg_k[ci] = ks[j]; tg_b[ci] = b0 + j; }
+                    }
+                }
+            }
+        }
+        for (uint e = (n4 << 2u) + tid; e < n; e += TG) {
+            const uint k = rkeys[e];
+            const uint bin = qsa_fast_bin(k);
+            if (bin > p0) {
+                const uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                if (pos < K) out_blks[pos] = e;
+            } else if (bin == p0) {
+                const uint ci = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+                if (ci < 1792u) { tg_k[ci] = k; tg_b[ci] = e; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 0-DRAM SRAM tie-break over cutoff bin p0 (<= 1792 candidates).
+        const uint n_cand = min(atomic_load_explicit(&cand_cnt, memory_order_relaxed), 1792u);
+        const uint first_pass = mid_bin ? 2u : 0u;
+        if (tid == 0u) tg_pfx = mid_bin ? (0x3C00u + (p0 - 1u)) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint pass = first_pass; pass < 4u; ++pass) {
+            atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (t_start >= skip) hit_mask = gt_mask | eq_mask;
-            else if (t_start + my_ties <= skip) hit_mask = gt_mask;
-            else { uint drop = skip - t_start, tm = eq_mask; while (drop-- > 0u) tm &= (tm - 1u); hit_mask = gt_mask | tm; }
-        }
-        uint h_rank = qsa_tg_prefix_exc(popcount(hit_mask), sg, lane, sg_totals, out_carry);
-        while (hit_mask != 0u) {
-            const uint idx_e = e_beg + ctz(hit_mask); hit_mask &= (hit_mask - 1u);
-            if (is_page_topk) { out_row[h_rank] = int(idx_e); }
-            else {
-                uint blk_id = is_cand_topk ? ((uint(page_ids[size_t(row) * (bm._pad0 ? bm._pad0 : 128u) + (idx_e >> 4u)]) << 4u) | (idx_e & 15u)) : idx_e;
-                for (uint r = 0u; r < R; ++r) out_row[h_rank * R + r] = int(blk_id * R + r);
+            const uint sh = 24u - pass * 8u;
+            const uint pfx = tg_pfx;
+            for (uint ci = tid; ci < n_cand; ci += TG) {
+                const uint k = tg_k[ci];
+                if (pass == first_pass || (k >> (sh + 8u)) == pfx) {
+                    atomic_fetch_add_explicit(&h256[(k >> sh) & 255u], 1u, memory_order_relaxed);
+                }
             }
-            h_rank += 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint rem = tg_rem;
+                uint chosen = 0u;
+                for (int bi = 255; bi >= 0; --bi) {
+                    const uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                    if (c >= rem) { chosen = uint(bi); break; }
+                    rem -= c;
+                }
+                tg_pfx = (pfx << 8u) | chosen;
+                tg_rem = rem;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (m_base + MACRO_SPAN < n) threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint thresh = tg_pfx;
+        uint my_eq = 0u;
+        for (uint ci = tid; ci < n_cand; ci += TG) {
+            if (tg_k[ci] > thresh) {
+                const uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                if (pos < K) out_blks[pos] = tg_b[ci];
+            } else if (tg_k[ci] == thresh) {
+                my_eq += 1u;
+            }
+        }
+        const uint sg_eq = simd_sum(my_eq);
+        if (lane == 0u) tg_sg[sg] = sg_eq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot_eq = 0u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) tot_eq += tg_sg[k];
+        const uint have_gt = atomic_load_explicit(&out_cnt, memory_order_relaxed);
+        const uint ties_need = (K > have_gt) ? (K - have_gt) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ties_need > 0u) {
+            uint tie_b_max = 0xFFFFFFFFu;
+            if (tot_eq > ties_need) {
+                // Deterministic lowest-block-index tie-breaker via 0-DRAM SRAM radix over distinct tg_b.
+                if (tid == 0u) { tg_pfx = 0u; tg_rem = ties_need; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pass = 0u; pass < 4u; ++pass) {
+                    atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint sh = 24u - pass * 8u;
+                    const uint pfx = tg_pfx;
+                    for (uint ci = tid; ci < n_cand; ci += TG) {
+                        if (tg_k[ci] == thresh) {
+                            const uint b_id = tg_b[ci];
+                            if (pass == 0u || (b_id >> (sh + 8u)) == pfx) {
+                                atomic_fetch_add_explicit(&h256[(b_id >> sh) & 255u], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint rem = tg_rem;
+                        uint chosen = 0u;
+                        for (uint bi = 0u; bi < 256u; ++bi) {
+                            const uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                            if (c >= rem) { chosen = bi; break; }
+                            rem -= c;
+                        }
+                        tg_pfx = (pfx << 8u) | chosen;
+                        tg_rem = rem;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                tie_b_max = tg_pfx;
+            }
+            for (uint ci = tid; ci < n_cand; ci += TG) {
+                if (tg_k[ci] == thresh && tg_b[ci] <= tie_b_max) {
+                    const uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                    if (pos < K) out_blks[pos] = tg_b[ci];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 0-DRAM 512-element in-SRAM bitonic sort so out_row is strictly ascending!
+        for (uint i = K + tid; i < 512u; i += TG) out_blks[i] = 0xFFFFFFFFu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint sz = 2u; sz <= 512u; sz <<= 1u) {
+            for (uint st = sz >> 1u; st > 0u; st >>= 1u) {
+                const uint ix = (tid & ~(st - 1u)) * 2u + (tid & (st - 1u));
+                const uint jx = ix + st;
+                const bool asc = ((ix & sz) == 0u);
+                const uint a = out_blks[ix], b = out_blks[jx];
+                if ((a > b) == asc) { out_blks[ix] = b; out_blks[jx] = a; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint pos = tid; pos < K; pos += TG) {
+            qsa_emit_topk_idx(out_row, pos, out_blks[pos], R, is_page_topk, is_cand_topk, page_ids, row, k_pages);
+        }
+    } else {
+        // Rare degenerate fallback (> 1792 items in cutoff bin p0 or K > 512): exact byte passes + deterministic ascending emit.
+        const uint first_pass = mid_bin ? 2u : 0u;
+        if (tid == 0u) tg_pfx = mid_bin ? (0x3C00u + (p0 - 1u)) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint pass = first_pass; pass < 4u; ++pass) {
+            atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint sh = 24u - pass * 8u;
+            const uint pfx = tg_pfx;
+            for (uint e = tid; e < n; e += TG) {
+                const uint k = rkeys[e];
+                if (qsa_fast_bin(k) == p0 && (pass == first_pass || (k >> (sh + 8u)) == pfx)) {
+                    atomic_fetch_add_explicit(&h256[(k >> sh) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint rem = tg_rem;
+                uint chosen = 0u;
+                for (int bi = 255; bi >= 0; --bi) {
+                    const uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                    if (c >= rem) { chosen = uint(bi); break; }
+                    rem -= c;
+                }
+                tg_pfx = (pfx << 8u) | chosen;
+                tg_rem = rem;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint thresh = tg_pfx;
+        uint my_gt = 0u;
+        for (uint e = tid; e < n; e += TG) { if (rkeys[e] > thresh) my_gt += 1u; }
+        const uint sg_gt = simd_sum(my_gt);
+        if (lane == 0u) tg_sg[sg] = sg_gt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot_gt = 0u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) tot_gt += tg_sg[k];
+        const uint ties_need = (K > tot_gt) ? (K - tot_gt) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Deterministic ascending chunked prefix-sum emit (strictly ascending block order + lowest-index ties).
+        uint carry_out = 0u, carry_eq = 0u;
+        for (uint base = 0u; base < n; base += TG) {
+            const uint e = base + tid;
+            const bool valid = (e < n);
+            const uint k = valid ? rkeys[e] : 0u;
+            const bool is_gt = valid && (k > thresh);
+            const bool is_eq = valid && (k == thresh);
+            const uint eq_sg = simd_sum(uint(is_eq));
+            if (lane == 0u) tg_sg[sg] = eq_sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint eq_before = 0u, eq_tot = 0u;
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 8u; ++s) { if (s < sg) eq_before += tg_sg[s]; eq_tot += tg_sg[s]; }
+            const uint eq_rank = carry_eq + eq_before + simd_prefix_exclusive_sum(uint(is_eq));
+            carry_eq += eq_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool take = is_gt || (is_eq && eq_rank < ties_need);
+            const uint tk_sg = simd_sum(uint(take));
+            if (lane == 0u) tg_sg[sg] = tk_sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tk_before = 0u, tk_tot = 0u;
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 8u; ++s) { if (s < sg) tk_before += tg_sg[s]; tk_tot += tg_sg[s]; }
+            const uint pos = carry_out + tk_before + simd_prefix_exclusive_sum(uint(take));
+            carry_out += tk_tot;
+            if (take && pos < K) {
+                qsa_emit_topk_idx(out_row, pos, e, R, is_page_topk, is_cand_topk, page_ids, row, k_pages);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    if (!is_page_topk) { if (tid < tail) out_row[K * R + tid] = int(n_blk_row * R + tid); if (tid == 0u) row_lens[row] = int(K * R + tail); }
+
+    if (!is_page_topk) {
+        if (tid < tail) out_row[K * R + tid] = int(n_blk_row * R + tid);
+        if (tid == 0u) row_lens[row] = int(K * R + tail);
+    }
 }
 
 // ============================================================================
@@ -1380,7 +1717,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                 } else {
                     qsa_load_tile8x16_f<K_BITS, IS_TQ4>(kv.kw, kv.k_bf, h_off_tok, pos + k_off, k_cnt, dk, lane, sc, bi, sg_f[sg]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
                 for (uint j = 0u; j < 2u; ++j) {
                     simdgroup_float8x8 kf; simdgroup_load(kf, &sg_f[sg][0][j * 8u], 16ul, ulong2(0ul, 0ul), true);
@@ -1393,7 +1730,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                         }
                     }
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
@@ -1449,7 +1786,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                 } else {
                     qsa_load_tile8x16_f<V_BITS, IS_TQ4>(kv.vw, kv.v_bf, h_off_tok, pos + t, t_cnt, d0 + h * 16u, lane, vsc, vbi, sg_f[sg]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_float8x8 vf0, vf1;
                 simdgroup_load(vf0, &sg_f[sg][0][0], 16ul); simdgroup_load(vf1, &sg_f[sg][0][8], 16ul);
                 #pragma unroll
@@ -1459,7 +1796,7 @@ static inline void qsa_direct_sdpa_p1_impl(
                         simdgroup_multiply_accumulate(o_frag[r][h * 2u + 1u], pf[r], vf1, o_frag[r][h * 2u + 1u]);
                     }
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1517,6 +1854,243 @@ static inline void qsa_sdpa_mma64_dispatch(
 }
 
 // ============================================================================
+// 6c. Shared-SRAM 8-Q-Head x 4-Token Union-Block Split-K QSA Sparse Verify
+//     Preserves ALL 5 KV modes (BF16/Q8/Q4/Q84/TQ4), streams each deduplicated
+//     4-token KV block ONCE into 4 KiB TG SRAM across 8 Q heads x 4 tokens
+//     (32 queries/TG), and emits base-2 log-space partials directly into
+//     qwen4_qsa_fused_sdpa_p2_gated.
+//     Grid = (n_splits, hkv * ceil(seq_len / 4), batch), TG = (256, 1, 1).
+// ============================================================================
+template <uint BITS, bool IS_TQ4>
+static inline void qsa_union_load_kv8_reg(
+    const device uint* w_ptr, const device bfloat* s_ptr, const device bfloat* b_ptr,
+    const device bfloat* bf_ptr, size_t w_base, size_t sb_base, size_t bf_base,
+    uint tok, uint lane, thread half4& out_a, thread half4& out_b
+) {
+    if (BITS == 16u) {
+        float4 f0, f1;
+        q4_ld_bf16x8(bf_ptr + bf_base + size_t(tok) * Q4_QSA_D + lane * 8u, f0, f1);
+        out_a = q4_clamp_h4(f0);
+        out_b = q4_clamp_h4(f1);
+    } else if (BITS == 8u) {
+        const uint g = lane >> 3u;
+        const size_t sbi = sb_base + size_t(tok) * 4ul + g;
+        const float sc = float(s_ptr[sbi]), bi = float(b_ptr[sbi]);
+        const uint2 w2 = *reinterpret_cast<const device uint2*>(w_ptr + w_base + size_t(tok) * 64ul + lane * 2u);
+        out_a = q4_clamp_h4(fma(q4_q8_unpack_swar(w2.x), sc, bi));
+        out_b = q4_clamp_h4(fma(q4_q8_unpack_swar(w2.y), sc, bi));
+    } else {
+        const uint g = lane >> 3u;
+        const size_t sbi = sb_base + size_t(tok) * 4ul + g;
+        const float sc = float(s_ptr[sbi]);
+        const uint word = w_ptr[w_base + size_t(tok) * 32ul + lane];
+        if (IS_TQ4) {
+            const half sh = half(sc);
+            const half2 p0 = QSA_TQ4_PAIR_H[word & 0xFFu] * sh;
+            const half2 p1 = QSA_TQ4_PAIR_H[(word >> 8u) & 0xFFu] * sh;
+            const half2 p2 = QSA_TQ4_PAIR_H[(word >> 16u) & 0xFFu] * sh;
+            const half2 p3 = QSA_TQ4_PAIR_H[(word >> 24u) & 0xFFu] * sh;
+            out_a = half4(p0.x, p0.y, p1.x, p1.y);
+            out_b = half4(p2.x, p2.y, p3.x, p3.y);
+        } else {
+            const float bi = float(b_ptr[sbi]);
+            float4 lo_f, hi_f;
+            qsa_unpack_q4_swar(word, lo_f, hi_f);
+            out_a = q4_clamp_h4(fma(lo_f, sc, bi));
+            out_b = q4_clamp_h4(fma(hi_f, sc, bi));
+        }
+    }
+}
+
+template <uint K_BITS, uint V_BITS, bool IS_TQ4>
+static inline void qsa_sdpa_union4_impl(
+    const device bfloat* Q, QsaKvPtrs kv, const device uint2* union_entries, const device uint* union_counts,
+    device float* O_part, device float* M_part, device float* L_part,
+    constant QsaParams& p, uint b, uint q_row_off, uint seq_l, uint past_len, uint kv_cap,
+    threadgroup half (*q_sh)[256], threadgroup half (*sg_buf)[8][8][32],
+    uint tid, uint sg, uint lane, uint2 tg_pos, uint2 tg_cnt
+) {
+    #pragma clang fp contract(off)
+    constexpr uint D = Q4_QSA_D, GQA = Q4_QSA_GQA;
+    constexpr uint KW_STR = (K_BITS == 8u) ? 64u : 32u, VW_STR = (V_BITS == 8u) ? 64u : 32u;
+
+    const uint hkv = p.hkv ? p.hkv : Q4_QSA_HKV;
+    const uint sp = tg_pos.x, n_sp = tg_cnt.x;
+    const uint h_kv = tg_pos.y % hkv;
+    const uint t0 = (tg_pos.y / hkv) * 4u;
+    if (h_kv >= hkv || sp >= n_sp || t0 >= seq_l) return;
+
+    const uint hq = hkv * GQA;
+    const uint h = h_kv * GQA + sg;
+    const uint n_tok = min(4u, seq_l - t0);
+    const uint tile_bits = (1u << n_tok) - 1u;
+    const float sc_q = ((p.attn_scale > 0.0f) ? p.attn_scale : 0.0625f) * Q4_LOG2E;
+
+    half4 qa[4], qb[4];
+    float4 aa[4], ab[4];
+    float m[4], l[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        if (j < n_tok) {
+            const device bfloat* qp = Q + (size_t(q_row_off + t0 + j) * hq + h) * D;
+            if (IS_TQ4) {
+                qsa_tq4_rot_q_row<false>(qp, &sg_buf[0][sg][0][0], sc_q, 0u, 4u, lane);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const threadgroup half4* qs4 = reinterpret_cast<const threadgroup half4*>(&sg_buf[0][sg][0][0]);
+                qa[j] = qs4[lane * 2u];
+                qb[j] = qs4[lane * 2u + 1u];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                float4 f0, f1;
+                q4_ld_bf16x8(qp + lane * 8u, f0, f1);
+                qa[j] = q4_clamp_h4(f0 * sc_q);
+                qb[j] = q4_clamp_h4(f1 * sc_q);
+            }
+        } else {
+            qa[j] = half4(0.0h); qb[j] = half4(0.0h);
+            if (IS_TQ4) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        aa[j] = float4(0.0f); ab[j] = float4(0.0f);
+        m[j] = -INFINITY; l[j] = 0.0f;
+    }
+
+    // Alias 4 KiB tg_k[4][256] + tg_v[4][256] onto q_sh[8][256] (zero extra TG SRAM).
+    threadgroup half (*tg_k)[256] = &q_sh[0];
+    threadgroup half (*tg_v)[256] = &q_sh[4];
+
+    const size_t h_off_tok = size_t(h_kv) * kv_cap;
+    const size_t kh_w_base = h_off_tok * KW_STR, vh_w_base = h_off_tok * VW_STR;
+    const size_t sb_base = h_off_tok * 4ul, bf_base = h_off_tok * D;
+
+    const device uint2* u_ent = union_entries + size_t(b) * p.max_blocks;
+    const uint U = union_counts[b];
+    const uint u0 = (U * sp) / n_sp;
+    const uint u1 = (U * (sp + 1u)) / n_sp;
+    const bool last_sp = (sp + 1u == n_sp);
+
+    const uint tk = (tid & 127u) >> 5u;
+    const uint l_kv = tid & 31u;
+    const bool load_v = (tid >= 128u);
+
+    for (uint u = u0; u < u1; ++u) {
+        const uint2 ent = u_ent[u];
+        const uint my_mask = (ent.y >> t0) & tile_bits;
+        if (my_mask == 0u) continue;
+        const uint bpos = ent.x << 2u;
+        half4 ha, hb;
+        if (!load_v) {
+            qsa_union_load_kv8_reg<K_BITS, IS_TQ4>(kv.kw, kv.ks, kv.kb, kv.k_bf, kh_w_base, sb_base, bf_base, bpos + tk, l_kv, ha, hb);
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(tg_k[tk]);
+            dst[l_kv * 2u] = ha; dst[l_kv * 2u + 1u] = hb;
+        } else {
+            qsa_union_load_kv8_reg<V_BITS, IS_TQ4>(kv.vw, kv.vs, kv.vb, kv.v_bf, vh_w_base, sb_base, bf_base, bpos + tk, l_kv, ha, hb);
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(tg_v[tk]);
+            dst[l_kv * 2u] = ha; dst[l_kv * 2u + 1u] = hb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const half4 ka0 = reinterpret_cast<const threadgroup half4*>(tg_k[0])[lane * 2u];
+        const half4 kb0 = reinterpret_cast<const threadgroup half4*>(tg_k[0])[lane * 2u + 1u];
+        const half4 ka1 = reinterpret_cast<const threadgroup half4*>(tg_k[1])[lane * 2u];
+        const half4 kb1 = reinterpret_cast<const threadgroup half4*>(tg_k[1])[lane * 2u + 1u];
+        const half4 ka2 = reinterpret_cast<const threadgroup half4*>(tg_k[2])[lane * 2u];
+        const half4 kb2 = reinterpret_cast<const threadgroup half4*>(tg_k[2])[lane * 2u + 1u];
+        const half4 ka3 = reinterpret_cast<const threadgroup half4*>(tg_k[3])[lane * 2u];
+        const half4 kb3 = reinterpret_cast<const threadgroup half4*>(tg_k[3])[lane * 2u + 1u];
+
+        float p0[4], p1[4], p2[4], p3[4];
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            if ((my_mask & (1u << j)) == 0u) continue;
+            const float s0 = simd_sum(float(dot(qa[j], ka0) + dot(qb[j], kb0)));
+            const float s1 = simd_sum(float(dot(qa[j], ka1) + dot(qb[j], kb1)));
+            const float s2 = simd_sum(float(dot(qa[j], ka2) + dot(qb[j], kb2)));
+            const float s3 = simd_sum(float(dot(qa[j], ka3) + dot(qb[j], kb3)));
+            const float mt = max(max(s0, s1), max(s2, s3));
+            const float mn = (l[j] == 0.0f) ? mt : max(m[j], mt);
+            const float al = (l[j] == 0.0f) ? 0.0f : metal::fast::exp2(m[j] - mn);
+            p0[j] = metal::fast::exp2(s0 - mn);
+            p1[j] = metal::fast::exp2(s1 - mn);
+            p2[j] = metal::fast::exp2(s2 - mn);
+            p3[j] = metal::fast::exp2(s3 - mn);
+            m[j] = mn;
+            l[j] = fma(l[j], al, (p0[j] + p1[j]) + (p2[j] + p3[j]));
+            aa[j] *= al; ab[j] *= al;
+        }
+        #pragma clang loop unroll(full)
+        for (uint vi = 0u; vi < 4u; ++vi) {
+            const float4 va = float4(reinterpret_cast<const threadgroup half4*>(tg_v[vi])[lane * 2u]);
+            const float4 vb = float4(reinterpret_cast<const threadgroup half4*>(tg_v[vi])[lane * 2u + 1u]);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((my_mask & (1u << j)) != 0u) {
+                    const float pv = (vi == 0u) ? p0[j] : ((vi == 1u) ? p1[j] : ((vi == 2u) ? p2[j] : p3[j]));
+                    aa[j] = fma(pv, va, aa[j]);
+                    ab[j] = fma(pv, vb, ab[j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Last split attends to the trailing incomplete block tokens [tail_start .. past + t0 + j + 1).
+    if (last_sp) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            if (j >= n_tok) break;
+            const uint length = min(kv_cap, past_len + t0 + j + 1u);
+            const uint tail_start = (length >> 2u) << 2u;
+            for (uint tpos = tail_start; tpos < length; ++tpos) {
+                half4 ka, kb, vah, vbh;
+                qsa_union_load_kv8_reg<K_BITS, IS_TQ4>(kv.kw, kv.ks, kv.kb, kv.k_bf, kh_w_base, sb_base, bf_base, tpos, lane, ka, kb);
+                qsa_union_load_kv8_reg<V_BITS, IS_TQ4>(kv.vw, kv.vs, kv.vb, kv.v_bf, vh_w_base, sb_base, bf_base, tpos, lane, vah, vbh);
+                const float sc = simd_sum(float(dot(qa[j], ka) + dot(qb[j], kb)));
+                const float mn = (l[j] == 0.0f) ? sc : max(m[j], sc);
+                const float al = (l[j] == 0.0f) ? 0.0f : metal::fast::exp2(m[j] - mn);
+                const float pv = metal::fast::exp2(sc - mn);
+                m[j] = mn;
+                l[j] = fma(l[j], al, pv);
+                aa[j] = fma(pv, float4(vah), aa[j] * al);
+                ab[j] = fma(pv, float4(vbh), ab[j] * al);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        if (j >= n_tok) break;
+        const size_t lhq = size_t(q_row_off + t0 + j) * hq + h;
+        const size_t out_idx = lhq * n_sp + sp;
+        if (IS_TQ4) {
+            threadgroup float* o_stg = reinterpret_cast<threadgroup float*>(&sg_buf[0][sg][0][0]);
+            #pragma clang loop unroll(full)
+            for (uint hi = 0u; hi < 2u; ++hi) {
+                const bool my_half = (hi == 0u) ? (lane < 16u) : (lane >= 16u);
+                if (my_half) {
+                    const uint lo_lane = lane & 15u;
+                    reinterpret_cast<threadgroup float4*>(o_stg)[lo_lane * 2u] = aa[j];
+                    reinterpret_cast<threadgroup float4*>(o_stg)[lo_lane * 2u + 1u] = ab[j];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                qsa_tq4_inv_store_o(o_stg, O_part + out_idx * D + hi * 128u, 2u, lane);
+                if (hi == 0u || j + 1u < n_tok) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            device float4* op4 = reinterpret_cast<device float4*>(O_part + out_idx * D);
+            op4[lane * 2u] = aa[j];
+            op4[lane * 2u + 1u] = ab[j];
+        }
+        if (lane == 0u) {
+            M_part[out_idx] = (l[j] > 0.0f) ? m[j] : -INFINITY;
+            L_part[out_idx] = l[j];
+        }
+    }
+}
+
+// ============================================================================
 // 7. Public SDPA Entry Points (P1, Direct P1 + 32-Chain BF16, SP, P2, Dense)
 // ============================================================================
 
@@ -1537,8 +2111,19 @@ kernel void qwen4_qsa_fused_sdpa_p1(
                            QSA_P4(m, V_w0, V_w1, V_w2, V_w3), QSA_P4(m, V_s0, V_s1, V_s2, V_s3), QSA_P4(m, V_b0, V_b1, V_b2, V_b3), nullptr, nullptr };
     threadgroup half q_sh[8][256], sg_buf[2][8][8][32], p_sh[8][72];
     threadgroup float a_diag[8][8]; threadgroup uint src_t_sh[64], rescale_sh[8];
+    const uint cap = m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity;
+    if ((p.flags & QSA_FLAG_SPARSE_UNION4) != 0u) {
+        if (KB == 4u && VB == 4u && p.kv_mode == QSA_KV_MODE_TQ4) {
+            qsa_sdpa_union4_impl<4u, 4u, true>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
+                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        } else {
+            qsa_sdpa_union4_impl<KB, VB, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
+                O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        }
+        return;
+    }
     qsa_sdpa_mma64_dispatch<false, true, KB, VB>(Q, kv, idx, row_lens, nullptr, nullptr, O_part, M_part, L_part,
-        p, b * p.seq_len, p.seq_len, p.past_len, m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity,
+        p, b * p.seq_len, p.seq_len, p.past_len, cap,
         q_sh, sg_buf, p_sh, a_diag, src_t_sh, rescale_sh, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
 }
 #define QSA_FUSED_P1(NAME, KB, VB) template [[host_name(#NAME)]] kernel void qwen4_qsa_fused_sdpa_p1<KB, VB>( \
@@ -1565,8 +2150,14 @@ kernel void qwen4_qsa_fused_sdpa_p1_bf16(
     const QsaKvPtrs kv = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, QSA_P4(m, K0, K1, K2, K3), QSA_P4(m, V0, V1, V2, V3) };
     threadgroup half q_sh[8][256], sg_buf[2][8][8][32], p_sh[8][72];
     threadgroup float a_diag[8][8]; threadgroup uint src_t_sh[64], rescale_sh[8];
+    const uint cap = m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity;
+    if ((p.flags & QSA_FLAG_SPARSE_UNION4) != 0u) {
+        qsa_sdpa_union4_impl<16u, 16u, false>(Q, kv, reinterpret_cast<const device uint2*>(idx), reinterpret_cast<const device uint*>(row_lens),
+            O_part, M_part, L_part, p, b, b * p.seq_len, p.seq_len, p.past_len, cap, q_sh, sg_buf, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        return;
+    }
     qsa_sdpa_mma64_impl<false, true, 16u, 16u>(Q, kv, idx, row_lens, nullptr, nullptr, O_part, M_part, L_part,
-        p, b * p.seq_len, p.seq_len, p.past_len, m ? qsa_pick4(b, p.rot_dim, p.idx_hq, p.idx_head_dim, p.compress_ratio) : p.kv_capacity,
+        p, b * p.seq_len, p.seq_len, p.past_len, cap,
         q_sh, sg_buf, p_sh, a_diag, src_t_sh, rescale_sh, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
 }
 
