@@ -186,3 +186,99 @@ test "USB4 pair header and Split lm_head pick & Top-16 merge (ties/NaN/pack)" {
     pack_pair_header_into(hdr, mut hbuf)?
     assert unpack_pair_header(hbuf)? == hdr
 }
+
+test "drafter-only DTYPE_TAP_Q8 encode/decode accuracy (>0.9998 cos), 0-alloc packing, in-place RX decode, and coalesced carry swap" {
+    provide { std.os.Libc, WireSys } {
+        // 1. Accuracy & edge cases (normal activations, all-zeros group, NaN/Inf sanitization, non-64 tail)
+        let n_elems: u64 = 2u64 * 4u64 * 4096u64
+        let raw_taps = Vec.filled<u8>(n_elems * 2u64, 0u8)
+        let rng: u32 = 0x1357_9BDFu32
+        for i in 0u64..n_elems {
+            let v: f32 = if i >= 64u64 && i < 128u64 { 0.0f32 } else {
+                rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                let u = ((rng >> 8u32).to_f32() / 16777216.0f32) * 2.0f32 - 1.0f32
+                u * (if (i & 127u64) == 0u64 { 6.0f32 } else { 1.5f32 })
+            }
+            std.bytes.store_u16_le_slice(mut raw_taps, i * 2u64, f32_to_bf16_rne(v))
+        }
+        let q8_len = q8_taps_encoded_len(n_elems)
+        assert q8_len == 33_792u64
+        let q8_buf = Vec.filled<u8>(q8_len, 0u8)
+        assert encode_taps_q8_g64(raw_taps.view_of(), mut q8_buf)? == q8_len
+        let dec_buf = Vec.filled<u8>(n_elems * 2u64, 0u8)
+        decode_taps_q8_g64_into(q8_buf.view_of(), n_elems, mut dec_buf)?
+        let (dot, na, nb): (f64, f64, f64) = (0.0f64, 0.0f64, 0.0f64)
+        for i in 0u64..n_elems {
+            let a = bf16_to_f32(std.bytes.load_u16_le(raw_taps.view_of(), i * 2u64)).to_f64()
+            let b = bf16_to_f32(std.bytes.load_u16_le(dec_buf.view_of(), i * 2u64)).to_f64()
+            if i >= 64u64 && i < 128u64 { assert b == 0.0f64 }
+            dot += a * b; na += a * a; nb += b * b
+        }
+        let cos = dot / std.f64.sqrt(na * nb)
+        assert cos > 0.9998f64
+
+        // Non-multiple-of-64 tail group + NaN sanitization
+        let tail_raw = Vec.filled<u8>(70u64 * 2u64, 0u8)
+        for i in 0u64..70u64 {
+            let bits = if i == 3u64 { 0x7FC0u16 } else { f32_to_bf16_rne((i.to_f32() - 35.0f32) * 0.1f32) }
+            std.bytes.store_u16_le_slice(mut tail_raw, i * 2u64, bits)
+        }
+        let tail_q8 = Vec.filled<u8>(q8_taps_encoded_len(70u64), 0u8)
+        assert encode_taps_q8_g64(tail_raw.view_of(), mut tail_q8)? == 74u64
+        let tail_dec = Vec.filled<u8>(70u64 * 2u64, 0u8)
+        decode_taps_q8_g64_into(tail_q8.view_of(), 70u64, mut tail_dec)?
+        assert std.bytes.load_u16_le(tail_dec.view_of(), 6u64) == 0u16
+
+        // 2. Live loopback TCP: 2 coalesced large frames (>4 KiB carry swap) with lossless BF16 `h` + Q8 `taps`
+        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?; defer close_fd_quiet(move listener)
+        let cli = connect_tcp("127.0.0.1", port, 256u32, "be", 5000u64)?; defer close_fd_quiet(move cli)
+        let srv = accept_tcp(listener, 256u32, "be")?; defer close_fd_quiet(move srv)
+
+        let shape: [u32; 3] = [2u32, 4u32, 256u32]
+        let h_len: u64 = 2u64 * 4u64 * 256u64 * 2u64
+        let h_buf = Vec.filled<u8>(h_len, 0u8)
+        for i in 0u64..h_len { h_buf[i] = ((i * 19u64 + 5u64) & 0xFFu64).to_u8() }
+        let taps_dim: u32 = 4096u32
+        let h_ptr = WireSys.slice_addr(h_buf, h_buf, 0u64)
+        let q8_ptr = WireSys.slice_addr(q8_buf, q8_buf, 0u64)
+        defer keep_bytes(h_buf); defer keep_bytes(q8_buf)
+        let items: [BatchItem; 2] = [
+            BatchItem { req_id: 11u32, step_id: 3u32, aux: 0u32 },
+            BatchItem { req_id: 22u32, step_id: 3u32, aux: 0u32 },
+        ]
+        let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY, req_id: 0u32, step_id: 3u32, aux: 2u32, payload_len: 0u32 }
+        let meta: [WireMeta; 1] = [WireMeta { key: "r2_gpu_ms", value: 18.25 }]
+
+        // Send 2 back-to-back Q8-tap frames so coalesced RX exercises the >=4 KiB zero-copy carry swap!
+        send_raw_bf16_with_taps_gpu(cli.borrow(), hdr, items, shape, h_ptr, h_len, taps_dim, q8_ptr, q8_len, meta, DTYPE_TAP_Q8)?
+        send_raw_bf16_with_taps_gpu(cli.borrow(), FrameHeader { step_id: 4u32, ..hdr }, items, shape, h_ptr, h_len, taps_dim, q8_ptr, q8_len, meta, DTYPE_TAP_Q8)?
+
+        let rx_buf = std.bytes.Bytes.with_capacity(262_144u64); rx_buf.resize(262_144u64, 0u8)
+        let carry = std.bytes.Bytes.with_capacity(262_144u64)
+        let active = false
+        for expect_sid in [3u32, 4u32] {
+            let .Some((rh, off)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, 0u64, 100i32, mut active)? else { assert false; return }
+            assert rh.step_id == expect_sid
+            let plen = rh.payload_len.to_u64()
+            let .Some(fv) = try_parse_raw_bf16_view(rh.msg_type, rx_buf.view_of()[off..(off + plen)]) else { assert false; return }
+            assert fv.taps_dtype == DTYPE_TAP_Q8 && fv.taps_dim == taps_dim && fv.taps_len == q8_len
+            // Target `h` is 0-ULP bit-for-bit lossless!
+            assert rx_buf.view_of()[(off + fv.data_off)..(off + fv.data_off + fv.data_len)] == h_buf.view_of()
+            // In-place tail decode into rx_buf matches dec_buf bit-for-bit!
+            let dec_off = off + plen
+            let dec_len = n_elems * 2u64
+            if dec_off + dec_len > rx_buf.len() { rx_buf.resize(dec_off + dec_len, 0u8) }
+            decode_taps_q8_g64_in_place(mut rx_buf.slice_mut(0u64, rx_buf.len()), off + fv.taps_off, fv.taps_len, n_elems, dec_off)?
+            assert rx_buf.view_of()[dec_off..(dec_off + dec_len)] == dec_buf.view_of()
+            // Also verify fallback `unpack_payload` decodes DTYPE_TAP_Q8 cleanly!
+            let upk = unpack_payload(rh.msg_type, rx_buf.view_of()[off..(off + plen)])?
+            assert upk.tensors.len() == 2u64 && upk.tensors[1u64].dtype == DTYPE_BF16 && upk.tensors[1u64].wire_dtype == DTYPE_TAP_Q8
+        }
+
+        // Verify subnet classifier helpers
+        assert is_eth25g_host("10.10.10.13") && !is_usb4_host("10.10.10.13")
+        assert is_usb4_host("10.10.20.10") && is_usb4_host("10.10.21.12") && !is_eth25g_host("10.10.20.10")
+        assert is_eth25g_ipv4(0x0D0A_0A0Au32) && !is_usb4_ipv4(0x0D0A_0A0Au32)
+        assert is_usb4_ipv4(0x0A14_0A0Au32) && is_usb4_ipv4(0x0C15_0A0Au32) && !is_eth25g_ipv4(0x0A14_0A0Au32)
+    }
+}

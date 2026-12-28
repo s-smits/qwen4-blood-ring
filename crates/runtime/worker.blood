@@ -66,16 +66,23 @@ pub fn WorkerConfig.from_profile(
 
 @derive(Eq, Show)
 pub struct HopTransport {
-    pub buf_kb: u32, pub qos: str, pub is_usb4: bool, pub is_eth25g: bool, pub rx_spin_us: u64 = 0u64,
+    pub buf_kb: u32, pub qos: str, pub is_usb4: bool, pub is_eth25g: bool,
+    pub rx_spin_us: u64 = 0u64, pub compress_taps_q8: bool = false,
 }
 
 pub fn effective_hop_transport(cfg: WorkerConfig) -> HopTransport {
-    let is_usb4 = cfg.next_host.starts_with("10.10.20.") || cfg.next_host.starts_with("10.10.21.")
-    let is_eth25g = cfg.next_host.starts_with("10.10.10.")
+    let is_usb4 = qwen4_wire.is_usb4_host(cfg.next_host)
+    let is_eth25g = qwen4_wire.is_eth25g_host(cfg.next_host)
     let buf_kb = if (is_usb4 || is_eth25g) && cfg.tcp_buf_kb < qwen4_wire.USB4_TCP_BUF_KB { qwen4_wire.USB4_TCP_BUF_KB }
         else if cfg.tcp_buf_kb > 0u32 { cfg.tcp_buf_kb } else { qwen4_wire.DEFAULT_TCP_BUF_KB }
-    let qos = if cfg.tcp_qos.is_empty() || cfg.tcp_qos == "be" { "vo" } else { cfg.tcp_qos.clone() }
-    HopTransport { buf_kb, qos: move qos, is_usb4, is_eth25g, rx_spin_us: qwen4_wire.DEFAULT_WIRED_RX_SPIN_US }
+    // Live 2-Air 2.5 GbE benchmarks show DSCP VO/EF (`vo`) paces large 128-288 KiB TCP bursts in macOS AQM (+95-127 us/hop);
+    // keep Best-Effort (`be`) on 2.5 GbE. Keep CPU `compress_taps_q8` opt-in (`false` by default): hot-CPU Q8 cuts pipelined
+    // 2.5 GbE bursts (-117 us for 2 taps, -287 us for 5 taps, cos=0.99990), but on spaced 2 ms arrivals M1 DVFS idle wake
+    // raises CPU encode from 36 us -> 169 us (+60 us net spaced p50 vs lossless raw BF16).
+    let qos = if is_eth25g && (cfg.tcp_qos.is_empty() || cfg.tcp_qos == "be" || cfg.tcp_qos == "vo" || cfg.tcp_qos == "VO") { "be" }
+        else if cfg.tcp_qos.is_empty() || cfg.tcp_qos == "be" { "vo" }
+        else { cfg.tcp_qos.clone() }
+    HopTransport { buf_kb, qos: move qos, is_usb4, is_eth25g, rx_spin_us: qwen4_wire.DEFAULT_WIRED_RX_SPIN_US, compress_taps_q8: false }
 }
 
 @derive(Copy, Eq, Show)
@@ -386,6 +393,7 @@ pub enum SendJob {
         header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>,
         slot_idx: u64, gpu_raw_ptr: u64, byte_len: u64, shape: [u32; 3], meta: Vec<qwen4_wire.WireMeta>,
         taps_dim: u32 = 0u32, taps_gpu_ptr: u64 = 0u64, taps_byte_len: u64 = 0u64,
+        compress_taps_q8: bool = false,
     },
     GpuRawPartial {
         hdr_tail: Vec<u8>, slot_idx: u64, gpu_raw_ptr: u64, byte_len: u64,
@@ -417,13 +425,25 @@ priv fn TxLaneStart.release(move s: TxLaneStart) needs { std.os.Libc } {
     Shared.release_atomic<u64>(move fallback_pending)
 }
 
-priv fn wk_send_job_on_fd(fd: std.os.BorrowedFd, job: SendJob, mut raw_scratch: std.bytes.Bytes)
-    needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError }
-{
+priv fn wk_send_job_on_fd(
+    fd: std.os.BorrowedFd, job: SendJob, mut raw_scratch: std.bytes.Bytes,
+    mut tap_raw_scratch: Vec<u8>, mut tap_q8_scratch: Vec<u8>,
+) needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
     match job {
         .RawFrame { header, payload } => qwen4_wire.send_frame(fd, header, payload.view_of())?,
-        .GpuRawEgress { header, batch_items, slot_idx: _, gpu_raw_ptr, byte_len, shape, meta, taps_dim, taps_gpu_ptr, taps_byte_len } => {
-            qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, taps_gpu_ptr, taps_byte_len, meta.view_of())?
+        .GpuRawEgress { header, batch_items, slot_idx: _, gpu_raw_ptr, byte_len, shape, meta, taps_dim, taps_gpu_ptr, taps_byte_len, compress_taps_q8 } => {
+            if compress_taps_q8 && taps_dim > 0u32 && taps_gpu_ptr != 0u64 && taps_byte_len > 0u64 {
+                let taps_elems = taps_byte_len >> 1u64
+                let q8_len = qwen4_wire.q8_taps_encoded_len(taps_elems)
+                if tap_raw_scratch.len() < taps_byte_len { tap_raw_scratch = Vec.filled<u8>(taps_byte_len, 0u8) }
+                if tap_q8_scratch.len() < q8_len { tap_q8_scratch = Vec.filled<u8>(q8_len, 0u8) }
+                let _ = qwen4_wire.WireSys.copy_from_addr(tap_raw_scratch[0u64..taps_byte_len], taps_gpu_ptr, taps_byte_len)
+                let _ = qwen4_wire.encode_taps_q8_g64(tap_raw_scratch.view_of()[0u64..taps_byte_len], mut tap_q8_scratch[0u64..q8_len])?
+                let q8_ptr = qwen4_wire.WireSys.slice_addr(tap_q8_scratch, tap_q8_scratch, 0u64)
+                qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, q8_ptr, q8_len, meta.view_of(), qwen4_wire.DTYPE_TAP_Q8)?
+            } else {
+                qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, taps_gpu_ptr, taps_byte_len, meta.view_of())?
+            }
         },
         .GpuRawPartial { hdr_tail, slot_idx: _, gpu_raw_ptr, byte_len, mid_tail, taps_gpu_ptr, taps_byte_len, suf_tail } => {
             qwen4_wire.send_gpu_raw_tail_all(fd, hdr_tail.view_of(), gpu_raw_ptr, byte_len, suf_tail.view_of(), mid_tail.view_of(), taps_gpu_ptr, taps_byte_len)?
@@ -444,6 +464,7 @@ priv fn wk_tx_lane_loop(move start: TxLaneStart)
     let _ = pin_thread_for_role(.NetHot)
     let TxLaneStart { label, host, port, buf_kb, qos, rx, egress_return, stop, inline_sock, fallback_pending } = move start
     let raw_scratch = std.bytes.Bytes.new()
+    let (tap_raw_scratch, tap_q8_scratch): (Vec<u8>, Vec<u8>) = ([], [])
     loop {
         let recv_res = rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS)
         if recv_res is .Err(.Timeout) { if wk_stop_requested(stop) { break }; continue }
@@ -459,7 +480,7 @@ priv fn wk_tx_lane_loop(move start: TxLaneStart)
                     move f
                 },
             }
-            match (try wk_send_job_on_fd(fd.borrow(), job, mut raw_scratch)) {
+            match (try wk_send_job_on_fd(fd.borrow(), job, mut raw_scratch, mut tap_raw_scratch, mut tap_q8_scratch)) {
                 .Ok(_) => { Shared.with_mutex(inline_sock) { mut s => if std.mem.replace(mut s, .Some(move fd)) is .Some(o) { rt_close_fd_quiet(move o) } }; break },
                 .Err(err) => {
                     if wk_is_framing_wire_error(err) {
@@ -826,9 +847,9 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
 {
     let _ = pin_thread_for_role(.NetHot)
     let RxConnStart { label, fd, sh } = move start
-    let is_eth25g_in = qwen4_wire.socket_local_ipv4(fd.borrow()) is .Some(ip) && (ip & 0x00FF_FFFFu32) == 0x000A_0A0Au32
+    let is_eth25g_in = qwen4_wire.socket_local_ipv4(fd.borrow()) is .Some(ip) && qwen4_wire.is_eth25g_ipv4(ip)
     let eff_rx_spin = if is_eth25g_in { 0u64 } else { sh.rx_spin_us }
-    let (active, carry, cur_buf) = (false, std.bytes.Bytes.with_capacity(4096u64), wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, false))
+    let (active, carry, cur_buf) = (false, std.bytes.Bytes.with_capacity(RX_POOL_BUF_BYTES), wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, false))
     loop {
         if wk_stop_requested(sh.stop) { break }
         let frame_opt = try { qwen4_wire.recv_raw_frame_coalesced(fd.borrow(), mut cur_buf, mut carry, eff_rx_spin, WORKER_POLL_TIMEOUT_MS, mut active)? }
@@ -839,36 +860,49 @@ priv fn wk_rx_conn_loop(move start: RxConnStart)
         let .Some((hdr, pl_off)) = frame_opt else { continue }
         let (recv_ns, mtype, plen) = (std.perf.now_ns(), hdr.msg_type, hdr.payload_len.to_u64())
         let pl_view: [u8] = if plen > 0u64 { cur_buf.view_of()[pl_off..(pl_off + plen)] } else { b"" }
-        let wait_ple_ctrl = false
+        let (wait_ple_ctrl, need_refill, refill_large, trim_after) = (false, false, false, false)
         let (item, pf_opt): (WorkItem, Option<PlePrefetchHint>) = if mtype != qwen4_wire.MSG_STEP && mtype != qwen4_wire.MSG_STEP_BATCH {
             wait_ple_ctrl = sh.has_ple && (mtype == qwen4_wire.MSG_RESET || mtype == qwen4_wire.MSG_RESTORE_PREFIX)
-            let (owned, off) = if plen > 0u64 { (std.mem.replace(mut cur_buf, wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, false)), pl_off) } else { (std.bytes.Bytes.new(), 0u64) }
-            if mtype == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 {
-                if cur_buf.len() > RX_POOL_BUF_BYTES { cur_buf = std.bytes.Bytes.with_capacity(RX_POOL_BUF_BYTES); cur_buf.resize(RX_POOL_BUF_BYTES, 0u8) }
-                wk_rx_pool_trim_large(sh.rx_pool)
-            }
+            let (owned, off) = if plen > 0u64 { need_refill = true; (std.mem.replace(mut cur_buf, std.bytes.Bytes.new()), pl_off) } else { (std.bytes.Bytes.new(), 0u64) }
+            if mtype == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 { trim_after = true }
             (WorkItem { recv_ns, header: hdr, raw_payload: move owned, raw_h_off: off, raw_h_len: plen, ple_ctrl_ack: wait_ple_ctrl }, .None)
         } else if qwen4_wire.try_parse_raw_bf16_view(mtype, pl_view) is .Some(fast) {
+            let (taps_off, taps_len) = (if fast.taps_len > 0u64 { pl_off + fast.taps_off } else { 0u64 }, fast.taps_len)
+            let q8_err: Option<str> = .None
+            if fast.taps_len > 0u64 && fast.taps_dtype == qwen4_wire.DTYPE_TAP_Q8 {
+                let taps_elems = fast.batch.to_u64() * fast.seq_len.to_u64() * fast.taps_dim.to_u64()
+                let dec_off = pl_off + plen
+                let dec_len = taps_elems * 2u64
+                if dec_off + dec_len > cur_buf.len() { cur_buf.resize(dec_off + dec_len, 0u8) }
+                match (try qwen4_wire.decode_taps_q8_g64_in_place(mut cur_buf.slice_mut(0u64, cur_buf.len()), taps_off, taps_len, taps_elems, dec_off)) {
+                    .Ok(()) => { taps_off = dec_off; taps_len = dec_len },
+                    .Err(e) => { q8_err = .Some("Q8 taps decode failed: ${std.text.show(e)}") },
+                }
+            }
             let frame_large = (pl_off + plen) > RX_POOL_BUF_BYTES
-            let owned = std.mem.replace(mut cur_buf, wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, frame_large))
-            if !frame_large && owned.len() > RX_POOL_BUF_BYTES { wk_rx_pool_trim_large(sh.rx_pool) }
+            let owned = std.mem.replace(mut cur_buf, std.bytes.Bytes.new())
+            need_refill = true; refill_large = frame_large
+            trim_after = !frame_large && owned.len() > RX_POOL_BUF_BYTES
             (WorkItem {
                 recv_ns, header: hdr, raw_payload: move owned, raw_h_off: pl_off + fast.data_off, raw_h_len: fast.data_len,
-                raw_taps_off: if fast.taps_len > 0u64 { pl_off + fast.taps_off } else { 0u64 },
-                raw_taps_len: fast.taps_len, raw_taps_dim: fast.taps_dim,
+                raw_taps_off: taps_off, raw_taps_len: taps_len, raw_taps_dim: fast.taps_dim,
                 batch_items: move fast.batch_items, batch: fast.batch, seq_len: fast.seq_len, meta: move fast.meta,
+                decode_error: move q8_err,
             }, .None)
         } else {
             let res = wk_decode_token_or_h_step(recv_ns, hdr, pl_view, sh)
-            if (pl_off + plen) <= RX_POOL_BUF_BYTES && cur_buf.len() > RX_POOL_BUF_BYTES {
-                cur_buf = std.bytes.Bytes.with_capacity(RX_POOL_BUF_BYTES); cur_buf.resize(RX_POOL_BUF_BYTES, 0u8); wk_rx_pool_trim_large(sh.rx_pool)
-            }
+            if (pl_off + plen) <= RX_POOL_BUF_BYTES && cur_buf.len() > RX_POOL_BUF_BYTES { trim_after = true }
             move res
         }
         if wait_ple_ctrl { let _ = Shared.with(sh.ple_ctrl_pending) { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) } }
         if sh.work_tx.send(move item).is_err() {
             if wait_ple_ctrl { let _ = Shared.with(sh.ple_ctrl_pending) { a => a.fetch_sub(1u64, std.sync.Ordering.Release) } }
             break
+        }
+        if need_refill { cur_buf = wk_rx_pool_take(sh.rx_pool, RX_POOL_BUF_BYTES, refill_large) }
+        if trim_after {
+            if cur_buf.len() > RX_POOL_BUF_BYTES { cur_buf = std.bytes.Bytes.with_capacity(RX_POOL_BUF_BYTES); cur_buf.resize(RX_POOL_BUF_BYTES, 0u8) }
+            wk_rx_pool_trim_large(sh.rx_pool)
         }
         if wait_ple_ctrl {
             while (Shared.with(sh.ple_ctrl_pending) { a => a.load(std.sync.Ordering.Acquire) }) != 0u64 && !wk_stop_requested(sh.stop) { wk_sleep_ns(100_000u64) }
@@ -1202,8 +1236,12 @@ priv fn wk_emit_step_output(
         let (taps_dim, taps_gpu_ptr, taps_byte_len): (u32, u64, u64) = if shared_slot.is_some() && out_tap_cols > 0u32 {
             match w.io_ring.slot_ptr(slot_idx, true) { .Some(tp) => (out_tap_cols, tp, out_shape[0u64].to_u64() * out_shape[1u64].to_u64() * out_tap_cols.to_u64() * 2u64), .None => (0u32, 0u64, 0u64) }
         } else { (0u32, 0u64, 0u64) }
+        let use_q8_taps = w.transport.compress_taps_q8 && taps_dim > 0u32 && taps_byte_len > 0u64
+        // Offload large 2.5 GbE sends (~590 us kernel sendmsg) and Q8 tap encoding (~50 us) to AsyncSender
+        // so the GPU thread returns caches and submits Wave N+1 immediately!
+        let prefer_async_tx = use_q8_taps || (w.transport.is_eth25g && (byte_len + taps_byte_len) >= 32_768u64)
         let handled = false
-        if byte_len <= IO_RING_SLOT_BYTES && taps_byte_len <= w.io_ring.tap_slot_bytes {
+        if !prefer_async_tx && byte_len <= IO_RING_SLOT_BYTES && taps_byte_len <= w.io_ring.tap_slot_bytes {
             match w.tx_sender.try_send_inline_gpu_raw(hdr, batch_items.view_of(), out_shape, gpu_raw_ptr, byte_len, meta.view_of(), taps_dim, taps_gpu_ptr, taps_byte_len) {
                 .SentAll => { w.io_ring.return_egress_slot_sync(slot_idx); w.stats.raw_fast_tx_hits += 1u64; handled = true },
                 .FallbackPartial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
@@ -1217,7 +1255,7 @@ priv fn wk_emit_step_output(
             }
         }
         if !handled {
-            if w.tx_sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: move batch_items, slot_idx, gpu_raw_ptr, byte_len, shape: out_shape, meta: move meta, taps_dim, taps_gpu_ptr, taps_byte_len }) {
+            if w.tx_sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: move batch_items, slot_idx, gpu_raw_ptr, byte_len, shape: out_shape, meta: move meta, taps_dim, taps_gpu_ptr, taps_byte_len, compress_taps_q8: use_q8_taps }) {
                 w.stats.raw_fast_tx_hits += 1u64
             } else { w.io_ring.return_egress_slot_sync(slot_idx) }
         }
@@ -2056,9 +2094,11 @@ priv fn rt_test_write_stage_fixture(td: std.r#test.TempDir, rank: u32, has_qsa: 
 test "effective_hop_transport, EvictedTombstoneRing, PleShadowState, and build_ping_pong_payload" {
     let base = WorkerConfig { rank: 1u32, listen_host: "0.0.0.0", listen_port: 19201u16, next_host: "10.10.21.12", next_port: 19202u16, tcp_conns: 1u32, tcp_qos: "be", tcp_buf_kb: 2048u32, wire_mode: "raw", kv_bits: 8u32, weights_dir: "", shader_dir: "", ane_mode: "auto", scratch_mb: 64u64 }
     let t_usb4 = effective_hop_transport(base)
-    assert t_usb4.is_usb4 && !t_usb4.is_eth25g && t_usb4.buf_kb == qwen4_wire.USB4_TCP_BUF_KB && t_usb4.qos == "vo" && t_usb4.rx_spin_us == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
+    assert t_usb4.is_usb4 && !t_usb4.is_eth25g && !t_usb4.compress_taps_q8 && t_usb4.buf_kb == qwen4_wire.USB4_TCP_BUF_KB && t_usb4.qos == "vo" && t_usb4.rx_spin_us == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
     let t_eth = effective_hop_transport(WorkerConfig { next_host: "10.10.10.13", tcp_qos: "", ..base.clone() })
-    assert !t_eth.is_usb4 && t_eth.is_eth25g && t_eth.qos == "vo"
+    assert !t_eth.is_usb4 && t_eth.is_eth25g && !t_eth.compress_taps_q8 && t_eth.qos == "be"
+    let t_eth_vo = effective_hop_transport(WorkerConfig { next_host: "10.10.10.13", tcp_qos: "vo", ..base.clone() })
+    assert t_eth_vo.is_eth25g && t_eth_vo.qos == "be" && !t_eth_vo.compress_taps_q8
     assert WorkerConfig { rank: 1u32, tail_rank: 1u32, is_tail_rank: true, ..base.clone() }.effective_is_tail_rank()
 
     let ring = EvictedTombstoneRing.new()
@@ -2093,7 +2133,7 @@ test "wk_rids_disjoint_item enforces strict disjointness across single, batch, a
 test "WorkerIoRing StorageModeShared + AsyncSender live loopback zero-copy Metal GPU writev" {
     provide { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_metal.MetalSys, SysmonSys, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Threads.Live } {
         let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
-        let ring = WorkerIoRing.alloc(ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES)?; defer ring.free()
+        let ring = WorkerIoRing.alloc(ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES, true)?; defer ring.free()
         let base_alloc = ctx.current_allocated_size()
         let .Some(sp1) = wk_acquire_slot(mut ring, ctx, 524_288u64) else { assert false; return }
         assert sp1 == IO_RING_PREFILL_SLOT && ring.slot_ptr(sp1).is_some()
@@ -2116,6 +2156,17 @@ test "WorkerIoRing StorageModeShared + AsyncSender live loopback zero-copy Metal
         let f0 = qwen4_wire.recv_frame(c0.borrow())?
         assert f0.header.msg_type == qwen4_wire.MSG_STEP && f0.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16
         match f0.tensors[0u64].data { .Bf16 { values } => assert values == h_raw, _ => assert false }
+
+        // Also verify AsyncSender Q8 tap compression off-GPU thread (0-ULP lossless `h` + Q8 `taps`).
+        let .Some((slot2, gpu_ptr2, byte_len2)) = ring.try_stage_egress_gpu(h_raw.view_of()) else { assert false; return }
+        let taps_u16 = Vec.with_capacity<u16>(128u64)
+        for i in 0u64..128u64 { taps_u16.push(qwen4_wire.f32_to_bf16_rne((i.to_f32() - 64.0f32) * 0.05f32)) }
+        let .Some(tap_b) = ring.slot_buf(slot2, true) else { assert false; return }
+        qwen4_metal.write_u16_slice(tap_b, 0u64, taps_u16.view_of())?
+        assert sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: [], slot_idx: slot2, gpu_raw_ptr: gpu_ptr2, byte_len: byte_len2, shape: [1u32, 1u32, 128u32], meta: [], taps_dim: 128u32, taps_gpu_ptr: tap_b.ptr.raw(), taps_byte_len: 256u64, compress_taps_q8: true })
+        let f1 = qwen4_wire.recv_frame(c0.borrow())?
+        assert f1.tensors.len() == 2u64 && f1.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16 && f1.tensors[1u64].wire_dtype == qwen4_wire.DTYPE_TAP_Q8
+        match f1.tensors[0u64].data { .Bf16 { values } => assert values == h_raw, _ => assert false }
     }
 }
 

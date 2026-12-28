@@ -20,6 +20,219 @@ pub const MAX_FRAME_BYTES: u64 = 268435456u64
 
 pub const DTYPE_BF16: u8 = 1u8
 pub const DTYPE_INT32: u8 = 3u8
+pub const DTYPE_TAP_Q8: u8 = 4u8
+pub const Q8_TAP_GROUP_SIZE: u64 = 64u64
+
+@inline(always)
+pub fn q8_taps_encoded_len(n_elems: u64) -> u64 {
+    if n_elems == 0u64 { return 0u64 }
+    let groups = (n_elems + Q8_TAP_GROUP_SIZE - 1u64) / Q8_TAP_GROUP_SIZE
+    groups * 2u64 + n_elems
+}
+
+@inline(always) @overflow(wrap)
+priv fn q8_quant_fast(v: f32, inv_s: f32) -> u64 {
+    // Callers guarantee |v * inv_s| <= 127.0f32 so (v * inv_s + 127.5f32) is strictly in [0.5, 254.5] -> branchless round in [-127, 127].
+    (((v * inv_s + 127.5f32).to_i32() - 127i32) & 0xFFi32).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn q8_choose_scale(max_mag: u16) -> (u16, f32) {
+    let max_a = bf16_to_f32(max_mag)
+    let sc_bf16 = f32_to_bf16_rne(max_a / 127.0f32)
+    let eff_sc = bf16_to_f32(sc_bf16)
+    if eff_sc * 127.0f32 < max_a && sc_bf16 < 0x7F7Fu16 {
+        sc_bf16 += 1u16
+        eff_sc = bf16_to_f32(sc_bf16)
+    }
+    if eff_sc <= 0.0f32 { sc_bf16 = 0x0080u16; eff_sc = bf16_to_f32(sc_bf16) }
+    (sc_bf16, 1.0f32 / eff_sc)
+}
+
+/// Drafter-only per-64-element symmetric Q8 wire encoder for raw LE BF16 `"taps"` bytes.
+/// Output format per group of up to 64 elements: `[bf16_scale_le (2 B), q_i8[0..glen]]` (51.6% size, cosine > 0.9998).
+/// Branchless hot path: tracks BF16 magnitude as integer `u16` (`bits & 0x7FFF`) and sanitizes NaN/Inf only if `max_mag >= 0x7F80`.
+@overflow(wrap)
+pub fn encode_taps_q8_g64(src_bf16_le: [u8], mut dst: [u8]) -> u64 fails { WireError } {
+    if (src_bf16_le.len() & 1u64) != 0u64 { fail .LengthMismatch { expected: src_bf16_le.len() + 1u64, actual: src_bf16_le.len() } }
+    let n_elems = src_bf16_le.len() >> 1u64
+    let out_len = q8_taps_encoded_len(n_elems)
+    if dst.len() < out_len { fail .Truncated { expected: out_len, actual: dst.len() } }
+    if n_elems == 0u64 { return 0u64 }
+    let vals: [f32; 64] = [0.0f32; 64]
+    let (elem, doff) = (0u64, 0u64)
+    while elem < n_elems {
+        let glen = if n_elems - elem >= Q8_TAP_GROUP_SIZE { Q8_TAP_GROUP_SIZE } else { n_elems - elem }
+        let max_mag: u16 = 0u16
+        let soff = elem * 2u64
+        if glen == Q8_TAP_GROUP_SIZE {
+            let j = 0u64
+            while j < 64u64 {
+                let w = std.bytes.load_u64_le(src_bf16_le, soff + j * 2u64)
+                let b0 = (w & 0xFFFFu64).to_u16()
+                let b1 = ((w >> 16u64) & 0xFFFFu64).to_u16()
+                let b2 = ((w >> 32u64) & 0xFFFFu64).to_u16()
+                let b3 = ((w >> 48u64) & 0xFFFFu64).to_u16()
+                vals[j] = bf16_to_f32(b0); vals[j + 1u64] = bf16_to_f32(b1)
+                vals[j + 2u64] = bf16_to_f32(b2); vals[j + 3u64] = bf16_to_f32(b3)
+                let m01 = std.num.max(b0 & 0x7FFFu16, b1 & 0x7FFFu16)
+                let m23 = std.num.max(b2 & 0x7FFFu16, b3 & 0x7FFFu16)
+                max_mag = std.num.max(max_mag, std.num.max(m01, m23))
+                j += 4u64
+            }
+            if max_mag >= 0x7F80u16 {
+                // Rare slow path: sanitize NaN/Inf in this 64-element group and recompute finite max_mag.
+                max_mag = 0u16
+                for s in 0u64..64u64 {
+                    let b = (std.f32.to_bits(vals[s]) >> 16u32).to_u16()
+                    if (b & 0x7F80u16) == 0x7F80u16 { vals[s] = 0.0f32 } else { max_mag = std.num.max(max_mag, b & 0x7FFFu16) }
+                }
+            }
+            if max_mag == 0u16 {
+                std.bytes.store_u16_le_slice(mut dst, doff, 0u16)
+                let k = 0u64
+                while k < 64u64 { std.bytes.store_u64_le_slice(mut dst, doff + 2u64 + k, 0u64); k += 8u64 }
+            } else {
+                let (sc_bf16, inv_s) = q8_choose_scale(max_mag)
+                std.bytes.store_u16_le_slice(mut dst, doff, sc_bf16)
+                let k = 0u64
+                while k < 64u64 {
+                    let qw: u64 = q8_quant_fast(vals[k], inv_s)
+                        | (q8_quant_fast(vals[k + 1u64], inv_s) << 8u64)
+                        | (q8_quant_fast(vals[k + 2u64], inv_s) << 16u64)
+                        | (q8_quant_fast(vals[k + 3u64], inv_s) << 24u64)
+                        | (q8_quant_fast(vals[k + 4u64], inv_s) << 32u64)
+                        | (q8_quant_fast(vals[k + 5u64], inv_s) << 40u64)
+                        | (q8_quant_fast(vals[k + 6u64], inv_s) << 48u64)
+                        | (q8_quant_fast(vals[k + 7u64], inv_s) << 56u64)
+                    std.bytes.store_u64_le_slice(mut dst, doff + 2u64 + k, qw)
+                    k += 8u64
+                }
+            }
+        } else {
+            for j in 0u64..glen {
+                let b = std.bytes.load_u16_le(src_bf16_le, soff + j * 2u64)
+                let m = if (b & 0x7F80u16) == 0x7F80u16 { b = 0u16; 0u16 } else { b & 0x7FFFu16 }
+                vals[j] = bf16_to_f32(b)
+                if m > max_mag { max_mag = m }
+            }
+            if max_mag == 0u16 {
+                std.bytes.store_u16_le_slice(mut dst, doff, 0u16)
+                for k in 0u64..glen { dst[doff + 2u64 + k] = 0u8 }
+            } else {
+                let (sc_bf16, inv_s) = q8_choose_scale(max_mag)
+                std.bytes.store_u16_le_slice(mut dst, doff, sc_bf16)
+                for k in 0u64..glen { dst[doff + 2u64 + k] = q8_quant_fast(vals[k], inv_s).to_u8() }
+            }
+        }
+        elem += glen
+        doff += 2u64 + glen
+    }
+    out_len
+}
+
+@inline(always) @overflow(wrap)
+priv fn q8_decode_u32_to_bf16_u64(qw: u32, sc: f32) -> u64 {
+    let f0 = (((qw & 0xFFu32) ^ 0x80u32).to_i32() - 128i32).to_f32() * sc
+    let f1 = ((((qw >> 8u32) & 0xFFu32) ^ 0x80u32).to_i32() - 128i32).to_f32() * sc
+    let f2 = ((((qw >> 16u32) & 0xFFu32) ^ 0x80u32).to_i32() - 128i32).to_f32() * sc
+    let f3 = ((((qw >> 24u32) & 0xFFu32) ^ 0x80u32).to_i32() - 128i32).to_f32() * sc
+    f32_to_bf16_rne(f0).to_u64()
+        | (f32_to_bf16_rne(f1).to_u64() << 16u64)
+        | (f32_to_bf16_rne(f2).to_u64() << 32u64)
+        | (f32_to_bf16_rne(f3).to_u64() << 48u64)
+}
+
+/// Decodes `DTYPE_TAP_Q8` payload into raw LE BF16 bytes (`n_elems * 2` bytes).
+@overflow(wrap)
+pub fn decode_taps_q8_g64_into(src_q8: [u8], n_elems: u64, mut dst_bf16_le: [u8]) fails { WireError } {
+    let expect_in = q8_taps_encoded_len(n_elems)
+    if src_q8.len() < expect_in { fail .Truncated { expected: expect_in, actual: src_q8.len() } }
+    if dst_bf16_le.len() < n_elems * 2u64 { fail .Truncated { expected: n_elems * 2u64, actual: dst_bf16_le.len() } }
+    let (elem, soff) = (0u64, 0u64)
+    while elem < n_elems {
+        let glen = if n_elems - elem >= Q8_TAP_GROUP_SIZE { Q8_TAP_GROUP_SIZE } else { n_elems - elem }
+        let sc = bf16_to_f32(std.bytes.load_u16_le(src_q8, soff))
+        let doff = elem * 2u64
+        if glen == Q8_TAP_GROUP_SIZE {
+            if sc == 0.0f32 {
+                let k = 0u64
+                while k < 128u64 { std.bytes.store_u64_le_slice(mut dst_bf16_le, doff + k, 0u64); k += 8u64 }
+            } else {
+                let j = 0u64
+                while j < 64u64 {
+                    let qw = std.bytes.load_u32_le(src_q8, soff + 2u64 + j)
+                    std.bytes.store_u64_le_slice(mut dst_bf16_le, doff + j * 2u64, q8_decode_u32_to_bf16_u64(qw, sc))
+                    j += 4u64
+                }
+            }
+        } else {
+            for j in 0u64..glen {
+                let b = src_q8[soff + 2u64 + j].to_u32()
+                let f = (((b ^ 0x80u32).to_i32() - 128i32).to_f32()) * sc
+                std.bytes.store_u16_le_slice(mut dst_bf16_le, doff + j * 2u64, f32_to_bf16_rne(f))
+            }
+        }
+        elem += glen
+        soff += 2u64 + glen
+    }
+}
+
+/// Zero-alloc in-buffer decoder for RX loops: decodes `buf[src_off .. src_off + src_len]` (`DTYPE_TAP_Q8`)
+/// into non-overlapping tail space `buf[dst_off .. dst_off + n_elems * 2]` (raw LE BF16).
+@overflow(wrap)
+pub fn decode_taps_q8_g64_in_place(mut buf: [u8], src_off: u64, src_len: u64, n_elems: u64, dst_off: u64) fails { WireError } {
+    let expect_in = q8_taps_encoded_len(n_elems)
+    let out_bytes = n_elems * 2u64
+    if src_len != expect_in { fail .LengthMismatch { expected: expect_in, actual: src_len } }
+    if src_off + src_len > dst_off || dst_off + out_bytes > buf.len() {
+        fail .Truncated { expected: dst_off + out_bytes, actual: buf.len() }
+    }
+    let (elem, soff) = (0u64, src_off)
+    while elem < n_elems {
+        let glen = if n_elems - elem >= Q8_TAP_GROUP_SIZE { Q8_TAP_GROUP_SIZE } else { n_elems - elem }
+        let sc = bf16_to_f32(std.bytes.load_u16_le(buf, soff))
+        let doff = dst_off + elem * 2u64
+        if glen == Q8_TAP_GROUP_SIZE {
+            if sc == 0.0f32 {
+                let k = 0u64
+                while k < 128u64 { std.bytes.store_u64_le_slice(mut buf, doff + k, 0u64); k += 8u64 }
+            } else {
+                let j = 0u64
+                while j < 64u64 {
+                    let qw = std.bytes.load_u32_le(buf, soff + 2u64 + j)
+                    std.bytes.store_u64_le_slice(mut buf, doff + j * 2u64, q8_decode_u32_to_bf16_u64(qw, sc))
+                    j += 4u64
+                }
+            }
+        } else {
+            for j in 0u64..glen {
+                let b = buf[soff + 2u64 + j].to_u32()
+                let f = (((b ^ 0x80u32).to_i32() - 128i32).to_f32()) * sc
+                std.bytes.store_u16_le_slice(mut buf, doff + j * 2u64, f32_to_bf16_rne(f))
+            }
+        }
+        elem += glen
+        soff += 2u64 + glen
+    }
+}
+
+@overflow(wrap)
+priv fn decode_taps_q8_g64_to_u16(src_q8: [u8], n_elems: u64, mut dst: [u16]) fails { WireError } {
+    let expect_in = q8_taps_encoded_len(n_elems)
+    if src_q8.len() < expect_in || dst.len() < n_elems { fail .Truncated { expected: expect_in, actual: src_q8.len() } }
+    let (elem, soff) = (0u64, 0u64)
+    while elem < n_elems {
+        let glen = if n_elems - elem >= Q8_TAP_GROUP_SIZE { Q8_TAP_GROUP_SIZE } else { n_elems - elem }
+        let sc = bf16_to_f32(std.bytes.load_u16_le(src_q8, soff))
+        for j in 0u64..glen {
+            let b = src_q8[soff + 2u64 + j].to_u32()
+            dst[elem + j] = f32_to_bf16_rne((((b ^ 0x80u32).to_i32() - 128i32).to_f32()) * sc)
+        }
+        elem += glen
+        soff += 2u64 + glen
+    }
+}
 
 pub fn encode_commit_aux(prev_verify_len: u32, prev_keep_len: u32) -> u32 {
     ((prev_verify_len & 0xFFFFu32) << 16u32) | (prev_keep_len & 0xFFFFu32)
@@ -60,6 +273,7 @@ pub struct RawBf16View {
     pub taps_off: u64 = 0u64,
     pub taps_len: u64 = 0u64,
     pub taps_dim: u32 = 0u32,
+    pub taps_dtype: u8 = DTYPE_BF16,
     pub meta: Vec<WireMeta>,
 }
 
@@ -231,19 +445,22 @@ pub fn pack_tokens_batch_payload_into(items: [BatchItem], tokens_flat: [i32], ba
 }
 
 /// Stack-only (0 heap alloc) header + optional mid-header + meta-suffix packer for raw BF16 `"h"`
-/// (and optional 2nd `"taps"` `[B, L, taps_dim]`) frames (`MSG_STEP` and `MSG_STEP_BATCH`).
+/// (and optional 2nd `"taps"` `[B, L, taps_dim]` in `DTYPE_BF16` or drafter-only `DTYPE_TAP_Q8`) frames (`MSG_STEP` and `MSG_STEP_BATCH`).
 @overflow(wrap)
 pub fn pack_raw_bf16_with_taps_stack(
     hdr: FrameHeader, batch_items: [BatchItem], h_shape: [u32], h_byte_len: u64,
     taps_dim: u32, taps_byte_len: u64, meta: [WireMeta],
     mut hdr_dst: [u8], mut mid_dst: [u8], mut suf_dst: [u8],
+    taps_dtype: u8 = DTYPE_BF16,
 ) -> Option<(u64, u64, u64)> fails { WireError } {
     let n_elems: u64 = checked_num_elems(h_shape)?
     if h_byte_len != n_elems * 2u64 { fail .LengthMismatch { expected: n_elems * 2u64, actual: h_byte_len } }
     let has_taps: bool = taps_dim > 0u32 || taps_byte_len > 0u64
     if has_taps {
         if h_shape.len() != 3u64 { fail .InvalidShape { reason: "raw BF16 taps frame requires 3D h shape" } }
-        let taps_expected: u64 = h_shape[0u64].to_u64() * h_shape[1u64].to_u64() * taps_dim.to_u64() * 2u64
+        if taps_dtype != DTYPE_BF16 && taps_dtype != DTYPE_TAP_Q8 { fail .InvalidDtype { code: taps_dtype } }
+        let taps_elems: u64 = h_shape[0u64].to_u64() * h_shape[1u64].to_u64() * taps_dim.to_u64()
+        let taps_expected: u64 = if taps_dtype == DTYPE_TAP_Q8 { q8_taps_encoded_len(taps_elems) } else { taps_elems * 2u64 }
         if taps_dim == 0u32 || taps_byte_len != taps_expected { fail .LengthMismatch { expected: taps_expected, actual: taps_byte_len } }
     }
     let is_batch: bool = hdr.msg_type == MSG_STEP_BATCH
@@ -280,7 +497,7 @@ pub fn pack_raw_bf16_with_taps_stack(
     if has_taps {
         std.bytes.store_u16_be_slice(mut mid_dst, 0u64, 4u16)
         mid_dst[2u64] = 116u8; mid_dst[3u64] = 97u8; mid_dst[4u64] = 112u8; mid_dst[5u64] = 115u8
-        mid_dst[6u64] = DTYPE_BF16; mid_dst[7u64] = 3u8
+        mid_dst[6u64] = taps_dtype; mid_dst[7u64] = 3u8
         std.bytes.store_u32_be_slice(mut mid_dst, 8u64, h_shape[0u64])
         std.bytes.store_u32_be_slice(mut mid_dst, 12u64, h_shape[1u64])
         std.bytes.store_u32_be_slice(mut mid_dst, 16u64, taps_dim)
@@ -376,25 +593,29 @@ pub fn try_parse_raw_bf16_view(msg_type: u8, payload: [u8]) -> Option<RawBf16Vie
     off += 21u64
     if dlen != d0.to_u64() * d1.to_u64() * d2.to_u64() * 2u64 || off + dlen > buf_len { return .None }
     let data_off = off; off += dlen
-    let (taps_off, taps_len, taps_dim) = (0u64, 0u64, 0u32)
+    let (taps_off, taps_len, taps_dim, taps_dtype) = (0u64, 0u64, 0u32, DTYPE_BF16)
     if n_t == 2u64 {
         if off + 24u64 > buf_len || std.bytes.load_u16_be(payload, off) != 4u16
             || payload[off + 2u64] != 116u8 || payload[off + 3u64] != 97u8
             || payload[off + 4u64] != 112u8 || payload[off + 5u64] != 115u8
-            || payload[off + 6u64] != DTYPE_BF16 || payload[off + 7u64] != 3u8
+            || (payload[off + 6u64] != DTYPE_BF16 && payload[off + 6u64] != DTYPE_TAP_Q8)
+            || payload[off + 7u64] != 3u8
         { return .None }
+        let td_code = payload[off + 6u64]
         let td0 = std.bytes.load_u32_be(payload, off + 8u64)
         let td1 = std.bytes.load_u32_be(payload, off + 12u64)
         let td2 = std.bytes.load_u32_be(payload, off + 16u64)
         let tdlen = std.bytes.load_u32_be(payload, off + 20u64).to_u64()
         off += 24u64
-        if td0 != d0 || td1 != d1 || td2 == 0u32 || tdlen != td0.to_u64() * td1.to_u64() * td2.to_u64() * 2u64 || off + tdlen > buf_len { return .None }
-        taps_off = off; taps_len = tdlen; taps_dim = td2; off += tdlen
+        let t_elems = td0.to_u64() * td1.to_u64() * td2.to_u64()
+        let t_expect = if td_code == DTYPE_TAP_Q8 { q8_taps_encoded_len(t_elems) } else { t_elems * 2u64 }
+        if td0 != d0 || td1 != d1 || td2 == 0u32 || tdlen != t_expect || off + tdlen > buf_len { return .None }
+        taps_off = off; taps_len = tdlen; taps_dim = td2; taps_dtype = td_code; off += tdlen
     }
     let .Ok(meta) = (try parse_payload_meta(payload, mut off, n_m)) else { return .None }
     .Some(RawBf16View {
         batch_items: move batch_items, batch: d0, seq_len: d1, data_off, data_len: dlen,
-        taps_off, taps_len, taps_dim, meta: move meta,
+        taps_off, taps_len, taps_dim, taps_dtype, meta: move meta,
     })
 }
 
@@ -414,18 +635,23 @@ pub fn unpack_payload(msg_type: u8, payload: [u8]) -> DecodedPayload fails { Wir
         for _d in 0u64..ndim.to_u64() { shape.push(std.bytes.load_u32_be(payload, off)); off += 4u64 }
         let n_elems = checked_num_elems(shape.view_of())?
         let dlen = std.bytes.load_u32_be(payload, off).to_u64(); off += 4u64
-        let elem_size: u64 = if code == DTYPE_BF16 { 2u64 } else if code == DTYPE_INT32 { 4u64 } else { fail .InvalidDtype { code } }
-        if dlen != n_elems * elem_size { fail .LengthMismatch { expected: n_elems * elem_size, actual: dlen } }
+        let expected_dlen: u64 = if code == DTYPE_BF16 { n_elems * 2u64 }
+            else if code == DTYPE_INT32 { n_elems * 4u64 }
+            else if code == DTYPE_TAP_Q8 { q8_taps_encoded_len(n_elems) }
+            else { fail .InvalidDtype { code } }
+        if dlen != expected_dlen { fail .LengthMismatch { expected: expected_dlen, actual: dlen } }
         if off + dlen > buf_len { fail .Truncated { expected: off + dlen, actual: buf_len } }
-        let data: TensorData = if code == DTYPE_BF16 {
-            let vals = Vec.filled<u16>(n_elems, 0u16); unpack_bf16_le_into(payload, off, mut vals); .Bf16 { values: move vals }
+        let (out_dtype, data): (u8, TensorData) = if code == DTYPE_BF16 {
+            let vals = Vec.filled<u16>(n_elems, 0u16); unpack_bf16_le_into(payload, off, mut vals); (DTYPE_BF16, .Bf16 { values: move vals })
+        } else if code == DTYPE_TAP_Q8 {
+            let vals = Vec.filled<u16>(n_elems, 0u16); decode_taps_q8_g64_to_u16(payload[off..(off + dlen)], n_elems, mut vals)?; (DTYPE_BF16, .Bf16 { values: move vals })
         } else {
             let vals = Vec.filled<i32>(n_elems, 0i32)
             for j in 0u64..n_elems { vals[j] = std.bytes.load_u32_le(payload, off + j * 4u64).to_i32() }
-            .Int32 { values: move vals }
+            (DTYPE_INT32, .Int32 { values: move vals })
         }
         off += dlen
-        tensors.push(WireTensor { name: move name, dtype: code, wire_dtype: code, shape: move shape, data: move data })
+        tensors.push(WireTensor { name: move name, dtype: out_dtype, wire_dtype: code, shape: move shape, data: move data })
     }
     let meta = parse_payload_meta(payload, mut off, n_m)?
     DecodedPayload { batch_items: move batch_items, tensors: move tensors, meta: move meta }

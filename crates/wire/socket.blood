@@ -10,7 +10,15 @@ pub const IP_TOS: i32 = 3i32
 pub const SO_NET_SERVICE_TYPE: i32 = 0x1116i32
 pub const TCP_NOPUSH: i32 = 0x04i32
 pub const TCP_SENDMOREACKS: i32 = 0x103i32
-pub const DEFAULT_WIRED_RX_SPIN_US: u64 = 150u64
+pub const DEFAULT_WIRED_RX_SPIN_US: u64 = 250u64
+
+@inline(always) pub fn is_eth25g_ipv4(ip: u32) -> bool { (ip & 0x00FF_FFFFu32) == 0x000A_0A0Au32 }
+@inline(always) pub fn is_usb4_ipv4(ip: u32) -> bool {
+    let net = ip & 0x00FF_FFFFu32
+    net == 0x0014_0A0Au32 || net == 0x0015_0A0Au32
+}
+pub fn is_eth25g_host(host: str) -> bool { host.starts_with("10.10.10.") }
+pub fn is_usb4_host(host: str) -> bool { host.starts_with("10.10.20.") || host.starts_with("10.10.21.") }
 
 pub const NET_SERVICE_TYPE_BE: i32 = 0i32
 pub const NET_SERVICE_TYPE_VI: i32 = 3i32
@@ -48,6 +56,7 @@ pub shareable extern service WireSys {
     fn writev_iov5(fd: i32, iov: WireIovec5, iovcnt: i32) -> i64 fails { std.os.Errno } = "writev";
     fn sendmsg_hdr(fd: i32, msg: WireMsghdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
     fn slice_addr(@ptr dst: [u8], @ptr src: [u8], zero: u64) -> u64 = "memmove";
+    fn copy_from_addr(@ptr dst: [u8], src_addr: u64, n: u64) -> u64 = "memmove";
     fn u64_slice_addr(@ptr dst: [u64], @ptr src: [u64], zero: u64) -> u64 = "memmove";
 }
 
@@ -72,10 +81,10 @@ priv fn set_tcp_buf_sizes(fd: std.os.BorrowedFd, buf_kb: u32) needs { std.os.Lib
     }
 }
 
-pub fn tune_tcp_socket(fd: std.os.BorrowedFd, buf_kb: u32, qos: str) needs { std.os.Libc } {
+pub fn tune_tcp_socket(fd: std.os.BorrowedFd, buf_kb: u32, qos: str, sendmoreacks: bool = true) needs { std.os.Libc } {
     let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
     let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, TCP_NOPUSH, 0i32)
-    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, TCP_SENDMOREACKS, 1i32)
+    let _ = try_set_sockopt(fd, std.os.IPPROTO_TCP, TCP_SENDMOREACKS, if sendmoreacks { 1i32 } else { 0i32 })
     let _ = try_set_sockopt(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1i32)
     let q = QosClass.from_str(qos)
     let _ = try_set_sockopt(fd, IPPROTO_IP, IP_TOS, q.ip_tos())
@@ -233,6 +242,7 @@ pub fn try_send_raw_bf16_gpu_nonblock(
     fd: std.os.BorrowedFd, hdr: FrameHeader, batch_items: [BatchItem],
     shape: [u32], gpu_raw_ptr: u64, raw_byte_len: u64, meta: [WireMeta],
     taps_dim: u32 = 0u32, taps_gpu_ptr: u64 = 0u64, taps_byte_len: u64 = 0u64,
+    taps_dtype: u8 = DTYPE_BF16,
 ) -> SendNonblockOutcome needs { WireSys } fails { WireError } {
     if !(std.os.target() is .MacOs) { return .WouldBlock }
     let hdr_buf: [u8; 256] = [0u8; 256]; let mid_buf: [u8; 32] = [0u8; 32]; let suf_buf: [u8; 512] = [0u8; 512]
@@ -240,6 +250,7 @@ pub fn try_send_raw_bf16_gpu_nonblock(
     let .Some((hlen, mlen, slen)) = pack_raw_bf16_with_taps_stack(
         hdr, batch_items, shape, raw_byte_len, if has_taps { taps_dim } else { 0u32 },
         if has_taps { taps_byte_len } else { 0u64 }, meta, mut hdr_buf, mut mid_buf, mut suf_buf,
+        if has_taps { taps_dtype } else { DTYPE_BF16 },
     )? else { return .WouldBlock }
     let b0 = WireSys.slice_addr(hdr_buf, hdr_buf, 0u64)
     let b2 = if mlen > 0u64 { WireSys.slice_addr(mid_buf, mid_buf, 0u64) } else { 0u64 }
@@ -318,25 +329,46 @@ priv fn writev5_raw_all(
     }
 }
 
-/// Zero-alloc, zero-copy raw BF16 `"h"` (+ optional `"taps"`) 3- or 5-iov GPU egress path (`writev`).
+/// Zero-alloc, zero-copy raw BF16 `"h"` (+ optional `"taps"` in `DTYPE_BF16` or `DTYPE_TAP_Q8`) 3- or 5-iov GPU egress path (`writev`).
 pub fn send_raw_bf16_with_taps_gpu(
     fd: std.os.BorrowedFd, hdr: FrameHeader, batch_items: [BatchItem],
     h_shape: [u32], h_gpu_ptr: u64, h_byte_len: u64,
     taps_dim: u32, taps_gpu_ptr: u64, taps_byte_len: u64, meta: [WireMeta],
+    taps_dtype: u8 = DTYPE_BF16,
 ) needs { WireSys } fails { WireError } {
     let has_taps = taps_dim > 0u32 && taps_byte_len > 0u64
-    let (tdim, tptr, tlen) = if has_taps { (taps_dim, taps_gpu_ptr, taps_byte_len) } else { (0u32, 0u64, 0u64) }
+    let (tdim, tptr, tlen, tdty) = if has_taps { (taps_dim, taps_gpu_ptr, taps_byte_len, taps_dtype) } else { (0u32, 0u64, 0u64, DTYPE_BF16) }
     let hdr_buf: [u8; 256] = [0u8; 256]; let mid_buf: [u8; 32] = [0u8; 32]; let suf_buf: [u8; 512] = [0u8; 512]
-    if pack_raw_bf16_with_taps_stack(hdr, batch_items, h_shape, h_byte_len, tdim, tlen, meta, mut hdr_buf, mut mid_buf, mut suf_buf)? is .Some((hlen, mlen, slen)) {
+    if pack_raw_bf16_with_taps_stack(hdr, batch_items, h_shape, h_byte_len, tdim, tlen, meta, mut hdr_buf, mut mid_buf, mut suf_buf, tdty)? is .Some((hlen, mlen, slen)) {
         send_gpu_raw_tail_all(fd, hdr_buf[0u64..hlen], h_gpu_ptr, h_byte_len, suf_buf[0u64..slen], mid_buf[0u64..mlen], tptr, tlen)?
         return
     }
     let hdr_v = Vec.filled<u8>(FRAME_HEADER_LEN + 4u64 + 12u64 * batch_items.len() + 32u64, 0u8)
     let suf_v = Vec.filled<u8>(meta_byte_len(meta) + 16u64, 0u8)
-    let .Some((hlen, mlen, slen)) = pack_raw_bf16_with_taps_stack(hdr, batch_items, h_shape, h_byte_len, tdim, tlen, meta, mut hdr_v, mut mid_buf, mut suf_v)? else {
+    let .Some((hlen, mlen, slen)) = pack_raw_bf16_with_taps_stack(hdr, batch_items, h_shape, h_byte_len, tdim, tlen, meta, mut hdr_v, mut mid_buf, mut suf_v, tdty)? else {
         fail .FrameTooLarge { len: h_byte_len + tlen, max: MAX_FRAME_BYTES }
     }
     send_gpu_raw_tail_all(fd, hdr_v[0u64..hlen], h_gpu_ptr, h_byte_len, suf_v[0u64..slen], mid_buf[0u64..mlen], tptr, tlen)?
+}
+
+priv fn recv_exact_poll_nb(
+    fd: std.os.BorrowedFd, mut dst: [u8], spin_us: u64, max_total_us: u64,
+) needs { std.os.Libc, WireSys } fails { WireError } {
+    let total = dst.len()
+    if total == 0u64 { return }
+    let raw = fd.raw_fd()
+    let got = if spin_us > 0u64 { recv_spin_nonblock(raw, mut dst, spin_us, max_total_us)? } else { 0u64 }
+    while got < total {
+        let n = recv_nonblock_step(raw, mut dst[got..total])?
+        if n == -2i64 { continue }
+        if n == -3i64 {
+            let rdy = poll_readable(raw, -1i32)
+            if rdy < 0i32 { fail .PeerClosed }
+            continue
+        }
+        if n <= 0i64 { fail .PeerClosed }
+        got += n.to_u64()
+    }
 }
 
 pub fn poll_readable(raw_fd: i32, timeout_ms: i32) -> i32 needs { std.os.Libc } {
@@ -357,8 +389,18 @@ pub fn recv_raw_frame_coalesced(
     if buf.len() < FRAME_HEADER_LEN { buf.resize(FRAME_HEADER_LEN, 0u8) }
     let got: u64 = if !carry.is_empty() {
         let c_len = carry.len()
-        if c_len > buf.len() { buf.resize(c_len, 0u8) }
-        buf.copy_from_slice(0u64, carry.view_of(), 0u64, c_len); carry.clear(); c_len
+        if c_len >= 4096u64 {
+            // Zero-copy swap for large coalesced frames: buf takes carry directly and old buf becomes carry capacity.
+            let taken = std.mem.replace(mut carry, std.bytes.Bytes.new())
+            let old_buf = std.mem.replace(mut buf, move taken)
+            old_buf.clear()
+            carry = move old_buf
+            if buf.len() < FRAME_HEADER_LEN { buf.resize(FRAME_HEADER_LEN, 0u8) }
+            c_len
+        } else {
+            if c_len > buf.len() { buf.resize(c_len, 0u8) }
+            buf.copy_from_slice(0u64, carry.view_of(), 0u64, c_len); carry.clear(); c_len
+        }
     } else {
         let n0 = if active { recv_some_spin(fd, mut buf.slice_mut(0u64, buf.len()), 0u64)? } else { 0u64 }
         if n0 > 0u64 { n0 } else {
@@ -371,14 +413,15 @@ pub fn recv_raw_frame_coalesced(
             n1
         }
     }
-    let hdr_spin = if spin_us > 150u64 { 150u64 } else { spin_us }
-    if got < FRAME_HEADER_LEN { recv_exact(fd, mut buf.slice_mut(got, FRAME_HEADER_LEN), hdr_spin)?; got = FRAME_HEADER_LEN }
+    let body_spin = if spin_us > 500u64 { 500u64 } else { spin_us }
+    let spin_cap = if body_spin * 2u64 > 500u64 { body_spin * 2u64 } else { 500u64 }
+    if got < FRAME_HEADER_LEN { recv_exact_poll_nb(fd, mut buf.slice_mut(got, FRAME_HEADER_LEN), body_spin, spin_cap)?; got = FRAME_HEADER_LEN }
     let hdr = unpack_header(buf.view_of()[0u64..FRAME_HEADER_LEN])?
     let frame_total = FRAME_HEADER_LEN + hdr.payload_len.to_u64()
     active = true
     if frame_total > buf.len() { buf.resize(frame_total, 0u8) }
     if got < frame_total {
-        recv_exact(fd, mut buf.slice_mut(got, frame_total), if frame_total > 540_672u64 { 0u64 } else { hdr_spin })?
+        recv_exact_poll_nb(fd, mut buf.slice_mut(got, frame_total), if frame_total > 540_672u64 { 0u64 } else { body_spin }, spin_cap)?
     } else if got > frame_total {
         carry.push_bytes(buf.view_of()[frame_total..got])
     }
@@ -443,7 +486,11 @@ pub fn listen_tcp(host: str, port: u16, backlog: i32, buf_kb: u32 = DEFAULT_TCP_
 
 pub fn accept_tcp(listener: std.os.Fd, buf_kb: u32, qos: str) -> std.os.Fd needs { std.os.Libc } fails { WireError } {
     let conn = try { std.os.accept(listener)? } catch { std.os.Errno { code } => fail .Os { code, op: "accept" } }
-    tune_tcp_socket(conn.borrow(), buf_kb, qos)
+    let local_ip = socket_local_ipv4(conn.borrow())
+    let is_u4 = local_ip is .Some(ip) && is_usb4_ipv4(ip)
+    let is_e25 = local_ip is .Some(ip) && is_eth25g_ipv4(ip)
+    let eff_qos = if is_e25 && (qos.is_empty() || qos == "vo" || qos == "VO") { "be" } else { qos }
+    tune_tcp_socket(conn.borrow(), buf_kb, eff_qos, !is_u4)
     move conn
 }
 
@@ -452,8 +499,11 @@ pub fn connect_tcp(host: str, port: u16, buf_kb: u32, qos: str, timeout_ms: u64)
     let raw = try { std.os.socket_stream()? } catch { std.os.Errno { code } => fail .Os { code, op: "socket" } }
     let fd = std.os.from_raw(raw)
     errdefer close_fd_quiet(move fd)
+    let is_u4 = is_usb4_host(host)
+    let is_e25 = is_eth25g_host(host)
+    let eff_qos = if is_e25 && (qos.is_empty() || qos == "vo" || qos == "VO") { "be" } else { qos }
     // Set SO_RCVBUF/SO_SNDBUF BEFORE connect() so TCP Window Scale negotiates on SYN!
-    tune_tcp_socket(fd.borrow(), buf_kb, qos)
+    tune_tcp_socket(fd.borrow(), buf_kb, eff_qos, !is_u4)
     if timeout_ms > 0u64 {
         let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)
         match (try std.os.connect_fd(fd, addr)) {

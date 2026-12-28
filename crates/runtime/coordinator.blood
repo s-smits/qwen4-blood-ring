@@ -406,10 +406,10 @@ priv fn coord_drop_reader_start(move st: CoordReaderStart) needs { std.os.Libc }
 priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.tasks.Tasks, SysmonSys } {
     let _ = pin_thread_for_role(.NetHot)
     let CoordReaderStart { conn, stop, event_tx, pong_tx, restore_tx, rx_pool, rx_spin_us } = move st
-    let is_eth25g_in = qwen4_wire.socket_local_ipv4(conn.borrow()) is .Some(ip) && (ip & 0x00FF_FFFFu32) == 0x000A_0A0Au32
+    let is_eth25g_in = qwen4_wire.socket_local_ipv4(conn.borrow()) is .Some(ip) && qwen4_wire.is_eth25g_ipv4(ip)
     let eff_rx_spin = if is_eth25g_in { 0u64 } else { rx_spin_us }
     let link_active = false
-    let carry = std.bytes.Bytes.with_capacity(4096u64)
+    let carry = std.bytes.Bytes.with_capacity(COORD_RX_POOL_INIT_BYTES)
     let cur_buf = coord_rx_pool_take(rx_pool, COORD_RX_POOL_INIT_BYTES)
     loop {
         if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { break }
@@ -426,14 +426,27 @@ priv fn coord_return_reader_loop(move st: CoordReaderStart) needs { std.os.Libc,
         } else if mt == qwen4_wire.MSG_STEP || mt == qwen4_wire.MSG_STEP_BATCH {
             let p_slice: [u8] = if plen == 0u64 { b"" } else { cur_buf.view_of()[pl_off..(pl_off + plen)] }
             if plen > 0u64 && qwen4_wire.try_parse_raw_bf16_view(mt, p_slice) is .Some(fast) {
-                let owned = std.mem.replace(mut cur_buf, coord_rx_pool_take(rx_pool, COORD_RX_POOL_INIT_BYTES))
+                let (taps_off, taps_len) = (if fast.taps_len > 0u64 { pl_off + fast.taps_off } else { 0u64 }, fast.taps_len)
+                let q8_ok = true
+                if fast.taps_len > 0u64 && fast.taps_dtype == qwen4_wire.DTYPE_TAP_Q8 {
+                    let taps_elems = fast.batch.to_u64() * fast.seq_len.to_u64() * fast.taps_dim.to_u64()
+                    let dec_off = pl_off + plen
+                    let dec_len = taps_elems * 2u64
+                    if dec_off + dec_len > cur_buf.len() { cur_buf.resize(dec_off + dec_len, 0u8) }
+                    if (try qwen4_wire.decode_taps_q8_g64_in_place(mut cur_buf.slice_mut(0u64, cur_buf.len()), taps_off, taps_len, taps_elems, dec_off)).is_ok() {
+                        taps_off = dec_off; taps_len = dec_len
+                    } else { q8_ok = false }
+                }
+                if !q8_ok { break }
+                // Send ReturnFrame BEFORE refilling cur_buf from rx_pool so R0 GPU wakes immediately!
+                let owned = std.mem.replace(mut cur_buf, std.bytes.Bytes.new())
                 let ret = CoordInboundReturn {
                     frame: qwen4_wire.DecodedFrame { header: hdr, batch_items: move fast.batch_items, tensors: [], meta: move fast.meta },
                     recv_ns, raw_payload: move owned, raw_h_off: pl_off + fast.data_off, raw_h_len: fast.data_len,
-                    raw_taps_off: if fast.taps_len > 0u64 { pl_off + fast.taps_off } else { 0u64 },
-                    raw_taps_len: fast.taps_len, raw_taps_dim: fast.taps_dim,
+                    raw_taps_off: taps_off, raw_taps_len: taps_len, raw_taps_dim: fast.taps_dim,
                 }
                 let _ = coord_send_engine_event(event_tx, .ReturnFrame { ret: move ret })
+                cur_buf = coord_rx_pool_take(rx_pool, COORD_RX_POOL_INIT_BYTES)
             } else {
                 let .Ok(dec) = (try qwen4_wire.unpack_payload(mt, p_slice)) else { break }
                 let _ = coord_send_engine_event(event_tx, .ReturnFrame { ret: CoordInboundReturn { frame: qwen4_wire.DecodedFrame { header: hdr, batch_items: move dec.batch_items, tensors: move dec.tensors, meta: move dec.meta }, recv_ns } })
@@ -3481,7 +3494,12 @@ priv fn coord_engine_step_once(mut eng: CoordEngine, wait_timeout_ns: u64) -> bo
     if !coord_drain_events(mut eng) { return false }
     let _ = coord_collect_vocab(mut eng); coord_admit_and_cancel(mut eng)
     let (p_slots, max_inf) = coord_pipeline_limits(eng)
-    let (dispatched, min_hold_rem_ns) = coord_dispatch_ready(mut eng, max_inf, p_slots)
+    // Skip futile dispatch scan when all ring slots are full and a completed wave is already queued in r3_inbox.
+    let (dispatched, min_hold_rem_ns) = if eng.in_flight.len() < max_inf || eng.r3_inbox.is_empty() {
+        coord_dispatch_ready(mut eng, max_inf, p_slots)
+    } else {
+        (false, 0u64)
+    }
     if coord_process_one_return(mut eng) {
         if !eng.shutting_down && (!eng.cfg.topology_mode.is_standalone() || wait_timeout_ns > 0u64) && (!eng.waiting.is_empty() || eng.in_flight.len() < max_inf) { let _ = coord_dispatch_ready(mut eng, max_inf, p_slots) }
         return !eng.shutting_down
@@ -3710,7 +3728,12 @@ priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, 
     let event_tx = event_ch.sink(); errdefer event_tx.release()
     let pong_ch = std.sync.Channel.new<CoordPongEvent>(64u64); errdefer pong_ch.release()
     let restore_ch = std.sync.Channel.new<CoordRestoreAck>(64u64); errdefer restore_ch.release()
-    let rx_pool = Shared.new_mutex(Vec.with_capacity<std.bytes.Bytes>(COORD_RX_POOL_MAX_SLOTS)); errdefer Shared.release_mutex(move rx_pool)
+    let init_rx_pool = Vec.with_capacity<std.bytes.Bytes>(COORD_RX_POOL_MAX_SLOTS)
+    if !cfg.topology_mode.is_standalone() {
+        let pre_n = if cfg.pipeline_slots > 0u32 { cfg.pipeline_slots.to_u64() } else { 4u64 }
+        for _ in 0u64..pre_n { let rb = std.bytes.Bytes.with_capacity(COORD_RX_POOL_INIT_BYTES); rb.resize(COORD_RX_POOL_INIT_BYTES, 0u8); init_rx_pool.push(move rb) }
+    }
+    let rx_pool = Shared.new_mutex(move init_rx_pool); errdefer Shared.release_mutex(move rx_pool)
     let eff_buf_kb = coord_eff_tcp_buf_kb(cfg); let eff_qos = coord_eff_tcp_qos(cfg)
     let downstream = Shared.new_mutex(CoordDownstreamState { fd: .None, needs_session_reset: true, host: cfg.downstream_host.clone(), port: cfg.downstream_port, tcp_buf_kb: eff_buf_kb, tcp_qos: move eff_qos })
     errdefer Shared.release_mutex_with(move downstream) { move ds => coord_downstream_drop(move ds) }
