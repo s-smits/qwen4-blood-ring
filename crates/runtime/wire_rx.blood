@@ -1,0 +1,173 @@
+namespace qwen4_runtime
+
+// Shared wired frame receiver (`WireFrameReceiver`), RX buffer pool, TCP loop helpers,
+// Metal shared-prefix freeze/bind, and tap-row copy utilities for `worker`, `coordinator`, and `pair_engine`.
+
+priv const RT_RX_POOL_BUF_BYTES: u64 = 540_672u64
+priv const RT_RX_POOL_PREFILL_MAX_BYTES: u64 = 18_878_464u64
+priv const RT_RX_POOL_MAX_SLOTS: u64 = 16u64
+
+@inline(always) priv fn rt_stop_requested(stop: view Shared<Atomic<bool>>) -> bool { Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) } }
+@inline(always) priv fn rt_sleep_ns(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+priv fn rt_poll_until_stop(raw_fd: i32, stop: view Shared<Atomic<bool>>, timeout_ms: i32) -> i32 needs { std.os.Libc } {
+    loop { if rt_stop_requested(stop) { return 0i32 }; let pr = rt_poll_readable(raw_fd, timeout_ms); if pr != 0i32 { return pr } }
+}
+priv fn rt_connect_until_stop(label: str, host: str, port: u16, buf_kb: u32, qos: str, stop: Shared<Atomic<bool>>) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let logged = false
+    while !rt_stop_requested(stop) {
+        match (try qwen4_wire.connect_tcp(host, port, buf_kb, qos, 2000u64)) {
+            .Ok(fd) => { std.sys.Stdio.eprintln("[$label] Connected -> $host:$port (buf=${buf_kb}KiB qos=$qos)"); return .Some(move fd) },
+            .Err(err) => { if !logged { std.sys.Stdio.eprintln("[$label] Waiting for $host:$port (${std.text.show(err)})..."); logged = true }; rt_sleep_ns(WORKER_RECONNECT_SLEEP_NS) },
+        }
+    }
+    .None
+}
+
+priv fn rt_take_at<T: std.Storable>(mut xs: Vec<T>, idx: u64) -> Option<T> {
+    if idx >= xs.len() { return .None }
+    let .Ok(taken) = try xs.pop() else { return .None }
+    let pos = xs.len(); while pos > idx { pos -= 1u64; taken = std.mem.replace(mut xs[pos], move taken) }; .Some(move taken)
+}
+priv fn rt_remove_linear_at<T: ?Discard + std.Storable>(mut xs: Vec<T>, idx: u64) -> Option<T> {
+    if idx >= xs.len() { return .None }
+    let .Ok(taken) = try xs.pop_linear() else { return .None }
+    let pos = xs.len(); while pos > idx { pos -= 1u64; taken = std.mem.replace(mut xs[pos], move taken) }; .Some(move taken)
+}
+
+// ============================================================================
+// Shared RX Buffer Pool & `WireFrameReceiver` (Coalesced RX + Q8 Tap Decode)
+// ============================================================================
+
+priv fn rt_rx_pool_new(prewarm: u64) -> Shared<Mutex<Vec<std.bytes.Bytes>>> {
+    let init = Vec.with_capacity<std.bytes.Bytes>(std.num.max(prewarm, RT_RX_POOL_MAX_SLOTS))
+    for _ in 0u64..prewarm { let rb = std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES); rb.resize(RT_RX_POOL_BUF_BYTES, 0u8); init.push(move rb) }
+    Shared.new_mutex(move init)
+}
+priv fn rt_rx_pool_take(pool: view Shared<Mutex<Vec<std.bytes.Bytes>>>, min_len: u64, prefer_large: bool = false) -> std.bytes.Bytes {
+    let want = std.num.max(min_len, RT_RX_POOL_BUF_BYTES)
+    let got_opt: Option<std.bytes.Bytes> = Shared.with_mutex(pool) { mut v =>
+        let pick: Option<u64> = .None
+        for i in 0u64..v.len() { if prefer_large == (v[i].len() > RT_RX_POOL_BUF_BYTES) { pick = .Some(i); break } }
+        match pick { .Some(idx) => std.Result.ok(try v.swap_remove(idx)), .None => std.Result.ok(try v.pop()) }
+    }
+    match move got_opt {
+        .Some(b) => { if b.len() < want { b.resize(want, 0u8) }; move b },
+        .None => { let b = std.bytes.Bytes.with_capacity(want); b.resize(want, 0u8); move b },
+    }
+}
+priv fn rt_rx_pool_return(pool: view Shared<Mutex<Vec<std.bytes.Bytes>>>, move buf: std.bytes.Bytes, max_small_slots: u64 = RT_RX_POOL_MAX_SLOTS) {
+    let blen = buf.len(); if blen == 0u64 || blen > RT_RX_POOL_PREFILL_MAX_BYTES { return }
+    let is_lg = blen > RT_RX_POOL_BUF_BYTES
+    Shared.with_mutex(pool) { mut v =>
+        if is_lg {
+            let has_lg = false; for i in 0u64..v.len() { if v[i].len() > RT_RX_POOL_BUF_BYTES { has_lg = true; break } }
+            if !has_lg && v.len() < RT_RX_POOL_MAX_SLOTS { v.push(move buf) }
+        } else if v.len() < max_small_slots { v.push(move buf) }
+    }
+}
+priv fn rt_rx_pool_trim_large(pool: view Shared<Mutex<Vec<std.bytes.Bytes>>>) {
+    Shared.with_mutex(pool) { mut v => let i = 0u64; while i < v.len() { if v[i].len() > RT_RX_POOL_BUF_BYTES { let _ = try v.swap_remove(i) } else { i += 1u64 } } }
+}
+
+priv struct ParsedRawBf16 {
+    batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>, batch: u32, seq_len: u32,
+    h_off: u64, h_len: u64, taps_off: u64, taps_len: u64, taps_dim: u32, q8_err: Option<str>,
+}
+
+/// Unified coalesced TCP frame receiver shared by `wk_rx_conn_loop` and `coord_return_reader_loop`:
+/// enforces `eff_rx_spin = 0` on 2.5 GbE (preserving USB4 spin), zero-alloc in-place `DTYPE_TAP_Q8`
+/// tail decode, and wakeup-before-pool-refill (`rt_wire_rx_take_buf` before `rt_wire_rx_after_send`).
+priv linear struct WireFrameReceiver {
+    rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, eff_rx_spin: u64, active: bool, carry: std.bytes.Bytes, cur_buf: std.bytes.Bytes,
+}
+
+priv fn rt_wire_rx_init(fd: std.os.BorrowedFd, move rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, rx_spin_us: u64) -> WireFrameReceiver needs { std.os.Libc } {
+    let is_eth25g_in = qwen4_wire.socket_local_ipv4(fd) is .Some(ip) && qwen4_wire.is_eth25g_ipv4(ip)
+    let cur_buf = rt_rx_pool_take(rx_pool, RT_RX_POOL_BUF_BYTES, false)
+    WireFrameReceiver { rx_pool: move rx_pool, eff_rx_spin: if is_eth25g_in { 0u64 } else { rx_spin_us }, active: false, carry: std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES), cur_buf: move cur_buf }
+}
+priv fn rt_wire_rx_recv(mut r: WireFrameReceiver, fd: std.os.BorrowedFd, poll_timeout_ms: i32) -> Option<(qwen4_wire.FrameHeader, u64)> needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
+    qwen4_wire.recv_raw_frame_coalesced(fd, mut r.cur_buf, mut r.carry, r.eff_rx_spin, poll_timeout_ms, mut r.active)?
+}
+priv fn rt_wire_rx_parse_bf16(mut r: WireFrameReceiver, hdr: qwen4_wire.FrameHeader, pl_off: u64) -> Option<ParsedRawBf16> {
+    let plen = hdr.payload_len.to_u64(); if plen == 0u64 { return .None }
+    let .Some(fast) = qwen4_wire.try_parse_raw_bf16_view(hdr.msg_type, r.cur_buf.view_of()[pl_off..(pl_off + plen)]) else { return .None }
+    let (taps_off, taps_len, q8_err): (u64, u64, Option<str>) = (if fast.taps_len > 0u64 { pl_off + fast.taps_off } else { 0u64 }, fast.taps_len, .None)
+    if fast.taps_len > 0u64 && fast.taps_dtype == qwen4_wire.DTYPE_TAP_Q8 {
+        let (taps_elems, dec_off) = (fast.batch.to_u64() * fast.seq_len.to_u64() * fast.taps_dim.to_u64(), pl_off + plen)
+        let dec_len = taps_elems * 2u64; if dec_off + dec_len > r.cur_buf.len() { r.cur_buf.resize(dec_off + dec_len, 0u8) }
+        match (try qwen4_wire.decode_taps_q8_g64_in_place(mut r.cur_buf.slice_mut(0u64, r.cur_buf.len()), taps_off, taps_len, taps_elems, dec_off)) {
+            .Ok(()) => { taps_off = dec_off; taps_len = dec_len },
+            .Err(e) => { q8_err = .Some("Q8 taps decode failed: ${std.text.show(e)}") },
+        }
+    }
+    .Some(ParsedRawBf16 { batch_items: move fast.batch_items, meta: move fast.meta, batch: fast.batch, seq_len: fast.seq_len, h_off: pl_off + fast.data_off, h_len: fast.data_len, taps_off, taps_len, taps_dim: fast.taps_dim, q8_err: move q8_err })
+}
+priv fn rt_wire_rx_take_buf(mut r: WireFrameReceiver) -> std.bytes.Bytes { std.mem.replace(mut r.cur_buf, std.bytes.Bytes.new()) }
+priv fn rt_wire_rx_after_send(mut r: WireFrameReceiver, need_refill: bool, refill_large: bool, trim_after: bool) {
+    if need_refill { r.cur_buf = rt_rx_pool_take(r.rx_pool, RT_RX_POOL_BUF_BYTES, refill_large) }
+    if trim_after {
+        if r.cur_buf.len() > RT_RX_POOL_BUF_BYTES { r.cur_buf = std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES); r.cur_buf.resize(RT_RX_POOL_BUF_BYTES, 0u8) }
+        rt_rx_pool_trim_large(r.rx_pool)
+    }
+}
+priv fn rt_wire_rx_close(move r: WireFrameReceiver, max_small_slots: u64 = RT_RX_POOL_MAX_SLOTS) {
+    let WireFrameReceiver { rx_pool, cur_buf, .. } = move r; rt_rx_pool_return(rx_pool, move cur_buf, max_small_slots); Shared.release_mutex(move rx_pool)
+}
+
+// ============================================================================
+// Shared Metal Buffer, Prefix Slab & Tap-Row Copy Helpers
+// ============================================================================
+
+priv fn rt_release_opt_gpu_buf(mut slot: Option<qwen4_metal.GpuBuffer>) needs { qwen4_metal.MetalSys } { if std.mem.replace(mut slot, .None) is .Some(b) { qwen4_metal.free_buffer(move b) } }
+priv fn rt_bind_qsa_to_frozen_slab(mut q: qwen4_model.RingTailQsaCache, slab: qwen4_model.QsaPrefixSlab) needs { qwen4_metal.MetalSys } {
+    if slab.kv_mode != q.kv_mode || slab.hkv != q.hkv || slab.head_dim != q.head_dim || slab.prefix_len != q.offset { return }
+    qwen4_model.release_shared_qsa_prefix(std.mem.replace(mut q.shared_prefix, .Some(slab.retain_clone())))
+    q.shared_prefix_len = slab.prefix_len; q.kv_capacity = 0u32
+    rt_release_opt_gpu_buf(mut q.k_w); rt_release_opt_gpu_buf(mut q.k_s); rt_release_opt_gpu_buf(mut q.k_b)
+    rt_release_opt_gpu_buf(mut q.v_w); rt_release_opt_gpu_buf(mut q.v_s); rt_release_opt_gpu_buf(mut q.v_b)
+}
+priv fn rt_freeze_and_bind_shared_prefix(mut model: qwen4_model.StageModel, mut sc: qwen4_model.SequenceCache) -> qwen4_model.SequenceSharedPrefix needs { qwen4_metal.MetalSys, std.Unsafe } fails { qwen4_model.ModelError } {
+    if sc.has_pending_gdn_replay() { model.flush_gdn_replay(mut sc)? }
+    let sp = try { sc.freeze_shared_prefix(model.ctx)? } catch { ce => fail qwen4_model.ModelError.Cache { err: ce } }
+    if sp.qsa_slabs.len() == sc.qsa_caches.len() { for qi in 0u64..sc.qsa_caches.len() { if sp.qsa_slabs[qi] is .Some(slab) { rt_bind_qsa_to_frozen_slab(mut sc.qsa_caches[qi], slab) } } }
+    if sp.mtp_slab is .Some(mslab) && std.mem.replace(mut sc.mtp_qsa_cache, .None) is .Some(mc) { rt_bind_qsa_to_frozen_slab(mut mc, mslab); sc.mtp_qsa_cache = .Some(move mc) }
+    move sp
+}
+priv fn rt_snap_cache_insert(mut snap_idx: SnapshotIndex, mut snaps: Map<u32, qwen4_model.SequenceSharedPrefix>, rid: u32, move sp: qwen4_model.SequenceSharedPrefix, require_slot: bool) -> bool needs { qwen4_metal.MetalSys } {
+    match snap_idx.reserve(PrefixKey { hash: rid.to_u64(), len: sp.offset }, rid.to_u64(), rid.to_u64()) {
+        .Some((sl, ev_opt)) => { if ev_opt is .Some(ev_r) && snaps.remove(ev_r.to_u32()) is .Some(old) { old.free() }; let _ = snap_idx.commit(sl) },
+        .None => if require_slot { sp.free(); return false },
+    }
+    if snaps.remove(rid) is .Some(old) { old.free() }; snaps.insert(rid, move sp); true
+}
+priv fn rt_copy_taps_rows(dst: qwen4_metal.GpuBuffer, dst_row_base: u64, in_taps: [u8], rows: u64, in_cols: u32, out_cols: u32) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    if in_cols == 0u32 || in_taps.is_empty() { return }
+    let (in_rb, out_rb) = (in_cols.to_u64() * 2u64, out_cols.to_u64() * 2u64)
+    for r in 0u64..rows { let _ = try dst.write_u8_slice((dst_row_base + r) * out_rb, in_taps[(r * in_rb)..((r + 1u64) * in_rb)]) }
+}
+
+test "WireFrameReceiver loopback coalesced BF16 + DTYPE_TAP_Q8 in-place decode + pool refill" {
+    provide { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock.Live } {
+        let (listener, port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 4i32)?; defer rt_close_fd_quiet(move listener)
+        let cli = qwen4_wire.connect_tcp("127.0.0.1", port, 256u32, "be", 2000u64)?; defer rt_close_fd_quiet(move cli)
+        let srv = qwen4_wire.accept_tcp(listener, 256u32, "be")?; defer rt_close_fd_quiet(move srv)
+        let pool = rt_rx_pool_new(4u64); defer Shared.release_mutex(move pool)
+        let rx = rt_wire_rx_init(srv.borrow(), pool.share(), qwen4_wire.DEFAULT_WIRED_RX_SPIN_US); defer rt_wire_rx_close(move rx)
+        assert rx.eff_rx_spin == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
+        let (h_raw, t_raw) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        qwen4_wire.push_bf16_u16_le_bytes(mut h_raw, Vec.filled<u16>(64u64, 0x3F80u16).view_of())
+        let taps_u16 = Vec.with_capacity<u16>(128u64); for i in 0u64..128u64 { taps_u16.push(qwen4_wire.f32_to_bf16_rne((i.to_f32() - 64.0f32) * 0.04f32)) }
+        qwen4_wire.push_bf16_u16_le_bytes(mut t_raw, taps_u16.view_of())
+        let q8 = Vec.filled<u8>(qwen4_wire.q8_taps_encoded_len(128u64), 0u8); let _ = qwen4_wire.encode_taps_q8_g64(t_raw.view_of(), mut q8)?
+        let (hv, qv) = (h_raw.view_of(), q8.view_of())
+        let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 5u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+        qwen4_wire.send_raw_bf16_with_taps_gpu(cli.borrow(), hdr, [], [1u32, 1u32, 64u32], qwen4_wire.WireSys.slice_addr(hv, hv, 0u64), hv.len(), 128u32, qwen4_wire.WireSys.slice_addr(qv, qv, 0u64), qv.len(), [], qwen4_wire.DTYPE_TAP_Q8)?
+        let .Some((rhdr, pl_off)) = rt_wire_rx_recv(mut rx, srv.borrow(), 500i32)? else { assert false; return }
+        let .Some(parsed) = rt_wire_rx_parse_bf16(mut rx, rhdr, pl_off) else { assert false; return }
+        assert parsed.q8_err.is_none() && parsed.h_len == 128u64 && parsed.taps_dim == 128u32 && parsed.taps_len == 256u64
+        let owned = rt_wire_rx_take_buf(mut rx); rt_wire_rx_after_send(mut rx, true, false, false)
+        assert owned.view_of()[parsed.h_off..(parsed.h_off + parsed.h_len)] == hv
+        rt_rx_pool_return(pool, move owned); assert Shared.with_mutex(pool) { v => v.len() == 3u64 }
+    }
+}

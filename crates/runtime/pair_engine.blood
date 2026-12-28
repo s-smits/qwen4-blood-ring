@@ -1,8 +1,8 @@
 namespace qwen4_runtime
 
-// Depth-2 Alternating TP=2 x PP=2 Pair Engine (`PairEngine`).
-// Owns a `StorageModeShared` Metal arena driven inline on the GPU thread via `DirectPairLink`
-// for 1-syscall speculative RX, fused 3-iov `PAIR_OP_START`, zero-copy AllReduce & Split `lm_head`.
+// Depth-2 Alternating TP=2 x PP=2 Pair Engine (`PairEngine`):
+// `StorageModeShared` Metal arena driven inline via `DirectPairLink` for 1-syscall speculative RX,
+// fused 3-iov `PAIR_OP_START`, zero-copy AllReduce & Split `lm_head`.
 
 pub const PAIR_DECODE_MAX_ROWS: u64 = 16u64
 pub const PAIR_PREFILL_MAX_ROWS: u64 = 512u64
@@ -13,883 +13,477 @@ priv const PAIR_DEADLINE_NS: u64 = 10_000_000_000u64
 priv const PE_TAG_IDLE_BIT: u64 = 1u64 << 63u64
 priv const PE_TAG_SLOT1_START: u64 = (1u64 << 62u64) | 7u64
 
-pub const PA_H0: u16 = 0u16
-pub const PA_H1: u16 = 1u16
-pub const PA_ATTN_TX0: u16 = 2u16
-pub const PA_ATTN_RX0: u16 = 3u16
-pub const PA_ATTN_TX1: u16 = 4u16
-pub const PA_ATTN_RX1: u16 = 5u16
-pub const PA_MOE_TX0: u16 = 6u16
-pub const PA_MOE_RX0: u16 = 7u16
-pub const PA_MOE_TX1: u16 = 8u16
-pub const PA_MOE_RX1: u16 = 9u16
-pub const PA_HEAD_IN0: u16 = 10u16
-pub const PA_HEAD_OUT0: u16 = 11u16
-pub const PA_HEAD_IN1: u16 = 12u16
-pub const PA_HEAD_OUT1: u16 = 13u16
-pub const PA_CTRL_TX: u16 = 14u16
-pub const PA_CTRL_RX: u16 = 15u16
-pub const PA_PFX_H: u16 = 16u16
-pub const PA_PFX_TX: u16 = 17u16
-pub const PA_PFX_RX: u16 = 18u16
-pub const PA_PFX_MOE_TX: u16 = 19u16
-pub const PA_PFX_MOE_RX: u16 = 20u16
+pub const PA_H0: u16 = 0u16; pub const PA_H1: u16 = 1u16
+pub const PA_ATTN_TX0: u16 = 2u16; pub const PA_ATTN_RX0: u16 = 3u16
+pub const PA_ATTN_TX1: u16 = 4u16; pub const PA_ATTN_RX1: u16 = 5u16
+pub const PA_MOE_TX0: u16 = 6u16; pub const PA_MOE_RX0: u16 = 7u16
+pub const PA_MOE_TX1: u16 = 8u16; pub const PA_MOE_RX1: u16 = 9u16
+pub const PA_HEAD_IN0: u16 = 10u16; pub const PA_HEAD_OUT0: u16 = 11u16
+pub const PA_HEAD_IN1: u16 = 12u16; pub const PA_HEAD_OUT1: u16 = 13u16
+pub const PA_CTRL_TX: u16 = 14u16; pub const PA_CTRL_RX: u16 = 15u16
+pub const PA_PFX_H: u16 = 16u16; pub const PA_PFX_TX: u16 = 17u16; pub const PA_PFX_RX: u16 = 18u16
+pub const PA_PFX_MOE_TX: u16 = 19u16; pub const PA_PFX_MOE_RX: u16 = 20u16
 
-pub const PAIR_START_VERIFY: u32 = 1u32
-pub const PAIR_START_LAST_ROW: u32 = 2u32
-pub const PAIR_START_SAVE_PREFIX: u32 = 4u32
-
-pub const PAIR_CTRL_RESET: u8 = 1u8
-pub const PAIR_CTRL_RESTORE_PREFIX: u8 = 2u8
+pub const PAIR_START_VERIFY: u32 = 1u32; pub const PAIR_START_LAST_ROW: u32 = 2u32; pub const PAIR_START_SAVE_PREFIX: u32 = 4u32
+pub const PAIR_CTRL_RESET: u8 = 1u8; pub const PAIR_CTRL_RESTORE_PREFIX: u8 = 2u8
+pub const PAIR_ACK_OK: u8 = 1u8; pub const PAIR_ACK_DUAL_SCRATCH: u8 = 2u8
 
 pub linear struct PairArena {
-    pub wire_bufs: Vec<qwen4_metal.GpuBuffer>,
-    pub pos_ids: Vec<qwen4_metal.GpuBuffer>,
-    pub inj_a: Vec<qwen4_metal.GpuBuffer>,
-    pub inj_m: Vec<qwen4_metal.GpuBuffer>,
-    pub pfx_pos: qwen4_metal.GpuBuffer,
-    pub pfx_inj_a: qwen4_metal.GpuBuffer,
-    pub pfx_inj_m: qwen4_metal.GpuBuffer,
+    pub wire_bufs: Vec<qwen4_metal.GpuBuffer>, pub pos_ids: Vec<qwen4_metal.GpuBuffer>,
+    pub inj_a: Vec<qwen4_metal.GpuBuffer>, pub inj_m: Vec<qwen4_metal.GpuBuffer>,
+    pub pfx_pos: qwen4_metal.GpuBuffer, pub pfx_inj_a: qwen4_metal.GpuBuffer, pub pfx_inj_m: qwen4_metal.GpuBuffer,
 }
 
 priv fn pa_free_vec(move v: Vec<qwen4_metal.GpuBuffer>) needs { qwen4_metal.MetalSys } { for b in move v { b.free() } }
 priv fn pa_metal_err(err: qwen4_metal.MetalError) -> RuntimeError { RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: err.clone() } } }
+priv fn pa_alloc_shared(ctx: qwen4_metal.MetalContext, sz: u64) -> qwen4_metal.GpuBuffer needs { qwen4_metal.MetalSys } fails { RuntimeError } { try { ctx.alloc_shared(sz)? } catch { e => fail pa_metal_err(e) } }
 
-pub fn PairArena.alloc(ctx: qwen4_metal.MetalContext, alloc_prefill: bool = true) -> (PairArena, Vec<qwen4_wire.WireSpan>)
-    needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError }
-{
-    let pfx = if alloc_prefill { PAIR_PREFILL_MAX_ROWS } else { PAIR_DECODE_MAX_ROWS }
-    let (d_h, d_b) = (PAIR_DECODE_MAX_ROWS * PAIR_H_ROW, PAIR_DECODE_MAX_ROWS * PAIR_BR_ROW)
-    let sizes: [u64; 21] = [
-        d_h, d_h, d_b, d_b, d_b, d_b, d_b, d_b, d_b, d_b,
-        d_b, PAIR_DECODE_MAX_ROWS * 128u64, d_b, PAIR_DECODE_MAX_ROWS * 128u64,
-        4096u64, 4096u64, pfx * PAIR_H_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW,
-    ]
-    let wire_bufs = Vec.with_capacity<qwen4_metal.GpuBuffer>(21u64)
-    let spans = Vec.with_capacity<qwen4_wire.WireSpan>(21u64)
-    for sz in sizes {
-        let b = match (try ctx.alloc_shared(sz)) { .Ok(g) => move g, .Err(e) => { pa_free_vec(move wire_bufs); fail pa_metal_err(e) } }
-        spans.push(qwen4_wire.WireSpan { base: b.ptr.raw(), cap: b.len })
-        wire_bufs.push(move b)
-    }
-    let (pos_ids, inj_a, inj_m) = (Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64), Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64), Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64))
+pub fn PairArena.alloc(ctx: qwen4_metal.MetalContext, alloc_prefill: bool = true) -> (PairArena, Vec<qwen4_wire.WireSpan>) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (pfx, d_h, d_b) = (if alloc_prefill { PAIR_PREFILL_MAX_ROWS } else { PAIR_DECODE_MAX_ROWS }, PAIR_DECODE_MAX_ROWS * PAIR_H_ROW, PAIR_DECODE_MAX_ROWS * PAIR_BR_ROW)
+    let sizes: [u64; 21] = [d_h, d_h, d_b, d_b, d_b, d_b, d_b, d_b, d_b, d_b, d_b, PAIR_DECODE_MAX_ROWS * 128u64, d_b, PAIR_DECODE_MAX_ROWS * 128u64, 4096u64, 4096u64, pfx * PAIR_H_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW, pfx * PAIR_BR_ROW]
+    let (wire_bufs, spans, pos_ids, inj_a, inj_m) = (Vec.with_capacity<qwen4_metal.GpuBuffer>(21u64), Vec.with_capacity<qwen4_wire.WireSpan>(21u64), Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64), Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64), Vec.with_capacity<qwen4_metal.GpuBuffer>(2u64))
     errdefer { pa_free_vec(move wire_bufs); pa_free_vec(move pos_ids); pa_free_vec(move inj_a); pa_free_vec(move inj_m) }
-    for _ in 0u64..2u64 {
-        pos_ids.push(try { ctx.alloc_shared(PAIR_DECODE_MAX_ROWS * 4u64)? } catch { e => fail pa_metal_err(e) })
-        inj_a.push(try { ctx.alloc_shared(PAIR_DECODE_MAX_ROWS * PAIR_INJ_ROW)? } catch { e => fail pa_metal_err(e) })
-        inj_m.push(try { ctx.alloc_shared(PAIR_DECODE_MAX_ROWS * PAIR_INJ_ROW)? } catch { e => fail pa_metal_err(e) })
-    }
-    let pfx_pos = try { ctx.alloc_shared(pfx * 4u64)? } catch { e => fail pa_metal_err(e) }
-    errdefer pfx_pos.free()
-    let pfx_inj_a = try { ctx.alloc_shared(pfx * PAIR_INJ_ROW)? } catch { e => fail pa_metal_err(e) }
-    errdefer pfx_inj_a.free()
-    let pfx_inj_m = try { ctx.alloc_shared(pfx * PAIR_INJ_ROW)? } catch { e => fail pa_metal_err(e) }
+    for sz in sizes { let b = pa_alloc_shared(ctx, sz)?; spans.push(qwen4_wire.WireSpan { base: b.ptr.raw(), cap: b.len }); wire_bufs.push(move b) }
+    for _ in 0u64..2u64 { pos_ids.push(pa_alloc_shared(ctx, PAIR_DECODE_MAX_ROWS * 4u64)?); inj_a.push(pa_alloc_shared(ctx, PAIR_DECODE_MAX_ROWS * PAIR_INJ_ROW)?); inj_m.push(pa_alloc_shared(ctx, PAIR_DECODE_MAX_ROWS * PAIR_INJ_ROW)?) }
+    let pfx_pos = pa_alloc_shared(ctx, pfx * 4u64)?; errdefer pfx_pos.free()
+    let pfx_inj_a = pa_alloc_shared(ctx, pfx * PAIR_INJ_ROW)?; errdefer pfx_inj_a.free()
+    let pfx_inj_m = pa_alloc_shared(ctx, pfx * PAIR_INJ_ROW)?
     (PairArena { wire_bufs: move wire_bufs, pos_ids: move pos_ids, inj_a: move inj_a, inj_m: move inj_m, pfx_pos: move pfx_pos, pfx_inj_a: move pfx_inj_a, pfx_inj_m: move pfx_inj_m }, move spans)
 }
-
 pub fn PairArena.free(move a: PairArena) needs { qwen4_metal.MetalSys } {
     let PairArena { wire_bufs, pos_ids, inj_a, inj_m, pfx_pos, pfx_inj_a, pfx_inj_m } = move a
-    pa_free_vec(move wire_bufs); pa_free_vec(move pos_ids); pa_free_vec(move inj_a); pa_free_vec(move inj_m)
-    pfx_pos.free(); pfx_inj_a.free(); pfx_inj_m.free()
+    pa_free_vec(move wire_bufs); pa_free_vec(move pos_ids); pa_free_vec(move inj_a); pa_free_vec(move inj_m); pfx_pos.free(); pfx_inj_a.free(); pfx_inj_m.free()
 }
 
-/// Tiles untiled `[rows, 2048]` BF16 at offset 0 of `h_buf` into 4x-tiled `[rows, 8192]` BF16 in-place (backwards, 0-ULP exact, 0 extra RAM).
 pub fn pe_tile_embed_in_place(h_buf: qwen4_metal.GpuBuffer, rows: u64) needs { std.Unsafe, qwen4_metal.MetalSys } {
-    if rows == 0u64 { return }
     let r = rows
     while r > 0u64 {
-        r -= 1u64
-        let src = r * PAIR_BR_ROW
-        let dst_row = r * PAIR_H_ROW
-        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst_row + 3u64 * PAIR_BR_ROW, PAIR_BR_ROW)
-        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst_row + 2u64 * PAIR_BR_ROW, PAIR_BR_ROW)
-        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst_row + PAIR_BR_ROW, PAIR_BR_ROW)
-        if r > 0u64 { qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst_row, PAIR_BR_ROW) }
+        r -= 1u64; let (src, dst) = (r * PAIR_BR_ROW, r * PAIR_H_ROW)
+        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst + 3u64 * PAIR_BR_ROW, PAIR_BR_ROW)
+        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst + 2u64 * PAIR_BR_ROW, PAIR_BR_ROW)
+        qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst + PAIR_BR_ROW, PAIR_BR_ROW)
+        if r > 0u64 { qwen4_metal.copy_shared_bytes(h_buf, src, h_buf, dst, PAIR_BR_ROW) }
     }
 }
 
-@derive(Copy)
-pub struct PairWaveDesc {
-    pub seq_tag: u32, pub batch: u32, pub seq_len: u32,
-    pub is_verify: bool, pub last_row_only: bool, pub apply_final: bool, pub want_head_in: bool,
-    pub tap_in_cols: u32 = 0u32, pub tap_out_cols: u32 = 0u32,
-    pub tap_buf_opt: Option<qwen4_metal.BufferRef> = .None,
-    pub ple_emb_opt: Option<qwen4_metal.BufferRef> = .None,
-    pub ple_wait_opt: Option<(qwen4_metal.ObjcHandle, u64)> = .None,
+@derive(Copy) pub struct PairWaveDesc {
+    pub seq_tag: u32, pub batch: u32, pub seq_len: u32, pub is_verify: bool, pub last_row_only: bool, pub apply_final: bool, pub want_head_in: bool,
+    pub tap_in_cols: u32 = 0u32, pub tap_out_cols: u32 = 0u32, pub tap_buf_opt: Option<qwen4_metal.BufferRef> = .None,
+    pub ple_emb_opt: Option<qwen4_metal.BufferRef> = .None, pub ple_wait_opt: Option<(qwen4_metal.ObjcHandle, u64)> = .None,
 }
-
-@derive(Copy, Eq, Show)
-pub struct PairWaveStats { pub gpu_ms: f64, pub attn_ms: f64 = 0.0f64, pub moe_ms: f64 = 0.0f64, pub layers: u32, pub rows: u32 }
-
-@derive(Copy, Eq, Show)
-priv enum SlotPhase { NeedAttnGpu, PleGpuRunning, PleWaitNet, AttnGpuRunning, AttnWaitNet, MoeGpuRunning, MoeWaitNet, FinalGpuRunning, Done }
+@derive(Copy, Eq, Show) pub struct PairWaveStats { pub gpu_ms: f64, pub attn_ms: f64 = 0.0f64, pub moe_ms: f64 = 0.0f64, pub layers: u32, pub rows: u32 }
+@derive(Copy, Eq, Show) priv enum SlotPhase { NeedAttnGpu, PleGpuRunning, PleWaitNet, AttnGpuRunning, AttnWaitNet, MoeGpuRunning, MoeWaitNet, FinalGpuRunning, Done }
 
 priv linear struct ActiveWave {
     slot: u8, bank: u8, desc: PairWaveDesc, layer: u64, n_layers: u64, phase: SlotPhase,
-    gpu: Option<qwen4_metal.InFlightHandle>, gpu_start_ns: u64, rx_done: bool, rx_posted: bool, ple_synced: bool, gpu_ms: f64,
-    attn_ms: f64, moe_ms: f64,
-    h_idx: u16, attn_tx_idx: u16, attn_rx_idx: u16, moe_tx_idx: u16, moe_rx_idx: u16, head_in_idx: u16,
+    gpu: Option<qwen4_metal.InFlightHandle>, gpu_start_ns: u64, rx_done: bool, rx_posted: bool, ple_synced: bool,
+    gpu_ms: f64, attn_ms: f64, moe_ms: f64, h_idx: u16, attn_tx_idx: u16, attn_rx_idx: u16, moe_tx_idx: u16, moe_rx_idx: u16, head_in_idx: u16,
 }
 
-priv fn aw_abort(move w: ActiveWave) needs { qwen4_metal.MetalSys } {
-    let ActiveWave { gpu, .. } = move w
-    if move gpu is .Some(h) { h.abort() }
+priv fn aw_abort(move w: ActiveWave) needs { qwen4_metal.MetalSys } { let ActiveWave { gpu, .. } = move w; if move gpu is .Some(h) { h.abort() } }
+priv fn aw_set_gpu(mut w: ActiveWave, move h: qwen4_metal.InFlightHandle, phase: SlotPhase) needs { qwen4_metal.MetalSys } {
+    if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }; w.gpu_start_ns = std.perf.now_ns(); w.phase = phase
 }
-
-pub const PAIR_ACK_OK: u8 = 1u8
-pub const PAIR_ACK_DUAL_SCRATCH: u8 = 2u8
+@inline(always) priv fn aw_done(opt: Option<ActiveWave>) -> bool { match opt { .Some(w) => w.phase is .Done, .None => true } }
+@inline(always) priv fn aw_gpu_busy(opt: Option<ActiveWave>) -> bool { match opt { .Some(w) => w.gpu.is_some(), .None => false } }
+@inline(always) priv fn aw_rx_done(opt: Option<ActiveWave>) -> bool { match opt { .Some(w) => w.rx_done, .None => true } }
+@inline(always) priv fn aw_layer(opt: Option<ActiveWave>) -> u64 { match opt { .Some(w) => w.layer, .None => 0u64 } }
+priv fn pe_put_wave(mut slot: Option<ActiveWave>, move w: ActiveWave) needs { qwen4_metal.MetalSys } { if std.mem.replace(mut slot, .Some(move w)) is .Some(old) { aw_abort(move old) } }
 
 pub linear struct PairEngine {
     pub link: qwen4_wire.DirectPairLink, pub arena: PairArena, pub is_leader: bool, pub epoch: u32,
-    pub peer_dual_scratch: bool = false, pub peer_split_head: bool = false, priv next_tag: u64,
-    priv idle_evs: Vec<qwen4_wire.WireEvent>,
+    pub peer_dual_scratch: bool = false, pub peer_split_head: bool = false, priv next_tag: u64, priv idle_evs: Vec<qwen4_wire.WireEvent>,
 }
 
-pub fn PairEngine.init(
-    ctx: qwen4_metal.MetalContext, move fd: std.os.Fd, is_leader: bool, epoch: u32,
-    spin_us: u64 = qwen4_wire.WL_DEFAULT_SPIN_US, alloc_prefill: bool = true,
-) -> PairEngine
-    needs { std.Unsafe, std.os.Libc, qwen4_metal.MetalSys }
-    fails { RuntimeError }
-{
-    let (arena, spans) = match (try PairArena.alloc(ctx, alloc_prefill)) {
-        .Ok((a, s)) => (move a, move s),
-        .Err(err) => { rt_close_fd_quiet(move fd); fail err },
-    }
-    let link = match (try qwen4_wire.DirectPairLink.init(move fd, move spans, epoch, spin_us)) {
-        .Ok(l) => move l, .Err(err) => { arena.free(); fail RuntimeError.Wire { err } },
-    }
+pub fn PairEngine.init(ctx: qwen4_metal.MetalContext, move fd: std.os.Fd, is_leader: bool, epoch: u32, spin_us: u64 = qwen4_wire.WL_DEFAULT_SPIN_US, alloc_prefill: bool = true) -> PairEngine needs { std.Unsafe, std.os.Libc, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (arena, spans) = match (try PairArena.alloc(ctx, alloc_prefill)) { .Ok((a, s)) => (move a, move s), .Err(err) => { rt_close_fd_quiet(move fd); fail err } }
+    let link = match (try qwen4_wire.DirectPairLink.init(move fd, move spans, epoch, spin_us)) { .Ok(l) => move l, .Err(err) => { arena.free(); fail RuntimeError.Wire { err } } }
     PairEngine { link: move link, arena: move arena, is_leader, epoch, next_tag: 1u64, idle_evs: [] }
 }
-
-pub fn PairEngine.close(move eng: PairEngine) needs { std.os.Libc, qwen4_metal.MetalSys } {
-    let PairEngine { link, arena, .. } = move eng
-    link.close(); arena.free()
-}
-
-pub fn PairEngine.h_buf_idx(slot: u8, rows: u64) -> u16 {
-    if rows > PAIR_DECODE_MAX_ROWS { PA_PFX_H } else if slot == 0u8 { PA_H0 } else { PA_H1 }
-}
-pub fn PairEngine.h_buf_ref(eng: PairEngine, slot: u8, rows: u64) -> qwen4_metal.BufferRef {
-    eng.arena.wire_bufs[PairEngine.h_buf_idx(slot, rows).to_u64()].as_ref()
-}
+pub fn PairEngine.close(move eng: PairEngine) needs { std.os.Libc, qwen4_metal.MetalSys } { let PairEngine { link, arena, .. } = move eng; link.close(); arena.free() }
+pub fn PairEngine.h_buf_idx(slot: u8, rows: u64) -> u16 { if rows > PAIR_DECODE_MAX_ROWS { PA_PFX_H } else if slot == 0u8 { PA_H0 } else { PA_H1 } }
+pub fn PairEngine.h_buf_ref(eng: PairEngine, slot: u8, rows: u64) -> qwen4_metal.BufferRef { eng.arena.wire_bufs[PairEngine.h_buf_idx(slot, rows).to_u64()].as_ref() }
 pub fn PairEngine.load_pos_ids(eng: PairEngine, slot: u8, pos_ids: [i32]) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
     let pos_buf = if pos_ids.len() > PAIR_DECODE_MAX_ROWS { eng.arena.pfx_pos } else { eng.arena.pos_ids[slot.to_u64()] }
     try { pos_buf.write_i32_slice(0u64, pos_ids)? } catch { e => fail pa_metal_err(e) }
 }
-
-priv fn pe_check_alive(eng: PairEngine) fails { RuntimeError } {
-    if eng.link.failed { fail RuntimeError.PeerDisconnected { msg: "PairEngine epoch=${eng.epoch} terminal fault err=${eng.link.err_code}" } }
+priv fn pe_check_alive(eng: PairEngine) fails { RuntimeError } { if eng.link.failed { fail RuntimeError.PeerDisconnected { msg: "PairEngine epoch=${eng.epoch} terminal fault err=${eng.link.err_code}" } } }
+priv fn pe_opt_send_ctrl(mut opt: Option<PairEngine>, ctrl_op: u8, arg0: u32, arg1: u32) -> bool needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
+    let ok = true
+    match move opt { .Some(pe) => { ok = match (try pe.send_control(ctrl_op, arg0, arg1)) { .Ok(b) => b, .Err(_) => false }; opt = .Some(move pe) }, .None => { opt = .None } }
+    ok
 }
 
 priv fn pe_make_active(slot: u8, bank: u8, move desc: PairWaveDesc, n_layers: u64) -> ActiveWave {
-    let is_pfx = (desc.batch * desc.seq_len).to_u64() > PAIR_DECODE_MAX_ROWS
-    let (h, atx, arx, mtx, mrx) = if is_pfx { (PA_PFX_H, PA_PFX_TX, PA_PFX_RX, PA_PFX_MOE_TX, PA_PFX_MOE_RX) }
-        else if slot == 0u8 { (PA_H0, PA_ATTN_TX0, PA_ATTN_RX0, PA_MOE_TX0, PA_MOE_RX0) }
-        else { (PA_H1, PA_ATTN_TX1, PA_ATTN_RX1, PA_MOE_TX1, PA_MOE_RX1) }
-    ActiveWave {
-        slot, bank, desc: move desc, layer: 0u64, n_layers, phase: .NeedAttnGpu, gpu: .None, gpu_start_ns: 0u64,
-        rx_done: false, rx_posted: false, ple_synced: false, gpu_ms: 0.0f64, attn_ms: 0.0f64, moe_ms: 0.0f64,
-        h_idx: h, attn_tx_idx: atx, attn_rx_idx: arx, moe_tx_idx: mtx, moe_rx_idx: mrx,
-        head_in_idx: if slot == 0u8 { PA_HEAD_IN0 } else { PA_HEAD_IN1 },
-    }
+    let (h, atx, arx, mtx, mrx) = if (desc.batch * desc.seq_len).to_u64() > PAIR_DECODE_MAX_ROWS { (PA_PFX_H, PA_PFX_TX, PA_PFX_RX, PA_PFX_MOE_TX, PA_PFX_MOE_RX) }
+        else if slot == 0u8 { (PA_H0, PA_ATTN_TX0, PA_ATTN_RX0, PA_MOE_TX0, PA_MOE_RX0) } else { (PA_H1, PA_ATTN_TX1, PA_ATTN_RX1, PA_MOE_TX1, PA_MOE_RX1) }
+    ActiveWave { slot, bank, desc: move desc, layer: 0u64, n_layers, phase: .NeedAttnGpu, gpu: .None, gpu_start_ns: 0u64, rx_done: false, rx_posted: false, ple_synced: false, gpu_ms: 0.0f64, attn_ms: 0.0f64, moe_ms: 0.0f64, h_idx: h, attn_tx_idx: atx, attn_rx_idx: arx, moe_tx_idx: mtx, moe_rx_idx: mrx, head_in_idx: if slot == 0u8 { PA_HEAD_IN0 } else { PA_HEAD_IN1 } }
 }
-
 priv fn pe_is_ple_layer(model: qwen4_model.StageModel, li: u64) -> bool {
-    if li >= model.weights.layers.len() { return false }
-    let lw = model.weights.layers[li]
-    if lw.ple.is_some() { return true }
-    let lid1 = lw.layer_idx + 1u32
-    for p in model.weights.config.ple_layer_ids { if p == lid1 { return true } }
-    false
+    if li >= model.weights.layers.len() { return false }; let lw = model.weights.layers[li]; if lw.ple.is_some() { return true }
+    let lid1 = lw.layer_idx + 1u32; for p in model.weights.config.ple_layer_ids { if p == lid1 { return true } }; false
 }
-
 priv fn pe_submit_rx(mut eng: PairEngine, hdr: qwen4_wire.PairHeader, buf: u16, tag: u64, dl: u64, aux_buf: u16 = 0xFFFFu16) fails { RuntimeError } {
-    if !eng.link.submit_rx(qwen4_wire.WireTicket { hdr, buf, aux_buf, is_rx: true, tag, deadline_ns: dl }) {
-        fail RuntimeError.PeerDisconnected { msg: "DirectPairLink RX submit failed err=${eng.link.err_code}" }
-    }
+    if !eng.link.submit_rx(qwen4_wire.WireTicket { hdr, buf, aux_buf, is_rx: true, tag, deadline_ns: dl }) { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink RX submit failed err=${eng.link.err_code}" } }
 }
-
 priv fn pe_submit_tx(mut eng: PairEngine, hdr: qwen4_wire.PairHeader, buf: u16, body_len: u64, dl: u64, prefix: [u8] = b"") needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    if !eng.link.submit_tx(hdr, prefix, buf, body_len, dl) {
-        fail RuntimeError.PeerDisconnected { msg: "DirectPairLink TX failed err=${eng.link.err_code}" }
-    }
+    if !eng.link.submit_tx(hdr, prefix, buf, body_len, dl) { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink TX failed err=${eng.link.err_code}" } }
 }
-
+priv fn pe_post_wave_io(mut eng: PairEngine, mut w: ActiveWave, op: u8, flags: u8, eff_rows: u32, row_b: u64, buf: u16, tag_bit: u64, is_rx: bool) needs { qwen4_wire.WireSys } fails { RuntimeError } {
+    if is_rx && w.rx_posted { return }
+    let (blen, dl) = (eff_rows.to_u64() * row_b, std.perf.now_ns() + PAIR_DEADLINE_NS)
+    let hdr = qwen4_wire.PairHeader { op, flags, slot: w.slot, rows: eff_rows, layer: w.layer.to_u32(), seq_tag: w.desc.seq_tag, payload_bytes: blen }
+    if is_rx { let tag = (w.slot.to_u64() << 60u64) | tag_bit | (eng.next_tag & 0x00FF_FFFF_FFFF_FFFFu64); eng.next_tag += 1u64; pe_submit_rx(mut eng, hdr, buf, tag, dl)?; w.rx_posted = true }
+    else { pe_submit_tx(mut eng, hdr, buf, blen, dl)? }
+}
 priv fn pe_post_sync_h(mut eng: PairEngine, mut w: ActiveWave, is_rx: bool) needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    if is_rx && w.rx_posted { return }
-    let rows = w.desc.batch * w.desc.seq_len
-    let blen = rows.to_u64() * PAIR_H_ROW
-    let hdr = qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_SYNC_H, flags: 0u8, slot: w.slot, rows, layer: w.layer.to_u32(), seq_tag: w.desc.seq_tag, payload_bytes: blen }
-    let dl = std.perf.now_ns() + PAIR_DEADLINE_NS
-    if is_rx {
-        let tag = (w.slot.to_u64() << 60u64) | (1u64 << 58u64) | (eng.next_tag & 0x00FF_FFFF_FFFF_FFFFu64)
-        eng.next_tag += 1u64
-        pe_submit_rx(mut eng, hdr, w.h_idx, tag, dl)?
-        w.rx_posted = true
-    } else {
-        pe_submit_tx(mut eng, hdr, w.h_idx, blen, dl)?
-    }
+    pe_post_wave_io(mut eng, mut w, qwen4_wire.PAIR_OP_SYNC_H, 0u8, w.desc.batch * w.desc.seq_len, PAIR_H_ROW, w.h_idx, 1u64 << 58u64, is_rx)?
 }
-
 priv fn pe_post_ar(mut eng: PairEngine, mut w: ActiveWave, is_moe: bool, is_rx: bool) needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    if is_rx && w.rx_posted { return }
     let rows = w.desc.batch * w.desc.seq_len
     let eff = if is_moe && w.desc.last_row_only && w.desc.batch == 1u32 && w.desc.seq_len > 1u32 && (w.layer + 1u64 == w.n_layers) { 1u32 } else { rows }
-    let blen = eff.to_u64() * PAIR_BR_ROW
-    let hdr = qwen4_wire.PairHeader {
-        op: qwen4_wire.PAIR_OP_ALLREDUCE_BF16, flags: if is_moe { qwen4_wire.PAIR_FLAG_MOE } else { 0u8 },
-        slot: w.slot, rows: eff, layer: w.layer.to_u32(), seq_tag: w.desc.seq_tag, payload_bytes: blen,
-    }
     let buf = if is_moe { if is_rx { w.moe_rx_idx } else { w.moe_tx_idx } } else { if is_rx { w.attn_rx_idx } else { w.attn_tx_idx } }
-    let dl = std.perf.now_ns() + PAIR_DEADLINE_NS
-    if is_rx {
-        let tag = (w.slot.to_u64() << 60u64) | (if is_moe { 1u64 << 59u64 } else { 0u64 }) | (eng.next_tag & 0x00FF_FFFF_FFFF_FFFFu64)
-        eng.next_tag += 1u64
-        pe_submit_rx(mut eng, hdr, buf, tag, dl)?
-        w.rx_posted = true
-    } else {
-        pe_submit_tx(mut eng, hdr, buf, blen, dl)?
+    pe_post_wave_io(mut eng, mut w, qwen4_wire.PAIR_OP_ALLREDUCE_BF16, if is_moe { qwen4_wire.PAIR_FLAG_MOE } else { 0u8 }, eff, PAIR_BR_ROW, buf, if is_moe { 1u64 << 59u64 } else { 0u64 }, is_rx)?
+}
+priv fn pe_apply_ev_opt(mut opt: Option<ActiveWave>, ev: qwen4_wire.WireEvent) needs { qwen4_metal.MetalSys } fails { RuntimeError } {
+    if std.mem.replace(mut opt, .None) is .Some(w) {
+        if !ev.ok { pe_put_wave(mut opt, move w); fail RuntimeError.PeerDisconnected { msg: "DirectPairLink fault err_code=${ev.err_code}" } }
+        if ev.is_rx { w.rx_done = true }; pe_put_wave(mut opt, move w)
     }
 }
-
-priv fn pe_apply_ev(mut w: ActiveWave, ev: qwen4_wire.WireEvent) fails { RuntimeError } {
-    if !ev.ok { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink fault err_code=${ev.err_code}" } }
-    if ev.is_rx { w.rx_done = true }
-}
-
 priv fn pe_finish_gpu(mut eng: PairEngine, mut w: ActiveWave) -> bool needs { qwen4_metal.MetalSys } fails { RuntimeError } {
-    let ready = match w.gpu { .Some(h) => h.is_finished(), .None => true }
-    if !ready {
-        if w.gpu_start_ns > 0u64 && (std.perf.now_ns() - w.gpu_start_ns) >= PAIR_DEADLINE_NS {
-            eng.link.fail_timeout()
-            fail RuntimeError.Timeout { msg: "PairEngine GPU wait exceeded deadline" }
-        }
+    if !(match w.gpu { .Some(h) => h.is_finished(), .None => true }) {
+        if w.gpu_start_ns > 0u64 && (std.perf.now_ns() - w.gpu_start_ns) >= PAIR_DEADLINE_NS { eng.link.fail_timeout(); fail RuntimeError.Timeout { msg: "PairEngine GPU wait exceeded deadline" } }
         return false
     }
     if std.mem.replace(mut w.gpu, .None) is .Some(h) {
-        let dt = try { h.wait()? } catch { e => fail pa_metal_err(e) }
-        w.gpu_start_ns = 0u64
-        w.gpu_ms += dt
+        let dt = try { h.wait()? } catch { e => fail pa_metal_err(e) }; w.gpu_start_ns = 0u64; w.gpu_ms += dt
         if w.phase is .AttnGpuRunning { w.attn_ms += dt } else if w.phase is .MoeGpuRunning { w.moe_ms += dt }
     }
     true
 }
 
-priv fn pe_step_wave(
-    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut w: ActiveWave,
-    mut caches: [qwen4_model.SequenceCache], can_gpu: bool,
-) -> bool needs { std.Unsafe, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
+priv fn pe_step_wave(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut w: ActiveWave, mut caches: [qwen4_model.SequenceCache]) -> bool needs { std.Unsafe, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
     let is_pfx = (w.desc.batch * w.desc.seq_len).to_u64() > PAIR_DECODE_MAX_ROWS
-    let (pos_r, inj_a_r, inj_m_r) = if is_pfx {
-        (eng.arena.pfx_pos.as_ref(), eng.arena.pfx_inj_a.as_ref(), eng.arena.pfx_inj_m.as_ref())
-    } else {
-        let s = w.slot.to_u64(); (eng.arena.pos_ids[s].as_ref(), eng.arena.inj_a[s].as_ref(), eng.arena.inj_m[s].as_ref())
-    }
+    let (pos_r, inj_a_r, inj_m_r) = if is_pfx { (eng.arena.pfx_pos.as_ref(), eng.arena.pfx_inj_a.as_ref(), eng.arena.pfx_inj_m.as_ref()) }
+        else { let s = w.slot.to_u64(); (eng.arena.pos_ids[s].as_ref(), eng.arena.inj_a[s].as_ref(), eng.arena.inj_m[s].as_ref()) }
     let (h_r, atx, arx) = (eng.arena.wire_bufs[w.h_idx.to_u64()].as_ref(), eng.arena.wire_bufs[w.attn_tx_idx.to_u64()].as_ref(), eng.arena.wire_bufs[w.attn_rx_idx.to_u64()].as_ref())
     let (mtx, mrx) = (eng.arena.wire_bufs[w.moe_tx_idx.to_u64()].as_ref(), eng.arena.wire_bufs[w.moe_rx_idx.to_u64()].as_ref())
-
     match w.phase {
         .NeedAttnGpu => {
             if pe_is_ple_layer(model, w.layer) && !w.ple_synced {
                 if eng.is_leader {
-                    if !can_gpu || eng.link.is_tx_busy(w.h_idx) { return false }
-                    let (pl, pp, pi): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) =
-                        if w.layer > 0u64 { (.Some(mtx), .Some(mrx), .Some(inj_m_r)) } else { (.None, .None, .None) }
-                    let h = try { model.tp_submit_ple_step(w.bank, mut caches, w.layer, h_r, pl, pp, pi, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.ple_emb_opt, w.desc.ple_wait_opt)? }
-                        catch { err => fail RuntimeError.Model { err } }
-                    if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }
-                    w.gpu_start_ns = std.perf.now_ns(); w.rx_done = true; w.phase = .PleGpuRunning; return true
-                } else {
-                    pe_post_sync_h(mut eng, mut w, true)?
-                    w.rx_done = false; w.phase = .PleWaitNet; return true
+                    if w.gpu.is_some() || eng.link.is_tx_busy(w.h_idx) { return false }
+                    let (pl, pp, pi): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = if w.layer > 0u64 { (.Some(mtx), .Some(mrx), .Some(inj_m_r)) } else { (.None, .None, .None) }
+                    let h = try { model.tp_submit_ple_step(w.bank, mut caches, w.layer, h_r, pl, pp, pi, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.ple_emb_opt, w.desc.ple_wait_opt)? } catch { err => fail RuntimeError.Model { err } }
+                    w.rx_done = true; aw_set_gpu(mut w, move h, .PleGpuRunning); return true
                 }
+                pe_post_sync_h(mut eng, mut w, true)?; w.rx_done = false; w.phase = .PleWaitNet; return true
             }
-            if !can_gpu || eng.link.is_tx_busy(w.attn_tx_idx) { return false }
+            if w.gpu.is_some() || eng.link.is_tx_busy(w.attn_tx_idx) { return false }
             pe_post_ar(mut eng, mut w, false, true)?
-            let (pl, pp, pi): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) =
-                if w.layer > 0u64 && !w.ple_synced { (.Some(mtx), .Some(mrx), .Some(inj_m_r)) } else { (.None, .None, .None) }
-            let h = try { model.tp_submit_attn_step(w.bank, mut caches, w.layer, h_r, pos_r, pl, pp, pi, atx, inj_a_r, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.tap_buf_opt, w.desc.tap_in_cols, w.desc.tap_out_cols)? }
-                catch { err => fail RuntimeError.Model { err } }
-            if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }
-            w.gpu_start_ns = std.perf.now_ns(); w.rx_done = false; w.phase = .AttnGpuRunning; true
+            let (pl, pp, pi): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = if w.layer > 0u64 && !w.ple_synced { (.Some(mtx), .Some(mrx), .Some(inj_m_r)) } else { (.None, .None, .None) }
+            let h = try { model.tp_submit_attn_step(w.bank, mut caches, w.layer, h_r, pos_r, pl, pp, pi, atx, inj_a_r, w.desc.batch, w.desc.seq_len, w.desc.is_verify, w.desc.tap_buf_opt, w.desc.tap_in_cols, w.desc.tap_out_cols)? } catch { err => fail RuntimeError.Model { err } }
+            w.rx_done = false; aw_set_gpu(mut w, move h, .AttnGpuRunning); true
         },
-        .PleGpuRunning => {
-            if !pe_finish_gpu(mut eng, mut w)? { return false }
-            pe_post_sync_h(mut eng, mut w, false)?
-            w.phase = .PleWaitNet; true
-        },
-        .PleWaitNet => {
-            if !w.rx_done || (eng.is_leader && eng.link.is_tx_busy(w.h_idx)) { return false }
-            w.rx_posted = false; w.rx_done = false; w.ple_synced = true; w.phase = .NeedAttnGpu; true
-        },
+        .PleGpuRunning => { if !pe_finish_gpu(mut eng, mut w)? { return false }; pe_post_sync_h(mut eng, mut w, false)?; w.phase = .PleWaitNet; true },
+        .PleWaitNet => { if !w.rx_done || (eng.is_leader && eng.link.is_tx_busy(w.h_idx)) { return false }; w.rx_posted = false; w.rx_done = false; w.ple_synced = true; w.phase = .NeedAttnGpu; true },
         .AttnGpuRunning => { if !pe_finish_gpu(mut eng, mut w)? { return false }; pe_post_ar(mut eng, mut w, false, false)?; w.phase = .AttnWaitNet; true },
         .AttnWaitNet => {
-            if !w.rx_done || !can_gpu || eng.link.is_tx_busy(w.moe_tx_idx) { return false }
-            w.rx_posted = false; w.rx_done = false
-            pe_post_ar(mut eng, mut w, true, true)?
-            let last = w.layer + 1u64 == w.n_layers
-            let h = try { model.tp_submit_moe_step(w.bank, w.layer, h_r, atx, arx, inj_a_r, mtx, inj_m_r, w.desc.batch, w.desc.seq_len, w.desc.is_verify, last && w.desc.last_row_only)? }
-                catch { err => fail RuntimeError.Model { err } }
-            if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }
-            w.gpu_start_ns = std.perf.now_ns(); w.phase = .MoeGpuRunning; true
+            if !w.rx_done || w.gpu.is_some() || eng.link.is_tx_busy(w.moe_tx_idx) { return false }
+            w.rx_posted = false; w.rx_done = false; pe_post_ar(mut eng, mut w, true, true)?
+            let h = try { model.tp_submit_moe_step(w.bank, w.layer, h_r, atx, arx, inj_a_r, mtx, inj_m_r, w.desc.batch, w.desc.seq_len, w.desc.is_verify, (w.layer + 1u64 == w.n_layers) && w.desc.last_row_only)? } catch { err => fail RuntimeError.Model { err } }
+            aw_set_gpu(mut w, move h, .MoeGpuRunning); true
         },
         .MoeGpuRunning => { if !pe_finish_gpu(mut eng, mut w)? { return false }; pe_post_ar(mut eng, mut w, true, false)?; w.phase = .MoeWaitNet; true },
         .MoeWaitNet => {
-            if !w.rx_done || !can_gpu { return false }
+            if !w.rx_done || w.gpu.is_some() { return false }
             w.rx_posted = false; w.rx_done = false
             if w.layer + 1u64 < w.n_layers { w.layer += 1u64; w.ple_synced = false; w.phase = .NeedAttnGpu; return true }
             let is_last_only = w.desc.last_row_only && w.desc.batch == 1u32 && w.desc.seq_len > 1u32
-            let rows = if is_last_only { 1u32 } else { w.desc.batch * w.desc.seq_len }
-            let fin_h_r = if is_last_only { h_r.slice((w.desc.seq_len - 1u32).to_u64() * PAIR_H_ROW, PAIR_H_ROW) } else { h_r }
+            let (rows, fin_h_r) = (if is_last_only { 1u32 } else { w.desc.batch * w.desc.seq_len }, if is_last_only { h_r.slice((w.desc.seq_len - 1u32).to_u64() * PAIR_H_ROW, PAIR_H_ROW) } else { h_r })
             let head_opt: Option<qwen4_metal.BufferRef> = if w.desc.want_head_in { .Some(eng.arena.wire_bufs[w.head_in_idx.to_u64()].as_ref()) } else { .None }
-            let h = try { model.tp_submit_finish_stage(w.bank, mut caches, fin_h_r, mtx, mrx, inj_m_r, head_opt, rows, w.desc.seq_len, w.desc.apply_final, w.desc.is_verify)? }
-                catch { err => fail RuntimeError.Model { err } }
-            if std.mem.replace(mut w.gpu, .Some(move h)) is .Some(old) { old.abort() }
-            w.gpu_start_ns = std.perf.now_ns(); w.phase = .FinalGpuRunning; true
+            let h = try { model.tp_submit_finish_stage(w.bank, mut caches, fin_h_r, mtx, mrx, inj_m_r, head_opt, rows, w.desc.seq_len, w.desc.apply_final, w.desc.is_verify)? } catch { err => fail RuntimeError.Model { err } }
+            aw_set_gpu(mut w, move h, .FinalGpuRunning); true
         },
         .FinalGpuRunning => { if !pe_finish_gpu(mut eng, mut w)? { return false }; w.phase = .Done; true },
         .Done => false,
     }
 }
+priv fn pe_step_wave_opt(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut slot: Option<ActiveWave>, mut caches: [qwen4_model.SequenceCache]) -> bool needs { std.Unsafe, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let .Some(w) = std.mem.replace(mut slot, .None) else { return false }; let r = try pe_step_wave(mut eng, mut model, mut w, mut caches); pe_put_wave(mut slot, move w); r?
+}
+
+/// Unified 2-slot event router & turn driver shared by `run_single_wave`, `run_alternating_pair`, `pe_helper_run_wave`, and `wk_tp_run_dynamic_leader`.
+priv fn pe_route_ev(mut eng: PairEngine, mut w0: Option<ActiveWave>, mut w1: Option<ActiveWave>, ev: qwen4_wire.WireEvent) -> Option<qwen4_wire.WireEvent> needs { qwen4_metal.MetalSys } fails { RuntimeError } {
+    if ev.tag == PE_TAG_SLOT1_START { return .Some(ev) }
+    if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
+    else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev_opt(mut w0, ev)? } else { pe_apply_ev_opt(mut w1, ev)? }
+    .None
+}
+priv fn pe_poll_net_slots(mut eng: PairEngine, mut w0: Option<ActiveWave>, mut w1: Option<ActiveWave>, force_poll: bool = false) -> (bool, Option<qwen4_wire.WireEvent>) needs { qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let progressed = false
+    if force_poll || (!aw_gpu_busy(w0) && !aw_gpu_busy(w1)) || !aw_rx_done(w0) || !aw_rx_done(w1) || !eng.link.tx_q.is_empty() {
+        while eng.link.try_recv_event() is .Some(ev) { progressed = true; if pe_route_ev(mut eng, mut w0, mut w1, ev)? is .Some(s1_ev) { return (true, .Some(s1_ev)) } }
+    }
+    pe_check_alive(eng)?; (progressed, .None)
+}
+priv fn pe_step_slots_turn(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut w0: Option<ActiveWave>, mut c0: [qwen4_model.SequenceCache], mut w1: Option<ActiveWave>, mut c1: [qwen4_model.SequenceCache], mut turn: u8) -> bool needs { std.Unsafe, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (progressed, first0) = (false, turn == 0u8)
+    for i in 0u8..2u8 {
+        if (i == 0u8) == first0 { if !aw_done(w0) && pe_step_wave_opt(mut eng, mut model, mut w0, mut c0)? { progressed = true; if !aw_done(w1) { turn = 1u8 } } }
+        else { if !aw_done(w1) && pe_step_wave_opt(mut eng, mut model, mut w1, mut c1)? { progressed = true; if !aw_done(w0) { turn = 0u8 } } }
+    }
+    progressed
+}
+priv fn pe_idle_wait_or_yield(mut eng: PairEngine, mut w0: Option<ActiveWave>, mut w1: Option<ActiveWave>, timeout_ns: u64) -> Option<qwen4_wire.WireEvent> needs { std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    if !aw_gpu_busy(w0) && !aw_gpu_busy(w1) {
+        let s1_opt: Option<qwen4_wire.WireEvent> = if eng.link.wait_event(timeout_ns, true) is .Some(ev) { pe_route_ev(mut eng, mut w0, mut w1, ev)? } else { .None }
+        pe_check_alive(eng)?; return s1_opt
+    }
+    let _ = qwen4_metal.MetalSys.sched_yield(); .None
+}
 
 priv fn pe_prepare_caches(mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache], seq_len: u32, is_verify: bool) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
     for b in 0u64..caches.len() {
         try {
-            if is_verify && caches[b].spec_tx.is_none() {
-                caches[b].begin_spec_tx(model.ctx, seq_len, true)?
-            } else if !is_verify && seq_len == 1u32 && caches[b].spec_tx.is_none() {
-                for g in mut caches[b].gdn_states { if model.is_8gb_host { g.prepare_decode(model.ctx)? } else { g.ensure_conv_target(model.ctx)? } }
-            }
+            if is_verify && caches[b].spec_tx.is_none() { caches[b].begin_spec_tx(model.ctx, seq_len, true)? }
+            else if !is_verify && seq_len == 1u32 && caches[b].spec_tx.is_none() { for g in mut caches[b].gdn_states { if model.is_8gb_host { g.prepare_decode(model.ctx)? } else { g.ensure_conv_target(model.ctx)? } } }
             for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(model.ctx, seq_len)? }
         } catch { ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } } }
     }
 }
-
 priv fn pe_finalize_caches(ctx: qwen4_metal.MetalContext, mut caches: [qwen4_model.SequenceCache], seq_len: u32, is_verify: bool) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
-    let can_ex = true
-    for c in caches { if c.spec_tx.is_some() { can_ex = false; break } }
-    let publish_gdn = is_verify || (seq_len == 1u32 && can_ex)
-    let compact_tail = seq_len > qwen4_model.RING_TAIL_RAW_CAP
+    let can_ex = true; for c in caches { if c.spec_tx.is_some() { can_ex = false; break } }
+    let (publish_gdn, compact_tail) = (is_verify || (seq_len == 1u32 && can_ex), seq_len > qwen4_model.RING_TAIL_RAW_CAP)
     for c in mut caches {
-        for g in mut c.gdn_states {
-            if publish_gdn { if is_verify { g.exchange_candidate() } else { g.exchange_conv() } }
-            g.pending_replay_keep = 0u32
-        }
-        if compact_tail {
-            for q in mut c.qsa_caches { try { q.compact_raw_tail(ctx)? } catch { ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } } } }
-        }
+        for g in mut c.gdn_states { if publish_gdn { if is_verify { g.exchange_candidate() } else { g.exchange_conv() } }; g.pending_replay_keep = 0u32 }
+        if compact_tail { for q in mut c.qsa_caches { try { q.compact_raw_tail(ctx)? } catch { ce => fail RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: ce } } } } }
+    }
+}
+priv fn pe_take_stats(mut opt: Option<ActiveWave>, n_layers: u64, rows: u32) -> PairWaveStats needs { qwen4_metal.MetalSys } {
+    match std.mem.replace(mut opt, .None) {
+        .Some(w) => { let st = PairWaveStats { gpu_ms: w.gpu_ms, attn_ms: w.attn_ms, moe_ms: w.moe_ms, layers: n_layers.to_u32(), rows }; aw_abort(move w); st },
+        .None => PairWaveStats { gpu_ms: 0.0f64, attn_ms: 0.0f64, moe_ms: 0.0f64, layers: n_layers.to_u32(), rows },
     }
 }
 
-priv fn pe_wave_stats(w: ActiveWave, n_layers: u64, rows: u32) -> PairWaveStats {
-    PairWaveStats { gpu_ms: w.gpu_ms, attn_ms: w.attn_ms, moe_ms: w.moe_ms, layers: n_layers.to_u32(), rows }
-}
-
-pub fn PairEngine.run_single_wave(
-    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache], move desc: PairWaveDesc,
-) -> PairWaveStats needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    let (n_layers, rows, sl, ver) = (model.weights.layers.len(), desc.batch * desc.seq_len, desc.seq_len, desc.is_verify)
-    if rows == 0u32 || rows.to_u64() > PAIR_PREFILL_MAX_ROWS { eng.link.fail_timeout(); fail RuntimeError.InvalidState { msg: "PairEngine rows=$rows exceeds PAIR_PREFILL_MAX_ROWS" } }
-    errdefer eng.link.fail_timeout()
-    pe_prepare_caches(mut model, mut caches, sl, ver)?
-    let w = pe_make_active(0u8, 0u8, move desc, n_layers); errdefer aw_abort(move w)
-    while !(w.phase is .Done) {
-        let progressed = pe_step_wave(mut eng, mut model, mut w, mut caches, true)?
-        if w.gpu.is_none() || !w.rx_done || !eng.link.tx_q.is_empty() {
-            while eng.link.try_recv_event() is .Some(ev) {
-                if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) } else { pe_apply_ev(mut w, ev)? }
-                progressed = true
-            }
-        }
-        pe_check_alive(eng)?
-        if !progressed && !(w.phase is .Done) {
-            if w.gpu.is_none() {
-                if eng.link.wait_event(5_000_000u64, true) is .Some(ev) {
-                    if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) } else { pe_apply_ev(mut w, ev)? }
-                }
-                pe_check_alive(eng)?
-            } else {
-                let _ = qwen4_metal.MetalSys.sched_yield()
-            }
-        }
-    }
-    pe_finalize_caches(model.ctx, mut caches, sl, ver)?
-    let stats = pe_wave_stats(w, n_layers, rows)
-    aw_abort(move w)
-    if sl > 16u32 { model.maybe_shrink_8gb_scratch() }
-    stats
-}
-
-pub fn PairEngine.run_alternating_pair(
+priv fn pe_run_slots(
     mut eng: PairEngine, mut model: qwen4_model.StageModel,
-    mut caches0: [qwen4_model.SequenceCache], move desc0: PairWaveDesc,
-    mut caches1: [qwen4_model.SequenceCache], move desc1: PairWaveDesc,
+    mut c0: [qwen4_model.SequenceCache], move d0: PairWaveDesc,
+    mut c1: [qwen4_model.SequenceCache], move d1_opt: Option<PairWaveDesc>, idle_ns: u64,
 ) -> (PairWaveStats, PairWaveStats) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    if !model.tp_ensure_dual_scratch() { eng.link.fail_timeout(); fail RuntimeError.InvalidState { msg: "PairEngine alternating mode requires dual scratch bank" } }
-    errdefer eng.link.fail_timeout()
-    let n_layers = model.weights.layers.len()
-    let (r0, r1, sl0, ver0, sl1, ver1) = (desc0.batch * desc0.seq_len, desc1.batch * desc1.seq_len, desc0.seq_len, desc0.is_verify, desc1.seq_len, desc1.is_verify)
-    pe_prepare_caches(mut model, mut caches0, sl0, ver0)?; pe_prepare_caches(mut model, mut caches1, sl1, ver1)?
-    let w0 = pe_make_active(0u8, 0u8, move desc0, n_layers); errdefer aw_abort(move w0)
-    let w1 = pe_make_active(1u8, 1u8, move desc1, n_layers); errdefer aw_abort(move w1)
-    let turn = 0u8
-    while !(w0.phase is .Done) || !(w1.phase is .Done) {
-        let progressed = false
-        if (w0.gpu.is_none() && w1.gpu.is_none()) || !w0.rx_done || !w1.rx_done || !eng.link.tx_q.is_empty() {
-            while eng.link.try_recv_event() is .Some(ev) {
-                if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
-                else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
-                else { pe_apply_ev(mut w1, ev)? }
-                progressed = true
-            }
-        }
-        pe_check_alive(eng)?
-        if turn == 0u8 {
-            if pe_step_wave(mut eng, mut model, mut w0, mut caches0, w0.gpu.is_none())? { progressed = true; turn = 1u8 }
-            if pe_step_wave(mut eng, mut model, mut w1, mut caches1, w1.gpu.is_none())? { progressed = true; turn = 0u8 }
-        } else {
-            if pe_step_wave(mut eng, mut model, mut w1, mut caches1, w1.gpu.is_none())? { progressed = true; turn = 0u8 }
-            if pe_step_wave(mut eng, mut model, mut w0, mut caches0, w0.gpu.is_none())? { progressed = true; turn = 1u8 }
-        }
-        if !progressed && (!(w0.phase is .Done) || !(w1.phase is .Done)) {
-            if w0.gpu.is_none() && w1.gpu.is_none() {
-                if eng.link.wait_event(2_000_000u64, true) is .Some(ev) {
-                    if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
-                    else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
-                    else { pe_apply_ev(mut w1, ev)? }
-                }
-                pe_check_alive(eng)?
-            } else {
-                let _ = qwen4_metal.MetalSys.sched_yield()
-            }
-        }
+    pe_check_alive(eng)?; errdefer eng.link.fail_timeout()
+    let (n_layers, r0, sl0, ver0) = (model.weights.layers.len(), d0.batch * d0.seq_len, d0.seq_len, d0.is_verify)
+    if r0 == 0u32 || r0.to_u64() > PAIR_PREFILL_MAX_ROWS { fail RuntimeError.InvalidState { msg: "PairEngine rows=$r0 exceeds PAIR_PREFILL_MAX_ROWS" } }
+    pe_prepare_caches(mut model, mut c0, sl0, ver0)?
+    let (w1, r1, sl1, ver1): (Option<ActiveWave>, u32, u32, bool) = match move d1_opt {
+        .Some(d1) => {
+            if !model.tp_ensure_dual_scratch() { fail RuntimeError.InvalidState { msg: "PairEngine alternating mode requires dual scratch bank" } }
+            let (rb, sb, vb) = (d1.batch * d1.seq_len, d1.seq_len, d1.is_verify)
+            pe_prepare_caches(mut model, mut c1, sb, vb)?
+            (.Some(pe_make_active(1u8, 1u8, move d1, n_layers)), rb, sb, vb)
+        },
+        .None => (.None, 0u32, 0u32, false),
     }
-    pe_finalize_caches(model.ctx, mut caches0, sl0, ver0)?; pe_finalize_caches(model.ctx, mut caches1, sl1, ver1)?
-    let (s0, s1) = (pe_wave_stats(w0, n_layers, r0), pe_wave_stats(w1, n_layers, r1))
-    aw_abort(move w0); aw_abort(move w1); (s0, s1)
+    let w0: Option<ActiveWave> = .Some(pe_make_active(0u8, 0u8, move d0, n_layers))
+    errdefer { if move w0 is .Some(w) { aw_abort(move w) }; if move w1 is .Some(w) { aw_abort(move w) } }
+    let turn = 0u8
+    while !aw_done(w0) || !aw_done(w1) {
+        let (p0, _) = pe_poll_net_slots(mut eng, mut w0, mut w1)?
+        let p1 = pe_step_slots_turn(mut eng, mut model, mut w0, mut c0, mut w1, mut c1, mut turn)?
+        if !p0 && !p1 && (!aw_done(w0) || !aw_done(w1)) { let _ = pe_idle_wait_or_yield(mut eng, mut w0, mut w1, idle_ns)? }
+    }
+    pe_finalize_caches(model.ctx, mut c0, sl0, ver0)?
+    if w1.is_some() { pe_finalize_caches(model.ctx, mut c1, sl1, ver1)? }
+    let (s0, s1) = (pe_take_stats(mut w0, n_layers, r0), pe_take_stats(mut w1, n_layers, r1))
+    if move w0 is .Some(w) { aw_abort(move w) }; if move w1 is .Some(w) { aw_abort(move w) }
+    if sl0 > 16u32 { model.maybe_shrink_8gb_scratch() }
+    (s0, s1)
+}
+pub fn PairEngine.run_single_wave(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut caches: [qwen4_model.SequenceCache], move desc: PairWaveDesc) -> PairWaveStats needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let empty_c: Vec<qwen4_model.SequenceCache> = []; let (s0, _) = pe_run_slots(mut eng, mut model, mut caches, move desc, mut empty_c.view_of_mut(), .None, 5_000_000u64)?; s0
+}
+pub fn PairEngine.run_alternating_pair(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut caches0: [qwen4_model.SequenceCache], move desc0: PairWaveDesc, mut caches1: [qwen4_model.SequenceCache], move desc1: PairWaveDesc) -> (PairWaveStats, PairWaveStats) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    pe_run_slots(mut eng, mut model, mut caches0, move desc0, mut caches1, .Some(move desc1), 2_000_000u64)?
 }
 
 // ============================================================================
 // Leader <-> Helper Control, Fused Wave Start, Zero-Copy Split `lm_head` & Server
 // ============================================================================
 
-priv fn pe_next_seq(mut eng: PairEngine) -> u32 {
-    let s = (eng.next_tag & 0xFFFF_FFFFu64).to_u32(); eng.next_tag += 1u64
-    if s == 0u32 { 1u32 } else { s }
-}
-
+priv fn pe_next_seq(mut eng: PairEngine) -> u32 { let s = (eng.next_tag & 0xFFFF_FFFFu64).to_u32(); eng.next_tag += 1u64; if s == 0u32 { 1u32 } else { s } }
 priv fn pe_wait_rx_ev(mut eng: PairEngine, timeout_ns: u64 = PAIR_DEADLINE_NS) -> qwen4_wire.WireEvent needs { std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    let dl = std.perf.now_ns() + timeout_ns
+    pe_check_alive(eng)?; let dl = std.perf.now_ns() + timeout_ns
     loop {
-        let now = std.perf.now_ns()
-        if now >= dl { eng.link.fail_timeout(); fail RuntimeError.Timeout { msg: "PairEngine DirectPairLink event timed out" } }
+        let now = std.perf.now_ns(); if now >= dl { eng.link.fail_timeout(); fail RuntimeError.Timeout { msg: "PairEngine DirectPairLink event timed out" } }
         let .Some(ev) = eng.link.wait_event(dl - now, true) else { eng.link.fail_timeout(); fail RuntimeError.Timeout { msg: "PairEngine DirectPairLink event timed out" } }
-        if !ev.ok { fail RuntimeError.PeerDisconnected { msg: "PairEngine DirectPairLink fault err=${ev.err_code}" } }
-        if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev); continue }
-        return ev
+        if !ev.ok { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink fault err=${ev.err_code}" } }
+        if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev); continue }; return ev
     }
 }
-
 priv fn pe_rpc_ack_flags(mut eng: PairEngine, op: u8, flags: u8, rows: u32, layer: u32, payload_bytes: u64) -> u8 needs { std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    let seq = pe_next_seq(mut eng); let dl = std.perf.now_ns() + PAIR_DEADLINE_NS
+    pe_check_alive(eng)?; let (seq, dl) = (pe_next_seq(mut eng), std.perf.now_ns() + PAIR_DEADLINE_NS)
     pe_submit_rx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_ACK, flags: 0u8, slot: qwen4_wire.PAIR_ANY_SLOT, rows: 0u32, layer: qwen4_wire.PAIR_ANY_LAYER, seq_tag: seq, payload_bytes: 0u64 }, PA_CTRL_RX, 1u64, dl)?
     pe_submit_tx(mut eng, qwen4_wire.PairHeader { op, flags, slot: 0u8, rows, layer, seq_tag: seq, payload_bytes }, PA_CTRL_TX, payload_bytes, dl)?
     pe_wait_rx_ev(mut eng)?.hdr.flags
 }
 
-/// Fused 1-frame 3-iov `PAIR_OP_START` (`[hdr(24 B) | meta | H]`), fire-and-forget TX!
-/// When `untiled_embed` is true, sends only 32 KiB untiled `[rows, 2048]` BF16 and tiles 4x in-place on both sides.
-pub fn PairEngine.send_wave_start(
-    mut eng: PairEngine, slot: u8, desc: PairWaveDesc,
-    rids: [u32], auxs: [u32], pos_ids: [i32], save_prefix: bool = false, tomb_mask: u64 = 0u64, untiled_embed: bool = false,
-) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    let (rows, b_u64) = (desc.batch * desc.seq_len, rids.len()); let rows_u64 = rows.to_u64()
-    if rows_u64 == 0u64 || rows_u64 > PAIR_PREFILL_MAX_ROWS { fail RuntimeError.InvalidState { msg: "PairEngine send_wave_start rows=$rows_u64 > $PAIR_PREFILL_MAX_ROWS" } }
-    let meta_len = 16u64 + b_u64 * 8u64 + rows_u64 * 4u64
-    if meta_len > 4096u64 || auxs.len() != b_u64 || pos_ids.len() != rows_u64 {
-        fail RuntimeError.InvalidState { msg: "PairEngine send_wave_start invalid shape (meta=$meta_len)" }
-    }
+pub fn PairEngine.send_wave_start(mut eng: PairEngine, slot: u8, desc: PairWaveDesc, rids: [u32], auxs: [u32], pos_ids: [i32], save_prefix: bool = false, tomb_mask: u64 = 0u64, untiled_embed: bool = false) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    pe_check_alive(eng)?; let (rows, b_u64) = (desc.batch * desc.seq_len, rids.len()); let (rows_u64, meta_len) = (rows.to_u64(), 16u64 + b_u64 * 8u64 + rows.to_u64() * 4u64)
+    if rows_u64 == 0u64 || rows_u64 > PAIR_PREFILL_MAX_ROWS || meta_len > 4096u64 || auxs.len() != b_u64 || pos_ids.len() != rows_u64 { fail RuntimeError.InvalidState { msg: "PairEngine send_wave_start invalid shape" } }
     let wf = (if desc.is_verify { PAIR_START_VERIFY } else { 0u32 }) | (if desc.last_row_only { PAIR_START_LAST_ROW } else { 0u32 }) | (if save_prefix { PAIR_START_SAVE_PREFIX } else { 0u32 })
-    let meta = Vec.filled<u8>(meta_len, 0u8)
-    let mv = meta.view_of_mut()
-    std.bytes.store_u32_le_slice(mut mv, 0u64, desc.batch)
-    std.bytes.store_u32_le_slice(mut mv, 4u64, desc.seq_len)
-    std.bytes.store_u32_le_slice(mut mv, 8u64, wf)
-    std.bytes.store_u32_le_slice(mut mv, 12u64, tomb_mask.to_u32())
-    let off = 16u64
-    for i in 0u64..b_u64 {
-        std.bytes.store_u32_le_slice(mut mv, off, rids[i])
-        std.bytes.store_u32_le_slice(mut mv, off + 4u64, auxs[i]); off += 8u64
-    }
+    let meta = Vec.filled<u8>(meta_len, 0u8); let (mv, off) = (meta.view_of_mut(), 16u64)
+    std.bytes.store_u32_le_slice(mut mv, 0u64, desc.batch); std.bytes.store_u32_le_slice(mut mv, 4u64, desc.seq_len); std.bytes.store_u32_le_slice(mut mv, 8u64, wf); std.bytes.store_u32_le_slice(mut mv, 12u64, tomb_mask.to_u32())
+    for i in 0u64..b_u64 { std.bytes.store_u32_le_slice(mut mv, off, rids[i]); std.bytes.store_u32_le_slice(mut mv, off + 4u64, auxs[i]); off += 8u64 }
     for i in 0u64..rows_u64 { std.bytes.store_u32_le_slice(mut mv, off, pos_ids[i].to_u32()); off += 4u64 }
-    let h_idx = PairEngine.h_buf_idx(slot, rows_u64)
-    let h_bytes = if untiled_embed { rows_u64 * PAIR_BR_ROW } else { rows_u64 * PAIR_H_ROW }
-    let flags = if untiled_embed { qwen4_wire.PAIR_FLAG_UNTILED_EMBED } else { 0u8 }
-    let dl = std.perf.now_ns() + PAIR_DEADLINE_NS
-    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_START, flags, slot, rows, layer: meta_len.to_u32(), seq_tag: desc.seq_tag, payload_bytes: meta_len + h_bytes }, h_idx, h_bytes, dl, meta.view_of())?
+    let (h_idx, h_bytes, flags) = (PairEngine.h_buf_idx(slot, rows_u64), rows_u64 * (if untiled_embed { PAIR_BR_ROW } else { PAIR_H_ROW }), if untiled_embed { qwen4_wire.PAIR_FLAG_UNTILED_EMBED } else { 0u8 })
+    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_START, flags, slot, rows, layer: meta_len.to_u32(), seq_tag: desc.seq_tag, payload_bytes: meta_len + h_bytes }, h_idx, h_bytes, std.perf.now_ns() + PAIR_DEADLINE_NS, meta.view_of())?
     if untiled_embed {
-        if eng.link.is_tx_busy(h_idx) && !eng.link.flush_tx() {
-            fail RuntimeError.PeerDisconnected { msg: "DirectPairLink flush_tx failed before in-place embed tiling" }
-        }
+        if eng.link.is_tx_busy(h_idx) && !eng.link.flush_tx() { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink flush_tx failed before embed tiling" } }
         pe_tile_embed_in_place(eng.arena.wire_bufs[h_idx.to_u64()], rows_u64)
     }
 }
-
 pub fn PairEngine.send_control(mut eng: PairEngine, ctrl_op: u8, arg0: u32, arg1: u32, payload: [u8] = b"") -> bool needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
     if payload.len() > 4096u64 { fail RuntimeError.InvalidState { msg: "PairEngine control payload > 4096 B" } }
     if !payload.is_empty() { try { eng.arena.wire_bufs[PA_CTRL_TX.to_u64()].write_u8_slice(0u64, payload)? } catch { e => fail pa_metal_err(e) } }
     (pe_rpc_ack_flags(mut eng, qwen4_wire.PAIR_OP_CONTROL, ctrl_op, arg0, arg1, payload.len())? & PAIR_ACK_OK) != 0u8
 }
-
 pub fn PairEngine.send_ping(mut eng: PairEngine) -> bool needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
     let flags = pe_rpc_ack_flags(mut eng, qwen4_wire.PAIR_OP_PING, 0u8, 0u32, 0u32, 0u64)?
-    eng.peer_dual_scratch = (flags & PAIR_ACK_DUAL_SCRATCH) != 0u8
-    eng.peer_split_head = (flags & PAIR_ACK_OK) != 0u8
-    eng.peer_split_head
+    eng.peer_dual_scratch = (flags & PAIR_ACK_DUAL_SCRATCH) != 0u8; eng.peer_split_head = (flags & PAIR_ACK_OK) != 0u8; eng.peer_split_head
 }
-
 pub fn PairEngine.send_shutdown(mut eng: PairEngine) needs { std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead } {
-    let seq = pe_next_seq(mut eng)
-    let _ = try pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_SHUTDOWN, flags: 0u8, slot: 0u8, rows: 0u32, layer: 0u32, seq_tag: seq, payload_bytes: 0u64 }, PA_CTRL_TX, 0u64, std.perf.now_ns() + 1_000_000_000u64)
-    let _ = eng.link.flush_tx(200_000_000u64)
+    let seq = pe_next_seq(mut eng); let _ = try pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_SHUTDOWN, flags: 0u8, slot: 0u8, rows: 0u32, layer: 0u32, seq_tag: seq, payload_bytes: 0u64 }, PA_CTRL_TX, 0u64, std.perf.now_ns() + 1_000_000_000u64); let _ = eng.link.flush_tx(200_000_000u64)
 }
-
-/// Zero-copy Split `lm_head` request directly from `PA_HEAD_IN0` (fire-and-forget TX!).
 pub fn PairEngine.split_head_send_in_place(mut eng: PairEngine, op: u8, flags: u8, rows: u32) -> u32 needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    pe_check_alive(eng)?
-    let nbytes = rows.to_u64() * PAIR_BR_ROW
-    let seq = pe_next_seq(mut eng); let dl = std.perf.now_ns() + PAIR_DEADLINE_NS
+    pe_check_alive(eng)?; let (nbytes, seq, dl) = (rows.to_u64() * PAIR_BR_ROW, pe_next_seq(mut eng), std.perf.now_ns() + PAIR_DEADLINE_NS)
     pe_submit_rx(mut eng, qwen4_wire.PairHeader { op, flags: 0u8, slot: qwen4_wire.PAIR_ANY_SLOT, rows: 0u32, layer: qwen4_wire.PAIR_ANY_LAYER, seq_tag: seq, payload_bytes: 0u64 }, PA_HEAD_OUT0, 1u64, dl)?
-    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op, flags, slot: 0u8, rows, layer: 0u32, seq_tag: seq, payload_bytes: nbytes }, PA_HEAD_IN0, nbytes, dl)?
-    seq
+    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op, flags, slot: 0u8, rows, layer: 0u32, seq_tag: seq, payload_bytes: nbytes }, PA_HEAD_IN0, nbytes, dl)?; seq
 }
-
 pub fn PairEngine.split_head_send(mut eng: PairEngine, op: u8, flags: u8, rows: u32, x_raw_bf16: [u8]) -> u32 needs { std.Unsafe, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
     let nbytes = rows.to_u64() * PAIR_BR_ROW
     if !x_raw_bf16.is_empty() { try { eng.arena.wire_bufs[PA_HEAD_IN0.to_u64()].write_u8_slice(0u64, x_raw_bf16[0u64..nbytes])? } catch { e => fail pa_metal_err(e) } }
     eng.split_head_send_in_place(op, flags, rows)?
 }
-
 pub fn PairEngine.split_head_recv(mut eng: PairEngine, count: u64) -> Option<(Vec<i32>, Vec<f32>)> needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
-    let expect_b = count * 8u64
-    let ev = pe_wait_rx_ev(mut eng)?
-    if ev.hdr.payload_bytes != expect_b || expect_b > 2048u64 { return .None }
-    let raw: [u8; 2048] = [0u8; 2048]
-    try { eng.arena.wire_bufs[PA_HEAD_OUT0.to_u64()].read_u8_slice(0u64, mut raw[0u64..expect_b])? } catch { e => fail pa_metal_err(e) }
+    let (expect_b, ev) = (count * 8u64, pe_wait_rx_ev(mut eng)?); if ev.hdr.payload_bytes != expect_b || expect_b > 2048u64 { return .None }
+    let raw: [u8; 2048] = [0u8; 2048]; try { eng.arena.wire_bufs[PA_HEAD_OUT0.to_u64()].read_u8_slice(0u64, mut raw[0u64..expect_b])? } catch { e => fail pa_metal_err(e) }
     let (ids, scores) = (Vec.filled<i32>(count, 0i32), Vec.filled<f32>(count, 0.0f32))
-    if (try qwen4_wire.unpack_split_head_picks(raw[0u64..expect_b], count, mut ids.view_of_mut(), mut scores.view_of_mut())).is_err() { return .None }
-    .Some((move ids, move scores))
+    if (try qwen4_wire.unpack_split_head_picks(raw[0u64..expect_b], count, mut ids.view_of_mut(), mut scores.view_of_mut())).is_ok() { .Some((move ids, move scores)) } else { .None }
 }
-
-pub fn pair_connect_leader(
-    ctx: qwen4_metal.MetalContext, label: str, host: str, port: u16, epoch: u32,
-    stop: Shared<Atomic<bool>>, alloc_prefill: bool = true,
-) -> Option<PairEngine>
-    needs { std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, qwen4_metal.MetalSys }
-    fails { RuntimeError }
-{
-    let .Some(fd) = wk_connect_until_stop(label, host, port, qwen4_wire.USB4_TCP_BUF_KB, "vo", stop) else { return .None }
+pub fn pair_connect_leader(ctx: qwen4_metal.MetalContext, label: str, host: str, port: u16, epoch: u32, stop: Shared<Atomic<bool>>, alloc_prefill: bool = true) -> Option<PairEngine> needs { std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let .Some(fd) = rt_connect_until_stop(label, host, port, qwen4_wire.USB4_TCP_BUF_KB, "vo", stop) else { return .None }
     .Some(PairEngine.init(ctx, move fd, true, epoch, qwen4_wire.WL_DEFAULT_SPIN_US, alloc_prefill)?)
 }
 
 priv fn pe_pop_idle_ev(mut eng: PairEngine, timeout_ns: u64) -> Option<qwen4_wire.WireEvent> needs { std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead } {
-    if !eng.idle_evs.is_empty() {
-        let first = eng.idle_evs[0u64]
-        let n = eng.idle_evs.len()
-        for i in 1u64..n { eng.idle_evs[i - 1u64] = eng.idle_evs[i] }
-        let _ = try eng.idle_evs.pop()
-        return .Some(first)
-    }
-    eng.link.wait_event(timeout_ns, false)
+    if !eng.idle_evs.is_empty() { rt_take_at(mut eng.idle_evs, 0u64) } else { eng.link.wait_event(timeout_ns, false) }
 }
-
 priv fn pe_post_idle_rx(mut eng: PairEngine, op: u8, slot: u8, layer: u32, buf: u16, tag: u64, aux_buf: u16 = 0xFFFFu16) {
-    let _ = eng.link.submit_rx(qwen4_wire.WireTicket {
-        hdr: qwen4_wire.PairHeader { op, flags: 0u8, slot, rows: 0u32, layer, seq_tag: qwen4_wire.PAIR_ANY_SEQ, payload_bytes: 0u64 },
-        buf, aux_buf, is_rx: true, tag: PE_TAG_IDLE_BIT | tag, deadline_ns: 0u64,
-    })
+    let _ = eng.link.submit_rx(qwen4_wire.WireTicket { hdr: qwen4_wire.PairHeader { op, flags: 0u8, slot, rows: 0u32, layer, seq_tag: qwen4_wire.PAIR_ANY_SEQ, payload_bytes: 0u64 }, buf, aux_buf, is_rx: true, tag: PE_TAG_IDLE_BIT | tag, deadline_ns: 0u64 })
 }
-
 priv fn pe_helper_send_ack(mut eng: PairEngine, seq_tag: u32, ok: bool, extra_flags: u8 = 0u8) needs { qwen4_wire.WireSys } fails { RuntimeError } {
-    let flags = (if ok { PAIR_ACK_OK } else { 0u8 }) | extra_flags
-    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_ACK, flags, slot: 0u8, rows: 0u32, layer: 0u32, seq_tag, payload_bytes: 0u64 }, PA_CTRL_TX, 0u64, std.perf.now_ns() + PAIR_DEADLINE_NS)?
+    pe_submit_tx(mut eng, qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_ACK, flags: (if ok { PAIR_ACK_OK } else { 0u8 }) | extra_flags, slot: 0u8, rows: 0u32, layer: 0u32, seq_tag, payload_bytes: 0u64 }, PA_CTRL_TX, 0u64, std.perf.now_ns() + PAIR_DEADLINE_NS)?
 }
 
-priv fn pe_helper_save_prefix(
-    mut model: qwen4_model.StageModel, mut sc: qwen4_model.SequenceCache, rid: u32,
-    mut snaps: Map<u32, qwen4_model.SequenceSharedPrefix>, mut snap_idx: SnapshotIndex,
-) -> bool needs { std.Unsafe, qwen4_metal.MetalSys } {
-    let .Ok(sp) = (try rt_freeze_and_bind_shared_prefix(mut model, mut sc)) else { return false }
-    let .Some((sl, ev_opt)) = snap_idx.reserve(PrefixKey { hash: rid.to_u64(), len: sp.offset }, rid.to_u64(), rid.to_u64()) else {
-        sp.free(); return false
-    }
-    if ev_opt is .Some(ev_r) { if snaps.remove(ev_r.to_u32()) is .Some(old) { old.free() } }
-    let _ = snap_idx.commit(sl)
-    if snaps.remove(rid) is .Some(old) { old.free() }
-    snaps.insert(rid, move sp); true
+priv struct PeHelperStartMeta { slot: u8, seq_tag: u32, batch: u32, seq_len: u32, wave_flags: u32, tomb_mask: u32, rids: Vec<u32>, auxs: Vec<u32> }
+priv fn pe_desc_from_meta(m: PeHelperStartMeta) -> PairWaveDesc {
+    PairWaveDesc { seq_tag: m.seq_tag, batch: m.batch, seq_len: m.seq_len, is_verify: (m.wave_flags & PAIR_START_VERIFY) != 0u32, last_row_only: (m.wave_flags & PAIR_START_LAST_ROW) != 0u32, apply_final: false, want_head_in: false }
 }
-
-priv struct PeHelperStartMeta {
-    slot: u8, seq_tag: u32, batch: u32, seq_len: u32, wave_flags: u32, tomb_mask: u32,
-    rids: Vec<u32>, auxs: Vec<u32>,
-}
-
-/// Parses already-scattered fused `PAIR_OP_START` (`PA_CTRL_RX` = meta, `ev.buf` = H) and tiles untiled embeds in-place!
 priv fn pe_helper_parse_start(eng: PairEngine, ev: qwen4_wire.WireEvent) -> PeHelperStartMeta needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
-    let meta_len = ev.hdr.layer.to_u64()
-    if meta_len < 16u64 || meta_len > 4096u64 || meta_len > ev.hdr.payload_bytes { fail RuntimeError.InvalidState { msg: "invalid PAIR_OP_START metadata bytes=$meta_len" } }
-    let raw = Vec.filled<u8>(meta_len, 0u8)
-    try { eng.arena.wire_bufs[PA_CTRL_RX.to_u64()].read_u8_slice(0u64, mut raw)? } catch { e => fail pa_metal_err(e) }
-    let rv = raw.view_of()
-    let (batch, seq_len, wave_flags, tomb_mask) = (std.bytes.load_u32_le(rv, 0u64), std.bytes.load_u32_le(rv, 4u64), std.bytes.load_u32_le(rv, 8u64), std.bytes.load_u32_le(rv, 12u64))
-    let (b_u64, rows_u64) = (batch.to_u64(), batch.to_u64() * seq_len.to_u64())
-    let is_untiled = (ev.hdr.flags & qwen4_wire.PAIR_FLAG_UNTILED_EMBED) != 0u8
+    let meta_len = ev.hdr.layer.to_u64(); if meta_len < 16u64 || meta_len > 4096u64 || meta_len > ev.hdr.payload_bytes { fail RuntimeError.InvalidState { msg: "invalid PAIR_OP_START metadata bytes=$meta_len" } }
+    let raw = Vec.filled<u8>(meta_len, 0u8); try { eng.arena.wire_bufs[PA_CTRL_RX.to_u64()].read_u8_slice(0u64, mut raw)? } catch { e => fail pa_metal_err(e) }
+    let rv = raw.view_of(); let (batch, seq_len, wave_flags, tomb_mask) = (std.bytes.load_u32_le(rv, 0u64), std.bytes.load_u32_le(rv, 4u64), std.bytes.load_u32_le(rv, 8u64), std.bytes.load_u32_le(rv, 12u64))
+    let (b_u64, rows_u64, is_untiled) = (batch.to_u64(), batch.to_u64() * seq_len.to_u64(), (ev.hdr.flags & qwen4_wire.PAIR_FLAG_UNTILED_EMBED) != 0u8)
     let expect_body = rows_u64 * (if is_untiled { PAIR_BR_ROW } else { PAIR_H_ROW })
-    if rows_u64 == 0u64 || rows_u64 > PAIR_PREFILL_MAX_ROWS || ev.hdr.rows.to_u64() != rows_u64
-        || 16u64 + b_u64 * 8u64 + rows_u64 * 4u64 > meta_len || ev.hdr.payload_bytes != meta_len + expect_body {
-        fail RuntimeError.InvalidState { msg: "invalid PAIR_OP_START shape" }
-    }
-    let (rids, auxs, pos_ids) = (Vec.with_capacity<u32>(b_u64), Vec.with_capacity<u32>(b_u64), Vec.with_capacity<i32>(rows_u64))
-    let off = 16u64
+    if rows_u64 == 0u64 || rows_u64 > PAIR_PREFILL_MAX_ROWS || ev.hdr.rows.to_u64() != rows_u64 || 16u64 + b_u64 * 8u64 + rows_u64 * 4u64 > meta_len || ev.hdr.payload_bytes != meta_len + expect_body { fail RuntimeError.InvalidState { msg: "invalid PAIR_OP_START shape" } }
+    let (rids, auxs, pos_ids, off) = (Vec.with_capacity<u32>(b_u64), Vec.with_capacity<u32>(b_u64), Vec.with_capacity<i32>(rows_u64), 16u64)
     for _ in 0u64..b_u64 { rids.push(std.bytes.load_u32_le(rv, off)); auxs.push(std.bytes.load_u32_le(rv, off + 4u64)); off += 8u64 }
     for _ in 0u64..rows_u64 { pos_ids.push(std.bytes.load_u32_le(rv, off).to_i32()); off += 4u64 }
-    if (ev.hdr.flags & qwen4_wire.PAIR_FLAG_UNTILED_EMBED) != 0u8 {
-        pe_tile_embed_in_place(eng.arena.wire_bufs[ev.buf.to_u64()], rows_u64)
-    }
+    if is_untiled { pe_tile_embed_in_place(eng.arena.wire_bufs[ev.buf.to_u64()], rows_u64) }
     eng.load_pos_ids(ev.hdr.slot, pos_ids.view_of())?
     PeHelperStartMeta { slot: ev.hdr.slot, seq_tag: ev.hdr.seq_tag, batch, seq_len, wave_flags, tomb_mask, rids: move rids, auxs: move auxs }
 }
-
 priv fn pe_helper_gather_caches(mut model: qwen4_model.StageModel, mut by_req: Map<u32, qwen4_model.SequenceCache>, rids: [u32], auxs: [u32], tomb_mask: u32) -> Vec<qwen4_model.SequenceCache> needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
-    let caches = Vec.with_capacity<qwen4_model.SequenceCache>(rids.len())
-    errdefer { for c in move caches { c.free_all() } }
+    let caches = Vec.with_capacity<qwen4_model.SequenceCache>(rids.len()); errdefer { for c in move caches { c.free_all() } }
     for i in 0u64..rids.len() {
         let is_tomb = i < 32u64 && ((tomb_mask >> i.to_u32()) & 1u32) != 0u32
-        let existing: Option<qwen4_model.SequenceCache> = if is_tomb { .None } else { by_req.remove(rids[i]) }
-        let c = match move existing { .Some(ec) => move ec, .None => try { model.make_cache()? } catch { err => fail RuntimeError.Model { err } } }
-        caches.push(move c)
-        if !is_tomb && caches[i].spec_tx.is_some() { wk_apply_single_spec(mut model, mut caches[i], auxs[i])? }
+        let c = match (if is_tomb { Option<qwen4_model.SequenceCache>.None } else { by_req.remove(rids[i]) }) { .Some(ec) => move ec, .None => try { model.make_cache()? } catch { err => fail RuntimeError.Model { err } } }
+        caches.push(move c); if !is_tomb && caches[i].spec_tx.is_some() { wk_apply_single_spec(mut model, mut caches[i], auxs[i])? }
     }
     move caches
 }
-
 priv fn pe_helper_return_caches(mut by_req: Map<u32, qwen4_model.SequenceCache>, rids: [u32], tomb_mask: u32, move caches: Vec<qwen4_model.SequenceCache>) needs { qwen4_metal.MetalSys } {
     let i = 0u64
-    for c in move caches {
-        let is_tomb = i < 32u64 && ((tomb_mask >> i.to_u32()) & 1u32) != 0u32
-        if !is_tomb && i < rids.len() { if by_req.remove(rids[i]) is .Some(old) { old.free_all() }; by_req.insert(rids[i], move c) } else { c.free_all() }
-        i += 1u64
-    }
+    for c in move caches { if !(i < 32u64 && ((tomb_mask >> i.to_u32()) & 1u32) != 0u32) && i < rids.len() { if by_req.remove(rids[i]) is .Some(old) { old.free_all() }; by_req.insert(rids[i], move c) } else { c.free_all() }; i += 1u64 }
 }
-
 priv fn pe_helper_free_all(mut by_req: Map<u32, qwen4_model.SequenceCache>, mut snaps: Map<u32, qwen4_model.SequenceSharedPrefix>, mut snap_idx: SnapshotIndex) needs { std.Unsafe, qwen4_metal.MetalSys } {
     for rid in by_req.keys_view().to_vec() { if by_req.remove(rid) is .Some(c) { if c.spec_tx.is_some() { let _ = try c.abort_spec_tx() }; c.free_all() } }
-    for rid in snaps.keys_view().to_vec() { if snaps.remove(rid) is .Some(sp) { sp.free() } }
-    snap_idx.reset()
+    for rid in snaps.keys_view().to_vec() { if snaps.remove(rid) is .Some(sp) { sp.free() } }; snap_idx.reset()
 }
-
-priv fn pe_desc_from_meta(m: PeHelperStartMeta) -> PairWaveDesc {
-    PairWaveDesc {
-        seq_tag: m.seq_tag, batch: m.batch, seq_len: m.seq_len,
-        is_verify: (m.wave_flags & PAIR_START_VERIFY) != 0u32,
-        last_row_only: (m.wave_flags & PAIR_START_LAST_ROW) != 0u32,
-        apply_final: false, want_head_in: false,
-    }
-}
-
-/// Starts Slot 0 IMMEDIATELY on Layer 0 and dynamically joins Slot 1 mid-flight if `PAIR_OP_START(slot=1)` arrives!
-priv fn pe_put_w1(mut slot: Option<ActiveWave>, move w: ActiveWave) needs { qwen4_metal.MetalSys } {
-    if std.mem.replace(mut slot, .Some(move w)) is .Some(old) { aw_abort(move old) }
-}
-
-priv fn pe_helper_admit_slot1(
-    eng: PairEngine, mut model: qwen4_model.StageModel, mut by_req: Map<u32, qwen4_model.SequenceCache>,
-    ev: qwen4_wire.WireEvent, n_layers: u64,
-    mut c1_vec: Vec<qwen4_model.SequenceCache>, mut m1_opt: Option<PeHelperStartMeta>, mut w1_opt: Option<ActiveWave>,
-) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
+priv fn pe_helper_admit_slot1(eng: PairEngine, mut model: qwen4_model.StageModel, mut by_req: Map<u32, qwen4_model.SequenceCache>, ev: qwen4_wire.WireEvent, n_layers: u64, mut c1_vec: Vec<qwen4_model.SequenceCache>, mut m1_opt: Option<PeHelperStartMeta>, mut w1_opt: Option<ActiveWave>) needs { std.Unsafe, qwen4_metal.MetalSys } fails { RuntimeError } {
     if !ev.ok { fail RuntimeError.PeerDisconnected { msg: "DirectPairLink fault on slot 1 start" } }
-    let m1 = pe_helper_parse_start(eng, ev)?
-    let c1 = pe_helper_gather_caches(mut model, mut by_req, m1.rids.view_of(), m1.auxs.view_of(), m1.tomb_mask)?
-    let d1 = pe_desc_from_meta(m1)
-    let prev_c1 = std.mem.replace(mut c1_vec, move c1); for old_c in move prev_c1 { old_c.free_all() }
-    m1_opt = .Some(move m1)
-    pe_prepare_caches(mut model, mut c1_vec.view_of_mut(), d1.seq_len, d1.is_verify)?
-    pe_put_w1(mut w1_opt, pe_make_active(1u8, 1u8, d1, n_layers))
+    let m1 = pe_helper_parse_start(eng, ev)?; let c1 = pe_helper_gather_caches(mut model, mut by_req, m1.rids.view_of(), m1.auxs.view_of(), m1.tomb_mask)?
+    let d1 = pe_desc_from_meta(m1); let prev = std.mem.replace(mut c1_vec, move c1); for old_c in move prev { old_c.free_all() }
+    m1_opt = .Some(move m1); pe_prepare_caches(mut model, mut c1_vec.view_of_mut(), d1.seq_len, d1.is_verify)?; pe_put_wave(mut w1_opt, pe_make_active(1u8, 1u8, d1, n_layers))
 }
 
-priv fn pe_helper_run_wave(
-    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut by_req: Map<u32, qwen4_model.SequenceCache>,
-    m0: PeHelperStartMeta, mut c0: Vec<qwen4_model.SequenceCache>,
-) -> (PairWaveStats, Option<PairWaveStats>) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
-    let n_layers = model.weights.layers.len()
-    let desc0 = pe_desc_from_meta(m0)
-    let (r0, sl0, ver0) = (desc0.batch * desc0.seq_len, desc0.seq_len, desc0.is_verify)
-    errdefer eng.link.fail_timeout()
-    pe_prepare_caches(mut model, mut c0.view_of_mut(), sl0, ver0)?
-    let w0 = pe_make_active(0u8, 0u8, desc0, n_layers); errdefer aw_abort(move w0)
-
+priv fn pe_helper_run_wave(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut by_req: Map<u32, qwen4_model.SequenceCache>, m0: PeHelperStartMeta, mut c0: Vec<qwen4_model.SequenceCache>) -> (PairWaveStats, Option<PairWaveStats>) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (n_layers, desc0) = (model.weights.layers.len(), pe_desc_from_meta(m0)); let (r0, sl0, ver0) = (desc0.batch * desc0.seq_len, desc0.seq_len, desc0.is_verify)
+    errdefer eng.link.fail_timeout(); pe_prepare_caches(mut model, mut c0.view_of_mut(), sl0, ver0)?
+    let (w0, w1, m1_opt, c1_vec): (Option<ActiveWave>, Option<ActiveWave>, Option<PeHelperStartMeta>, Vec<qwen4_model.SequenceCache>) = (.Some(pe_make_active(0u8, 0u8, desc0, n_layers)), .None, .None, [])
     let can_pair = r0.to_u64() <= 8u64 && (m0.wave_flags & PAIR_START_SAVE_PREFIX) == 0u32 && model.tp_ensure_dual_scratch()
-    if can_pair {
-        let _ = eng.link.submit_rx(qwen4_wire.WireTicket {
-            hdr: qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_START, flags: 0u8, slot: 1u8, rows: 0u32, layer: qwen4_wire.PAIR_ANY_LAYER, seq_tag: qwen4_wire.PAIR_ANY_SEQ, payload_bytes: 0u64 },
-            buf: PA_H1, aux_buf: PA_CTRL_RX, is_rx: true, tag: PE_TAG_SLOT1_START, deadline_ns: 0u64,
-        })
-    }
-    let w1_opt: Option<ActiveWave> = .None
-    let w1_done = true
-    let m1_opt: Option<PeHelperStartMeta> = .None
-    let c1_vec: Vec<qwen4_model.SequenceCache> = []
-    errdefer {
-        eng.link.cancel_rx_tag(PE_TAG_SLOT1_START)
-        if move w1_opt is .Some(w1) { aw_abort(move w1) }
-        for c in move c1_vec { c.free_all() }
-    }
+    if can_pair { let _ = eng.link.submit_rx(qwen4_wire.WireTicket { hdr: qwen4_wire.PairHeader { op: qwen4_wire.PAIR_OP_START, flags: 0u8, slot: 1u8, rows: 0u32, layer: qwen4_wire.PAIR_ANY_LAYER, seq_tag: qwen4_wire.PAIR_ANY_SEQ, payload_bytes: 0u64 }, buf: PA_H1, aux_buf: PA_CTRL_RX, is_rx: true, tag: PE_TAG_SLOT1_START, deadline_ns: 0u64 }) }
+    errdefer { eng.link.cancel_rx_tag(PE_TAG_SLOT1_START); if move w0 is .Some(w) { aw_abort(move w) }; if move w1 is .Some(w) { aw_abort(move w) }; for c in move c1_vec { c.free_all() } }
     let turn = 0u8
-    let w1_gpu_busy = false
-    let w1_rx_done = true
-    loop {
-        if (w0.phase is .Done) && w1_done { break }
-        let progressed = false
-        let poll_net = if !w1_done {
-            (w0.gpu.is_none() && !w1_gpu_busy) || !w0.rx_done || !w1_rx_done || !eng.link.tx_q.is_empty()
-        } else {
-            w0.gpu.is_none() || !w0.rx_done || !eng.link.tx_q.is_empty() || (can_pair && w0.layer <= 4u64)
-        }
-        if poll_net {
-            while eng.link.try_recv_event() is .Some(ev) {
-                if ev.tag == PE_TAG_SLOT1_START {
-                    pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1_opt)?
-                    w1_done = false; w1_gpu_busy = false; w1_rx_done = true
-                } else if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 {
-                    eng.idle_evs.push(ev)
-                } else if ((ev.tag >> 60u64) & 3u64) == 0u64 {
-                    pe_apply_ev(mut w0, ev)?
-                } else if std.mem.replace(mut w1_opt, .None) is .Some(w1) {
-                    let r = try pe_apply_ev(mut w1, ev)
-                    w1_done = w1.phase is .Done; w1_gpu_busy = w1.gpu.is_some(); w1_rx_done = w1.rx_done
-                    pe_put_w1(mut w1_opt, move w1); r?
-                }
-                progressed = true
-            }
-        }
-        pe_check_alive(eng)?
-        match std.mem.replace(mut w1_opt, .None) {
-            .Some(w1) => {
-                let step_res: Result<bool, RuntimeError> = try {
-                    let p = false
-                    if turn == 0u8 {
-                        if pe_step_wave(mut eng, mut model, mut w0, mut c0.view_of_mut(), w0.gpu.is_none())? { p = true; turn = 1u8 }
-                        if pe_step_wave(mut eng, mut model, mut w1, mut c1_vec.view_of_mut(), w1.gpu.is_none())? { p = true; turn = 0u8 }
-                    } else {
-                        if pe_step_wave(mut eng, mut model, mut w1, mut c1_vec.view_of_mut(), w1.gpu.is_none())? { p = true; turn = 0u8 }
-                        if pe_step_wave(mut eng, mut model, mut w0, mut c0.view_of_mut(), w0.gpu.is_none())? { p = true; turn = 1u8 }
-                    }
-                    p
-                }
-                let both_idle = w0.gpu.is_none() && w1.gpu.is_none()
-                w1_done = w1.phase is .Done; w1_gpu_busy = w1.gpu.is_some(); w1_rx_done = w1.rx_done
-                let still_running = !(w0.phase is .Done) || !w1_done
-                pe_put_w1(mut w1_opt, move w1)
-                if step_res? { progressed = true }
-                if !progressed && still_running {
-                    if both_idle {
-                        if eng.link.wait_event(2_000_000u64, true) is .Some(ev) {
-                            if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
-                            else if ((ev.tag >> 60u64) & 3u64) == 0u64 { pe_apply_ev(mut w0, ev)? }
-                            else if std.mem.replace(mut w1_opt, .None) is .Some(w1b) { let r = try pe_apply_ev(mut w1b, ev); w1_done = w1b.phase is .Done; w1_gpu_busy = w1b.gpu.is_some(); w1_rx_done = w1b.rx_done; pe_put_w1(mut w1_opt, move w1b); r? }
-                        }
-                        pe_check_alive(eng)?
-                    } else { let _ = qwen4_metal.MetalSys.sched_yield() }
-                }
-            },
-            .None => {
-                if pe_step_wave(mut eng, mut model, mut w0, mut c0.view_of_mut(), true)? { progressed = true }
-                if !progressed && !(w0.phase is .Done) {
-                    if w0.gpu.is_none() {
-                        if eng.link.wait_event(2_000_000u64, true) is .Some(ev) {
-                            if ev.tag == PE_TAG_SLOT1_START {
-                                pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1_opt)?
-                                w1_done = false; w1_gpu_busy = false; w1_rx_done = true
-                            } else if (ev.tag & PE_TAG_IDLE_BIT) != 0u64 { eng.idle_evs.push(ev) }
-                            else { pe_apply_ev(mut w0, ev)? }
-                        }
-                        pe_check_alive(eng)?
-                    } else { let _ = qwen4_metal.MetalSys.sched_yield() }
-                }
-            },
-        }
+    while !aw_done(w0) || !aw_done(w1) {
+        let (p0, s1_ev) = pe_poll_net_slots(mut eng, mut w0, mut w1, w1.is_none() && can_pair && aw_layer(w0) <= 4u64)?
+        if s1_ev is .Some(ev) { pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1)? }
+        let p1 = pe_step_slots_turn(mut eng, mut model, mut w0, mut c0.view_of_mut(), mut w1, mut c1_vec.view_of_mut(), mut turn)?
+        if !p0 && !p1 && (!aw_done(w0) || !aw_done(w1)) { if pe_idle_wait_or_yield(mut eng, mut w0, mut w1, 2_000_000u64)? is .Some(ev) { pe_helper_admit_slot1(eng, mut model, mut by_req, ev, n_layers, mut c1_vec, mut m1_opt, mut w1)? } }
     }
-    eng.link.cancel_rx_tag(PE_TAG_SLOT1_START)
-    pe_finalize_caches(model.ctx, mut c0.view_of_mut(), sl0, ver0)?
-    let s0 = pe_wave_stats(w0, n_layers, r0)
-    let s1_opt: Option<PairWaveStats> = if std.mem.replace(mut w1_opt, .None) is .Some(w1) {
-        let s1 = pe_wave_stats(w1, n_layers, w1.desc.batch * w1.desc.seq_len)
-        let (sl1, ver1) = (w1.desc.seq_len, w1.desc.is_verify)
-        aw_abort(move w1)
-        pe_finalize_caches(model.ctx, mut c1_vec.view_of_mut(), sl1, ver1)?
-        let fin_c1 = std.mem.replace(mut c1_vec, [])
-        if std.mem.replace(mut m1_opt, .None) is .Some(m1) { pe_helper_return_caches(mut by_req, m1.rids.view_of(), m1.tomb_mask, move fin_c1) }
-        else { for c in move fin_c1 { c.free_all() } }
-        .Some(s1)
-    } else {
-        let fin_c1 = std.mem.replace(mut c1_vec, [])
-        for c in move fin_c1 { c.free_all() }
-        .None
+    eng.link.cancel_rx_tag(PE_TAG_SLOT1_START); pe_finalize_caches(model.ctx, mut c0.view_of_mut(), sl0, ver0)?
+    let s0 = pe_take_stats(mut w0, n_layers, r0)
+    let s1_opt: Option<PairWaveStats> = match std.mem.replace(mut w1, .None) {
+        .Some(w) => {
+            let (r1, sl1, ver1) = (w.desc.batch * w.desc.seq_len, w.desc.seq_len, w.desc.is_verify)
+            let s1 = PairWaveStats { gpu_ms: w.gpu_ms, attn_ms: w.attn_ms, moe_ms: w.moe_ms, layers: n_layers.to_u32(), rows: r1 }; aw_abort(move w)
+            pe_finalize_caches(model.ctx, mut c1_vec.view_of_mut(), sl1, ver1)?
+            let fin_c1 = std.mem.replace(mut c1_vec, [])
+            if std.mem.replace(mut m1_opt, .None) is .Some(m1) { pe_helper_return_caches(mut by_req, m1.rids.view_of(), m1.tomb_mask, move fin_c1) } else { for c in move fin_c1 { c.free_all() } }
+            .Some(s1)
+        },
+        .None => { let rem_c1 = std.mem.replace(mut c1_vec, []); for c in move rem_c1 { c.free_all() }; .None },
     }
-    aw_abort(move w0)
-    if move w1_opt is .Some(w1) { aw_abort(move w1) }
-    if sl0 > 16u32 { model.maybe_shrink_8gb_scratch() }
-    (s0, s1_opt)
+    if move w0 is .Some(w) { aw_abort(move w) }; if move w1 is .Some(w) { aw_abort(move w) }; if sl0 > 16u32 { model.maybe_shrink_8gb_scratch() }; (s0, s1_opt)
 }
 
-pub fn run_tp_helper_server(
-    mut eng: PairEngine, mut model: qwen4_model.StageModel, mut split_head: Option<qwen4_model.SharedSplitHead>, stop: Shared<Atomic<bool>>,
-) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
-    let by_req = Map.new<u32, qwen4_model.SequenceCache>()
-    let snaps = Map.new<u32, qwen4_model.SequenceSharedPrefix>()
-    let snap_idx = SnapshotIndex.new(if model.is_8gb_host { 2u64 } else { 12u64 })
-    defer pe_helper_free_all(mut by_req, mut snaps, mut snap_idx)
-    let _ = model.tp_ensure_dual_scratch()
-
+pub fn run_tp_helper_server(mut eng: PairEngine, mut model: qwen4_model.StageModel, mut split_head: Option<qwen4_model.SharedSplitHead>, stop: Shared<Atomic<bool>>) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
+    let (by_req, snaps, snap_idx) = (Map.new<u32, qwen4_model.SequenceCache>(), Map.new<u32, qwen4_model.SequenceSharedPrefix>(), SnapshotIndex.new(if model.is_8gb_host { 2u64 } else { 12u64 }))
+    defer pe_helper_free_all(mut by_req, mut snaps, mut snap_idx); let _ = model.tp_ensure_dual_scratch()
     pe_post_idle_rx(mut eng, qwen4_wire.PAIR_OP_START, 0u8, qwen4_wire.PAIR_ANY_LAYER, 0xFFFEu16, 1u64, PA_CTRL_RX)
-    for (op, buf, tag) in [
-        (qwen4_wire.PAIR_OP_CONTROL, PA_CTRL_RX, 2u64),
-        (qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, PA_HEAD_IN0, 3u64),
-        (qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16, PA_HEAD_IN1, 4u64),
-        (qwen4_wire.PAIR_OP_PING, PA_CTRL_RX, 5u64),
-        (qwen4_wire.PAIR_OP_SHUTDOWN, PA_CTRL_RX, 6u64),
-    ] { pe_post_idle_rx(mut eng, op, qwen4_wire.PAIR_ANY_SLOT, qwen4_wire.PAIR_ANY_LAYER, buf, tag) }
-
-    while !wk_stop_requested(stop) && !eng.link.failed {
-        let .Some(ev) = pe_pop_idle_ev(mut eng, 50_000_000u64) else { continue }
-        if !ev.ok || ev.hdr.op == qwen4_wire.PAIR_OP_SHUTDOWN { break }
+    for (op, buf, tag) in [(qwen4_wire.PAIR_OP_CONTROL, PA_CTRL_RX, 2u64), (qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, PA_HEAD_IN0, 3u64), (qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16, PA_HEAD_IN1, 4u64), (qwen4_wire.PAIR_OP_PING, PA_CTRL_RX, 5u64), (qwen4_wire.PAIR_OP_SHUTDOWN, PA_CTRL_RX, 6u64)] {
+        pe_post_idle_rx(mut eng, op, qwen4_wire.PAIR_ANY_SLOT, qwen4_wire.PAIR_ANY_LAYER, buf, tag)
+    }
+    while !rt_stop_requested(stop) && !eng.link.failed {
+        let .Some(ev) = pe_pop_idle_ev(mut eng, 50_000_000u64) else { continue }; if !ev.ok || ev.hdr.op == qwen4_wire.PAIR_OP_SHUTDOWN { break }
         let op = ev.hdr.op
         if op == qwen4_wire.PAIR_OP_PING {
-            let dual_flag = if model.tp_ensure_dual_scratch() { PAIR_ACK_DUAL_SCRATCH } else { 0u8 }
-            if (try pe_helper_send_ack(mut eng, ev.hdr.seq_tag, split_head.is_some(), dual_flag)).is_err() { break }
+            if (try pe_helper_send_ack(mut eng, ev.hdr.seq_tag, split_head.is_some(), if model.tp_ensure_dual_scratch() { PAIR_ACK_DUAL_SCRATCH } else { 0u8 })).is_err() { break }
             pe_post_idle_rx(mut eng, op, qwen4_wire.PAIR_ANY_SLOT, qwen4_wire.PAIR_ANY_LAYER, PA_CTRL_RX, 5u64)
         } else if op == qwen4_wire.PAIR_OP_CONTROL {
-            let (cop, ok) = (ev.hdr.flags, true)
-            if cop == PAIR_CTRL_RESET {
-                let (rid, keep_pfx) = (ev.hdr.rows, ev.hdr.layer != 0u32)
-                if rid == 0u32 { pe_helper_free_all(mut by_req, mut snaps, mut snap_idx) } else {
-                    if by_req.remove(rid) is .Some(c) { if c.spec_tx.is_some() { let _ = try c.abort_spec_tx() }; c.free_all() }
-                    if !keep_pfx { if snaps.remove(rid) is .Some(sp) { sp.free() }; let _ = snap_idx.remove_req(rid.to_u64()) }
+            let ok = true
+            if ev.hdr.flags == PAIR_CTRL_RESET {
+                if ev.hdr.rows == 0u32 { pe_helper_free_all(mut by_req, mut snaps, mut snap_idx) } else {
+                    if by_req.remove(ev.hdr.rows) is .Some(c) { if c.spec_tx.is_some() { let _ = try c.abort_spec_tx() }; c.free_all() }
+                    if ev.hdr.layer == 0u32 { if snaps.remove(ev.hdr.rows) is .Some(sp) { sp.free() }; let _ = snap_idx.remove_req(ev.hdr.rows.to_u64()) }
                 }
-            } else if cop == PAIR_CTRL_RESTORE_PREFIX {
+            } else if ev.hdr.flags == PAIR_CTRL_RESTORE_PREFIX {
                 let (old_rid, new_rid) = (ev.hdr.rows, ev.hdr.layer)
                 ok = match snaps.get_view(old_rid) {
                     .Some(sp) => match (try model.make_cache()) {
-                        .Ok(nc) => match (try nc.attach_shared_prefix_kv(model.ctx, sp)) {
-                            .Ok(_) => { if snap_idx.slot_for_req(old_rid.to_u64()) is .Some(sl) { snap_idx.touch(sl) }; if by_req.remove(new_rid) is .Some(old) { old.free_all() }; by_req.insert(new_rid, move nc); true },
-                            .Err(_) => { nc.free_all(); false },
-                        },
+                        .Ok(nc) => if (try nc.attach_shared_prefix_kv(model.ctx, sp)).is_ok() { if snap_idx.slot_for_req(old_rid.to_u64()) is .Some(sl) { snap_idx.touch(sl) }; if by_req.remove(new_rid) is .Some(old) { old.free_all() }; by_req.insert(new_rid, move nc); true } else { nc.free_all(); false },
                         .Err(_) => false,
                     },
                     .None => false,
@@ -903,17 +497,11 @@ pub fn run_tp_helper_server(
             if ev.hdr.rows > 0u32 && ev.hdr.rows <= 16u32 {
                 match move split_head {
                     .Some(runner) => {
-                        let use_msb4 = (ev.hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8
-                        let x_buf = eng.arena.wire_bufs[in_buf.to_u64()].as_ref()
-                        let eval_res = if is_top16 { try runner.eval_top16_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) }
-                            else { try runner.eval_greedy_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) }
-                        if move eval_res is .Ok((ids, scores, _)) {
-                            let pb = ids.len() * 8u64
-                            if pb <= 2048u64 {
-                                let packed: [u8; 2048] = [0u8; 2048]
-                                if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut packed[0u64..pb])).is_ok()
-                                    && (try eng.arena.wire_bufs[out_buf.to_u64()].write_u8_slice(0u64, packed[0u64..pb])).is_ok() { out_b = pb }
-                            }
+                        let (use_msb4, x_buf) = ((ev.hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8, eng.arena.wire_bufs[in_buf.to_u64()].as_ref())
+                        let eval_res = if is_top16 { try runner.eval_top16_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) } else { try runner.eval_greedy_buf(model.ctx, mut model.scratch, x_buf, ev.hdr.rows, use_msb4) }
+                        if move eval_res is .Ok((ids, scores, _)) && ids.len() * 8u64 <= 2048u64 {
+                            let (pb, packed) = (ids.len() * 8u64, [0u8; 2048])
+                            if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut packed[0u64..pb])).is_ok() && (try eng.arena.wire_bufs[out_buf.to_u64()].write_u8_slice(0u64, packed[0u64..pb])).is_ok() { out_b = pb }
                         }
                         split_head = .Some(move runner)
                     },
@@ -926,13 +514,10 @@ pub fn run_tp_helper_server(
             let .Ok(m0) = (try pe_helper_parse_start(eng, ev)) else { break }
             let .Ok(c0) = (try pe_helper_gather_caches(mut model, mut by_req, m0.rids.view_of(), m0.auxs.view_of(), m0.tomb_mask)) else { break }
             let run_res = try pe_helper_run_wave(mut eng, mut model, mut by_req, m0, mut c0)
-            if run_res is .Ok((_, s1_opt)) {
-                if s1_opt.is_none() && (m0.wave_flags & PAIR_START_SAVE_PREFIX) != 0u32 && m0.batch == 1u32 {
-                    let _ = pe_helper_save_prefix(mut model, mut c0[0u64], m0.rids[0u64], mut snaps, mut snap_idx)
-                }
+            if run_res is .Ok((_, s1_opt)) && s1_opt.is_none() && (m0.wave_flags & PAIR_START_SAVE_PREFIX) != 0u32 && m0.batch == 1u32 {
+                if (try rt_freeze_and_bind_shared_prefix(mut model, mut c0[0u64])) is .Ok(sp) { let _ = rt_snap_cache_insert(mut snap_idx, mut snaps, m0.rids[0u64], move sp, true) }
             }
-            pe_helper_return_caches(mut by_req, m0.rids.view_of(), m0.tomb_mask, move c0)
-            if run_res.is_err() { break }
+            pe_helper_return_caches(mut by_req, m0.rids.view_of(), m0.tomb_mask, move c0); if run_res.is_err() { break }
             pe_post_idle_rx(mut eng, qwen4_wire.PAIR_OP_START, 0u8, qwen4_wire.PAIR_ANY_LAYER, 0xFFFEu16, 1u64, PA_CTRL_RX)
         }
     }
