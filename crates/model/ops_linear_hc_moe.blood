@@ -1050,3 +1050,54 @@ test "live metal GPU: fused4_q6_g64 (M=1,8,16,64,65 + subnormal scales) & mixed 
         }
     }
 }
+
+test "live metal GPU: skinny16 BK=128 Q8 occupancy, M=9..16 parity, subnormal scales & overflow rescue" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        ctx.load_shader_dir(model_test_shader_dir("qlinear.metal"), ["qlinear.metal"], [qlinear_worker_kernel_names()])?
+        assert ctx.pso_max_threads("qwen4_qmm_skinny16_q8_g64")? == 1024u64
+        assert ctx.pso_max_threads("qwen4_qmm_skinny16_q8_g128")? == 1024u64
+        assert ctx.pso_max_threads("qwen4_qmm_skinny16_fused4_q8_g64")? == 1024u64
+
+        let st = 0x7A3C_91E5_24B8_60F1u64
+        let x = ctx.alloc_shared(16u64 * 2048u64 * 2u64)?; st = ql_test_fill_rand_bf16(x, 16u64 * 2048u64, 0.75f32, mut st)?
+        let (w64, st2)  = ql_test_alloc_rand_q(ctx, 128u32, 2048u32, 8u32, 64u32, mut st)?
+        let (w128, _)   = ql_test_alloc_rand_q(ctx, 128u32, 2048u32, 8u32, 128u32, mut st2)?
+        let w_sub       = ql_test_alloc_uniform(ctx, 1u64, 64u32, 256u32, 8u32, 64u32, 190u32, 1e-6f32, -1e-4f32)?
+        let w_ovf       = ql_test_alloc_uniform(ctx, 1u64, 64u32, 256u32, 8u32, 64u32, 200u32, 4.0f32, 0.0f32)?
+        let y_ref = ctx.alloc_shared(16u64 * 512u64 * 2u64)?; let y_got = ctx.alloc_shared(16u64 * 512u64 * 2u64)?
+        defer { free_qws([w64, w128, w_sub, w_ovf]); free_bufs([x, y_ref, y_got]) }
+
+        // 1) M=9, 10, 12, 16 parity vs M=1 FP32 QMV for g64, g128, and fused4
+        for m in [9u32, 10u32, 12u32, 16u32] {
+            let mu = m.to_u64()
+            for qw in [w64.ql, w128.ql] {
+                let c0 = ctx.begin_batch()?
+                for r in 0u64..mu { encode_qlinear(mut c0, ctx, qw, x.slice(r * 4096u64, 4096u64), y_ref.slice(r * 256u64, 256u64), 1u32)? }
+                let _ = c0.commit_and_wait()?
+                let c1 = ctx.begin_batch()?; encode_qlinear(mut c1, ctx, qw, x.slice(0u64, mu * 4096u64), y_got.slice(0u64, mu * 256u64), m)?; let _ = c1.commit_and_wait()?
+                ql_test_check_bf16_ulp(ql_test_read_u16(y_got, 0u64, mu * 128u64)?.view_of(), ql_test_read_u16(y_ref, 0u64, mu * 128u64)?.view_of(), 2i32, 0.01f32, 0.02f32)
+            }
+            let cf0 = ctx.begin_batch()?
+            for r in 0u64..mu { encode_qlinear_fused4(mut cf0, ctx, w64.ql, w64.ql, w64.ql, w64.ql, x.slice(r * 4096u64, 4096u64), y_ref.slice(r * 1024u64, 1024u64), 1u32)? }
+            let _ = cf0.commit_and_wait()?
+            let cf1 = ctx.begin_batch()?; encode_qlinear_fused4(mut cf1, ctx, w64.ql, w64.ql, w64.ql, w64.ql, x.slice(0u64, mu * 4096u64), y_got.slice(0u64, mu * 1024u64), m)?; let _ = cf1.commit_and_wait()?
+            ql_test_check_bf16_ulp(ql_test_read_u16(y_got, 0u64, mu * 512u64)?.view_of(), ql_test_read_u16(y_ref, 0u64, mu * 512u64)?.view_of(), 2i32, 0.01f32, 0.02f32)
+        }
+
+        // 2) <2^-14 subnormal scales (1e-6) + FP16 overflow rescue (|x| = 131072 > 65504) at M=12
+        let xs = ctx.alloc_shared(12u64 * 512u64)?; defer xs.free()
+        fill_buf_u16_const(xs, f32_to_bf16_rne(1.5f32))
+        let cs0 = ctx.begin_batch()?
+        for r in 0u64..12u64 { encode_qlinear(mut cs0, ctx, w_sub.ql, xs.slice(r * 512u64, 512u64), y_ref.slice(r * 128u64, 128u64), 1u32)? }
+        let _ = cs0.commit_and_wait()?
+        let cs1 = ctx.begin_batch()?; encode_qlinear(mut cs1, ctx, w_sub.ql, xs.as_ref(), y_got.slice(0u64, 12u64 * 128u64), 12u32)?; let _ = cs1.commit_and_wait()?
+        ql_test_check_bf16_ulp(ql_test_read_u16(y_got, 0u64, 12u64 * 64u64)?.view_of(), ql_test_read_u16(y_ref, 0u64, 12u64 * 64u64)?.view_of(), 1i32, 1e-4f32, 1e-3f32)
+
+        xs.zero_cpu(); let xsp = std.ffi.MutPtr.from_raw<u16>(xs.ptr.raw())
+        xsp.write_at(10u64 * 256u64, f32_to_bf16_rne(131072.0f32))
+        let co0 = ctx.begin_batch()?; encode_qlinear(mut co0, ctx, w_ovf.ql, xs.as_ref(), y_got.slice(0u64, 12u64 * 128u64), 12u32)?; let _ = co0.commit_and_wait()?
+        let ov = ql_test_read_u16(y_got, 0u64, 12u64 * 64u64)?
+        assert ov[10u64 * 64u64] == f32_to_bf16_rne(131072.0f32 * 800.0f32) && ov[0u64] == 0u16
+    }
+}
