@@ -30,6 +30,7 @@ pub const DFLASH2_SELECTOR_RANK: u32 = 256u32
 pub const DFLASH2_SELECTOR_TOP_K: u32 = 16u32
 pub const DFLASH2_CONV_GROUP_SIZE: u32 = 16u32
 pub const DFLASH2_TOP16_BLOCKS: u32 = 112u32
+pub const DF2_MTP_UNION_TOP_K: u64 = 24u64
 pub const DFLASH2_SCALE: f32 = 0.08838834764831845f32 // 1 / sqrt(128)
 
 priv const DF2_PRED_CB_NAME: str = "candidate_selector.predecessor_codebook"
@@ -59,6 +60,8 @@ pub fn dflash2_kernel_names() -> Vec<str> {
         "dflash2_lm_head_top16_stage1_msb4_m16",
         "dflash2_lm_head_top16_from_logits",
         "dflash2_lm_head_top16_stage2",
+        "dflash2_lm_head_top16_z_from_logits",
+        "dflash2_mtp_union_q6_stage2",
         "dflash2_pack_q4_v2",
         "dflash_q4_swiglu_v2_m8",
         "dflash_q4_swiglu_v2_m16",
@@ -1422,6 +1425,179 @@ pub fn df2_encode_lm_head_top16(
     (out_ids, out_vals)
 }
 
+priv fn df2_params_48(w: [u32; 12]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..12u64 { put_u32_le(mut out, i * 4u64, w[i]) }
+    out
+}
+
+/// Resolves the active MSB-4 buffer (`w_ref`, `stats_ref`, `w_stride`, `is_v2_all_safe`) for
+/// `dflash2_msb4_subset_proj_m8/m16` so shared DF2+MTP and standalone MTP union heads share one path.
+priv fn df2_resolve_msb4_head(
+    lm_head: QLinearWeights, head_msb: qwen4_metal.BufferRef,
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, u32, bool) fails { ModelError } {
+    let n_u64 = lm_head.n.to_u64()
+    if lm_head.k != 2048u32 || lm_head.gs != 64u32 || lm_head.bits != 6u32 {
+        fail ModelError.InvalidInput { msg: "df2_resolve_msb4_head requires Q6 g64 K=2048 lm_head" }
+    }
+    if head_msb.len < (n_u64 * lm_head.k.to_u64()) / 2u64 {
+        fail ModelError.InvalidInput { msg: "MSB-4 head buffer too small" }
+    }
+    let is_packed_v2 = head_msb.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES
+    let is_v2_all_safe = is_packed_v2 && head_msb.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES
+    let w_ref = if is_packed_v2 { head_msb.slice(0u64, n_u64 * HEAD_MSB4_PACK_ROW_BYTES) } else { head_msb }
+    let stats_ref = if is_packed_v2 { head_msb.slice(n_u64 * HEAD_MSB4_PACK_ROW_BYTES, n_u64 * HEAD_MSB4_STATS_ROW_BYTES) } else { lm_head.s }
+    let w_stride = if is_packed_v2 { 288u32 } else { lm_head.k / 8u32 }
+    (w_ref, stats_ref, w_stride, is_v2_all_safe)
+}
+
+/// Fused **Shared-Head `M=8` DF2 + `MTP_d1` Projection**:
+/// Runs ONE `dflash2_msb4_subset_proj_m8` over `x_joint[0 .. m_df2 + b_mtp)` (`<= 8` rows, e.g.
+/// `6 DF2 + 2 MTP_d1 = 8`) concurrently with `hidden_proj` on `x_joint[0 .. m_df2)`, so `MTP_d1`
+/// scans the full `49,152 + spec276` vocab at **0.00 MB extra `lm_head` weight reads**!
+/// Then runs `top16_from_logits` (`DF2`) || `top16_z_from_logits` (`MTP_d1` + exact full-subset Z),
+/// `stage2` (`DF2`), and `dflash2_mtp_union_q6_stage2` (`MTP Top-16 U DF2_d1 Top-16 U S_dyn` exact Q6,
+/// calibrated Top-24 + `out_top1` for 0-sync GPU Step-2 chaining).
+priv fn df2_encode_lm_head_shared_mtp(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    x_joint: qwen4_metal.BufferRef, lm_head: QLinearWeights, head_msb: qwen4_metal.BufferRef,
+    m_df2: u32, b_mtp: u32, edges: u32,
+    hp_w: QLinearWeights, hp_out: qwen4_metal.BufferRef,
+    subset_prefix: u32, subset_tail_start: u32, dyn_ids_opt: Option<[i32]>,
+    mtp_out_ids: qwen4_metal.BufferRef, mtp_out_probs: qwen4_metal.BufferRef, mtp_out_top1: qwen4_metal.BufferRef,
+) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let m_tot = m_df2 + b_mtp
+    if m_df2 == 0u32 || b_mtp == 0u32 || m_tot > 16u32 {
+        fail ModelError.InvalidInput { msg: "df2_encode_lm_head_shared_mtp invalid rows m_df2=$m_df2 b_mtp=$b_mtp" }
+    }
+    let (w_ref, stats_ref, w_stride, is_v2_all_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
+    let use_subset = subset_prefix > 0u32 && subset_tail_start > subset_prefix && subset_tail_start < lm_head.n
+    let active_n = if use_subset { subset_prefix + (lm_head.n - subset_tail_start) } else { lm_head.n }
+    let nb = 32u32
+    let n_dyn: u32 = match dyn_ids_opt {
+        .Some(dids) => if dids.len() > DFLASH2_DYN_CAP { DFLASH2_DYN_CAP.to_u32() } else { dids.len().to_u32() },
+        .None => 0u32,
+    }
+    let df2_out_ids = df2_alloc(mut scratch, m_df2.to_u64() * 16u64 * 4u64)?
+    let df2_out_vals = df2_alloc(mut scratch, m_df2.to_u64() * 16u64 * 4u64)?
+    let tmp_mark = scratch.offset
+    let logits_bytes = m_tot.to_u64() * active_n.to_u64() * 2u64
+    let logits_buf = df2_alloc(mut scratch, logits_bytes)?
+    let p_df2_vals = df2_alloc(mut scratch, m_df2.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_df2_ids = df2_alloc(mut scratch, m_df2.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_mtp_vals = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_mtp_ids = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_mtp_z = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 2u64 * 4u64)?
+    let dyn_ref = p_df2_ids
+    if n_dyn > 0u32 && dyn_ids_opt is .Some(dids) {
+        let nb_d = n_dyn.to_u64() * 4u64
+        let raw_d: [u8; 256] = [0u8; 256]
+        for di in 0u64..n_dyn.to_u64() { put_u32_le(mut raw_d, di * 4u64, dids[di].to_u32()) }
+        let db = df2_alloc(mut scratch, nb_d)?
+        try { scratch.buf.write_u8_slice(db.offset, raw_d[0u64..nb_d])? } catch { err => fail ModelError.Metal { err } }
+        dyn_ref = db
+    }
+    let use_pure_v2_m8 = m_tot <= 8u32 && is_v2_all_safe
+    let proj_k = if use_pure_v2_m8 { "dflash2_msb4_subset_proj_m8" }
+        else if m_tot <= 8u32 { "dflash2_msb4_subset_proj_legacy_m8" }
+        else { "dflash2_msb4_subset_proj_m16" }
+    let p_proj = params_32([m_tot, lm_head.n, lm_head.k, w_stride, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+    let p_fl_df2 = params_32([m_df2, lm_head.n, active_n, w_stride, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+    let p_fl_mtp = params_32([b_mtp, lm_head.n, active_n, m_df2, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+    let p_s2_df2 = params_32([m_df2, lm_head.n, lm_head.k, lm_head.w_stride(), lm_head.g_stride(), nb, n_dyn, 0u32])
+    let p_s2_mtp = df2_params_48([b_mtp, lm_head.n, lm_head.k, lm_head.w_stride(), lm_head.g_stride(), nb, n_dyn, edges * 16u32, 0u32, 16u32, 0u32, 0u32])
+    let gx_proj = ceil_div_u64(active_n.to_u64(), 64u64)
+    let x_df2 = x_joint.slice(0u64, m_df2.to_u64() * lm_head.k.to_u64() * 2u64)
+    let x_mtp = x_joint.slice(m_df2.to_u64() * lm_head.k.to_u64() * 2u64, b_mtp.to_u64() * lm_head.k.to_u64() * 2u64)
+
+    let enc_res: Result<(), qwen4_metal.MetalError> = try {
+        cmd.begin_concurrent_group()?
+        encode_qlinear(mut cmd, ctx, hp_w, x_df2, hp_out, m_df2)?
+        if use_pure_v2_m8 {
+            dispatch_k(mut cmd, ctx, proj_k, [x_joint, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        } else {
+            dispatch_k(mut cmd, ctx, proj_k, [x_joint, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        }
+        cmd.end_concurrent_group()
+
+        cmd.begin_concurrent_group()?
+        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_from_logits", [logits_buf, p_df2_vals, p_df2_ids], p_fl_df2,
+            ceil_div_u64(nb.to_u64(), 4u64), m_df2.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits", [logits_buf, p_mtp_vals, p_mtp_ids, p_mtp_z], p_fl_mtp,
+            ceil_div_u64(nb.to_u64(), 4u64), b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+        cmd.end_concurrent_group()
+
+        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_stage2",
+            [p_df2_vals, p_df2_ids, df2_out_ids, df2_out_vals, x_df2, lm_head.w, lm_head.s, lm_head.b, dyn_ref], p_s2_df2,
+            1u64, m_df2.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+        dispatch_k(mut cmd, ctx, "dflash2_mtp_union_q6_stage2",
+            [p_mtp_vals, p_mtp_ids, p_mtp_z, df2_out_ids, dyn_ref, x_mtp, lm_head.w, lm_head.s, lm_head.b, mtp_out_ids, mtp_out_probs, mtp_out_top1], p_s2_mtp,
+            1u64, b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+    }
+    scratch.offset = tmp_mark
+    if enc_res is .Err(err) { fail ModelError.Metal { err } }
+    (df2_out_ids, df2_out_vals)
+}
+
+/// Standalone `MTP` Calibrated Z-Union Head (`d2` or `d3`): runs `dflash2_msb4_subset_proj_m8` over
+/// `subset_prefix + spec276` + `top16_z_from_logits` + `dflash2_mtp_union_q6_stage2` (deduping with
+/// DF2's `extra_ids` at `extra_off` + `S_dyn`), emitting calibrated Top-24 `(out_ids, out_probs)` + `out_top1`.
+pub fn df2_encode_mtp_union_head(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    x_mtp: qwen4_metal.BufferRef, lm_head: QLinearWeights, head_msb: qwen4_metal.BufferRef,
+    b_mtp: u32, subset_prefix: u32, subset_tail_start: u32,
+    extra_ids_opt: Option<qwen4_metal.BufferRef>, extra_stride: u32, extra_off: u32, n_extra: u32,
+    dyn_ids_opt: Option<[i32]>,
+    out_ids: qwen4_metal.BufferRef, out_probs: qwen4_metal.BufferRef, out_top1: qwen4_metal.BufferRef,
+) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    if b_mtp == 0u32 || b_mtp > 8u32 {
+        fail ModelError.InvalidInput { msg: "df2_encode_mtp_union_head invalid b_mtp=$b_mtp" }
+    }
+    let (w_ref, stats_ref, w_stride, is_v2_all_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
+    let use_subset = subset_prefix > 0u32 && subset_tail_start > subset_prefix && subset_tail_start < lm_head.n
+    let active_n = if use_subset { subset_prefix + (lm_head.n - subset_tail_start) } else { lm_head.n }
+    let nb = 32u32
+    let n_dyn: u32 = match dyn_ids_opt {
+        .Some(dids) => if dids.len() > DFLASH2_DYN_CAP { DFLASH2_DYN_CAP.to_u32() } else { dids.len().to_u32() },
+        .None => 0u32,
+    }
+    let tmp_mark = scratch.offset
+    let logits_buf = df2_alloc(mut scratch, b_mtp.to_u64() * active_n.to_u64() * 2u64)?
+    let p_vals = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_ids = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+    let p_z = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 2u64 * 4u64)?
+    let dyn_ref = p_ids
+    if n_dyn > 0u32 && dyn_ids_opt is .Some(dids) {
+        let nb_d = n_dyn.to_u64() * 4u64
+        let raw_d: [u8; 256] = [0u8; 256]
+        for di in 0u64..n_dyn.to_u64() { put_u32_le(mut raw_d, di * 4u64, dids[di].to_u32()) }
+        let db = df2_alloc(mut scratch, nb_d)?
+        try { scratch.buf.write_u8_slice(db.offset, raw_d[0u64..nb_d])? } catch { err => fail ModelError.Metal { err } }
+        dyn_ref = db
+    }
+    let (ext_ref, eff_n_ext) = match extra_ids_opt { .Some(eb) => (eb, n_extra), .None => (p_ids, 0u32) }
+    let proj_k = if is_v2_all_safe { "dflash2_msb4_subset_proj_m8" } else { "dflash2_msb4_subset_proj_legacy_m8" }
+    let p_proj = params_32([b_mtp, lm_head.n, lm_head.k, w_stride, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+    let p_fl = params_32([b_mtp, lm_head.n, active_n, 0u32, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+    let p_s2 = df2_params_48([b_mtp, lm_head.n, lm_head.k, lm_head.w_stride(), lm_head.g_stride(), nb, n_dyn, extra_stride, extra_off, eff_n_ext, 0u32, 0u32])
+    let gx_proj = ceil_div_u64(active_n.to_u64(), 64u64)
+
+    let enc_res: Result<(), qwen4_metal.MetalError> = try {
+        if is_v2_all_safe {
+            dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        } else {
+            dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        }
+        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits", [logits_buf, p_vals, p_ids, p_z], p_fl,
+            ceil_div_u64(nb.to_u64(), 4u64), b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+        dispatch_k(mut cmd, ctx, "dflash2_mtp_union_q6_stage2",
+            [p_vals, p_ids, p_z, ext_ref, dyn_ref, x_mtp, lm_head.w, lm_head.s, lm_head.b, out_ids, out_probs, out_top1], p_s2,
+            1u64, b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+    }
+    scratch.offset = tmp_mark
+    if enc_res is .Err(err) { fail ModelError.Metal { err } }
+}
+
 // ============================================================================
 // High-Level `DFlash2Model` API (Single-CB Body + CPU Selector Walk)
 // ============================================================================
@@ -1793,7 +1969,7 @@ priv fn df2_encode_body_layers(
     kvs_all: [DFlash2KvCache], np_u64: u64, anchors: [i32], block_size: u32,
     taps_buf_opt: Option<qwen4_metal.BufferRef> = .None,
     tap_row_offs: [u32] = [], start_positions: [u32] = [], keep_lens: [u32] = [],
-    active_keeps: u32 = 0u32, total_keep: u32 = 0u32,
+    active_keeps: u32 = 0u32, total_keep: u32 = 0u32, extra_tail_rows: u32 = 0u32,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
 {
@@ -1835,7 +2011,7 @@ priv fn df2_encode_body_layers(
 
     let tok_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
     let pos_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
-    let h_prop = df2_alloc(mut scratch, m_prop.to_u64() * h.to_u64() * 2u64)?
+    let h_prop = df2_alloc(mut scratch, (m_prop + extra_tail_rows).to_u64() * h.to_u64() * 2u64)?
     let hp_buf = df2_alloc(mut scratch, m_prop.to_u64() * cfg.selector_rank.to_u64() * 2u64)?
     let layer_mark = scratch.offset
 
@@ -2696,16 +2872,26 @@ priv fn df2_score_row_tree(
     for ki in 0u64..k_u64 { out_probs[ki] = if denom > 0.0f64 { (exps[ki] / denom).to_f32() } else { 0.0f32 } }
 }
 
-/// Optional native `MTP_1207` Q6 Top-16 rescore outputs for `edge 0` (`d1`) and optionally
-/// chained `edge 1` (`d2 | d1a`), blended in normalized log-probability space inside
-/// `build_joint_sequoia_trees_cpu` (scale-invariant, zero temperature drift).
+/// Optional native `MTP_1207` Q6 rescore / shortlist-union outputs for `edge 0` (`d1`) and
+/// optionally chained `edge 1` (`d2 | d1a`) and `edge 2` (`d3 | d1a, d2a`), blended
+/// with DFlash 2 inside `build_joint_sequoia_trees_cpu`.
 pub struct Df2MtpRescoreData {
     pub d1_ids: Vec<i32> = [],
     pub d1_vals: Vec<f32> = [],
+    pub d1_stride: u64 = 16u64,
+    pub d1_is_prob: bool = false,
     pub d2_ids: Vec<i32> = [],
     pub d2_vals: Vec<f32> = [],
+    pub d2_stride: u64 = 16u64,
+    pub d2_is_prob: bool = false,
+    pub d3_ids: Vec<i32> = [],
+    pub d3_vals: Vec<f32> = [],
+    pub d3_stride: u64 = 16u64,
+    pub d3_is_prob: bool = false,
     pub alpha_d1: f32 = 0.80f32,
     pub alpha_d2: f32 = 0.70f32,
+    pub alpha_d3: f32 = 0.65f32,
+    pub use_linear_blend: bool = false,
 }
 
 /// Scale-invariant log-linear fusion of DFlash 2 `CandidateSelector` softmax probabilities with
@@ -2761,10 +2947,101 @@ pub fn df2_blend_mtp_probs(
     }
 }
 
+/// Blends DFlash 2's 16 `CandidateSelector` probabilities with `MTP_1207` shortlist-union
+/// calibrated probabilities (`<= 24` candidates, `sum <= 1.0` against full `Z_shortlist`),
+/// emitting up to 24 deduplicated `(out_ids, out_probs)` preserving total probability mass.
+pub fn df2_blend_mtp_union_probs(
+    df2_cids: [i32], df2_probs: [f32], mtp_ids: [i32], mtp_probs: [f32],
+    alpha: f32, df2_recall: f32, use_linear: bool,
+    mut out_ids: [i32], mut out_probs: [f32],
+) -> u64 {
+    let a = if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
+    let m_len = if mtp_ids.len() < mtp_probs.len() { mtp_ids.len() } else { mtp_probs.len() }
+    let cap = if out_ids.len() < out_probs.len() { out_ids.len() } else { out_probs.len() }
+    if cap == 0u64 { return 0u64 }
+    let n_u = 0u64
+    let m_mass = 0.0f32
+    let p_m_arr: [f32; 24] = [0.0f32; 24]
+    let p_d_arr: [f32; 24] = [0.0f32; 24]
+    let in_d_arr: [bool; 24] = [false; 24]
+    let max_cap = if cap > 24u64 { 24u64 } else { cap }
+    for j in 0u64..m_len {
+        if n_u >= max_cap { break }
+        let tid = mtp_ids[j]
+        if tid < 0i32 { continue }
+        let dup = false
+        for u in 0u64..n_u { if out_ids[u] == tid { dup = true; break } }
+        if dup { continue }
+        let pm = if !mtp_probs[j].is_nan() && mtp_probs[j] > 0.0f32 { mtp_probs[j] } else { 0.0f32 }
+        out_ids[n_u] = tid
+        p_m_arr[n_u] = pm
+        m_mass += pm
+        for k in 0u64..16u64 {
+            if k < df2_cids.len() && k < df2_probs.len() && df2_cids[k] == tid {
+                p_d_arr[n_u] = if !df2_probs[k].is_nan() && df2_probs[k] > 0.0f32 { df2_probs[k] } else { 0.0f32 }
+                in_d_arr[n_u] = true
+                break
+            }
+        }
+        n_u += 1u64
+    }
+    for k in 0u64..16u64 {
+        if n_u >= max_cap || k >= df2_cids.len() || k >= df2_probs.len() { break }
+        let tid = df2_cids[k]
+        if tid < 0i32 { continue }
+        let dup = false
+        for u in 0u64..n_u { if out_ids[u] == tid { dup = true; break } }
+        if dup { continue }
+        out_ids[n_u] = tid
+        p_m_arr[n_u] = 0.0f32
+        p_d_arr[n_u] = if !df2_probs[k].is_nan() && df2_probs[k] > 0.0f32 { df2_probs[k] } else { 0.0f32 }
+        in_d_arr[n_u] = true
+        n_u += 1u64
+    }
+    if n_u == 0u64 { return 0u64 }
+    let d_rec = if df2_recall > 0.05f32 && df2_recall <= 1.0f32 { df2_recall } else { 0.94f32 }
+    if use_linear || a >= 0.9999f32 {
+        for u in 0u64..n_u {
+            let pd = if in_d_arr[u] { d_rec * p_d_arr[u] } else { 0.0f32 }
+            out_probs[u] = (1.0f32 - a) * pd + a * p_m_arr[u]
+        }
+        return n_u
+    }
+    let m_clamped = if m_mass > 1.0f32 { 1.0f32 } else { m_mass }
+    let target_mass = (1.0f32 - a) * d_rec + a * m_clamped
+    let eff_mass = if target_mass < 0.05f32 { 0.05f32 } else if target_mass > 1.0f32 { 1.0f32 } else { target_mass }
+    let lf: [f32; 24] = [-1.0e30f32; 24]
+    let max_lf = -1.0e30f32
+    let pd_floor = (1.0f32 - d_rec) / 16.0f32
+    let eff_pd_floor = if pd_floor > 1.0e-4f32 { pd_floor } else { 1.0e-4f32 }
+    for u in 0u64..n_u {
+        let pd = if in_d_arr[u] {
+            let v = d_rec * p_d_arr[u]
+            if v > 1.0e-6f32 { v } else { 1.0e-6f32 }
+        } else { eff_pd_floor }
+        let pm = if p_m_arr[u] > 1.0e-6f32 { p_m_arr[u] } else { 1.0e-6f32 }
+        let val = (1.0f32 - a) * std.f32.ln(pd) + a * std.f32.ln(pm)
+        if !val.is_nan() { lf[u] = val; if val > max_lf { max_lf = val } }
+    }
+    let exps: [f64; 24] = [0.0f64; 24]
+    let esum = 0.0f64
+    for u in 0u64..n_u {
+        if lf[u] > -1.0e20f32 {
+            let e = std.f64.exp((lf[u] - max_lf).to_f64())
+            exps[u] = e; esum += e
+        }
+    }
+    for u in 0u64..n_u {
+        out_probs[u] = if esum > 0.0f64 { (exps[u] / esum).to_f32() * eff_mass } else { 0.0f32 }
+    }
+    n_u
+}
+
 /// Builds a **Joint Cross-Sequence Sequoia Optimal Probability Tree** (`sum_b N_b == total_budget`,
 /// `1 <= N_b <= max_per_lane <= 8`) across `B <= 4` lanes directly from DFlash 2's Top-16 logits
 /// and `CandidateSelector` hidden projections, with calibrated depth scales, optional per-lane
-/// straggler lag bias `lane_weights`, and optional `MTP_1207` Top-16 rescoring (`d1` / `d2|d1a`).
+/// straggler lag bias `lane_weights`, optional `MTP_1207` rescoring / shortlist-union (`d1`, `d2|d1a`, `d2|d1b`),
+/// and optional live measured bottleneck stage latencies `stage_ms_opt` (`M = 0..8`).
 /// When `min_auto_budget > 0`, chooses dynamic `M` in `max(batch, min_auto_budget)..=total_budget`
 /// maximizing `(sum w_i * E[emit_i]) / T_stage(M)`. Returns DFS-preordered `SpecTreeLane`s!
 pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
@@ -2772,6 +3049,7 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
     lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
     mtp_rescore_opt: Option<Df2MtpRescoreData> = .None,
+    stage_ms_opt: Option<[f32; 9]> = .None,
 ) -> Vec<SpecTreeLane> needs { std.Unsafe } fails { ModelError } {
     let b_u64 = batch.to_u64(); let e_u64 = edges.to_u64()
     if b_u64 == 0u64 || b_u64 > 4u64 || e_u64 == 0u64 || e_u64 > 7u64 {
@@ -2782,8 +3060,11 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     let drafts_to_add = (tot_m - batch).to_u64()
     // Empirical LOPO-calibrated depth decay factors (eight_prompts 8x256 real 40L)
     let dscale: [f32; 7] = [0.99f32, 0.85f32, 0.80f32, 0.78f32, 0.77f32, 0.77f32, 0.78f32]
-    // Calibrated 7-core M1 12L stage latency curve (M = 0..8, ms) for adaptive budget selection
-    let stage_ms: [f32; 9] = [13.96f32, 13.96f32, 17.32f32, 20.61f32, 24.22f32, 26.26f32, 28.69f32, 30.67f32, 33.08f32]
+    // Post-OXIL 7-core M1 12L stage latency curve (M = 0..8, ms), overridden live via stage_ms_opt.
+    let stage_ms: [f32; 9] = match stage_ms_opt {
+        .Some(s) => s,
+        .None => [12.8f32, 12.8f32, 16.0f32, 19.2f32, 22.5f32, 23.8f32, 25.2f32, 26.7f32, 28.5f32],
+    }
     let cfg = m.weights.config
 
     // Per-lane raw node lists (root 0 = anchor), plus frontier items: (w_prob, raw_prob, lane, depth, tok_id, parent_node)
@@ -2805,26 +3086,47 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     let f_tid: Vec<i32> = []; let f_par: Vec<i8> = []
     let f_used: Vec<bool> = []
     let row_p: [f32; 16] = [0.0f32; 16]
+    let u_ids: [i32; 24] = [-1i32; 24]
+    let u_probs: [f32; 24] = [0.0f32; 24]
 
     // Seed frontier with edge 0 (depth 1) from each lane's anchor!
     let mtp_d1a: [i32; 4] = [-1i32; 4]
+    let mtp_d2a: [i32; 4] = [-1i32; 4]
     for bi in 0u64..b_u64 {
         let row0 = bi * e_u64
         df2_score_row_tree(
             m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
             cfg.vocab_size, anchors[bi], cand_ids, unary_vals, hp_bf16, row0, pair_w, mut row_p,
         )
-        if mtp_rescore_opt is .Some(mr) && mr.d1_ids.len() >= (bi + 1u64) * 16u64 && mr.d1_vals.len() >= (bi + 1u64) * 16u64 {
-            let moff = bi * 16u64
+        let n_cand = 16u64
+        let eff_ds0 = dscale[0u64]
+        for ki in 0u64..16u64 { u_ids[ki] = cand_ids[row0 * 16u64 + ki]; u_probs[ki] = row_p[ki] }
+        if mtp_rescore_opt is .Some(mr) && mr.d1_stride >= 2u64
+            && mr.d1_ids.len() >= (bi + 1u64) * mr.d1_stride && mr.d1_vals.len() >= (bi + 1u64) * mr.d1_stride
+        {
+            let moff = bi * mr.d1_stride
             mtp_d1a[bi] = mr.d1_ids[moff]
-            df2_blend_mtp_probs(
-                cand_ids[(row0 * 16u64)..((row0 + 1u64) * 16u64)], mut row_p,
-                mr.d1_ids.view_of()[moff..(moff + 16u64)], mr.d1_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d1,
-            )
+            if mr.d2_stride >= 2u64 && mr.d2_ids.len() >= (bi + 1u64) * mr.d2_stride {
+                mtp_d2a[bi] = mr.d2_ids[bi * mr.d2_stride]
+            }
+            if mr.d1_is_prob {
+                n_cand = df2_blend_mtp_union_probs(
+                    cand_ids[(row0 * 16u64)..((row0 + 1u64) * 16u64)], row_p,
+                    mr.d1_ids.view_of()[moff..(moff + mr.d1_stride)], mr.d1_vals.view_of()[moff..(moff + mr.d1_stride)],
+                    mr.alpha_d1, 0.942f32, mr.use_linear_blend, mut u_ids, mut u_probs,
+                )
+                eff_ds0 = 0.96f32
+            } else if mr.d1_stride >= 16u64 {
+                df2_blend_mtp_probs(
+                    cand_ids[(row0 * 16u64)..((row0 + 1u64) * 16u64)], mut row_p,
+                    mr.d1_ids.view_of()[moff..(moff + 16u64)], mr.d1_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d1,
+                )
+                for ki in 0u64..16u64 { u_probs[ki] = row_p[ki] }
+            }
         }
-        for ki in 0u64..16u64 {
-            let tid = cand_ids[row0 * 16u64 + ki]
-            let pr = row_p[ki] * dscale[0u64]
+        for ki in 0u64..n_cand {
+            let tid = u_ids[ki]
+            let pr = u_probs[ki] * eff_ds0
             if tid < 0i32 || pr <= 1.0e-5f32 { continue }
             let dup = false
             for fi in 0u64..f_tid.len() {
@@ -2863,20 +3165,54 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
                 m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
                 cfg.vocab_size, tid, cand_ids, unary_vals, hp_bf16, row_e, pair_w, mut row_p,
             )
+            let n_cand = 16u64
             let eff_ds = dscale[dep]
-            if dep == 1u64 && tid == mtp_d1a[ln] && mtp_rescore_opt is .Some(mr)
-                && mr.d2_ids.len() >= (ln + 1u64) * 16u64 && mr.d2_vals.len() >= (ln + 1u64) * 16u64
+            for ki in 0u64..16u64 { u_ids[ki] = cand_ids[row_e * 16u64 + ki]; u_probs[ki] = row_p[ki] }
+            if dep == 1u64 && tid == mtp_d1a[ln] && mtp_rescore_opt is .Some(mr) && mr.d2_stride >= 2u64 {
+                let moff = ln * mr.d2_stride
+                if mr.d2_ids.len() >= moff + mr.d2_stride && mr.d2_vals.len() >= moff + mr.d2_stride {
+                    if mr.d2_is_prob {
+                        n_cand = df2_blend_mtp_union_probs(
+                            cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], row_p,
+                            mr.d2_ids.view_of()[moff..(moff + mr.d2_stride)], mr.d2_vals.view_of()[moff..(moff + mr.d2_stride)],
+                            mr.alpha_d2, 0.790f32, mr.use_linear_blend, mut u_ids, mut u_probs,
+                        )
+                        eff_ds = 0.94f32
+                    } else if mr.d2_stride >= 16u64 {
+                        df2_blend_mtp_probs(
+                            cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], mut row_p,
+                            mr.d2_ids.view_of()[moff..(moff + 16u64)], mr.d2_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d2,
+                        )
+                        for ki in 0u64..16u64 { u_probs[ki] = row_p[ki] }
+                        eff_ds = 0.95f32
+                    }
+                }
+            } else if dep == 2u64 && tid == mtp_d2a[ln] && f_par[best_i] >= 0i8
+                && lane_toks[ln][f_par[best_i].to_u64()] == mtp_d1a[ln]
+                && mtp_rescore_opt is .Some(mr) && mr.d3_stride >= 2u64
             {
-                let moff = ln * 16u64
-                df2_blend_mtp_probs(
-                    cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], mut row_p,
-                    mr.d2_ids.view_of()[moff..(moff + 16u64)], mr.d2_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d2,
-                )
-                eff_ds = 0.95f32
+                let moff = ln * mr.d3_stride
+                if mr.d3_ids.len() >= moff + mr.d3_stride && mr.d3_vals.len() >= moff + mr.d3_stride {
+                    if mr.d3_is_prob {
+                        n_cand = df2_blend_mtp_union_probs(
+                            cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], row_p,
+                            mr.d3_ids.view_of()[moff..(moff + mr.d3_stride)], mr.d3_vals.view_of()[moff..(moff + mr.d3_stride)],
+                            mr.alpha_d3, 0.682f32, mr.use_linear_blend, mut u_ids, mut u_probs,
+                        )
+                        eff_ds = 0.92f32
+                    } else if mr.d3_stride >= 16u64 {
+                        df2_blend_mtp_probs(
+                            cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], mut row_p,
+                            mr.d3_ids.view_of()[moff..(moff + 16u64)], mr.d3_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d3,
+                        )
+                        for ki in 0u64..16u64 { u_probs[ki] = row_p[ki] }
+                        eff_ds = 0.90f32
+                    }
+                }
             }
-            for ki in 0u64..16u64 {
-                let ctid = cand_ids[row_e * 16u64 + ki]
-                let cpr = pr * row_p[ki] * eff_ds
+            for ki in 0u64..n_cand {
+                let ctid = u_ids[ki]
+                let cpr = pr * u_probs[ki] * eff_ds
                 if ctid < 0i32 || cpr <= 1.0e-5f32 { continue }
                 let dup = false
                 for fi in 0u64..f_tid.len() {
@@ -2931,6 +3267,7 @@ pub fn DFlash2Model.run_joint_sequoia_trees_from_top16(
     st: Df2SplitBodyState, merged_ids: [i32], merged_vals: [f32],
     total_budget: u32, max_per_lane: u32 = 8u32,
     lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
+    stage_ms_opt: Option<[f32; 9]> = .None,
 ) -> Vec<SpecTreeLane> needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let cfg = m.weights.config
     let n_hp = st.m_prop.to_u64() * cfg.selector_rank.to_u64()
@@ -2938,7 +3275,7 @@ pub fn DFlash2Model.run_joint_sequoia_trees_from_top16(
     try { scratch.buf.read_u16_slice(st.hp_off, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
     m.build_joint_sequoia_trees_cpu(
         st.anchors.view_of(), merged_ids, merged_vals, hp_u16.view_of(),
-        st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget,
+        st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .None, stage_ms_opt,
     )?
 }
 
@@ -2952,6 +3289,7 @@ pub fn DFlash2Model.commit_and_propose_joint_tree(
     tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32], anchors: [i32],
     block_size: u32, total_budget: u32, max_per_lane: u32 = 8u32,
     lane_weights: [f32] = [], pair_w: f32 = 0.75f32, use_msb4: bool = true, min_auto_budget: u32 = 0u32,
+    stage_ms_opt: Option<[f32; 9]> = .None,
 ) -> (Vec<SpecTreeLane>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let b_u64 = kvs.len()
     let np_u64 = anchors.len()
@@ -3017,7 +3355,7 @@ pub fn DFlash2Model.commit_and_propose_joint_tree(
     } catch { err => fail ModelError.Metal { err } }
     let lanes = m.build_joint_sequoia_trees_cpu(
         anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(),
-        np_u64.to_u32(), edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget,
+        np_u64.to_u32(), edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .None, stage_ms_opt,
     )?
     (move lanes, gpu_ms)
 }
@@ -3973,4 +4311,142 @@ test "df2_blend_mtp_probs scale-invariant log-linear fusion and edge-case safety
     let p_bad = base_p
     df2_blend_mtp_probs(cids, mut p_bad, bad_ids, mtp_vals, 0.80f32)
     assert p_bad[0u64] == 0.70f32 && p_bad[1u64] == 0.20f32
+}
+
+test "df2_blend_mtp_union_probs calibrated Z-union, DF2-miss rescue, dedup, and linear/log-linear parity" {
+    let df2_ids: [i32; 16] = [10i32, 20i32, 30i32, 40i32, 50i32, 60i32, 70i32, 80i32, 90i32, 100i32, 110i32, 120i32, 130i32, 140i32, 150i32, 160i32]
+    let df2_ps: [f32; 16] = [0.60f32, 0.25f32, 0.10f32, 0.05f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // Token 777 is OUTSIDE DF2 Top-16 with high MTP calibrated probability 0.82 (classic DF2 Top-16 miss rescue!)
+    let mtp_ids: [i32; 6] = [777i32, 20i32, 10i32, 777i32, -1i32, 888i32]
+    let mtp_ps: [f32; 6] = [0.82f32, 0.10f32, 0.04f32, 0.50f32, 0.99f32, 0.02f32]
+    let o_ids: [i32; 24] = [-1i32; 24]
+    let o_ps: [f32; 24] = [0.0f32; 24]
+
+    // 1) Log-linear Bayesian Product-of-Experts (alpha=0.80): 777 must rescue Top-1 cleanly, deduped, sum <= 1.0
+    let n_u = df2_blend_mtp_union_probs(df2_ids, df2_ps, mtp_ids, mtp_ps, 0.80f32, 0.942f32, false, mut o_ids, mut o_ps)
+    assert n_u == 18u64 && o_ids[0u64] == 777i32 && o_ps[0u64] > o_ps[1u64] && o_ps[0u64] > o_ps[2u64]
+    let sum_p = 0.0f32; let cnt777 = 0u32
+    for i in 0u64..n_u {
+        sum_p += o_ps[i]
+        if o_ids[i] == 777i32 { cnt777 += 1u32 }
+        for j in 0u64..i { assert o_ids[i] != o_ids[j] }
+    }
+    assert cnt777 == 1u32 && sum_p > 0.90f32 && sum_p <= 1.001f32
+
+    // 2) alpha=1.0 -> pure MTP calibrated probs (exact identity for MTP ids, 0.0 for DF2-only ids)
+    let o_ids1: [i32; 24] = [-1i32; 24]; let o_ps1: [f32; 24] = [0.0f32; 24]
+    let n1 = df2_blend_mtp_union_probs(df2_ids, df2_ps, mtp_ids, mtp_ps, 1.0f32, 0.942f32, false, mut o_ids1, mut o_ps1)
+    assert n1 == 18u64 && abs_f32(o_ps1[0u64] - 0.82f32) < 1.0e-5f32 && abs_f32(o_ps1[1u64] - 0.10f32) < 1.0e-5f32 && o_ps1[4u64] == 0.0f32
+
+    // 3) Linear mixture preserves exact convex combination (1-a)*d_rec*p_d + a*p_m
+    let o_ids_l: [i32; 24] = [-1i32; 24]; let o_ps_l: [f32; 24] = [0.0f32; 24]
+    let nl = df2_blend_mtp_union_probs(df2_ids, df2_ps, mtp_ids, mtp_ps, 0.80f32, 0.942f32, true, mut o_ids_l, mut o_ps_l)
+    assert nl == 18u64 && abs_f32(o_ps_l[0u64] - 0.80f32 * 0.82f32) < 1.0e-5f32
+    assert abs_f32(o_ps_l[1u64] - (0.20f32 * 0.942f32 * 0.25f32 + 0.80f32 * 0.10f32)) < 1.0e-5f32
+}
+
+test "live metal GPU: dflash2_lm_head_top16_z_from_logits + dflash2_mtp_union_q6_stage2 calibrated Z & Top-24 parity" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        ctx.load_shader_dir(
+            model_test_shader_dir("dflash2.metal"),
+            ["dflash2.metal"],
+            [dflash2_kernel_names()],
+        )?
+        assert ctx.pso_max_threads("dflash2_lm_head_top16_z_from_logits")? == 1024u64
+        assert ctx.pso_max_threads("dflash2_mtp_union_q6_stage2")? == 1024u64
+
+        // Synthetic vocab=64, subset_prefix=32, subset_tail_start=48 -> active_n=48 (ids 0..31 and 48..63),
+        // with high-value extra_id=40 (outside subset!) and dyn_id=45 (outside subset!) + duplicate id=3!
+        let (vocab, k_dim, m_df2, b_mtp) = (64u32, 128u32, 2u32, 2u32)
+        let (sub_pfx, sub_tail, active_n, nb) = (32u32, 48u32, 48u32, 32u32)
+        let (kw, kg) = ((k_dim / 16u32) * 3u32, k_dim / 64u32)
+        let logits_b = ctx.alloc_shared((m_df2 + b_mtp).to_u64() * active_n.to_u64() * 2u64)?
+        let p_vals = ctx.alloc_shared(b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+        let p_ids = ctx.alloc_shared(b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
+        let p_z = ctx.alloc_shared(b_mtp.to_u64() * nb.to_u64() * 2u64 * 4u64)?
+        let wq6 = ctx.alloc_shared(vocab.to_u64() * kw.to_u64() * 4u64)?
+        let sq6 = ctx.alloc_shared(vocab.to_u64() * kg.to_u64() * 2u64)?
+        let bq6 = ctx.alloc_shared(vocab.to_u64() * kg.to_u64() * 2u64)?
+        let x_mtp = ctx.alloc_shared(b_mtp.to_u64() * k_dim.to_u64() * 2u64)?
+        let ext_b = ctx.alloc_shared(b_mtp.to_u64() * 4u64 * 4u64)?
+        let dyn_b = ctx.alloc_shared(3u64 * 4u64)?
+        let out_ids = ctx.alloc_shared(b_mtp.to_u64() * DF2_MTP_UNION_TOP_K * 4u64)?
+        let out_probs = ctx.alloc_shared(b_mtp.to_u64() * DF2_MTP_UNION_TOP_K * 4u64)?
+        let out_top1 = ctx.alloc_shared(b_mtp.to_u64() * 4u64)?
+        defer {
+            logits_b.free(); p_vals.free(); p_ids.free(); p_z.free(); wq6.free(); sq6.free(); bq6.free()
+            x_mtp.free(); ext_b.free(); dyn_b.free(); out_ids.free(); out_probs.free(); out_top1.free()
+        }
+        wq6.zero_cpu()
+        sq6.write_u16_slice(0u64, Vec.filled<u16>(vocab.to_u64() * kg.to_u64(), 0u16).view_of())?
+        // Exact Q6 dot = sum_{g=0..1} 64 * bias[row, g] * 1.0 = 128 * b_val (for x = all 1.0).
+        let b_row = Vec.filled<f32>(vocab.to_u64(), 0.0f32)
+        let b_u16 = Vec.filled<u16>(vocab.to_u64() * kg.to_u64(), 0u16)
+        for v in 0u64..vocab.to_u64() {
+            let val: f32 = if v == 40u64 { 6.0f32 } else if v == 45u64 { 5.0f32 } else if v == 3u64 { 4.5f32 } else if v == 50u64 { 4.0f32 } else { (v % 11u64).to_f32() * 0.2f32 }
+            b_row[v] = val
+            let bv = f32_to_bf16_rne(val / 128.0f32)
+            for g in 0u64..kg.to_u64() { b_u16[v * kg.to_u64() + g] = bv }
+        }
+        bq6.write_u16_slice(0u64, b_u16.view_of())?
+        x_mtp.write_u16_slice(0u64, Vec.filled<u16>(b_mtp.to_u64() * k_dim.to_u64(), 0x3F80u16).view_of())?
+
+        // Fill logits rows 0..1 (DF2 dummy) and 2..3 (MTP rows, row_off=m_df2=2) with exact subset logits!
+        let lg_u16 = Vec.filled<u16>((m_df2 + b_mtp).to_u64() * active_n.to_u64(), 0u16)
+        for r in 0u64..b_mtp.to_u64() {
+            for ai in 0u64..active_n.to_u64() {
+                let vid = if ai < sub_pfx.to_u64() { ai } else { sub_tail.to_u64() + (ai - sub_pfx.to_u64()) }
+                lg_u16[(m_df2.to_u64() + r) * active_n.to_u64() + ai] = f32_to_bf16_rne(b_row[vid])
+            }
+        }
+        logits_b.write_u16_slice(0u64, lg_u16.view_of())?
+        // Lane 0 extra_ids includes 40 (highest overall!); Lane 1 extra_ids omits 40 -> 45 (from dyn!) wins Lane 1!
+        ext_b.write_i32_slice(0u64, [40i32, 3i32, 50i32, 2i32, 1i32, 3i32, 50i32, 2i32])?
+        dyn_b.write_i32_slice(0u64, [45i32, 3i32, 45i32])?
+
+        let cmd = ctx.begin_batch()?
+        dispatch_k(
+            mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits",
+            [logits_b.as_ref(), p_vals.as_ref(), p_ids.as_ref(), p_z.as_ref()],
+            params_32([b_mtp, vocab, active_n, m_df2, kg, nb, sub_pfx, sub_tail]),
+            ceil_div_u64(nb.to_u64(), 4u64), b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64,
+        )?
+        dispatch_k(
+            mut cmd, ctx, "dflash2_mtp_union_q6_stage2",
+            [p_vals.as_ref(), p_ids.as_ref(), p_z.as_ref(), ext_b.as_ref(), dyn_b.as_ref(), x_mtp.as_ref(), wq6.as_ref(), sq6.as_ref(), bq6.as_ref(), out_ids.as_ref(), out_probs.as_ref(), out_top1.as_ref()],
+            df2_params_48([b_mtp, vocab, k_dim, kw, kg, nb, 3u32, 4u32, 0u32, 4u32, 0u32, 0u32]),
+            1u64, b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64,
+        )?
+        let _ = cmd.commit_and_wait()?
+
+        let g_ids = Vec.filled<i32>(b_mtp.to_u64() * DF2_MTP_UNION_TOP_K, -1i32)
+        let g_ps = Vec.filled<f32>(b_mtp.to_u64() * DF2_MTP_UNION_TOP_K, 0.0f32)
+        let g_t1 = Vec.filled<i32>(b_mtp.to_u64(), -1i32)
+        out_ids.read_i32_slice(0u64, mut g_ids)?; out_probs.read_f32_slice(0u64, mut g_ps)?; out_top1.read_i32_slice(0u64, mut g_t1)?
+
+        // Lane 0: 40 (6.0) > 45 (5.0) > 3 (4.5) > 50 (4.0); Lane 1: 45 (5.0) > 3 (4.5) > 50 (4.0)!
+        assert g_t1[0u64] == 40i32 && g_ids[0u64] == 40i32 && g_ids[1u64] == 45i32 && g_ids[2u64] == 3i32 && g_ids[3u64] == 50i32
+        assert g_t1[1u64] == 45i32 && g_ids[24u64] == 45i32 && g_ids[25u64] == 3i32 && g_ids[26u64] == 50i32
+        for bi in 0u64..2u64 {
+            let psum = 0.0f32
+            for k in 0u64..DF2_MTP_UNION_TOP_K {
+                let id = g_ids[bi * DF2_MTP_UNION_TOP_K + k]; let pr = g_ps[bi * DF2_MTP_UNION_TOP_K + k]
+                assert !pr.is_nan() && pr >= 0.0f32 && pr <= 1.0001f32
+                if id >= 0i32 { psum += pr }
+                if k > 0u64 && id >= 0i32 { assert pr <= g_ps[bi * DF2_MTP_UNION_TOP_K + k - 1u64] + 1.0e-5f32 }
+                for j in 0u64..k { if id >= 0i32 { assert g_ids[bi * DF2_MTP_UNION_TOP_K + j] != id } }
+            }
+            assert psum > 0.70f32 && psum <= 1.0005f32
+        }
+        // Independent CPU softmax Z check on Lane 0 Top-1 (token 40: logit=6.0 over subset 48 + {40, 45})!
+        let z0 = 0.0f64
+        for ai in 0u64..active_n.to_u64() {
+            let vid = if ai < sub_pfx.to_u64() { ai } else { sub_tail.to_u64() + (ai - sub_pfx.to_u64()) }
+            z0 += std.f64.exp((128.0f32 * df2_bf16_to_f32(b_u16[vid * kg.to_u64()]) - 6.0f32).to_f64())
+        }
+        z0 += 1.0f64 + std.f64.exp((128.0f32 * df2_bf16_to_f32(b_u16[45u64 * kg.to_u64()]) - 6.0f32).to_f64())
+        let exp_p40 = (1.0f64 / z0).to_f32()
+        assert abs_f32(g_ps[0u64] - exp_p40) < 0.01f32
+    }
 }

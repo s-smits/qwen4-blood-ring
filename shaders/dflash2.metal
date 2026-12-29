@@ -2021,6 +2021,328 @@ kernel void dflash2_lm_head_top16_stage2(
 }
 
 // ============================================================================
+// 6b. Shared-Head DF2 + MTP_1207 Calibrated Z-Union Kernels (maxThr=1024)
+//     Piggybacks MTP d1 rows (6..7) inside DF2's M=8 MSB-4 lm_head tile at
+//     0.00 MB extra weight reads, then deduplicates MTP Top-16 U DF2 Top-16 U S_dyn,
+//     scores in exact FP32 Q6 across 4 SGs, normalizes against full-subset Z,
+//     and emits sorted Top-24 (out_ids, out_probs) + out_top1 for 0-sync GPU chain!
+// ============================================================================
+
+struct alignas(16) Df2MtpUnionParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t w_stride;
+    uint32_t g_stride;
+    uint32_t num_blocks;
+    uint32_t n_dyn;
+    uint32_t extra_stride;
+    uint32_t extra_off;
+    uint32_t n_extra;
+    uint32_t flags;
+    uint32_t _pad;
+};
+static_assert(sizeof(Df2MtpUnionParams) == 48u, "Df2MtpUnionParams must be 48 bytes");
+
+static inline void df2_z_accum_val(float v, thread float& bm, thread float& bl) {
+    if (!df2_not_nan(v)) return;
+    if (v > bm) {
+        bl = (bm > -INFINITY) ? (bl * metal::fast::exp(bm - v) + 1.0f) : 1.0f;
+        bm = v;
+    } else if (bm > -INFINITY) {
+        bl += metal::fast::exp(v - bm);
+    }
+}
+
+static inline void df2_z_accum_f4(float4 v, thread float& bm, thread float& bl) {
+    const float x0 = df2_not_nan(v.x) ? v.x : -INFINITY;
+    const float x1 = df2_not_nan(v.y) ? v.y : -INFINITY;
+    const float x2 = df2_not_nan(v.z) ? v.z : -INFINITY;
+    const float x3 = df2_not_nan(v.w) ? v.w : -INFINITY;
+    const float mx = max(max(x0, x1), max(x2, x3));
+    if (mx == -INFINITY) return;
+    if (mx > bm) {
+        bl = (bm > -INFINITY) ? (bl * metal::fast::exp(bm - mx)) : 0.0f;
+        bm = mx;
+    }
+    bl += ((x0 > -INFINITY) ? metal::fast::exp(x0 - bm) : 0.0f)
+        + ((x1 > -INFINITY) ? metal::fast::exp(x1 - bm) : 0.0f)
+        + ((x2 > -INFINITY) ? metal::fast::exp(x2 - bm) : 0.0f)
+        + ((x3 > -INFINITY) ? metal::fast::exp(x3 - bm) : 0.0f);
+}
+
+static inline void df2_reg_top24_insert(thread float& tv, thread int& ti, float v, int id, uint lane) {
+    const float prev_v = simd_shuffle_up(tv, 1u);
+    const int   prev_i = simd_shuffle_up(ti, 1u);
+    const bool  ge     = (lane < 24u) && (ti < 0 || v > tv || (v == tv && id < ti));
+    const uint  mask   = uint(simd_vote::vote_t(simd_ballot(ge)));
+    if (mask == 0u) return;
+    const uint pos = ctz(mask);
+    if (lane == pos) { tv = v; ti = id; }
+    else if (lane > pos && lane < 24u) { tv = prev_v; ti = prev_i; }
+}
+
+// Per-block Top-16 + exact full-subset online softmax partition `(m_blk, l_blk)` scan over
+// `logits[(row + p.w_stride) * active_n ..]` (`p.K = active_n`, `p.w_stride = row_off`).
+// Grid = (ceil(nb/4), M, 1), TG = (128, 1, 1), 0 TG SRAM -> maxThr=1024.
+kernel void dflash2_lm_head_top16_z_from_logits(
+    const device bfloat*     logits    [[buffer(0)]],
+    device float*            part_vals [[buffer(1)]],
+    device int*              part_ids  [[buffer(2)]],
+    device float*            part_z    [[buffer(3)]],
+    constant Df2Top16Params& p         [[buffer(4)]],
+    uint3 gid                          [[threadgroup_position_in_grid]],
+    uint  sg                           [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]]
+) {
+    const uint row = gid.y;
+    const uint blk = gid.x * 4u + sg;
+    if (row >= p.M || blk >= p.num_blocks) return;
+
+    const uint active_n = p.K;
+    const bool use_subset = (p.subset_prefix > 0u) && (p.subset_tail_start > p.subset_prefix) && (p.subset_tail_start < p.N);
+    const uint chunk = ((active_n + p.num_blocks - 1u) / p.num_blocks + 31u) & ~31u;
+    const uint c_beg = blk * chunk;
+    const uint c_end = min(active_n, c_beg + chunk);
+    const ulong zb = (ulong(row) * ulong(p.num_blocks) + ulong(blk)) * 2ul;
+    if (c_beg >= c_end) {
+        if (lane < 16u) {
+            const ulong dst = (ulong(row) * ulong(p.num_blocks) + ulong(blk)) * 16ul;
+            part_vals[dst + lane] = -INFINITY;
+            part_ids[dst + lane]  = -1;
+        }
+        if (lane == 0u) { part_z[zb] = -INFINITY; part_z[zb + 1u] = 0.0f; }
+        return;
+    }
+
+    const device bfloat* row_p = logits + ulong(row + p.w_stride) * ulong(active_n);
+    float tv = -INFINITY;
+    int   ti = -1;
+    float bm = -INFINITY;
+    float bl = 0.0f;
+    uint base = c_beg;
+    if ((ulong(row_p + base) & 15ul) == 0ul) {
+        for (; base + 256u <= c_end; base += 256u) {
+            const uint col0 = base + lane * 8u;
+            float4 lo, hi;
+            q4_ld_bf16x8(row_p + col0, lo, hi);
+            df2_z_accum_f4(lo, bm, bl);
+            df2_z_accum_f4(hi, bm, bl);
+            const float fv_blk = simd_broadcast(tv, 15u);
+            const bool any_hit = (df2_not_nan(lo.x) && lo.x >= fv_blk)
+                              || (df2_not_nan(lo.y) && lo.y >= fv_blk)
+                              || (df2_not_nan(lo.z) && lo.z >= fv_blk)
+                              || (df2_not_nan(lo.w) && lo.w >= fv_blk)
+                              || (df2_not_nan(hi.x) && hi.x >= fv_blk)
+                              || (df2_not_nan(hi.y) && hi.y >= fv_blk)
+                              || (df2_not_nan(hi.z) && hi.z >= fv_blk)
+                              || (df2_not_nan(hi.w) && hi.w >= fv_blk);
+            if (!simd_any(any_hit)) continue;
+            df2_top16_scan_f4(lo, col0,      use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
+            df2_top16_scan_f4(hi, col0 + 4u, use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
+        }
+    }
+    if ((ulong(row_p + base) & 7ul) == 0ul) {
+        for (; base + 128u <= c_end; base += 128u) {
+            const uint col0 = base + lane * 4u;
+            const float4 v4 = q4_u16x4_to_f4(*reinterpret_cast<const device ushort4*>(row_p + col0));
+            df2_z_accum_f4(v4, bm, bl);
+            df2_top16_scan_f4(v4, col0, use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
+        }
+    }
+    for (; base < c_end; base += 32u) {
+        const uint col = base + lane;
+        const bool in_b = (col < c_end);
+        const float v = in_b ? float(row_p[col]) : -INFINITY;
+        if (in_b) df2_z_accum_val(v, bm, bl);
+        const int tok_id = int((use_subset && col >= p.subset_prefix)
+            ? (p.subset_tail_start + (col - p.subset_prefix))
+            : col);
+        const float fv = simd_broadcast(tv, 15u);
+        const int   fi = simd_broadcast(ti, 15u);
+        const bool cand = in_b && df2_not_nan(v) && (v > fv || (v == fv && (fi < 0 || tok_id < fi)));
+        uint mask = uint(simd_vote::vote_t(simd_ballot(cand)));
+        while (mask != 0u) {
+            const uint l = ctz(mask);
+            mask &= (mask - 1u);
+            df2_reg_top16_insert(tv, ti, simd_broadcast(v, l), simd_broadcast(tok_id, l), lane);
+        }
+    }
+    if (lane < 16u) {
+        const ulong dst = (ulong(row) * ulong(p.num_blocks) + ulong(blk)) * 16ul;
+        part_vals[dst + lane] = tv;
+        part_ids[dst + lane]  = ti;
+    }
+    const float gmax = simd_max(bm);
+    const float gl = simd_sum((bm > -INFINITY && gmax > -INFINITY) ? (bl * metal::fast::exp(bm - gmax)) : 0.0f);
+    if (lane == 0u) { part_z[zb] = gmax; part_z[zb + 1u] = gl; }
+}
+
+// Fused Stage-2 MTP Shortlist-Union Exact Q6 Rescorer + Full-Subset Z Calibration.
+// Deduplicates (MTP Top-16 from 49k/32k+276) U (DF2 Top-16 extra_ids) U (S_dyn <= 64),
+// evaluates exact FP32 Q6 logits across 4 SGs, replaces MSB4 mass with exact Q6 mass in Z,
+// and emits sorted Top-24 (out_ids, out_probs) + out_top1[row] for 0-sync GPU chaining.
+// Grid = (1, M, 1), TG = (128, 1, 1), 912 B TG SRAM -> maxThr=1024.
+kernel void dflash2_mtp_union_q6_stage2(
+    const device float*         part_vals [[buffer(0)]],
+    const device int*           part_ids  [[buffer(1)]],
+    const device float*         part_z    [[buffer(2)]],
+    const device int*           extra_ids [[buffer(3)]],
+    const device int*           dyn_ids   [[buffer(4)]],
+    const device bfloat*        x         [[buffer(5)]],
+    const device uint32_t*      w_q6      [[buffer(6)]],
+    const device bfloat*        scales    [[buffer(7)]],
+    const device bfloat*        biases    [[buffer(8)]],
+    device int*                 out_ids   [[buffer(9)]],
+    device float*               out_probs [[buffer(10)]],
+    device int*                 out_top1  [[buffer(11)]],
+    constant Df2MtpUnionParams& p         [[buffer(12)]],
+    uint3 gid                             [[threadgroup_position_in_grid]],
+    uint  tid                             [[thread_index_in_threadgroup]],
+    uint  sg                              [[simdgroup_index_in_threadgroup]],
+    uint  lane                            [[thread_index_in_simdgroup]]
+) {
+    const uint row = gid.y;
+    const uint nb  = min(p.num_blocks, 32u);
+    if (row >= p.M || nb == 0u) return;
+
+    threadgroup int   tg_i[16];
+    threadgroup float tg_approx[16];
+    threadgroup int   tg_cand[96];
+    threadgroup float tg_q6[96];
+    threadgroup float tg_z[2];
+    threadgroup uint  tg_cnt[2];
+
+    // 1. SG 0: zero-barrier 32-way Top-16 merge + exact 32-block Z merge!
+    if (sg == 0u) {
+        float rv[16];
+        int   ri[16];
+        const bool active = (lane < nb);
+        if (active) {
+            const ulong src = (ulong(row) * ulong(p.num_blocks) + ulong(lane)) * 16ul;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) {
+                rv[k] = part_vals[src + k];
+                ri[k] = part_ids[src + k];
+            }
+        }
+        uint ptr = 0u;
+        for (uint out_k = 0u; out_k < 16u; ++out_k) {
+            float v  = (active && ptr < 16u) ? rv[ptr] : -INFINITY;
+            int   id = (active && ptr < 16u) ? ri[ptr] : -1;
+            uint  wt = lane;
+            #pragma unroll
+            for (ushort off = 16u; off > 0u; off >>= 1u) {
+                const float ov  = simd_shuffle_down(v, off);
+                const int   oid = simd_shuffle_down(id, off);
+                const uint  owt = simd_shuffle_down(wt, off);
+                if (oid >= 0 && (id < 0 || ov > v || (ov == v && oid < id))) {
+                    v = ov; id = oid; wt = owt;
+                }
+            }
+            const uint winner = simd_broadcast_first(wt);
+            if (lane == 0u) { tg_approx[out_k] = v; tg_i[out_k] = id; }
+            if (lane == winner && ptr < 16u) ++ptr;
+        }
+        const ulong zb = (ulong(row) * ulong(p.num_blocks) + ulong(lane)) * 2ul;
+        const float bm = active ? part_z[zb] : -INFINITY;
+        const float bl = active ? part_z[zb + 1u] : 0.0f;
+        const float gm = simd_max(bm);
+        const float gl = simd_sum((bm > -INFINITY && gm > -INFINITY) ? (bl * metal::fast::exp(bm - gm)) : 0.0f);
+        if (lane == 0u) { tg_z[0] = gm; tg_z[1] = gl; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Thread 0: deduplicate MTP Top-16 U DF2 Top-16 (extra_ids) U S_dyn (<= 96 total).
+    if (tid == 0u) {
+        uint n_c = 0u;
+        for (uint k = 0u; k < 16u; ++k) {
+            const int id = tg_i[k];
+            if (id < 0 || uint(id) >= p.N) continue;
+            bool dup = false;
+            for (uint j = 0u; j < n_c; ++j) if (tg_cand[j] == id) { dup = true; break; }
+            if (!dup) { tg_cand[n_c] = id; tg_approx[n_c] = tg_approx[k]; ++n_c; }
+        }
+        const uint n_mtp = n_c;
+        const uint n_ext = min(p.n_extra, 16u);
+        if (n_ext > 0u) {
+            const ulong eb = ulong(row) * ulong(p.extra_stride) + ulong(p.extra_off);
+            for (uint k = 0u; k < n_ext && n_c < 96u; ++k) {
+                const int id = extra_ids[eb + k];
+                if (id < 0 || uint(id) >= p.N) continue;
+                bool dup = false;
+                for (uint j = 0u; j < n_c; ++j) if (tg_cand[j] == id) { dup = true; break; }
+                if (!dup) { tg_cand[n_c] = id; ++n_c; }
+            }
+        }
+        const uint n_dyn = min(p.n_dyn, 64u);
+        for (uint k = 0u; k < n_dyn && n_c < 96u; ++k) {
+            const int id = dyn_ids[k];
+            if (id < 0 || uint(id) >= p.N) continue;
+            bool dup = false;
+            for (uint j = 0u; j < n_c; ++j) if (tg_cand[j] == id) { dup = true; break; }
+            if (!dup) { tg_cand[n_c] = id; ++n_c; }
+        }
+        tg_cnt[0] = n_c;
+        tg_cnt[1] = n_mtp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. All 4 SGs: exact FP32 Q6 scoring of all deduplicated union candidates.
+    const uint  n_cand = tg_cnt[0];
+    const uint  n_mtp  = tg_cnt[1];
+    const ulong Kw     = (p.w_stride != 0u) ? ulong(p.w_stride) : (ulong(p.K >> 4u) * 3ul);
+    const ulong Kg     = (p.g_stride != 0u) ? ulong(p.g_stride) : ulong(p.K >> 6u);
+    const device bfloat* xr = x + ulong(row) * ulong(p.K);
+    const uint lk = lane << 4u;
+
+    for (uint c = sg; c < n_cand; c += 4u) {
+        const float v = df2_q6_row_score(xr, w_q6, scales, biases, uint(tg_cand[c]), p.K, Kw, Kg, lk);
+        if (lane == 0u) tg_q6[c] = df2_not_nan(v) ? v : -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. SG 0: exact full-subset calibrated Z update + Top-24 sort + out_top1 emit.
+    if (sg == 0u) {
+        const ulong ob = ulong(row) * 24ul;
+        float m_c = -INFINITY;
+        for (uint c = lane; c < n_cand; c += 32u) m_c = max(m_c, tg_q6[c]);
+        const float z_max   = tg_z[0];
+        const float z_l     = tg_z[1];
+        const float m_final = max(z_max, simd_max(m_c));
+        if (n_cand == 0u || m_final == -INFINITY) {
+            if (lane < 24u) { out_ids[ob + lane] = -1; out_probs[ob + lane] = 0.0f; }
+            if (lane == 0u) out_top1[row] = 0;
+            return;
+        }
+        const float z_sub     = (z_max > -INFINITY) ? (z_l * metal::fast::exp(z_max - m_final)) : 0.0f;
+        const float z_mtp_old = simd_sum((lane < n_mtp && df2_not_nan(tg_approx[lane]) && tg_approx[lane] > -INFINITY)
+            ? metal::fast::exp(tg_approx[lane] - m_final) : 0.0f);
+        const float z_bg      = max(0.0f, z_sub - z_mtp_old);
+        float z_c_part = 0.0f;
+        for (uint c = lane; c < n_cand; c += 32u) {
+            if (tg_q6[c] > -INFINITY) z_c_part += metal::fast::exp(tg_q6[c] - m_final);
+        }
+        const float z_tot = z_bg + simd_sum(z_c_part);
+        const float inv_z = (z_tot > 0.0f) ? (1.0f / z_tot) : 0.0f;
+
+        float tv = -INFINITY;
+        int   ti = -1;
+        for (uint c = 0u; c < n_cand; ++c) {
+            const float qv = tg_q6[c];
+            if (qv > -INFINITY) {
+                df2_reg_top24_insert(tv, ti, metal::fast::exp(qv - m_final) * inv_z, tg_cand[c], lane);
+            }
+        }
+        if (lane < 24u) {
+            out_ids[ob + lane]   = ti;
+            out_probs[ob + lane] = (ti >= 0) ? tv : 0.0f;
+        }
+        if (lane == 0u) out_top1[row] = (ti >= 0) ? ti : 0;
+    }
+}
+
+// ============================================================================
 // 7. PACKED_V2 Backbone & Apple7 Metal 4 Mega-Fusions (M <= 8, 128-bit uint4, FP32 acc)
 //    Row format: [0 .. K/8 u32) Q4 nibbles (uint4 aligned) + [K/8 .. K/8+K/gs u32) half2(s, b).
 //    Certifies every half2(s, b) is finite and <= 65500 at load time (fail-closed if bad_count > 0).
