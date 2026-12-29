@@ -348,23 +348,25 @@ pub fn encode_ple_layer_tree_batched(
 priv fn encode_mtp_fc_fuse_body(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     mtp_w: MtpWeights, norm_e: qwen4_metal.BufferRef, norm_h: qwen4_metal.BufferRef,
-    h_mtp_out: qwen4_metal.BufferRef, rows: u32, d: u32, hc: u32,
+    h_mtp_out: qwen4_metal.BufferRef, rows: u32, d: u32, hc: u32, broadcast_h2: bool = false,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let rows_u64 = rows.to_u64()
     let d_u64 = d.to_u64()
+    let h_rows = if broadcast_h2 { rows >> 1u32 } else { rows }
     let proj_e = scratch.alloc(rows_u64 * d_u64 * 2u64)?
+    let proj_h = if broadcast_h2 { scratch.alloc(h_rows.to_u64() * hc.to_u64() * d_u64 * 2u64)? } else { h_mtp_out }
     cmd.begin_concurrent_group()?
     let fc_res = try {
         encode_qlinear(mut cmd, ctx, mtp_w.fc_embed, norm_e, proj_e, rows)?
-        encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp_out, rows * hc)?
+        encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, proj_h, h_rows * hc)?
     }
     cmd.end_concurrent_group()
     fc_res?
 
     let fuse_gx = if (d & 7u32) == 0u32 && hc == 4u32 { d_u64 / 8u64 } else { ceil_div_u64(d_u64, 4u64) }
     epm_threads(
-        mut cmd, ctx, "qwen4_mtp_fuse_add", [proj_e, h_mtp_out, h_mtp_out],
-        params_16([rows, d, hc, 0u32]), fuse_gx, rows_u64, 1u64,
+        mut cmd, ctx, "qwen4_mtp_fuse_add", [proj_e, proj_h, h_mtp_out],
+        params_16([rows, d, hc, if broadcast_h2 { 1u32 } else { 0u32 }]), fuse_gx, rows_u64, 1u64,
     )?
 }
 
@@ -376,6 +378,19 @@ pub fn encode_mtp_embed_and_fuse_inputs(
     embed_w: QLinearWeights, mtp_w: MtpWeights,
     tokens_buf: qwen4_metal.BufferRef, hidden_buf: qwen4_metal.BufferRef,
     h_mtp_out: qwen4_metal.BufferRef, rows: u32, ones_centered: bool, eps: f32,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    encode_mtp_embed_and_fuse_inputs_ex(mut cmd, ctx, mut scratch, embed_w, mtp_w, tokens_buf, hidden_buf, h_mtp_out, rows, ones_centered, eps, false, false, 0u32)?
+}
+
+/// Extended fused MTP front-end supporting 2-beam expansion (`beam2_expand`: `rows = 2*B` with
+/// `fc_hidden` kept at `B*4` rows and broadcast via `qwen4_mtp_fuse_add`) and strided trunk reads
+/// (`src_stride2`: reads even trunk rows `[0, 2, ...]` from a prior 2-beam step without extra gather).
+pub fn encode_mtp_embed_and_fuse_inputs_ex(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    embed_w: QLinearWeights, mtp_w: MtpWeights,
+    tokens_buf: qwen4_metal.BufferRef, hidden_buf: qwen4_metal.BufferRef,
+    h_mtp_out: qwen4_metal.BufferRef, rows: u32, ones_centered: bool, eps: f32,
+    beam2_expand: bool, src_stride2: bool, alt_tok_off: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     if rows == 0u32 { return }
     let d = mtp_w.fc_embed.k
@@ -390,8 +405,10 @@ pub fn encode_mtp_embed_and_fuse_inputs(
         && d == 2048u32 && hc == 4u32
         && (try ctx.get_pso("qwen4_mtp_embed_and_norm")).is_ok()
     if can_fuse_emb_norm {
+        let h_rows_u64 = if beam2_expand { (rows >> 1u32).to_u64() } else { rows_u64 }
         let norm_e = scratch.alloc(rows_u64 * d_u64 * 2u64)?
-        let norm_h = scratch.alloc(rows_u64 * stream_w.to_u64() * 2u64)?
+        let norm_h = scratch.alloc(h_rows_u64 * stream_w.to_u64() * 2u64)?
+        let flags: u32 = (if beam2_expand { 1u32 } else { 0u32 }) | (if src_stride2 { 2u32 } else { 0u32 })
         epm_tg(
             mut cmd, ctx, "qwen4_mtp_embed_and_norm",
             [
@@ -399,11 +416,14 @@ pub fn encode_mtp_embed_and_fuse_inputs(
                 hidden_buf, mtp_w.pre_fc_norm_embed, mtp_w.pre_fc_norm_hidden,
                 norm_e, norm_h,
             ],
-            params_32([rows, embed_w.n, d, hc, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(eps), 0u32, 0u32]),
+            params_32([rows, embed_w.n, d, hc, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(eps), flags, alt_tok_off]),
             2u64, rows_u64, 256u64, 1u64,
         )?
-        encode_mtp_fc_fuse_body(mut cmd, ctx, mut scratch, mtp_w, norm_e, norm_h, h_mtp_out, rows, d, hc)?
+        encode_mtp_fc_fuse_body(mut cmd, ctx, mut scratch, mtp_w, norm_e, norm_h, h_mtp_out, rows, d, hc, beam2_expand)?
         return
+    }
+    if beam2_expand || src_stride2 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_mtp_embed_and_fuse_inputs_ex beam2/stride2 requires fused qwen4_mtp_embed_and_norm" }
     }
 
     let embed_buf = scratch.alloc(rows_u64 * d_u64 * 2u64)?

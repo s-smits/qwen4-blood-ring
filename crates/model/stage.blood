@@ -2132,6 +2132,7 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
     rescore_d3: bool = false, use_d3_union: bool = false, alpha_d3: f32 = 0.55f32,
     d2_union_prefix: u32 = DF2_MTP_D2_UNION_PREFIX, use_linear_blend: bool = false,
     stage_ms_opt: Option<[f32; 9]> = .None,
+    use_d2_beam2: bool = true, k4_ratio: f32 = 0.0f32, k4_allow_gpu: bool = true,
 ) -> (Vec<SpecTreeLane>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let (b_u64, np_u64) = (df2_kvs.len(), anchors.len())
     if np_u64 == 0u64 || np_u64 > 4u64 || b_u64 > 4u64 || np_u64 > b_u64 || seq_caches.len() != np_u64 || keep_lens.len() != b_u64 || tap_row_offs.len() != b_u64 || start_positions.len() != b_u64 || block_size < 2u32 || block_size > 8u32 {
@@ -2142,11 +2143,17 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
     let (m_prop_u32, do_d2, h_dim, hc_cnt) = (emit_b * edges, rescore_d2 && edges >= 2u32, m.weights.config.hidden_size.to_u64(), m.weights.config.hc_count.to_u64())
     let (do_d3, stream_w, has_msb) = (do_d2 && rescore_d3 && edges >= 3u32, hc_cnt * h_dim, use_msb4 && head_msb_opt.is_some())
     let (eff_d1_u, eff_d2_u, eff_d3_u) = (use_d1_union && has_msb && (m_prop_u32 + emit_b <= 16u32), do_d2 && use_d2_union && has_msb, do_d3 && use_d3_union && has_msb)
+    let eff_d2_beam2 = use_d2_beam2 && do_d2 && eff_d2_u && !do_d3 && emit_b >= 1u32 && emit_b <= 2u32
+        && embed_w.bits == 8u32 && embed_w.gs == 64u32 && embed_w.k == 2048u32 && !embed_w.affine24
+        && h_dim == 2048u64 && hc_cnt == 4u64 && (try m.ctx.get_pso("qwen4_mtp_embed_and_norm")).is_ok()
+    let can_k4 = k4_ratio > 0.0f32 && k4_allow_gpu && do_d2 && eff_d2_u && !do_d3
+        && emit_b == 2u32 && edges == 3u32 && total_budget == 8u32 && min_auto_budget == 0u32 && head_msb_opt.is_some()
+    let (d2_rows_u64, d2_rows_u32) = (if eff_d2_beam2 { np_u64 * 2u64 } else { np_u64 }, if eff_d2_beam2 { emit_b * 2u32 } else { emit_b })
     let mtp_total_u64 = stage_mtp_validate_rows(np_u64, true, mtp_row_offs, mtp_seq_lens, emit_b, 1u32, mtp_tokens.len(), mtp_cpu_hidden.len(), stream_w, mtp_coda_src_offs, m.coda_hidden_rows)?
     let (active_keeps, total_keep, saved_df2_offs, saved_df2_vs) = df2_prep_commit_lanes(m.ctx, mut df2_kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, np_u64)?
     let saved_voc = Vec.with_capacity<Df2VocabSnap>(np_u64)
     for bi in 0u64..np_u64 { saved_voc.push(df2_snap_vocab(df2_kvs[bi])) }
-    let (init_mtp_offs, prep_mtp_lens, extra_mtp) = (Vec.with_capacity<u32>(np_u64), Vec.with_capacity<u32>(np_u64), if do_d3 { 2u32 } else if do_d2 { 1u32 } else { 0u32 })
+    let (init_mtp_offs, prep_mtp_lens, extra_mtp) = (Vec.with_capacity<u32>(np_u64), Vec.with_capacity<u32>(np_u64), if can_k4 { 3u32 } else if do_d3 || eff_d2_beam2 { 2u32 } else if do_d2 { 1u32 } else { 0u32 })
     for bi in 0u64..np_u64 { init_mtp_offs.push(match seq_caches[bi].mtp_qsa_cache { .Some(mc) => mc.offset, .None => seq_caches[bi].offset }); prep_mtp_lens.push(mtp_seq_lens[bi] + extra_mtp) }
     prepare_mtp_qsa_seqs_ragged(m.ctx, mut seq_caches, prep_mtp_lens.view_of())?
 
@@ -2158,16 +2165,32 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
     for _ in 0u64..np_u64 { for j in 0u64..16u64 { dv.push(100.0f32 - j.to_f32()) } }
     try { m.scratch.buf.write_f32_slice(p_vals_dummy.offset, dv.view_of())? } catch { err => fail ModelError.Metal { err } }
     let zslot = MtpRescoreSlot { ids: p_ids_tmp, vals: p_vals_dummy, next_toks: p_ids_tmp, stride: 16u64, is_union: false, active: false }
-    let (s1, s2, s3) = (stage_alloc_rescore_slot(mut m.scratch, true, eff_d1_u, np_u64, zslot)?, stage_alloc_rescore_slot(mut m.scratch, do_d2, eff_d2_u, np_u64, zslot)?, stage_alloc_rescore_slot(mut m.scratch, do_d3, eff_d3_u, np_u64, zslot)?)
-    let (pos_ids1, pos_ids2) = (if do_d2 { stage_alloc_mtp_pos_step(mut m.scratch, init_mtp_offs.view_of(), mtp_seq_lens, 0u32)? } else { pos_ids0 }, if do_d3 { stage_alloc_mtp_pos_step(mut m.scratch, init_mtp_offs.view_of(), mtp_seq_lens, 1u32)? } else { pos_ids0 })
+    let s1_base = stage_alloc_rescore_slot(mut m.scratch, true, eff_d1_u, np_u64, zslot)?
+    let s1 = if eff_d2_beam2 { MtpRescoreSlot { next_toks: stage_alloc_scratch(mut m.scratch, d2_rows_u64 * 4u64)?, ..s1_base } } else { s1_base }
+    let s2 = stage_alloc_rescore_slot(mut m.scratch, do_d2, eff_d2_u, d2_rows_u64, zslot)?
+    let s3 = stage_alloc_rescore_slot(mut m.scratch, do_d3, eff_d3_u, np_u64, zslot)?
+    let d2_ext_ids = if eff_d2_beam2 { stage_alloc_scratch(mut m.scratch, d2_rows_u64 * 64u64)? } else { p_ids_tmp }
+    let pos_ids1 = if do_d2 {
+        if eff_d2_beam2 {
+            let p1 = stage_alloc_scratch(mut m.scratch, d2_rows_u64 * 4u64)?
+            let dst = std.ffi.MutPtr.from_raw<i32>(m.scratch.buf.ptr.raw() + p1.offset)
+            for bi in 0u64..np_u64 { let pv = (init_mtp_offs[bi] + mtp_seq_lens[bi]).to_i32(); dst.write_at(bi * 2u64, pv); dst.write_at(bi * 2u64 + 1u64, pv) }
+            p1
+        } else { stage_alloc_mtp_pos_step(mut m.scratch, init_mtp_offs.view_of(), mtp_seq_lens, 0u32)? }
+    } else { pos_ids0 }
+    let pos_ids2 = if do_d3 { stage_alloc_mtp_pos_step(mut m.scratch, init_mtp_offs.view_of(), mtp_seq_lens, 1u32)? } else { pos_ids0 }
     let h_buf_a = stage_alloc_scratch(mut m.priv_scratch, np_u64 * stream_w * 2u64)?
-    let (h_buf_b, branch_m) = (if do_d2 { stage_alloc_scratch(mut m.priv_scratch, np_u64 * stream_w * 2u64)? } else { h_buf_a }, stage_alloc_scratch(mut m.priv_scratch, np_u64 * h_dim * 2u64)?)
+    let h_buf_b = if do_d2 { stage_alloc_scratch(mut m.priv_scratch, d2_rows_u64 * stream_w * 2u64)? } else { h_buf_a }
+    let branch_m = stage_alloc_scratch(mut m.priv_scratch, d2_rows_u64 * h_dim * 2u64)?
+    let branch_m0 = branch_m.slice(0u64, np_u64 * h_dim * 2u64)
     let (step_mark, cmd, do_overlap) = (m.priv_scratch.offset, stage_begin_batch(m.ctx, true)?, taps_buf_opt.is_some() && active_keeps > 0u32 && total_keep <= 16u32 && b_u64 <= 4u64)
+    let (sub_pfx_saved, sub_tail_saved, dyn_ids_saved): (u32, u32, Vec<i32>) = (0u32, 0u32, [])
 
     let enc_res: Result<(qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef), ModelError> = try {
         if taps_buf_opt.is_some() && active_keeps > 0u32 && !do_overlap { df2_encode_commits(df2, mut cmd, m.ctx, mut m.scratch, mut df2_kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep)? }
         let (batch_seen, batch_hd) = df2_observe_batch_vocab(df2, mut df2_kvs[0u64..np_u64], anchors)
         let (sub_pfx, sub_tail) = df2.active_draft_vocab_subset(lm_head.n, 0u32, .Some(batch_seen), .Some(batch_hd))
+        sub_pfx_saved = sub_pfx; sub_tail_saved = sub_tail
         let dyn_ids = df2_collect_batch_dyn_ids(df2_kvs[0u64..np_u64], sub_pfx, sub_tail)
         let (dyn_opt, ov_taps): (Option<[i32]>, Option<qwen4_metal.BufferRef>) = (if dyn_ids.is_empty() { .None } else { .Some(dyn_ids.view_of()) }, if do_overlap { taps_buf_opt } else { .None })
 
@@ -2180,48 +2203,115 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
             } else {
                 let (hj, hpb) = df2_encode_body_layers(df2, mut cmd, m.ctx, mut m.scratch, embed_w, df2_kvs, np_u64, anchors, block_size, ov_taps, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep, emit_b)?
                 if do_overlap { df2_apply_committed_offsets(mut df2_kvs, start_positions, keep_lens) }
-                let _ = stage_encode_mtp_step0_full(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches, m.coda_hidden_buf, cpu_raw_h0_opt, mtp_coda_src_offs, tok_buf0, pos_ids0, h_buf_a, branch_m, true, true, mtp_row_offs, mtp_seq_lens, 1u32, mtp_total_u64, np_u64, h_dim, hc_cnt, stream_w, qsa_cfg, ones_centered, rms_eps, gather_pso, oxil_pso, .Some(hj.slice(m_prop_u32.to_u64() * h_dim * 2u64, np_u64 * h_dim * 2u64)))?
+                let _ = stage_encode_mtp_step0_full(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches, m.coda_hidden_buf, cpu_raw_h0_opt, mtp_coda_src_offs, tok_buf0, pos_ids0, h_buf_a, branch_m0, true, true, mtp_row_offs, mtp_seq_lens, 1u32, mtp_total_u64, np_u64, h_dim, hc_cnt, stream_w, qsa_cfg, ones_centered, rms_eps, gather_pso, oxil_pso, .Some(hj.slice(m_prop_u32.to_u64() * h_dim * 2u64, np_u64 * h_dim * 2u64)))?
                 (hj, hpb)
             }
             m.priv_scratch.offset = step_mark
-            let (cids_r, uvals_r) = df2_encode_lm_head_shared_mtp(mut cmd, m.ctx, mut m.scratch, h_joint, lm_head, head_msb, m_prop_u32, emit_b, edges, df2.weights.hidden_proj, hp_b, sub_pfx, sub_tail, dyn_opt, s1.ids, s1.vals, s1.next_toks)?
+            let (cids_r, uvals_r) = df2_encode_lm_head_shared_mtp(mut cmd, m.ctx, mut m.scratch, h_joint, lm_head, head_msb, m_prop_u32, emit_b, edges, df2.weights.hidden_proj, hp_b, sub_pfx, sub_tail, dyn_opt, s1.ids, s1.vals, s1.next_toks.slice(0u64, np_u64 * 4u64))?
             (cids_r, uvals_r, hp_b)
         } else {
             let (cids_r, uvals_r, hp_b) = df2_encode_propose_body_and_top16(df2, mut cmd, m.ctx, mut m.scratch, embed_w, lm_head, head_msb_opt, df2_kvs, np_u64, anchors, block_size, use_msb4, batch_seen, batch_hd, ov_taps, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep)?
             if do_overlap { df2_apply_committed_offsets(mut df2_kvs, start_positions, keep_lens) }
-            let mo0 = stage_encode_mtp_step0_full(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches, m.coda_hidden_buf, cpu_raw_h0_opt, mtp_coda_src_offs, tok_buf0, pos_ids0, h_buf_a, branch_m, true, true, mtp_row_offs, mtp_seq_lens, 1u32, mtp_total_u64, np_u64, h_dim, hc_cnt, stream_w, qsa_cfg, ones_centered, rms_eps, gather_pso, oxil_pso)?
-            try { stage_encode_df2_mtp_r16(mut cmd, m.ctx, lm_head, cids_r, p_vals_dummy, p_ids_tmp, mo0, s1.ids, s1.vals, if do_d2 { .Some(s1.next_toks) } else { .None }, np_u64, emit_b, edges.to_u64(), 0u64)? } catch { err => fail ModelError.Metal { err } }
+            let mo0 = stage_encode_mtp_step0_full(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches, m.coda_hidden_buf, cpu_raw_h0_opt, mtp_coda_src_offs, tok_buf0, pos_ids0, h_buf_a, branch_m0, true, true, mtp_row_offs, mtp_seq_lens, 1u32, mtp_total_u64, np_u64, h_dim, hc_cnt, stream_w, qsa_cfg, ones_centered, rms_eps, gather_pso, oxil_pso)?
+            try { stage_encode_df2_mtp_r16(mut cmd, m.ctx, lm_head, cids_r, p_vals_dummy, p_ids_tmp, mo0, s1.ids, s1.vals, if do_d2 { .Some(s1.next_toks.slice(0u64, np_u64 * 4u64)) } else { .None }, np_u64, emit_b, edges.to_u64(), 0u64)? } catch { err => fail ModelError.Metal { err } }
             m.priv_scratch.offset = step_mark; (cids_r, uvals_r, hp_b)
         }
-        for (do_k, prev_toks, h_in_k, h_out_k, pos_k, sk, copy_next, depth_idx) in [(do_d2, s1.next_toks, h_buf_a, h_buf_b, pos_ids1, s2, do_d3, 1u64), (do_d3, s2.next_toks, h_buf_b, h_buf_a, pos_ids2, s3, false, 2u64)] {
-            if !do_k { continue }
-            stage_encode_df2_mtp_chain_step(mut cmd, m.ctx, mut m.scratch, mut m.priv_scratch, embed_w, mtp_w, lm_head, head_msb_opt, mut seq_caches, prev_toks, h_in_k, h_out_k, pos_k, branch_m, cand_ids_ref, p_vals_dummy, p_ids_tmp, sk.ids, sk.vals, sk.next_toks, sk.is_union, copy_next, depth_idx, np_u64, emit_b, edges, h_dim, sub_pfx, sub_tail, d2_union_prefix, dyn_opt, qsa_cfg, ones_centered, rms_eps, oxil_pso)?
+        if do_d2 && eff_d2_beam2 {
+            let branch_step = stage_alloc_scratch(mut m.priv_scratch, d2_rows_u64 * h_dim * 2u64)?
+            try {
+                for bi in 0u64..np_u64 {
+                    cmd.blit_copy(s1.ids.slice((bi * s1.stride + 1u64) * 4u64, 4u64), s1.next_toks.slice((np_u64 + bi) * 4u64, 4u64), 4u64)?
+                    let src_e1 = cand_ids_ref.slice((bi * edges.to_u64() + 1u64) * 64u64, 64u64)
+                    cmd.blit_copy(src_e1, d2_ext_ids.slice((bi * 2u64) * 64u64, 64u64), 64u64)?
+                    cmd.blit_copy(src_e1, d2_ext_ids.slice((bi * 2u64 + 1u64) * 64u64, 64u64), 64u64)?
+                }
+            } catch { err => fail ModelError.Metal { err } }
+            let (mixed_ak, inj_ak) = try {
+                encode_mtp_embed_and_fuse_inputs_ex(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, s1.next_toks, h_buf_a, h_buf_b, d2_rows_u32, ones_centered, rms_eps, true, false, emit_b)?
+                encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.attn_hc, h_buf_b, .None, .None, d2_rows_u32, ones_centered)?
+            } catch { err => fail ModelError.Metal { err } }
+            encode_mtp_qsa_tree_beam2_seqs(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.qsa, mut seq_caches, mixed_ak, pos_ids1, branch_step, qsa_cfg)?
+            let mo1 = try { stage_encode_mtp_post_qsa(mut cmd, m.ctx, mut m.priv_scratch, mtp_w, h_buf_b, branch_step, inj_ak, branch_m, d2_rows_u32, ones_centered, .None, oxil_pso)? } catch { err => fail ModelError.Metal { err } }
+            let .Some(head_msb) = head_msb_opt else { fail ModelError.MissingComponent { what: "head_msb" } }
+            let (d2_pfx, d2_tail) = df2_resolve_d2_union_prefix(sub_pfx, sub_tail, d2_union_prefix)
+            df2_encode_mtp_union_head(mut cmd, m.ctx, mut m.scratch, mo1, lm_head, head_msb, d2_rows_u32, d2_pfx, d2_tail, .Some(d2_ext_ids), 16u32, 0u32, 16u32, dyn_opt, s2.ids, s2.vals, s2.next_toks)?
             m.priv_scratch.offset = step_mark
+        } else {
+            for (do_k, prev_toks, h_in_k, h_out_k, pos_k, sk, copy_next, depth_idx) in [(do_d2, s1.next_toks, h_buf_a, h_buf_b, pos_ids1, s2, do_d3, 1u64), (do_d3, s2.next_toks, h_buf_b, h_buf_a, pos_ids2, s3, false, 2u64)] {
+                if !do_k { continue }
+                stage_encode_df2_mtp_chain_step(mut cmd, m.ctx, mut m.scratch, mut m.priv_scratch, embed_w, mtp_w, lm_head, head_msb_opt, mut seq_caches, prev_toks, h_in_k, h_out_k, pos_k, branch_m0, cand_ids_ref, p_vals_dummy, p_ids_tmp, sk.ids, sk.vals, sk.next_toks, sk.is_union, copy_next, depth_idx, np_u64, emit_b, edges, h_dim, sub_pfx, sub_tail, d2_union_prefix, dyn_opt, qsa_cfg, ones_centered, rms_eps, oxil_pso)?
+                m.priv_scratch.offset = step_mark
+            }
         }
+        dyn_ids_saved = move dyn_ids
         (cand_ids_ref, unary_ref, hp_ref)
     }
     let (cand_ids_ref, unary_ref, hp_ref) = match enc_res { .Ok(r) => r, .Err(e) => { cmd.discard(); stage_rollback_df2_mtp(mut df2_kvs, saved_df2_offs.view_of(), saved_df2_vs.view_of(), saved_voc.view_of(), start_positions, keep_lens, false, false, mut seq_caches, init_mtp_offs.view_of()); fail e } }
     let gpu_ms = match (try cmd.commit_and_wait()) { .Ok(ms) => ms, .Err(err) => { stage_rollback_df2_mtp(mut df2_kvs, saved_df2_offs.view_of(), saved_df2_vs.view_of(), saved_voc.view_of(), start_positions, keep_lens, true, false, mut seq_caches, init_mtp_offs.view_of()); fail ModelError.Metal { err } } }
-    if do_d2 {
-        for bi in 0u64..np_u64 { if std.mem.replace(mut seq_caches[bi].mtp_qsa_cache, .None) is .Some(mc) { let t = init_mtp_offs[bi] + mtp_seq_lens[bi]; if mc.offset > t { let _ = try mc.trim(mc.offset - t) }; seq_caches[bi].mtp_qsa_cache = .Some(move mc) } }
+    defer {
+        if do_d2 {
+            for bi in 0u64..np_u64 { if std.mem.replace(mut seq_caches[bi].mtp_qsa_cache, .None) is .Some(mc) { let t = init_mtp_offs[bi] + mtp_seq_lens[bi]; if mc.offset > t { let _ = try mc.trim(mc.offset - t) }; seq_caches[bi].mtp_qsa_cache = .Some(move mc) } }
+        }
     }
-    let post_res: Result<Vec<SpecTreeLane>, ModelError> = try {
+    let post_res: Result<(Vec<SpecTreeLane>, f64), ModelError> = try {
         let m_prop = np_u64 * edges.to_u64()
         let (cids, uvals, hp_u16) = (Vec.filled<i32>(m_prop * DFLASH2_SELECTOR_TOP_K.to_u64(), 0i32), Vec.filled<f32>(m_prop * DFLASH2_SELECTOR_TOP_K.to_u64(), 0.0f32), Vec.filled<u16>(m_prop * df2.weights.config.selector_rank.to_u64(), 0u16))
         try { m.scratch.buf.read_i32_slice(cand_ids_ref.offset, mut cids)?; m.scratch.buf.read_f32_slice(unary_ref.offset, mut uvals)?; m.scratch.buf.read_u16_slice(hp_ref.offset, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
-        let ((d1_ids, d1_vals), (d2_ids, d2_vals), (d3_ids, d3_vals)) = (stage_read_rescore_slot(m.scratch.buf, s1, np_u64)?, stage_read_rescore_slot(m.scratch.buf, s2, np_u64)?, stage_read_rescore_slot(m.scratch.buf, s3, np_u64)?)
+        let ((d1_ids, d1_vals), (d3_ids, d3_vals)) = (stage_read_rescore_slot(m.scratch.buf, s1, np_u64)?, stage_read_rescore_slot(m.scratch.buf, s3, np_u64)?)
+        let (d2_ids, d2_vals, d2b_ids, d2b_vals): (Vec<i32>, Vec<f32>, Vec<i32>, Vec<f32>) = if eff_d2_beam2 {
+            let (r_i, r_v) = stage_read_rescore_slot(m.scratch.buf, s2, d2_rows_u64)?
+            let (a_i, a_v, b_i, b_v) = (Vec.filled<i32>(np_u64 * s2.stride, -1i32), Vec.filled<f32>(np_u64 * s2.stride, 0.0f32), Vec.filled<i32>(np_u64 * s2.stride, -1i32), Vec.filled<f32>(np_u64 * s2.stride, 0.0f32))
+            for bi in 0u64..np_u64 {
+                for k in 0u64..s2.stride {
+                    a_i[bi * s2.stride + k] = r_i[(bi * 2u64) * s2.stride + k]; a_v[bi * s2.stride + k] = r_v[(bi * 2u64) * s2.stride + k]
+                    b_i[bi * s2.stride + k] = r_i[(bi * 2u64 + 1u64) * s2.stride + k]; b_v[bi * s2.stride + k] = r_v[(bi * 2u64 + 1u64) * s2.stride + k]
+                }
+            }
+            (move a_i, move a_v, move b_i, move b_v)
+        } else {
+            let (a_i, a_v) = stage_read_rescore_slot(m.scratch.buf, s2, np_u64)?
+            (move a_i, move a_v, [], [])
+        }
         let rdata = Df2MtpRescoreData {
             d1_ids: move d1_ids, d1_vals: move d1_vals, d1_stride: s1.stride, d1_is_prob: eff_d1_u,
             d2_ids: move d2_ids, d2_vals: move d2_vals, d2_stride: s2.stride, d2_is_prob: eff_d2_u,
+            d2b_ids: move d2b_ids, d2b_vals: move d2b_vals, d2b_stride: s2.stride,
             d3_ids: move d3_ids, d3_vals: move d3_vals, d3_stride: s3.stride, d3_is_prob: eff_d3_u,
-            alpha_d1, alpha_d2, alpha_d3, use_linear_blend,
+            alpha_d1, alpha_d2, alpha_d2b: alpha_d2, alpha_d3, use_linear_blend,
         }
-        let trees = df2.build_joint_sequoia_trees_cpu(anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(), emit_b, edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .Some(move rdata), stage_ms_opt)?
+        let raw = df2.build_joint_sequoia_raw_trees_cpu(anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(), emit_b, edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .Some(move rdata), stage_ms_opt)?
+        let extra_ms = 0.0f64
+        let trees = if can_k4 && raw.hint.valid && raw.hint.best_d3_wprob >= raw.hint.sixth_wprob * k4_ratio && raw.hint.d2a_tok >= 0i32 && raw.hint.best_d3_tok >= 0i32 && head_msb_opt is .Some(head_msb) {
+            let (kl, h_bytes, src_row, base_pos) = (raw.hint.best_d3_lane, stream_w * 2u64, if eff_d2_beam2 { raw.hint.best_d3_lane * 2u64 } else { raw.hint.best_d3_lane }, init_mtp_offs[raw.hint.best_d3_lane] + mtp_seq_lens[raw.hint.best_d3_lane])
+            m.scratch.reset(); m.priv_scratch.offset = step_mark
+            let t2_b = stage_alloc_scratch(mut m.scratch, 4u64)?; stage_write_i32(m.scratch.buf, t2_b.offset, [raw.hint.d2a_tok])?
+            let t3_b = stage_alloc_scratch(mut m.scratch, 4u64)?; stage_write_i32(m.scratch.buf, t3_b.offset, [raw.hint.best_d3_tok])?
+            let p2_b = stage_alloc_scratch(mut m.scratch, 4u64)?; stage_write_i32(m.scratch.buf, p2_b.offset, [(base_pos + 1u32).to_i32()])?
+            let p3_b = stage_alloc_scratch(mut m.scratch, 4u64)?; stage_write_i32(m.scratch.buf, p3_b.offset, [(base_pos + 2u32).to_i32()])?
+            let (u4_i, u4_p, t4_b) = (stage_alloc_scratch(mut m.scratch, DF2_MTP_UNION_TOP_K * 4u64)?, stage_alloc_scratch(mut m.scratch, DF2_MTP_UNION_TOP_K * 4u64)?, stage_alloc_scratch(mut m.scratch, 4u64)?)
+            let br_k4 = stage_alloc_scratch(mut m.priv_scratch, h_dim * 2u64)?; let k4_mark = m.priv_scratch.offset
+            let (h_in1, h_s2, h_s3, bm1) = (h_buf_b.slice(src_row * h_bytes, h_bytes), h_buf_a.slice(0u64, h_bytes), h_buf_b.slice(0u64, h_bytes), branch_m.slice(0u64, h_dim * 2u64))
+            let dyn_k4: Option<[i32]> = if dyn_ids_saved.is_empty() { .None } else { .Some(dyn_ids_saved.view_of()) }
+            let (d4_pfx, d4_tail) = df2_resolve_d2_union_prefix(sub_pfx_saved, sub_tail_saved, 16_384u32)
+            let cmd4 = stage_begin_batch(m.ctx, true)?
+            let r4: Result<(), ModelError> = try {
+                let _ = stage_encode_mtp_step_body(mut cmd4, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches[kl..(kl + 1u64)], t2_b, h_in1, h_s2, p2_b, br_k4, bm1, 1u32, qsa_cfg, ones_centered, rms_eps, oxil_pso)?
+                m.priv_scratch.offset = k4_mark
+                let mo3 = stage_encode_mtp_step_body(mut cmd4, m.ctx, mut m.priv_scratch, embed_w, mtp_w, mut seq_caches[kl..(kl + 1u64)], t3_b, h_s2, h_s3, p3_b, br_k4, bm1, 1u32, qsa_cfg, ones_centered, rms_eps, oxil_pso)?
+                df2_encode_mtp_union_head(mut cmd4, m.ctx, mut m.scratch, mo3, lm_head, head_msb, 1u32, d4_pfx, d4_tail, .None, 0u32, 0u32, 0u32, dyn_k4, u4_i, u4_p, t4_b)?
+            }
+            if r4 is .Err(e) { cmd4.discard(); fail e }
+            extra_ms = try { cmd4.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
+            let (d4_id, d4_pr) = ([-1i32], [0.0f32])
+            try { m.scratch.buf.read_i32_slice(u4_i.offset, mut d4_id)?; m.scratch.buf.read_f32_slice(u4_p.offset, mut d4_pr)? } catch { err => fail ModelError.Metal { err } }
+            let (k4_lanes, _) = df2_apply_selective_k4_and_pack(mut raw, d4_id[0u64], d4_pr[0u64], 0.90f32)?
+            move k4_lanes
+        } else { df2_pack_raw_joint_trees(raw)? }
         if trees.len() != np_u64 { fail ModelError.InvalidInput { msg: "build_joint_sequoia_trees_cpu returned ${trees.len()} != $np_u64" } }
-        move trees
+        (move trees, gpu_ms + extra_ms)
     }
     match move post_res {
-        .Ok(trees) => (move trees, gpu_ms),
+        .Ok(pair) => move pair,
         .Err(e) => { stage_rollback_df2_mtp(mut df2_kvs, saved_df2_offs.view_of(), saved_df2_vs.view_of(), saved_voc.view_of(), start_positions, keep_lens, false, true, mut seq_caches, init_mtp_offs.view_of()); fail e },
     }
 }
@@ -3557,5 +3647,60 @@ test "live metal GPU: attach_mtp_weights external mmap + compact_coda_hidden_pat
         let c_ref: Vec<SequenceCache> = [m_ref.make_cache()?]; defer { for c in move c_ref { c.free_all() } }
         let mo_ref = m_ref.forward_mtp_ex(mut c_ref.view_of_mut(), [7i32], mtp_h.view_of(), 1u32, 1u32, true, false, true)?
         assert mo.draft_tokens == mo_ref.draft_tokens && mo.logits_bf16 == mo_ref.logits_bf16
+    }
+}
+
+test "live metal GPU: 2-beam broadcast_h2 + QSA 0x0201 0-ULP parity and cache trim invariant" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_df2_k4_b2")?; defer std.r#test.TempDir.close_quiet(move td)
+        stage_test_build_synth_stage(td, true, false, true, false, 64u32, true, false, false, 1u64)?
+        let m = StageModel.load(td.path(), model_test_shader_dir("embed_ple_mtp.metal"), 0u32, KV_MODE_Q8, "off", 32u64)?; defer { StageModel.close(move m) }
+        let .Some(embed_w) = m.weights.embed_tokens else { assert false; return }
+        let .Some(mtp_w) = m.weights.mtp else { assert false; return }
+        let (ones_c, rms_e, qcfg) = (m.weights.rmsnorm_ones_centered(), m.weights.config.rms_norm_eps, QsaConfig.from_model_config(m.weights.config, m.weights.rmsnorm_ones_centered()))
+        let (h_dim, sw) = (2048u64, 8192u64)
+        let h0_host = Vec.filled<u16>(2u64 * sw, 0u16)
+        for r in 0u64..2u64 { for k in 0u64..sw { h0_host[r * sw + k] = f32_to_bf16_rne((((r * 19u64 + k * 5u64) % 23u64).to_f32() - 11.0f32) * 0.05f32) } }
+        let toks_pair: [i32; 4] = [3i32, 7i32, 11i32, 17i32]
+
+        let c_b2: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]; defer { for c in move c_b2 { c.free_all() } }
+        prepare_mtp_qsa_seqs(m.ctx, mut c_b2.view_of_mut(), 2u32)?
+        m.scratch.reset(); m.priv_scratch.reset()
+        let h_in = stage_alloc_scratch(mut m.scratch, 2u64 * sw * 2u64)?; stage_write_u16(m.scratch.buf, h_in.offset, h0_host.view_of())?
+        let t_b2 = stage_alloc_scratch(mut m.scratch, 16u64)?; stage_write_i32(m.scratch.buf, t_b2.offset, toks_pair)?
+        let p_b2 = stage_alloc_scratch(mut m.scratch, 16u64)?; stage_write_i32(m.scratch.buf, p_b2.offset, [0i32, 0i32, 0i32, 0i32])?
+        let out_b2 = stage_alloc_scratch(mut m.scratch, 4u64 * h_dim * 2u64)?
+        let (h_tmp, br_s, bm_s) = (stage_alloc_scratch(mut m.priv_scratch, 4u64 * sw * 2u64)?, stage_alloc_scratch(mut m.priv_scratch, 4u64 * h_dim * 2u64)?, stage_alloc_scratch(mut m.priv_scratch, 4u64 * h_dim * 2u64)?)
+        let cmd = stage_begin_batch(m.ctx, true)?
+        let (mk, ik) = try {
+            encode_mtp_embed_and_fuse_inputs_ex(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, t_b2, h_in, h_tmp, 4u32, ones_c, rms_e, true, false, 2u32)?
+            encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.attn_hc, h_tmp, .None, .None, 4u32, ones_c)?
+        } catch { err => fail ModelError.Metal { err } }
+        encode_mtp_qsa_tree_beam2_seqs(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.qsa, mut c_b2.view_of_mut(), mk, p_b2, br_s, qcfg)?
+        let _ = try { stage_encode_mtp_post_qsa(mut cmd, m.ctx, mut m.priv_scratch, mtp_w, h_tmp, br_s, ik, bm_s, 4u32, ones_c, .Some(out_b2))? } catch { err => fail ModelError.Metal { err } }
+        let _ = try { cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
+        let got_b2 = stage_read_u16(m.scratch.buf, out_b2.offset, 4u64 * h_dim)?
+        for bi in 0u64..2u64 { let .Some(mc) = c_b2[bi].mtp_qsa_cache else { assert false; return }; assert mc.offset == 1u32 }
+
+        for (beam_idx, toks_ref) in [(0u64, [3i32, 7i32]), (1u64, [11i32, 17i32])] {
+            let c_r: Vec<SequenceCache> = [m.make_cache()?, m.make_cache()?]; defer { for c in move c_r { c.free_all() } }
+            prepare_mtp_qsa_seqs(m.ctx, mut c_r.view_of_mut(), 1u32)?
+            m.scratch.reset(); m.priv_scratch.reset()
+            let hi = stage_alloc_scratch(mut m.scratch, 2u64 * sw * 2u64)?; stage_write_u16(m.scratch.buf, hi.offset, h0_host.view_of())?
+            let tr = stage_alloc_scratch(mut m.scratch, 8u64)?; stage_write_i32(m.scratch.buf, tr.offset, toks_ref)?
+            let pr = stage_alloc_scratch(mut m.scratch, 8u64)?; stage_write_i32(m.scratch.buf, pr.offset, [0i32, 0i32])?
+            let or_b = stage_alloc_scratch(mut m.scratch, 2u64 * h_dim * 2u64)?
+            let (ht, br, bm) = (stage_alloc_scratch(mut m.priv_scratch, 2u64 * sw * 2u64)?, stage_alloc_scratch(mut m.priv_scratch, 2u64 * h_dim * 2u64)?, stage_alloc_scratch(mut m.priv_scratch, 2u64 * h_dim * 2u64)?)
+            let cm = stage_begin_batch(m.ctx, true)?
+            let (mk_r, ik_r) = try {
+                encode_mtp_embed_and_fuse_inputs(mut cm, m.ctx, mut m.priv_scratch, embed_w, mtp_w, tr, hi, ht, 2u32, ones_c, rms_e)?
+                encode_hc_forward_ex(mut cm, m.ctx, mut m.priv_scratch, mtp_w.attn_hc, ht, .None, .None, 2u32, ones_c)?
+            } catch { err => fail ModelError.Metal { err } }
+            encode_mtp_qsa_slice_last_seqs(mut cm, m.ctx, mut m.priv_scratch, mtp_w.qsa, mut c_r.view_of_mut(), mk_r, pr, br, 1u32, qcfg)?
+            let _ = try { stage_encode_mtp_post_qsa(mut cm, m.ctx, mut m.priv_scratch, mtp_w, ht, br, ik_r, bm, 2u32, ones_c, .Some(or_b))? } catch { err => fail ModelError.Metal { err } }
+            let _ = try { cm.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
+            let ref_u16 = stage_read_u16(m.scratch.buf, or_b.offset, 2u64 * h_dim)?
+            for bi in 0u64..2u64 { for d in 0u64..h_dim { assert got_b2[(bi * 2u64 + beam_idx) * h_dim + d] == ref_u16[bi * h_dim + d] } }
+        }
     }
 }

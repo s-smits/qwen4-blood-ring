@@ -248,7 +248,7 @@ struct alignas(16) EpmPleConvParams {
 static_assert(sizeof(EpmPleConvParams) == 80u, "EpmPleConvParams must be 80 bytes");
 
 struct alignas(16) EpmMtpFuseParams {
-    uint32_t n_tokens, hidden_size, hc_count, _pad0;
+    uint32_t n_tokens, hidden_size, hc_count, flags;
 };
 static_assert(sizeof(EpmMtpFuseParams) == 16u, "EpmMtpFuseParams must be 16 bytes");
 
@@ -716,39 +716,44 @@ kernel void qwen4_mtp_fuse_add(
 ) {
     const uint n = gid.y, D = p.hidden_size, HC = p.hc_count;
     if (n >= p.n_tokens) return;
+    const uint h_n = ((p.flags & 1u) != 0u) ? (n >> 1u) : n;
 
     if ((D & 7u) == 0u && HC == 4u) {
         const uint d0 = gid.x << 3u;
         if (d0 >= D) return;
         const size_t e_base = size_t(n) * size_t(D) + size_t(d0);
-        const size_t h_base = size_t(n) * 4ul * size_t(D) + size_t(d0);
+        const size_t h_in   = size_t(h_n) * 4ul * size_t(D) + size_t(d0);
+        const size_t h_out  = size_t(n) * 4ul * size_t(D) + size_t(d0);
         const size_t Ds = size_t(D);
         float4 e0, e1, ha[4], hb[4];
         q4_ld_bf16x8(proj_e + e_base, e0, e1);
         #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) q4_ld_bf16x8(proj_h + h_base + size_t(s) * Ds, ha[s], hb[s]);
+        for (uint s = 0u; s < 4u; ++s) q4_ld_bf16x8(proj_h + h_in + size_t(s) * Ds, ha[s], hb[s]);
         #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) q4_st_bf16x8(h_mtp + h_base + size_t(s) * Ds, e0 + ha[s], e1 + hb[s]);
+        for (uint s = 0u; s < 4u; ++s) q4_st_bf16x8(h_mtp + h_out + size_t(s) * Ds, e0 + ha[s], e1 + hb[s]);
         return;
     }
 
     const uint d0 = gid.x << 2u;
     if (d0 >= D) return;
     const size_t e_base = size_t(n) * size_t(D) + size_t(d0);
-    const size_t h_row  = size_t(n) * size_t(HC) * size_t(D) + size_t(d0);
+    const size_t h_in   = size_t(h_n) * size_t(HC) * size_t(D) + size_t(d0);
+    const size_t h_out  = size_t(n) * size_t(HC) * size_t(D) + size_t(d0);
     if ((D & 3u) == 0u) {
         const float4 ev = q4_ld_bf16x4(proj_e + e_base);
         for (uint s = 0u; s < HC; ++s) {
-            const size_t off = h_row + size_t(s) * size_t(D);
-            q4_st_bf16x4(h_mtp + off, ev + q4_ld_bf16x4(proj_h + off));
+            const size_t off_i = h_in + size_t(s) * size_t(D);
+            const size_t off_o = h_out + size_t(s) * size_t(D);
+            q4_st_bf16x4(h_mtp + off_o, ev + q4_ld_bf16x4(proj_h + off_i));
         }
     } else {
         const uint rem = min(4u, D - d0);
         float ev[4];
         for (uint k = 0u; k < rem; ++k) ev[k] = float(proj_e[e_base + k]);
         for (uint s = 0u; s < HC; ++s) {
-            const size_t off = h_row + size_t(s) * size_t(D);
-            for (uint k = 0u; k < rem; ++k) h_mtp[off + k] = bfloat(ev[k] + float(proj_h[off + k]));
+            const size_t off_i = h_in + size_t(s) * size_t(D);
+            const size_t off_o = h_out + size_t(s) * size_t(D);
+            for (uint k = 0u; k < rem; ++k) h_mtp[off_o + k] = bfloat(ev[k] + float(proj_h[off_i + k]));
         }
     }
 }
@@ -760,13 +765,15 @@ kernel void qwen4_mtp_fuse_add(
 struct alignas(16) EpmMtpEmbNormParams {
     uint32_t rows, vocab_size, dim, hc_count, ones_centered;
     float    eps;
-    uint32_t _pad0, _pad1;
+    uint32_t flags, alt_tok_off;
 };
 static_assert(sizeof(EpmMtpEmbNormParams) == 32u, "EpmMtpEmbNormParams must be 32 bytes");
 
 // Fused Q8_g64 embed lookup + pre_fc_norm_embed + pre_fc_norm_hidden (0-ULP bit-exact).
 // Grid = (2, rows, 1), TG = (256, 1, 1) (dim == 2048, hc_count == 4).
 // Eliminates 2 dispatches + 1 barrier + embed_step DRAM round-trip per MTP step.
+// flags bit 0: beam2_expand (rows = 2*B; even=trunk, odd=alt at +alt_tok_off; norm_h emits B rows only)
+// flags bit 1: src_stride2  (input tokens/hidden come from even rows [0, 2, ...] of a prior beam2 step)
 kernel void qwen4_mtp_embed_and_norm(
     const device int32_t*  tokens   [[buffer(0)]],
     const device uint32_t* emb_w    [[buffer(1)]],
@@ -787,9 +794,14 @@ kernel void qwen4_mtp_embed_and_norm(
     if (row >= p.rows) return;
     threadgroup float part[8];
     const uint D = p.dim;
+    const bool beam2 = (p.flags & 1u) != 0u;
+    const uint src_stride = ((p.flags & 2u) != 0u) ? 2u : 1u;
 
     if (tg_pos.x == 0u) {
-        const int32_t tok = tokens[row];
+        const uint tok_idx = beam2
+            ? ((row & 1u) * p.alt_tok_off + (row >> 1u) * src_stride)
+            : (row * src_stride);
+        const int32_t tok = tokens[tok_idx];
         float4 x0 = 0.0f, x1 = 0.0f;
         if (tok >= 0 && uint(tok) < p.vocab_size) {
             const size_t t = size_t(tok);
@@ -806,9 +818,11 @@ kernel void qwen4_mtp_embed_and_norm(
         const float inv = precise::rsqrt(epm_tg_sum(ss, part, lane, sg, 8u, 256u) / float(D) + p.eps);
         epm_rmsnorm_store8(reinterpret_cast<device uint4*>(norm_e + size_t(row) * size_t(D)), tid, x0, x1, w_raw, inv, p.ones_centered);
     } else {
+        if (beam2 && row >= (p.rows >> 1u)) return;
         const uint sw = p.hc_count * D;
         const uint n_octs = sw >> 3u;
-        const device uint4* x8 = reinterpret_cast<const device uint4*>(hidden + size_t(row) * size_t(sw));
+        const uint src_row = row * src_stride;
+        const device uint4* x8 = reinterpret_cast<const device uint4*>(hidden + size_t(src_row) * size_t(sw));
         const device uint2* w4 = reinterpret_cast<const device uint2*>(w_norm_h);
         device uint4*       o8 = reinterpret_cast<device uint4*>(norm_h + size_t(row) * size_t(sw));
         uint4 x_raw[4];
