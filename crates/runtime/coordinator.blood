@@ -1343,6 +1343,7 @@ priv fn coord_mtp_prime_chunk(mut eng: CoordEngine, ai: u64, raw_h: [u16], chunk
         if n > 0u64 { let _ = std.slice.copy_from(mut hs[sw..(clen * sw)], raw_h[0u64..n]) }
         coord_prime_mtp_single(mut eng, ai, hs.view_of(), chunk_ids, false, true)
     }
+    if eng.gpu_faulted { return }
     eng.active[ai].mtp_pending_hidden = std.slice.to_vec(raw_h[((clen - 1u64) * sw)..(clen * sw)])
 }
 priv fn coord_cpu_probe_extend(mut eng: CoordEngine, ai: u64, need: u64) -> Vec<i32> {
@@ -1502,6 +1503,7 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
         let hoff = eng.active[ai].mtp_hist_offset; coord_req_trim_mtp_to(mut eng.active[ai], hoff)
         if probed_full {
             coord_prime_mtp_single(mut eng, ai, host_h, tok_sl, false, true, coda_opt)
+            if eng.gpu_faulted { return }
             eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(td0, std.sys.Clock.now()); return
         }
         let (live_c, mock_c) = coord_take_scratch_caches(mut eng)
@@ -1679,7 +1681,10 @@ priv fn coord_try_apply_thinking_intervention(mut eng: CoordEngine, ai: u64, bon
         let (gen_len, max_t) = (eng.active[ai].generated.len(), eng.active[ai].max_tokens.to_u64())
         if !plan.nudge.is_empty() && max_t > gen_len + 1u64 && max_t - gen_len - 1u64 >= plan.nudge.len() {
             if plan.is_soft_steer { eng.active[ai].thinking_soft_nudged = true } else if plan.force_close { eng.active[ai].thinking_force_closed = true } else { eng.active[ai].loop_breaks += 1u64 }
-            if eng.active[ai].use_mtp { coord_prime_mtp_single(mut eng, ai, acc_h, acc_toks, true, false, coda_off) }
+            if eng.active[ai].use_mtp {
+                coord_prime_mtp_single(mut eng, ai, acc_h, acc_toks, true, false, coda_off)
+                if eng.gpu_faulted { return true }
+            }
             if eng.active[ai].use_mtp_rescore { eng.active[ai].use_mtp_rescore = false; eng.active[ai].mtp_pending_hidden.clear() }
             for nt in plan.nudge { eng.active[ai].generated.push(nt); coord_push_token_text(mut eng, ai, nt) }
             eng.active[ai].last_loop_break_pos = eng.active[ai].generated.len()
@@ -2313,7 +2318,9 @@ priv fn coord_handle_completed_decode_wave(mut eng: CoordEngine, w0: CoordInFlig
                     fb_lanes[fb_n] = CoordFallbackLane { rid, anchor: bonus_tok, off: fb_tn.to_u32(), len: em_n.to_u32(), coda_off: mtp_coda_off }; fb_n += 1u64
                     for ei in 0u64..em_n { fb_toks[fb_tn] = em_buf[ei]; fb_tn += 1u64 }
                 }
-            } else { coord_set_req_ready_anchor(mut eng, ai, bonus_tok, true) }
+            } else if !coord_try_apply_thinking_intervention(mut eng, ai, bonus_tok, [], []) {
+                coord_set_req_ready_anchor(mut eng, ai, bonus_tok, true)
+            }
         }
         if commit_n > 0u64 {
             let cres = if is_tree { coord_stage_commit_spec(mut eng.stage, mut commit_live.view_of_mut(), mut commit_mock.view_of_mut(), [], [], commit_paths.view_of()) }
@@ -2614,7 +2621,18 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
             if !r.finished && !r.cancel.is_cancelled() && !r.prefill_done && r.prefill_pos == 0u64 && r.prefill_inflight == 0u32 && coord_find_ram_prefix(eng, r).is_some() { eng.scratch_rids.push(r.req_id) }
         }
         for li in 0u64..eng.scratch_rids.len() {
-            if coord_find_active_idx(eng.active.view_of(), eng.scratch_rids[li]) is .Some(ai) && rt_remove_linear_at(mut eng.active, ai) is .Some(rl) { let _ = coord_try_start_ram_restore(mut eng, mut rl, mut late_restores); eng.active.push_linear(move rl) }
+            if coord_find_active_idx(eng.active.view_of(), eng.scratch_rids[li]) is .Some(ai) && rt_remove_linear_at(mut eng.active, ai) is .Some(rl) {
+                let restored = coord_try_start_ram_restore(mut eng, mut rl, mut late_restores)
+                if !restored && !rl.has_cache() {
+                    rl.prefill_pos = 0u64; rl.cached_prefix_tokens = 0u64; rl.mtp_hist_offset = 0u32; rl.mtp_pending_hidden = []; rl.dflash2_min_valid_pos = 0u32
+                    if (try coord_stage_init_req_cache(mut eng.stage, mut rl)) is .Err(err) {
+                        coord_req_emit_delta(rl, .Error { message: err.message() })
+                        coord_drop_active_req_ex(move rl, !eng.gpu_faulted)
+                        continue
+                    }
+                }
+                eng.active.push_linear(move rl)
+            }
         }
         coord_finish_pending_ram_restores(mut eng, move late_restores)
     }
@@ -2679,6 +2697,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         {
             let first_cp = 0u64
             let cap = std.num.min(end + 1u64, eng.cfg.max_cached_prefix_tokens)
+            let mtp_tail = eng.live_cfg.mtp_prime_tail_tokens.to_u64()
             for j in 0u64..eng.active.len() {
                 if j == ai { continue }
                 let other = eng.active[j]
@@ -2687,6 +2706,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                 if ((other.use_mtp || other.use_mtp_rescore) && !(eng.active[ai].use_mtp || eng.active[ai].use_mtp_rescore))
                     || (other.use_dflash2 && !eng.active[ai].use_dflash2) { continue }
                 let common = coord_common_prefix_len_capped(eng.active[ai].prompt_tokens.view_of(), other.prompt_tokens.view_of(), cap)
+                if (other.use_mtp || other.use_mtp_rescore) && mtp_tail > 0u64 && plen > mtp_tail && common <= plen - mtp_tail { continue }
                 if common >= COORD_DEFAULT_PREFIX_MIN_TOKENS && common <= end && common < plen
                     && common < other.prompt_tokens.len() && common > first_cp { first_cp = common }
             }
@@ -3133,6 +3153,7 @@ pub fn Coordinator.start(cfg: CoordinatorConfig) -> Coordinator needs { std.Unsa
 }
 pub fn Coordinator.start_with_mock(cfg: CoordinatorConfig, move mock_cfg: MockR0Config, move tokenizer: qwen4_tokenizer.Tokenizer) -> Coordinator needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } { coord_start_impl(cfg, .Mock { cfg: move mock_cfg, tokenizer: move tokenizer }, false)? }
 pub fn Coordinator.step_once(mut coord: Coordinator, wait_timeout_ns: u64) -> bool needs { std.Unsafe, std.os.Libc, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } { coord_engine_step_once(mut coord.engine, wait_timeout_ns) }
+pub fn Coordinator.is_gpu_faulted(coord: Coordinator) -> bool { coord.engine.gpu_faulted }
 pub fn Coordinator.has_queued_returns(mut coord: Coordinator) -> bool {
     if coord.engine.shutting_down { return false }; if coord.engine.r3_inbox.is_empty() { let _ = coord_drain_events(mut coord.engine) }; !coord.engine.shutting_down && !coord.engine.r3_inbox.is_empty()
 }
@@ -3164,7 +3185,16 @@ priv fn coord_drain_handle(h: RequestHandle) -> CoordDrainStep {
 }
 pub fn Coordinator.generate(mut coord: Coordinator, move input: GenerateInput, move params: GenerateParams) -> GenerateResult needs { std.Unsafe, std.os.Libc, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     let handle = coord.submit(move input, move params, WakeHook.none())?; let (rid, outcome): (u64, Option<Result<GenerateResult, str>>) = (handle.req_id, .None)
-    loop { match coord_drain_handle(handle) { .Terminal(term) => { outcome = .Some(move term); break }, .Closed => break, .Pending => if !coord.step_once(1_000_000u64) { break } } }
+    loop {
+        match coord_drain_handle(handle) {
+            .Terminal(term) => { outcome = .Some(move term); break },
+            .Closed => break,
+            .Pending => if !coord.step_once(1_000_000u64) {
+                if coord_drain_handle(handle) is .Terminal(term) { outcome = .Some(move term) }
+                break
+            },
+        }
+    }
     handle.release()
     match move outcome { .Some(.Ok(res)) => res, .Some(.Err(msg)) => fail RuntimeError.InvalidState { msg }, .None => fail RuntimeError.ChannelClosed { msg: "request $rid ended without Done delta" } }
 }
