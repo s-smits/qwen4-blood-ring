@@ -1,12 +1,8 @@
 namespace qwen4_runtime
 
-// Bounded-slot deterministic prefix snapshot index (lean Blood port of
-// `surgecore/src/kv/snapshot.rs`) over zero-copy `QsaPrefixSlab` / `SequenceSharedPrefix`.
-// Slots transition `Empty -> Pending -> Ready` (or `Pending -> Empty` on cancel).
-// Pending slots are never recycled; LRU eviction only touches non-excluded Ready slots.
-
-@derive(Copy, Eq, Show)
-pub enum SlotState { Empty, Pending, Ready }
+// Value-owning bounded-slot deterministic LRU prefix snapshot table (`SnapshotTable<V>`)
+// shared by `worker`, `pair_engine`, and `coordinator` over `SequenceSharedPrefix` /
+// `CoordRamPrefixEntry`. Returns evicted/removed values so callers free GPU slabs deterministically.
 
 @derive(Copy, Eq, Show)
 pub struct PrefixKey {
@@ -34,150 +30,137 @@ pub struct SnapStats {
     pub restores: u64 = 0u64,
     pub saves: u64 = 0u64,
     pub evictions: u64 = 0u64,
-    pub cancels: u64 = 0u64,
 }
 
-@derive(Copy, Eq, Show)
-pub struct SnapSlot {
-    pub state: SlotState = .Empty,
-    pub key: PrefixKey = PrefixKey { hash: 0u64, len: 0u32 },
-    pub req_id: u64 = 0u64,
-    pub last_used: u64 = 0u64,
+pub struct SnapEntry<V> {
+    pub key: PrefixKey,
+    pub req_id: u64,
+    pub last_used: u64,
+    pub val: V,
 }
 
-pub struct SnapshotIndex {
+pub enum SnapPutResult<V> {
+    Inserted { evicted: Option<(u64, V)> },
+    Rejected { val: V },
+}
+
+pub struct SnapshotTable<V> {
     pub max_slots: u64,
-    pub slots: Vec<SnapSlot>,
+    pub entries: Vec<SnapEntry<V>>,
     pub clock: u64 = 0u64,
     pub stats: SnapStats = SnapStats {},
 }
 
-pub fn SnapshotIndex.new(max_slots: u64) -> SnapshotIndex {
-    SnapshotIndex { max_slots, slots: Vec.filled<SnapSlot>(max_slots, SnapSlot {}) }
+pub fn SnapshotTable.new<V>(max_slots: u64) -> SnapshotTable<V> {
+    SnapshotTable { max_slots, entries: Vec.with_capacity<SnapEntry<V>>(max_slots) }
 }
 
-pub fn SnapshotIndex.reset(mut idx: SnapshotIndex) {
-    for i in 0u64..idx.slots.len() { idx.slots[i] = SnapSlot {} }
-}
+pub fn SnapshotTable.len<V>(t: SnapshotTable<V>) -> u64 { t.entries.len() }
+pub fn SnapshotTable.is_empty<V>(t: SnapshotTable<V>) -> bool { t.entries.is_empty() }
 
-pub fn SnapshotIndex.ready_count(idx: SnapshotIndex) -> u64 {
-    let n = 0u64
-    for s in idx.slots { if s.state is .Ready { n += 1u64 } }
-    n
-}
-
-pub fn SnapshotIndex.pending_count(idx: SnapshotIndex) -> u64 {
-    let n = 0u64
-    for s in idx.slots { if s.state is .Pending { n += 1u64 } }
-    n
-}
-
-pub fn SnapshotIndex.contains(idx: SnapshotIndex, key: PrefixKey) -> bool {
-    for s in idx.slots {
-        if !(s.state is .Empty) && s.key == key { return true }
-    }
+pub fn SnapshotTable.contains_key<V>(t: SnapshotTable<V>, key: PrefixKey) -> bool {
+    for e in t.entries { if e.key == key { return true } }
     false
 }
 
-pub fn SnapshotIndex.slot_for_req(idx: SnapshotIndex, req_id: u64) -> Option<u64> {
+pub fn SnapshotTable.idx_for_req<V>(t: SnapshotTable<V>, req_id: u64) -> Option<u64> {
     if req_id == 0u64 { return .None }
-    for i in 0u64..idx.slots.len() {
-        if !(idx.slots[i].state is .Empty) && idx.slots[i].req_id == req_id { return .Some(i) }
-    }
+    for i in 0u64..t.entries.len() { if t.entries[i].req_id == req_id { return .Some(i) } }
     .None
 }
 
-/// Marks a ready slot as most-recently-used and records a restore hit.
-pub fn SnapshotIndex.touch(mut idx: SnapshotIndex, slot: u64) {
-    if slot < idx.slots.len() && (idx.slots[slot].state is .Ready) {
-        idx.clock += 1u64
-        idx.slots[slot].last_used = idx.clock
-        idx.stats.restores += 1u64
+pub fn SnapshotTable.contains_req<V>(t: SnapshotTable<V>, req_id: u64) -> bool {
+    t.idx_for_req(req_id).is_some()
+}
+
+/// Marks entry `idx` as most-recently-used and records a restore hit.
+pub fn SnapshotTable.touch<V>(mut t: SnapshotTable<V>, idx: u64) {
+    if idx < t.entries.len() {
+        t.clock += 1u64
+        t.entries[idx].last_used = t.clock
+        t.stats.restores += 1u64
     }
 }
 
-/// Exact-key lookup over Ready slots; updates LRU timestamp on hit.
-pub fn SnapshotIndex.lookup(mut idx: SnapshotIndex, key: PrefixKey) -> Option<(u64, u64)> {
-    for i in 0u64..idx.slots.len() {
-        if (idx.slots[i].state is .Ready) && idx.slots[i].key == key {
-            idx.touch(i)
-            return .Some((i, idx.slots[i].req_id))
-        }
-    }
-    .None
+/// Removes entry at `idx` and increments eviction count; caller frees the returned value.
+pub fn SnapshotTable.evict_idx<V: std.Storable>(mut t: SnapshotTable<V>, idx: u64) -> Option<(u64, V)> {
+    let .Some(e) = rt_take_at(mut t.entries, idx) else { return .None }
+    t.stats.evictions += 1u64
+    .Some((e.req_id, move e.val))
 }
 
-/// Reserves a slot for `(key, req_id)`. Returns `(slot_idx, evicted_req_id_opt)`.
-/// Never evicts Pending slots or any Ready slot matching `exclude_req`.
-pub fn SnapshotIndex.reserve(
-    mut idx: SnapshotIndex, key: PrefixKey, req_id: u64, exclude_req: u64 = 0u64,
-) -> Option<(u64, Option<u64>)> {
-    if idx.slots.is_empty() || idx.contains(key) { return .None }
-    for i in 0u64..idx.slots.len() {
-        if idx.slots[i].state is .Empty {
-            idx.clock += 1u64
-            idx.slots[i] = SnapSlot { state: .Pending, key, req_id, last_used: idx.clock }
-            return .Some((i, .None))
-        }
+/// Removes entry for `req_id` without counting as an eviction.
+pub fn SnapshotTable.remove_req<V: std.Storable>(mut t: SnapshotTable<V>, req_id: u64) -> Option<V> {
+    let .Some(idx) = t.idx_for_req(req_id) else { return .None }
+    match rt_take_at(mut t.entries, idx) { .Some(e) => .Some(move e.val), .None => .None }
+}
+
+/// Drains all entries and returns their stored values so callers can free resources deterministically.
+pub fn SnapshotTable.drain_all<V: std.Storable>(mut t: SnapshotTable<V>) -> Vec<V> {
+    let old = std.mem.replace(mut t.entries, Vec.with_capacity<SnapEntry<V>>(t.max_slots))
+    let vals = Vec.with_capacity<V>(old.len())
+    for e in move old { vals.push(move e.val) }
+    move vals
+}
+
+/// Inserts `(key, req_id, val)`, evicting the LRU entry (skipping `exclude_req`) if full.
+/// Replacing an existing `req_id` returns its previous value in `evicted` without counting an eviction.
+pub fn SnapshotTable.put<V: std.Storable>(
+    mut t: SnapshotTable<V>, key: PrefixKey, req_id: u64, move val: V, exclude_req: u64 = 0u64,
+) -> SnapPutResult<V> {
+    if t.max_slots == 0u64 { return .Rejected { val: move val } }
+    if t.idx_for_req(req_id) is .Some(existing) {
+        t.clock += 1u64
+        t.stats.saves += 1u64
+        let old_val = std.mem.replace(mut t.entries[existing].val, move val)
+        t.entries[existing].key = key
+        t.entries[existing].last_used = t.clock
+        return .Inserted { evicted: .Some((req_id, move old_val)) }
     }
-    let victim: Option<u64> = .None
-    let best_age = 0u64
-    for i in 0u64..idx.slots.len() {
-        let s = idx.slots[i]
-        if (s.state is .Ready) && (exclude_req == 0u64 || s.req_id != exclude_req) {
-            if victim.is_none() || s.last_used < best_age {
-                victim = .Some(i)
-                best_age = s.last_used
+    if t.contains_key(key) { return .Rejected { val: move val } }
+    let evicted: Option<(u64, V)> = if t.entries.len() >= t.max_slots {
+        let (victim, best_age): (Option<u64>, u64) = (.None, 0u64)
+        for i in 0u64..t.entries.len() {
+            let e = t.entries[i]
+            if exclude_req == 0u64 || e.req_id != exclude_req {
+                if victim.is_none() || e.last_used < best_age {
+                    victim = .Some(i)
+                    best_age = e.last_used
+                }
             }
         }
-    }
-    let .Some(vi) = victim else { return .None }
-    let ev_rid = idx.slots[vi].req_id
-    idx.clock += 1u64
-    idx.stats.evictions += 1u64
-    idx.slots[vi] = SnapSlot { state: .Pending, key, req_id, last_used: idx.clock }
-    .Some((vi, .Some(ev_rid)))
+        let .Some(vi) = victim else { return .Rejected { val: move val } }
+        t.evict_idx(vi)
+    } else { .None }
+    t.clock += 1u64
+    t.stats.saves += 1u64
+    t.entries.push(SnapEntry { key, req_id, last_used: t.clock, val: move val })
+    .Inserted { evicted: move evicted }
 }
 
-pub fn SnapshotIndex.commit(mut idx: SnapshotIndex, slot: u64) -> bool {
-    if slot >= idx.slots.len() || !(idx.slots[slot].state is .Pending) { return false }
-    idx.clock += 1u64
-    idx.slots[slot].state = .Ready
-    idx.slots[slot].last_used = idx.clock
-    idx.stats.saves += 1u64
-    true
-}
-
-pub fn SnapshotIndex.cancel(mut idx: SnapshotIndex, slot: u64) {
-    if slot < idx.slots.len() && (idx.slots[slot].state is .Pending) {
-        idx.slots[slot] = SnapSlot {}
-        idx.stats.cancels += 1u64
-    }
-}
-
-pub fn SnapshotIndex.remove_req(mut idx: SnapshotIndex, req_id: u64) -> Option<u64> {
-    let .Some(slot) = idx.slot_for_req(req_id) else { return .None }
-    idx.slots[slot] = SnapSlot {}
-    .Some(slot)
-}
-
-test "SnapshotIndex bounded LRU reserve, commit, cancel, and non-evictable Pending slots" {
-    let idx = SnapshotIndex.new(2u64)
+test "SnapshotTable bounded LRU put, touch, exclude_req eviction, replace, and drain_all" {
+    let t = SnapshotTable.new<u64>(2u64)
     let k1 = PrefixKey.from_tokens([1i32, 2i32, 3i32])
     let k2 = PrefixKey.from_tokens([4i32, 5i32, 6i32])
     let k3 = PrefixKey.from_tokens([7i32, 8i32, 9i32])
-    let .Some((s0, ev0)) = idx.reserve(k1, 10u64) else { assert false; return }
-    assert ev0.is_none() && idx.pending_count() == 1u64 && idx.reserve(k1, 11u64).is_none()
-    assert idx.commit(s0) && idx.ready_count() == 1u64
-    let .Some((s1, ev1)) = idx.reserve(k2, 20u64) else { assert false; return }
-    assert ev1.is_none() && idx.commit(s1)
-    // Touch k1 so k2 becomes LRU victim; exclude_req=20 forces k1 eviction instead.
-    assert idx.lookup(k1) == .Some((s0, 10u64))
-    let .Some((s2, ev2)) = idx.reserve(k3, 30u64, 20u64) else { assert false; return }
-    assert s2 == s0 && ev2 == .Some(10u64)
-    // Pending slot s2 cannot be recycled while s1 is excluded.
-    assert idx.reserve(PrefixKey.from_tokens([99i32]), 40u64, 20u64).is_none()
-    idx.cancel(s2)
-    assert idx.stats.restores == 1u64 && idx.stats.saves == 2u64 && idx.stats.evictions == 1u64 && idx.stats.cancels == 1u64
-    assert idx.ready_count() == 1u64 && idx.pending_count() == 0u64
+    assert t.put(k1, 10u64, 100u64) is .Inserted { evicted: .None }
+    assert t.put(k1, 11u64, 110u64) is .Rejected { val: 110u64 }
+    assert t.put(k2, 20u64, 200u64) is .Inserted { evicted: .None }
+    assert t.len() == 2u64
+    // Touch k1 so k2 is LRU, then exclude req 20 so k1 (req 10) must be evicted instead.
+    let .Some(i0) = t.idx_for_req(10u64) else { assert false; return }
+    t.touch(i0)
+    match t.put(k3, 30u64, 300u64, 20u64) {
+        .Inserted { evicted: .Some((ev_rid, ev_val)) } => assert ev_rid == 10u64 && ev_val == 100u64,
+        _ => assert false,
+    }
+    // Replacing an existing req_id returns its old value without bumping eviction count.
+    match t.put(k3, 30u64, 301u64) {
+        .Inserted { evicted: .Some((ev_rid, ev_val)) } => assert ev_rid == 30u64 && ev_val == 300u64,
+        _ => assert false,
+    }
+    assert t.stats.restores == 1u64 && t.stats.saves == 4u64 && t.stats.evictions == 1u64
+    assert t.remove_req(20u64) == .Some(200u64)
+    let drained = t.drain_all()
+    assert drained.len() == 1u64 && drained[0u64] == 301u64 && t.is_empty()
 }

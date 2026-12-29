@@ -2,10 +2,6 @@ namespace qwen4_sampler
 
 priv const VB_MAX_K: u32 = 16u32
 priv const VB_WARMUP_STEPS: u32 = 8u32
-priv const VB_INIT_PRIOR: f64 = 0.70f64
-priv const VB_REQ_ALPHA: f64 = 0.25f64
-priv const VB_PRIOR_ALPHA: f64 = 0.125f64
-priv const VB_RELAX_ALPHA: f64 = 0.0625f64
 priv const VB_EWLS_DECAY: f64 = 0.92f64
 priv const VB_BUCKET_DECAY: f64 = 0.85f64
 priv const VB_MAX_BUCKETS: u64 = 64u64
@@ -24,15 +20,8 @@ priv struct StepBucket {
     seen: f64,
 }
 
-@derive(Copy, Show)
-priv struct ReqAccept {
-    req_id: u64,
-    accept: [f64; 16],
-}
-
 /// Online hardware-agnostic verification budget combining bucketed `(batch, step_len)` EMA timing,
-/// EWLS `v0 + v1 * rows` fallback, per-request positional conditional acceptance, and Dinkelbach
-/// renewal-reward depth selection for DFlash 2.
+/// EWLS `v0 + v1 * rows` fallback, and Dinkelbach renewal-reward depth selection for DFlash 2.
 pub struct VerifyBudget {
     priv max_k: u32,
     priv v0_ms: f64,
@@ -46,11 +35,7 @@ pub struct VerifyBudget {
     priv step_samples: u32,
     priv ema_emitted: f64,
     priv ema_step_ms: f64,
-    priv total_drafted: u64,
-    priv total_accepted: u64,
-    priv prior: [f64; 16],
     priv buckets: Vec<StepBucket>,
-    priv reqs: Vec<ReqAccept>,
 }
 
 pub fn VerifyBudget.new(max_k: u32) -> VerifyBudget {
@@ -70,11 +55,7 @@ pub fn VerifyBudget.new(max_k: u32) -> VerifyBudget {
         step_samples: 0u32,
         ema_emitted: 2.0f64,
         ema_step_ms: v0 + v1 * 4.0f64,
-        total_drafted: 0u64,
-        total_accepted: 0u64,
-        prior: [VB_INIT_PRIOR; 16],
         buckets: [],
-        reqs: [],
     }
 }
 
@@ -82,13 +63,6 @@ priv fn VerifyBudget.find_bucket(vb: VerifyBudget, batch: u32, step_len: u32) ->
     for i in 0u64..vb.buckets.len() {
         let bk: StepBucket = vb.buckets[i]
         if bk.batch == batch && bk.step_len == step_len { return .Some(i) }
-    }
-    .None
-}
-
-priv fn VerifyBudget.find_req(vb: VerifyBudget, req_id: u64) -> Option<u64> {
-    for i in 0u64..vb.reqs.len() {
-        if vb.reqs[i].req_id == req_id { return .Some(i) }
     }
     .None
 }
@@ -179,76 +153,11 @@ pub fn VerifyBudget.observe_step(mut vb: VerifyBudget, batch: u32, step_len: u32
     vb.ema_step_ms = (1.0f64 - step_alpha) * vb.ema_step_ms + step_alpha * step_ms
 }
 
-/// Updates positional conditional acceptance EMA for `req_id` up to its first rejection;
-/// unobserved positions relax toward the global prior so backed-off requests recover naturally.
+/// Updates the moving average of emitted tokens per verification step.
 @overflow(wrap)
-pub fn VerifyBudget.observe_verify(mut vb: VerifyBudget, req_id: u64, drafted: u32, accepted: u32) {
+pub fn VerifyBudget.observe_verify(mut vb: VerifyBudget, _req_id: u64, drafted: u32, accepted: u32) {
     let acc: u32 = vb_min_u32(accepted, drafted)
-    vb.total_drafted += drafted.to_u64()
-    vb.total_accepted += acc.to_u64()
     vb.ema_emitted = 0.85f64 * vb.ema_emitted + 0.15f64 * (1.0f64 + acc.to_f64())
-    if vb.max_k == 0u32 { return }
-
-    let r_idx: u64 = match vb.find_req(req_id) {
-        .Some(i) => i,
-        .None => {
-            let i: u64 = vb.reqs.len()
-            vb.reqs.push(ReqAccept { req_id, accept: vb.prior })
-            i
-        },
-    }
-    let entry: ReqAccept = vb.reqs[r_idx]
-    let seen: u32 = vb_min_u32(acc + 1u32, vb_min_u32(drafted, vb.max_k))
-    for j in 0u32..vb.max_k {
-        let ju: u64 = j.to_u64()
-        if j < seen {
-            let obs: f64 = if j < acc { 1.0f64 } else { 0.0f64 }
-            entry.accept[ju] += VB_REQ_ALPHA * (obs - entry.accept[ju])
-            vb.prior[ju] += VB_PRIOR_ALPHA * (obs - vb.prior[ju])
-        } else {
-            entry.accept[ju] += VB_RELAX_ALPHA * (vb.prior[ju] - entry.accept[ju])
-        }
-    }
-    vb.reqs[r_idx] = entry
-}
-
-/// Chooses the uniform draft depth `k in 0..=min(max_k, vb.max_k)` maximizing `E[emitted(k)] / step_ms(B, k + 1)`.
-@overflow(wrap)
-pub fn VerifyBudget.choose_depth(vb: VerifyBudget, req_ids: [u64], max_k: u32) -> u32 {
-    let b: u64 = req_ids.len()
-    let cap_k: u32 = vb_min_u32(max_k, vb.max_k)
-    if b == 0u64 || cap_k == 0u32 { return 0u32 }
-
-    let add: [f64; 16] = [0.0f64; 16]
-    for i in 0u64..b {
-        let est: [f64; 16] = match vb.find_req(req_ids[i]) {
-            .Some(ri) => vb.reqs[ri].accept,
-            .None => vb.prior,
-        }
-        let cum: f64 = 1.0f64
-        for j in 0u32..cap_k {
-            let ju: u64 = j.to_u64()
-            cum *= vb_clamp_f64(est[ju], 0.0f64, 1.0f64)
-            add[ju] += cum
-        }
-    }
-
-    let b_u32: u32 = b.to_u32()
-    let min_step: f64 = vb_max_f64(0.25f64 * vb.v1_ms * b_u32.to_f64(), 0.02f64)
-    let expected: f64 = b.to_f64()
-    let cur_v: f64 = vb.step_ms(b_u32, 1u32)
-    let best_k: u32 = 0u32
-    let best_rate: f64 = expected / vb_max_f64(cur_v, 0.1f64)
-    for k in 1u32..=(cap_k) {
-        expected += add[(k - 1u32).to_u64()]
-        cur_v = vb_max_f64(vb.step_ms(b_u32, k + 1u32), cur_v + min_step)
-        let rate: f64 = expected / vb_max_f64(cur_v, 0.1f64)
-        if rate > best_rate * (1.0f64 + 1e-9f64) {
-            best_rate = rate
-            best_k = k
-        }
-    }
-    best_k
 }
 
 /// Dinkelbach renewal-reward depth selection over per-position draft probabilities `probs`.
@@ -304,48 +213,4 @@ pub fn VerifyBudget.choose_dflash_depth(vb: VerifyBudget, probs: [f32], draft_ms
     best_j
 }
 
-pub fn VerifyBudget.remove_req(mut vb: VerifyBudget, req_id: u64) {
-    if vb.find_req(req_id) is .Some(i) { let _ = try vb.reqs.swap_remove(i) }
-}
-
-pub fn VerifyBudget.mean_accept_rate(vb: VerifyBudget) -> f64 {
-    if vb.total_drafted > 0u64 {
-        vb.total_accepted.to_f64() / vb.total_drafted.to_f64()
-    } else if vb.max_k > 0u32 {
-        let sum: f64 = 0.0f64
-        for j in 0u32..vb.max_k { sum += vb.prior[j.to_u64()] }
-        sum / vb.max_k.to_f64()
-    } else {
-        0.0f64
-    }
-}
-
-/// Zero-allocation multi-wave pipeline micro-batch schedule (`1..=max_waves` in-flight waves).
-@derive(Copy, Eq, Show)
-pub struct PipelineWavePlan {
-    pub active_waves: u32,
-    pub batch_size: u32,
-    pub max_waves: u32,
-}
-
-@overflow(wrap)
-pub fn PipelineWavePlan.plan(
-    total_in_group: u64, ready: u64, max_waves: u32, micro_batch_max: u32,
-) -> PipelineWavePlan {
-    let eff_waves: u32 = if max_waves == 0u32 { 1u32 } else if max_waves > 8u32 { 8u32 } else { max_waves }
-    if total_in_group == 0u64 || ready == 0u64 {
-        return PipelineWavePlan { active_waves: 0u32, batch_size: 0u32, max_waves: eff_waves }
-    }
-    let lim: u64 = if micro_batch_max == 0u32 { 1u64 } else { micro_batch_max.to_u64() }
-    let slots: u64 = eff_waves.to_u64()
-    let target_b: u64 = if lim <= 1u64 {
-        1u64
-    } else {
-        let b: u64 = (total_in_group + slots - 1u64) / slots
-        if b <= 1u64 { if ready >= 2u64 { 2u64 } else { 1u64 } }
-        else if b < lim { b } else { lim }
-    }
-    let waves_needed: u64 = (total_in_group + target_b - 1u64) / target_b
-    let active_w: u32 = if waves_needed > slots { eff_waves } else { waves_needed.to_u32() }
-    PipelineWavePlan { active_waves: active_w, batch_size: target_b.to_u32(), max_waves: eff_waves }
-}
+pub fn VerifyBudget.remove_req(mut _vb: VerifyBudget, _req_id: u64) {}

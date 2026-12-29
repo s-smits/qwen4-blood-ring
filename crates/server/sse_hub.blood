@@ -2,6 +2,8 @@ namespace qwen4_server
 
 // Non-blocking HTTP/SSE server hub over Blood `pkg/http` (`http.Exchange`, `Outcome.Pull`,
 // `http.sse_event`, `ServerHandle.wake()`, and `Exchange.on_close` Cancel-Preserve).
+// Streams `qwen4_runtime.TokenDelta` and `qwen4_runtime.CoordinatorTapEvent` directly into
+// `FlightRegistry` with zero relay thread or twin-type conversion.
 
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_CONFIG_GET: u32 = 2u32
@@ -18,47 +20,36 @@ priv const CONFIG_MAX_BODY_BYTES: u64 = 65_536u64
 priv const SERVER_IDLE_MS: u64 = 120_000u64
 priv const SERVER_WRITE_MS: u64 = 120_000u64
 
-// ── Per-Flight Atomic Cancel Token ──────────────────────────────────────────────────────────
-
-pub struct CancelToken { priv flag: std.sync.Shared<std.sync.Atomic<bool>> }
-
-pub fn CancelToken.new() -> CancelToken { CancelToken { flag: Shared.new_atomic(false) } }
-pub fn CancelToken.share(tok: CancelToken) -> CancelToken { CancelToken { flag: tok.flag.share() } }
-pub fn CancelToken.cancel(tok: CancelToken) { Shared.with(tok.flag) { a => a.store(true, std.sync.Ordering.Release) } }
-pub fn CancelToken.is_cancelled(tok: CancelToken) -> bool { Shared.with(tok.flag) { a => a.load(std.sync.Ordering.Acquire) } }
-pub fn CancelToken.release(move tok: CancelToken) { let CancelToken { flag } = move tok; Shared.release_atomic(move flag) }
-
-// ── Inference Job & Streaming Delta Channel Types ───────────────────────────────────────────
-
-@derive(Eq, Show)
-pub enum TokenDelta {
-    Reasoning { text: str }
-    Content { text: str }
-    ToolCall { tool_call: ToolCallOut }
-    Done { finish_reason: str, usage: TokenUsage, metrics: Option<qwen4_runtime.RequestMetrics> }
-    Error { message: str }
-}
+// ── Inference Job & Direct Runtime Sink Handoff ─────────────────────────────────────────────
 
 @derive(Eq, Show)
 pub enum JobKind { Chat(ChatCompletionRequest), Bench(BenchRequest) }
 
 pub linear struct InferenceJob {
     pub request_id: u64, pub completion_id: str, pub created: i64, pub kind: JobKind,
-    pub delta_sink: std.sync.Sink<TokenDelta>, pub cancel: CancelToken, priv wake_handle: Option<http.ServerHandle>,
+    pub delta_sink: std.sync.Sink<qwen4_runtime.TokenDelta>, pub cancel: qwen4_runtime.CancelFlag,
+    priv wake_handle: Option<http.ServerHandle>,
 }
 
 pub fn InferenceJob.is_cancelled(job: InferenceJob) -> bool { job.cancel.is_cancelled() }
 pub fn InferenceJob.wake(job: InferenceJob) { if job.wake_handle is .Some(h) { h.wake() } }
 
-priv fn job_emit_inner(job: InferenceJob, move delta: TokenDelta, blocking: bool) -> bool {
+priv fn job_emit_inner(job: InferenceJob, move delta: qwen4_runtime.TokenDelta, blocking: bool) -> bool {
     if job.cancel.is_cancelled() { return false }
     let ok = if blocking { job.delta_sink.send(move delta).is_ok() } else { job.delta_sink.try_send(move delta).is_ok() }
     if ok { job.wake() }
     ok
 }
 
-pub fn InferenceJob.emit(job: InferenceJob, move delta: TokenDelta) -> bool { job_emit_inner(job, move delta, false) }
-pub fn InferenceJob.emit_blocking(job: InferenceJob, move delta: TokenDelta) -> bool { job_emit_inner(job, move delta, true) }
+pub fn InferenceJob.emit(job: InferenceJob, move delta: qwen4_runtime.TokenDelta) -> bool { job_emit_inner(job, move delta, false) }
+pub fn InferenceJob.emit_blocking(job: InferenceJob, move delta: qwen4_runtime.TokenDelta) -> bool { job_emit_inner(job, move delta, true) }
+
+/// Transfers `(kind, delta_sink, cancel)` directly to `Coordinator.submit_with_sink` (zero relay!).
+pub fn InferenceJob.into_submission(move job: InferenceJob) -> (JobKind, std.sync.Sink<qwen4_runtime.TokenDelta>, qwen4_runtime.CancelFlag) {
+    let InferenceJob { kind, delta_sink, cancel, wake_handle, .. } = move job
+    if move wake_handle is .Some(h) { h.release() }
+    (move kind, move delta_sink, move cancel)
+}
 
 pub fn InferenceJob.release(move job: InferenceJob) {
     let InferenceJob { delta_sink, cancel, wake_handle, .. } = move job
@@ -80,9 +71,10 @@ pub enum FlightKind { ChatStream, ChatJson, BenchJson, TapStream }
 priv linear struct ActiveFlight {
     priv request_id: u64, priv kind: FlightKind, priv completion_id: str, priv created: i64, priv model: str,
     priv sse_prefix: str, priv include_usage: bool, priv sent_initial: bool, priv finished: bool,
-    priv delta_ch: Option<std.sync.Channel<TokenDelta>>, priv tap_ch: Option<std.sync.Channel<TapEvent>>,
-    priv cancel: CancelToken,
-    priv acc_content: std.bytes.Bytes, priv acc_reasoning: std.bytes.Bytes, priv acc_tool_calls: Vec<ToolCallOut>,
+    priv delta_ch: Option<std.sync.Channel<qwen4_runtime.TokenDelta>>,
+    priv tap_ch: Option<std.sync.Channel<qwen4_runtime.CoordinatorTapEvent>>,
+    priv cancel: qwen4_runtime.CancelFlag,
+    priv acc_content: std.bytes.Bytes, priv acc_reasoning: std.bytes.Bytes, priv acc_tool_calls: Vec<qwen4_runtime.ToolCallDelta>,
 }
 
 priv fn build_sse_chunk_prefix(id: str, created: i64, model: str) -> str {
@@ -105,7 +97,7 @@ priv fn active_flight_drop(move f: ActiveFlight, do_cancel: bool) {
     cancel.release()
 }
 
-priv linear struct TapSubEntry { priv request_id: u64, priv sink: std.sync.Sink<TapEvent> }
+priv linear struct TapSubEntry { priv request_id: u64, priv sink: std.sync.Sink<qwen4_runtime.CoordinatorTapEvent> }
 priv fn tap_sub_drop(move sub: TapSubEntry) { let TapSubEntry { sink, .. } = move sub; sink.close(); sink.release() }
 
 priv linear struct FlightRegistryState {
@@ -167,9 +159,9 @@ pub fn FlightRegistry.release(move reg: FlightRegistry) {
 
 pub fn FlightRegistry.register_inference(
     reg: FlightRegistry, request_id: u64, kind: FlightKind, completion_id: str, created: i64, model: str, include_usage: bool,
-) -> (std.sync.Sink<TokenDelta>, CancelToken) {
-    let ch = std.sync.Channel.new<TokenDelta>(DELTA_CHANNEL_CAP)
-    let sink = ch.sink(); let cancel = CancelToken.new(); let cancel_out = cancel.share()
+) -> (std.sync.Sink<qwen4_runtime.TokenDelta>, qwen4_runtime.CancelFlag) {
+    let ch = std.sync.Channel.new<qwen4_runtime.TokenDelta>(DELTA_CHANNEL_CAP)
+    let sink = ch.sink(); let cancel = qwen4_runtime.CancelFlag.new(); let cancel_out = cancel.share()
     let sse_prefix: str = if kind is .ChatStream { build_sse_chunk_prefix(completion_id, created, model) } else { "" }
     let fl = ActiveFlight {
         request_id, kind, completion_id: completion_id.clone(), created, model: model.clone(), sse_prefix: move sse_prefix,
@@ -185,11 +177,11 @@ pub fn FlightRegistry.register_inference(
 }
 
 pub fn FlightRegistry.register_tap(reg: FlightRegistry, request_id: u64) {
-    let ch = std.sync.Channel.new<TapEvent>(TAP_CHANNEL_CAP)
+    let ch = std.sync.Channel.new<qwen4_runtime.CoordinatorTapEvent>(TAP_CHANNEL_CAP)
     let sub = TapSubEntry { request_id, sink: ch.sink() }
     let fl = ActiveFlight {
         request_id, kind: .TapStream, completion_id: "", created: 0i64, model: "", sse_prefix: "", include_usage: false,
-        sent_initial: false, finished: false, delta_ch: .None, tap_ch: .Some(move ch), cancel: CancelToken.new(),
+        sent_initial: false, finished: false, delta_ch: .None, tap_ch: .Some(move ch), cancel: qwen4_runtime.CancelFlag.new(),
         acc_content: std.bytes.Bytes.new(), acc_reasoning: std.bytes.Bytes.new(), acc_tool_calls: [],
     }
     std.sync.Shared.with_mutex<FlightRegistryState, ()>(reg.inner, |mut st: FlightRegistryState| {
@@ -213,7 +205,7 @@ priv fn emit_sse_frame(mut out: std.bytes.Bytes, body_fn: (mut std.json.Writer) 
 
 priv fn emit_flight_chunk(
     fl: ActiveFlight, mut out: std.bytes.Bytes, move delta: ChatChunkDelta,
-    move finish_reason: Option<str>, usage: Option<TokenUsage>, move metrics: Option<qwen4_runtime.RequestMetrics>,
+    move finish_reason: Option<str>, usage: Option<qwen4_runtime.UsageStats>, move metrics: Option<qwen4_runtime.RequestMetrics>,
 ) {
     let chunk = ChatCompletionChunk {
         id: fl.completion_id.clone(), created: fl.created, model: fl.model.clone(),
@@ -249,9 +241,9 @@ priv fn pull_chat_stream(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> http
                 .Reasoning { text } => emit_sse_str_delta(fl.sse_prefix, "\"reasoning_content\":", text, mut out),
                 .Content { text } => emit_sse_str_delta(fl.sse_prefix, "\"content\":", text, mut out),
                 .ToolCall { tool_call } => emit_flight_chunk(fl, mut out, ChatChunkDelta { tool_calls: [tool_call.clone()] }, .None, .None, .None),
-                .Done { finish_reason, usage, metrics } => {
-                    let opt_u: Option<TokenUsage> = if fl.include_usage { .Some(usage) } else { .None }
-                    emit_flight_chunk(fl, mut out, ChatChunkDelta {}, .Some(finish_reason.clone()), opt_u, metrics.clone())
+                .Done { finish_reason, usage, metrics, .. } => {
+                    let opt_u: Option<qwen4_runtime.UsageStats> = if fl.include_usage { .Some(usage) } else { .None }
+                    emit_flight_chunk(fl, mut out, ChatChunkDelta {}, .Some(finish_reason.clone()), opt_u, .Some(metrics.clone()))
                     return finish_sse_done(mut fl, mut out)
                 },
                 .Error { message } => {
@@ -281,7 +273,7 @@ priv fn pull_buffered_json(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> ht
                 .Reasoning { text } => fl.acc_reasoning.push_str(text),
                 .Content { text } => fl.acc_content.push_str(text),
                 .ToolCall { tool_call } => fl.acc_tool_calls.push(tool_call.clone()),
-                .Done { finish_reason, usage, metrics } => {
+                .Done { finish_reason, usage, metrics, .. } => {
                     let content_str = std.mem.take(mut fl.acc_content).into_str_lossy()
                     let reasoning_raw = std.mem.take(mut fl.acc_reasoning).into_str_lossy()
                     let tool_calls = std.mem.take(mut fl.acc_tool_calls)
@@ -290,14 +282,14 @@ priv fn pull_buffered_json(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> ht
                         write_bench_response_json(mut w, BenchResponse {
                             text: move content_str, prompt_tokens: usage.prompt_tokens, generated_tokens: usage.completion_tokens,
                             cached_prefix_tokens: usage.cached_tokens, finish_reason: finish_reason.clone(),
-                            metrics: match metrics { .Some(mv) => mv.clone(), .None => qwen4_runtime.RequestMetrics {} },
+                            metrics: metrics.clone(),
                         })
                     } else {
                         let r_opt: Option<str> = if reasoning_raw.is_empty() { .None } else { .Some(move reasoning_raw) }
                         write_chat_completion_json(mut w, ChatCompletionResponse {
                             id: fl.completion_id.clone(), created: fl.created, model: fl.model.clone(), content: move content_str,
                             reasoning_content: move r_opt, tool_calls: move tool_calls, finish_reason: finish_reason.clone(),
-                            usage, metrics: metrics.clone(),
+                            usage, metrics: .Some(metrics.clone()),
                         })
                     }
                     out = w.finish_bytes(); fl.finished = true; return http.PullStep.Done
@@ -317,7 +309,7 @@ priv fn pull_buffered_json(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> ht
 priv fn pull_tap_stream(mut fl: ActiveFlight, mut out: std.bytes.Bytes) -> http.PullStep {
     if !fl.sent_initial {
         fl.sent_initial = true
-        emit_sse_frame(mut out) { mut w => write_tap_event_json(mut w, TapEvent.Connected) }
+        emit_sse_frame(mut out) { mut w => write_tap_event_json(mut w, qwen4_runtime.CoordinatorTapEvent.Connected) }
     }
     let .Some(ch) = fl.tap_ch else {
         fl.finished = true
@@ -353,7 +345,7 @@ pub fn FlightRegistry.on_close(reg: FlightRegistry, request_id: u64, reason: htt
     Shared.with_mutex(reg.inner) { mut st => remove_flight_locked(mut st, reg.tap_count, request_id, force, true) }
 }
 
-pub fn FlightRegistry.broadcast_tap(reg: FlightRegistry, ev: TapEvent) -> u64 {
+pub fn FlightRegistry.broadcast_tap(reg: FlightRegistry, ev: qwen4_runtime.CoordinatorTapEvent) -> u64 {
     if (Shared.with(reg.tap_count) { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 { return 0u64 }
     Shared.with_mutex(reg.inner) { mut st =>
         let delivered: u64 = 0u64
@@ -370,7 +362,7 @@ pub fn FlightRegistry.flight_count(reg: FlightRegistry) -> u64 { Shared.with_mut
 
 priv linear struct BackendState {
     priv config: qwen4_runtime.LiveConfig,
-    priv health: HealthSnapshot,
+    priv health: qwen4_runtime.CoordinatorHealth,
     priv config_sink: Option<std.sync.Sink<qwen4_runtime.LiveConfigPatch>>,
     priv job_sink: Option<std.sync.Sink<InferenceJob>>,
     priv wake_slot: Option<http.ServerHandle>,
@@ -391,7 +383,7 @@ pub struct ServerBackend {
     priv started_ns: u64,
 }
 
-pub fn ServerBackend.new(move initial_config: qwen4_runtime.LiveConfig, move initial_health: HealthSnapshot, started_ns: u64) -> ServerBackend {
+pub fn ServerBackend.new(move initial_config: qwen4_runtime.LiveConfig, move initial_health: qwen4_runtime.CoordinatorHealth, started_ns: u64) -> ServerBackend {
     ServerBackend {
         flights: FlightRegistry.new(),
         state: std.sync.Shared.new_mutex<BackendState>(BackendState {
@@ -404,7 +396,7 @@ pub fn ServerBackend.new(move initial_config: qwen4_runtime.LiveConfig, move ini
 }
 
 pub fn ServerBackend.from_profile(cfg: qwen4_config.ClusterProfile, rank: u32, started_ns: u64) -> ServerBackend {
-    ServerBackend.new(server_config_from_profile(cfg), HealthSnapshot.from_profile(cfg, rank), started_ns)
+    ServerBackend.new(server_config_from_profile(cfg), server_health_from_profile(cfg, rank), started_ns)
 }
 
 pub fn ServerBackend.share(b: ServerBackend) -> ServerBackend {
@@ -484,34 +476,10 @@ pub fn ServerBackend.apply_config_patch(b: ServerBackend, patch: qwen4_runtime.L
     updated
 }
 
-pub fn ServerBackend.sync_engine(b: ServerBackend, h: qwen4_runtime.CoordinatorHealth) {
+pub fn ServerBackend.sync_engine(b: ServerBackend, move h: qwen4_runtime.CoordinatorHealth) {
     Shared.with_mutex(b.state) { mut st =>
-        st.health.ready = h.ready; st.health.status = h.status.clone()
-        st.health.layer_split = h.layer_split.clone()
-        st.health.kv_tokens = h.kv_tokens; st.health.cached_prefixes = h.cached_prefixes
-        st.health.ane_prefill_calls = h.ane_prefill_calls; st.health.ane_prefill_overlap_ms = h.ane_prefill_overlap_ms
-        st.health.embed_hits = h.embed_hits; st.health.embed_misses = h.embed_misses
-        st.health.joined_coda_calls = h.joined_coda_calls; st.health.ane_vocab_completed = h.ane_vocab_completed
-        st.health.ane_vocab_failed = h.ane_vocab_failed; st.health.coda_during_vocab = h.coda_during_vocab
-        st.health.world_size = h.world_size; st.health.swap_mb = h.swap_mb; st.health.swap_warning = h.swap_warning; st.health.thermal = h.thermal.clone()
-        st.health.thermal_gov_enabled = h.thermal_gov_enabled; st.health.thermal_gov_state = h.thermal_gov_state.clone()
-        st.health.thermal_gov_micro_batch_cap = h.thermal_gov_micro_batch_cap
-        st.health.thermal_gov_draft_k_delta = h.thermal_gov_draft_k_delta
-        st.health.thermal_gov_transitions = h.thermal_gov_transitions
-    }
-}
-
-pub fn ServerBackend.set_kv_tokens(b: ServerBackend, kv_tokens: u64, cached_prefixes: u64) {
-    Shared.with_mutex(b.state) { mut st =>
-        st.health.kv_tokens = kv_tokens
-        st.health.cached_prefixes = cached_prefixes
-    }
-}
-
-pub fn ServerBackend.set_system_telemetry(b: ServerBackend, swap_mb: f64, thermal: str) {
-    Shared.with_mutex(b.state) { mut st =>
-        st.health.swap_mb = swap_mb
-        st.health.thermal = thermal.clone()
+        if h.ring_ping_ms.is_empty() && !st.health.ring_ping_ms.is_empty() { h.ring_ping_ms = std.mem.take(mut st.health.ring_ping_ms) }
+        st.health = move h
     }
 }
 
@@ -529,7 +497,7 @@ pub fn ServerBackend.note_job_dequeued(b: ServerBackend) {
     }
 }
 
-pub fn ServerBackend.health_snapshot(b: ServerBackend, now_ns: u64) -> HealthSnapshot {
+pub fn ServerBackend.health_snapshot(b: ServerBackend, now_ns: u64) -> qwen4_runtime.CoordinatorHealth {
     let snap = Shared.with_mutex(b.state) { mut st =>
         let s = st.health.clone()
         s.wire_mode = st.config.wire_mode.clone(); s.draft_k = st.config.draft_k; s
@@ -541,7 +509,7 @@ pub fn ServerBackend.health_snapshot(b: ServerBackend, now_ns: u64) -> HealthSna
     snap
 }
 
-pub fn ServerBackend.emit_tap(b: ServerBackend, ev: TapEvent) -> u64 {
+pub fn ServerBackend.emit_tap(b: ServerBackend, ev: qwen4_runtime.CoordinatorTapEvent) -> u64 {
     let n: u64 = b.flights.broadcast_tap(ev)
     if n > 0u64 { b.wake() }
     n

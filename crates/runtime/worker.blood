@@ -1,11 +1,11 @@
 namespace qwen4_runtime
 
 // Pure Blood 3-thread zero-stall wired pipeline worker (2.5 GbE + USB4, PP=4 & TP=2 x PP=2):
-//   1. RX / pre-decode thread(s): `WireFrameReceiver` zero-copy BF16/Q8-tap ingress + off-GPU SSD PLE lookup.
+//   1. Single-socket inline RX / pre-decode thread: `WireFrameReceiver` zero-copy BF16 ingress + off-GPU SSD PLE lookup.
 //   2. Dedicated GPU thread: `StageModel`, 4-slot `WorkerIoRing` (shared Metal egress), `SequenceCache` map,
-//      256-entry `EvictedTombstoneRing`, bounded `SnapshotIndex` RAM prefix cache, and optional `PairEngine`.
+//      256-entry `EvictedTombstoneRing`, value-owning `SnapshotTable<SequenceSharedPrefix>`, and optional `PairEngine`.
 //   3. Async TX thread (`AsyncSender`): inline non-blocking `sendmsg` fast path + zero-copy GPU `writev`
-//      (with >= 32 KiB 2.5 GbE offload and opt-in Q8 tap encoding).
+//      (with >= 32 KiB 2.5 GbE offload).
 
 pub const WORKER_POLL_TIMEOUT_MS: i32 = 50i32
 pub const WORKER_GPU_IDLE_TIMEOUT_NS: u64 = 50_000_000u64
@@ -17,11 +17,11 @@ pub const IO_RING_EGRESS_SLOTS: u64 = 4u64
 pub const IO_RING_SLOT_BYTES: u64 = 262_144u64
 pub const IO_RING_TAP_SLOT_BYTES: u64 = 327_680u64
 pub const IO_RING_PREFILL_SLOT: u64 = 0xFFFF_FFFFu64
-pub const IO_RING_PREFILL_MAX_BYTES: u64 = 18_874_368u64
+pub const IO_RING_PREFILL_MAX_BYTES: u64 = 25_165_824u64
 
 pub struct WorkerConfig {
     pub rank: u32, pub listen_host: str, pub listen_port: u16, pub next_host: str, pub next_port: u16,
-    pub tcp_conns: u32, pub tcp_qos: str, pub tcp_buf_kb: u32, pub wire_mode: str, pub kv_bits: u32,
+    pub tcp_qos: str, pub tcp_buf_kb: u32, pub wire_mode: str, pub kv_bits: u32,
     pub weights_dir: str, pub shader_dir: str, pub ane_mode: str, pub scratch_mb: u64,
     pub ane_decode_mode: str = "", pub ane_min_tokens: u32 = 0u32, pub upstream_host: str = "",
     pub gdn_ssm_mode: u32 = qwen4_model.GDN_SSM_MODE_FP16, pub is_tail_rank: bool = false, pub tail_rank: u32 = 3u32,
@@ -39,7 +39,7 @@ pub fn WorkerConfig.from_profile(profile: qwen4_config.ClusterProfile, rank: u32
         else if rank == 2u32 { ("0.0.0.0", qwen4_wire.DEFAULT_PAIR_PORT_B) } else if rank == 3u32 { ("0.0.0.0", qwen4_wire.DEFAULT_PAIR_PORT_A) } else { ("", 0u16) }
     WorkerConfig {
         rank, listen_host: listen_host.clone(), listen_port, next_host: next_host.clone(), next_port,
-        tcp_conns: 1u32, tcp_qos: profile.transport.tcp_qos.clone(), tcp_buf_kb: profile.transport.tcp_buf_kb, wire_mode: "raw", kv_bits: profile.kv_bits_for_rank(rank),
+        tcp_qos: profile.transport.tcp_qos.clone(), tcp_buf_kb: profile.transport.tcp_buf_kb, wire_mode: "raw", kv_bits: profile.kv_bits_for_rank(rank),
         weights_dir: weights_dir.clone(), shader_dir: shader_dir.clone(), ane_mode: profile.ane.prefill_mode.clone(), ane_decode_mode: profile.ane.decode_mode.clone(),
         ane_min_tokens: profile.ane.prefill_min_tokens, scratch_mb: 0u64, is_tail_rank: rank == tail_r, tail_rank: tail_r,
         pipeline_slots: if profile.pipeline.pipeline_slots > 0u32 { profile.pipeline.pipeline_slots } else { 4u32 }, ple_cache_rows: profile.model.ple_cache_rows,
@@ -49,14 +49,14 @@ pub fn WorkerConfig.from_profile(profile: qwen4_config.ClusterProfile, rank: u32
     }
 }
 
-@derive(Eq, Show) pub struct HopTransport { pub buf_kb: u32, pub qos: str, pub is_usb4: bool, pub is_eth25g: bool, pub rx_spin_us: u64 = 0u64, pub compress_taps_q8: bool = false }
+@derive(Eq, Show) pub struct HopTransport { pub buf_kb: u32, pub qos: str, pub is_usb4: bool, pub is_eth25g: bool, pub rx_spin_us: u64 = 0u64 }
 pub fn effective_hop_transport(cfg: WorkerConfig) -> HopTransport {
     let (is_usb4, is_eth25g) = (qwen4_wire.is_usb4_host(cfg.next_host), qwen4_wire.is_eth25g_host(cfg.next_host))
     let buf_kb = if (is_usb4 || is_eth25g) && cfg.tcp_buf_kb < qwen4_wire.USB4_TCP_BUF_KB { qwen4_wire.USB4_TCP_BUF_KB } else if cfg.tcp_buf_kb > 0u32 { cfg.tcp_buf_kb } else { qwen4_wire.DEFAULT_TCP_BUF_KB }
-    // Keep Best-Effort (`be`) on 2.5 GbE (avoids XNU AQM pacing on 128-288 KiB bursts) and opt-in `compress_taps_q8=false`.
+    // Keep Best-Effort (`be`) on 2.5 GbE (avoids XNU AQM pacing on 128-288 KiB bursts).
     let qos = if is_eth25g && (cfg.tcp_qos.is_empty() || cfg.tcp_qos == "be" || cfg.tcp_qos == "vo" || cfg.tcp_qos == "VO") { "be" }
         else if cfg.tcp_qos.is_empty() || cfg.tcp_qos == "be" { "vo" } else { cfg.tcp_qos.clone() }
-    HopTransport { buf_kb, qos: move qos, is_usb4, is_eth25g, rx_spin_us: qwen4_wire.DEFAULT_WIRED_RX_SPIN_US, compress_taps_q8: false }
+    HopTransport { buf_kb, qos: move qos, is_usb4, is_eth25g, rx_spin_us: qwen4_wire.DEFAULT_WIRED_RX_SPIN_US }
 }
 
 @derive(Copy, Eq, Show) pub struct WorkerStats {
@@ -156,10 +156,10 @@ pub fn PleShadowState.on_restore_prefix(mut st: PleShadowState, old_rid: u32, ne
     let _ = st.pending_hist.remove(new_rid); let _ = st.pending_toks.remove(new_rid)
     match st.snaps.get_view(old_rid) { .Some(s) => st.hist.insert(new_rid, [s[0u64], s[1u64]]), .None => { let _ = st.hist.remove(new_rid) } }
 }
-pub fn PleShadowState.prepare_step(mut st: PleShadowState, msg_type: u8, flags: u8, items: [qwen4_wire.BatchItem], tokens_i32: [i32], seq_len: u32) -> Vec<[i64; 2]> {
+pub fn PleShadowState.prepare_step(mut st: PleShadowState, flags: u8, items: [qwen4_wire.BatchItem], tokens_i32: [i32], seq_len: u32) -> Vec<[i64; 2]> {
     let (b_cnt, l_u64) = (items.len(), seq_len.to_u64()); let out = Vec.with_capacity<[i64; 2]>(b_cnt)
     if b_cnt == 0u64 || l_u64 == 0u64 || tokens_i32.len() < b_cnt * l_u64 { return out }
-    let (is_verify, save_pfx) = (((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32, (msg_type == qwen4_wire.MSG_STEP) && ((flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8))
+    let (is_verify, save_pfx) = (((flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32, (b_cnt == 1u64) && ((flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8))
     for bi in 0u64..b_cnt {
         let rid = items[bi].req_id
         let cur_h: [i64; 2] = match st.pending_hist.remove(rid) {
@@ -203,7 +203,7 @@ pub fn build_ping_pong_payload(rank: u32, incoming_payload: [u8], snap: SysSnaps
 
 pub enum SendJob {
     RawFrame { header: qwen4_wire.FrameHeader, payload: Vec<u8> },
-    GpuRawEgress { header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, slot_idx: u64, gpu_raw_ptr: u64, byte_len: u64, shape: [u32; 3], meta: Vec<qwen4_wire.WireMeta>, taps_dim: u32 = 0u32, taps_gpu_ptr: u64 = 0u64, taps_byte_len: u64 = 0u64, compress_taps_q8: bool = false },
+    GpuRawEgress { header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, slot_idx: u64, gpu_raw_ptr: u64, byte_len: u64, shape: [u32; 3], meta: Vec<qwen4_wire.WireMeta>, taps_dim: u32 = 0u32, taps_gpu_ptr: u64 = 0u64, taps_byte_len: u64 = 0u64 },
     GpuRawPartial { hdr_tail: Vec<u8>, slot_idx: u64, gpu_raw_ptr: u64, byte_len: u64, mid_tail: Vec<u8>, taps_gpu_ptr: u64, taps_byte_len: u64, suf_tail: Vec<u8> },
     Shutdown,
 }
@@ -218,27 +218,19 @@ priv fn TxLaneStart.release(move s: TxLaneStart) needs { std.os.Libc } {
     std.sync.Channel.release(move rx); if move egress_return is .Some(er) { std.sync.Sink.release(move er) }; Shared.release_atomic(move stop)
     Shared.release_mutex_with(move inline_sock) { move f => if move f is .Some(fd) { rt_close_fd_quiet(move fd) } }; Shared.release_atomic<u64>(move fallback_pending)
 }
-priv fn wk_send_job_on_fd(fd: std.os.BorrowedFd, job: SendJob, mut tap_raw_scratch: Vec<u8>, mut tap_q8_scratch: Vec<u8>) needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
+priv fn wk_send_job_on_fd(fd: std.os.BorrowedFd, job: SendJob) needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
     match job {
         .RawFrame { header, payload } => qwen4_wire.send_frame(fd, header, payload.view_of())?,
-        .GpuRawEgress { header, batch_items, slot_idx: _, gpu_raw_ptr, byte_len, shape, meta, taps_dim, taps_gpu_ptr, taps_byte_len, compress_taps_q8 } => {
-            if compress_taps_q8 && taps_dim > 0u32 && taps_gpu_ptr != 0u64 && taps_byte_len > 0u64 {
-                let q8_len = qwen4_wire.q8_taps_encoded_len(taps_byte_len >> 1u64)
-                if tap_raw_scratch.len() < taps_byte_len { tap_raw_scratch = Vec.filled<u8>(taps_byte_len, 0u8) }
-                if tap_q8_scratch.len() < q8_len { tap_q8_scratch = Vec.filled<u8>(q8_len, 0u8) }
-                let _ = qwen4_wire.WireSys.copy_from_addr(tap_raw_scratch[0u64..taps_byte_len], taps_gpu_ptr, taps_byte_len)
-                let _ = qwen4_wire.encode_taps_q8_g64(tap_raw_scratch.view_of()[0u64..taps_byte_len], mut tap_q8_scratch[0u64..q8_len])?
-                qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, qwen4_wire.WireSys.slice_addr(tap_q8_scratch, tap_q8_scratch, 0u64), q8_len, meta.view_of(), qwen4_wire.DTYPE_TAP_Q8)?
-            } else { qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, taps_gpu_ptr, taps_byte_len, meta.view_of())? }
-        },
-        .GpuRawPartial { hdr_tail, slot_idx: _, gpu_raw_ptr, byte_len, mid_tail, taps_gpu_ptr, taps_byte_len, suf_tail } => qwen4_wire.send_gpu_raw_tail_all(fd, hdr_tail.view_of(), gpu_raw_ptr, byte_len, suf_tail.view_of(), mid_tail.view_of(), taps_gpu_ptr, taps_byte_len)?,
+        .GpuRawEgress { header, batch_items, slot_idx: _, gpu_raw_ptr, byte_len, shape, meta, taps_dim, taps_gpu_ptr, taps_byte_len } =>
+            qwen4_wire.send_raw_bf16_with_taps_gpu(fd, header, batch_items.view_of(), shape, gpu_raw_ptr, byte_len, taps_dim, taps_gpu_ptr, taps_byte_len, meta.view_of())?,
+        .GpuRawPartial { hdr_tail, slot_idx: _, gpu_raw_ptr, byte_len, mid_tail, taps_gpu_ptr, taps_byte_len, suf_tail } =>
+            qwen4_wire.send_gpu_raw_tail_all(fd, hdr_tail.view_of(), gpu_raw_ptr, byte_len, suf_tail.view_of(), mid_tail.view_of(), taps_gpu_ptr, taps_byte_len)?,
         .Shutdown => {},
     }
 }
 priv fn wk_tx_lane_loop(move start: TxLaneStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Clock, std.sys.Stdio, SysmonSys } {
     let _ = pin_thread_for_role(.NetHot)
     let TxLaneStart { label, host, port, buf_kb, qos, rx, egress_return, stop, inline_sock, fallback_pending } = move start
-    let (tap_raw_scratch, tap_q8_scratch): (Vec<u8>, Vec<u8>) = ([], [])
     loop {
         let recv_res = rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS)
         if recv_res is .Err(.Timeout) { if rt_stop_requested(stop) { break }; continue }
@@ -249,7 +241,7 @@ priv fn wk_tx_lane_loop(move start: TxLaneStart) needs { std.os.Libc, qwen4_wire
                 .Some(f) => move f,
                 .None => { if is_partial { break }; let .Some(f) = rt_connect_until_stop(label, host, port, buf_kb, qos, stop) else { break }; move f },
             }
-            match (try wk_send_job_on_fd(fd.borrow(), job, mut tap_raw_scratch, mut tap_q8_scratch)) {
+            match (try wk_send_job_on_fd(fd.borrow(), job)) {
                 .Ok(_) => { Shared.with_mutex(inline_sock) { mut s => if std.mem.replace(mut s, .Some(move fd)) is .Some(o) { rt_close_fd_quiet(move o) } }; break },
                 .Err(err) => {
                     if wk_is_framing_wire_error(err) {
@@ -309,13 +301,13 @@ pub fn AsyncSender.close(move sender: AsyncSender) needs { std.os.Libc } {
 }
 
 // ============================================================================
-// Stage 1: RX / Off-GPU Pre-Decode & PLE Lookup Thread(s)
+// Stage 1: Single-Socket Inline RX / Off-GPU Pre-Decode & PLE Lookup Thread
 // ============================================================================
 
 pub struct WorkItem {
     pub recv_ns: u64, pub header: qwen4_wire.FrameHeader, pub raw_payload: std.bytes.Bytes,
     pub raw_h_off: u64 = 0u64, pub raw_h_len: u64 = 0u64, pub raw_taps_off: u64 = 0u64, pub raw_taps_len: u64 = 0u64, pub raw_taps_dim: u32 = 0u32,
-    pub batch_items: Vec<qwen4_wire.BatchItem> = [], pub tokens: Option<Vec<i32>> = .None, pub h_in: Option<Vec<u16>> = .None,
+    pub batch_items: Vec<qwen4_wire.BatchItem> = [], pub tokens: Option<Vec<i32>> = .None,
     pub batch: u32 = 0u32, pub seq_len: u32 = 0u32, pub pre_ple: Option<Vec<u16>> = .None, pub ple_slot: Option<(u64, u64)> = .None,
     pub ple_ms: f64 = 0.0f64, pub meta: Vec<qwen4_wire.WireMeta> = [], pub decode_error: Option<str> = .None, pub ple_ctrl_ack: bool = false,
 }
@@ -339,7 +331,6 @@ priv fn ple_mask_acquire(mask: Shared<Mutex<u64>>) -> Option<u64> {
     }
 }
 priv fn ple_mask_release(mask: Shared<Mutex<u64>>, slot: u64) { if slot < PLE_ASYNC_SLOTS { Shared.with_mutex(mask) { mut m => { m = m | (1u64 << slot) } } } }
-priv fn PleAsyncRx.share(p: PleAsyncRx) -> PleAsyncRx { PleAsyncRx { job_tx: p.job_tx.share(), free_mask: p.free_mask.share(), slot_ptrs: p.slot_ptrs, next_sig: p.next_sig.share() } }
 priv fn PleAsyncRx.release(move p: PleAsyncRx) { let PleAsyncRx { job_tx, free_mask, next_sig, .. } = move p; std.sync.Sink.release(move job_tx); Shared.release_mutex(move free_mask); Shared.release_mutex(move next_sig) }
 priv fn wk_ple_fetch_loop(move start: PleFetchStart) needs { std.sys.Fs, std.tasks.Tasks, SysmonSys, qwen4_metal.MetalSys } {
     let _ = pin_thread_for_role(.NetHot); let PleFetchStart { rx, store, ple_ev, err_mask, last_us, max_u16 } = move start
@@ -382,9 +373,6 @@ priv linear struct RxShared {
     has_ple: bool, ple_hidden_size: u64, ple_shadow: Shared<Mutex<PleShadowState>>, ple_store: Option<Shared<qwen4_ple.PleStore>>,
     ple_async: Option<PleAsyncRx>, ple_ctrl_pending: Shared<Atomic<u64>>,
 }
-priv fn RxShared.share(s: RxShared) -> RxShared {
-    RxShared { work_tx: s.work_tx.share(), rx_pool: s.rx_pool.share(), stop: s.stop.share(), rx_spin_us: s.rx_spin_us, has_ple: s.has_ple, ple_hidden_size: s.ple_hidden_size, ple_shadow: s.ple_shadow.share(), ple_store: match s.ple_store { .Some(sh) => .Some(sh.share()), .None => .None }, ple_async: match s.ple_async { .Some(pa) => .Some(pa.share()), .None => .None }, ple_ctrl_pending: s.ple_ctrl_pending.share() }
-}
 priv fn RxShared.release(move s: RxShared) needs { std.sys.Fs } {
     let RxShared { work_tx, rx_pool, stop, ple_shadow, ple_store, ple_async, ple_ctrl_pending, .. } = move s
     std.sync.Sink.release(move work_tx); Shared.release_mutex(move rx_pool); Shared.release_mutex(move ple_shadow); wk_release_opt_ple_share(move ple_store)
@@ -408,58 +396,55 @@ priv fn wk_fill_ple_rids_into(toks_ref: [i32], hists: [[i64; 2]], b_u64: u64, l_
     }
     post_hist0
 }
-priv fn wk_make_ple_hint(hdr: qwen4_wire.FrameHeader, b_u64: u64, next_tokens_opt: Option<Vec<i32>>, post_hist0: [i64; 2]) -> Option<PlePrefetchHint> {
-    if hdr.msg_type == qwen4_wire.MSG_STEP && b_u64 == 1u64 && next_tokens_opt is .Some(nt) && !nt.is_empty() { .Some(PlePrefetchHint { tokens_i64: wk_i32_to_i64_vec(nt.view_of()), hist: post_hist0 }) } else { .None }
+priv fn wk_make_ple_hint(b_u64: u64, next_tokens_opt: Option<Vec<i32>>, post_hist0: [i64; 2]) -> Option<PlePrefetchHint> {
+    if b_u64 == 1u64 && next_tokens_opt is .Some(nt) && !nt.is_empty() { .Some(PlePrefetchHint { tokens_i64: wk_i32_to_i64_vec(nt.view_of()), hist: post_hist0 }) } else { .None }
 }
-priv fn wk_prepare_pre_ple(sh: RxShared, hdr: qwen4_wire.FrameHeader, batch_items: [qwen4_wire.BatchItem], toks_ref: [i32], next_tokens_opt: Option<Vec<i32>>, batch: u32, seq_len: u32) -> (Option<Vec<u16>>, Option<(u64, u64)>, Option<PlePrefetchHint>, f64) needs { std.sys.Fs, std.tasks.Tasks } {
+
+/// Computes `PleShadowState.prepare_step` exactly once per step so an async `job_tx.send()`
+/// failure falls back to synchronous lookup using the already-computed row IDs (no double-advance).
+priv fn wk_prepare_pre_ple(sh: RxShared, hdr: qwen4_wire.FrameHeader, items_ref: [qwen4_wire.BatchItem], toks_ref: [i32], next_tokens_opt: Option<Vec<i32>>, batch: u32, seq_len: u32) -> (Option<Vec<u16>>, Option<(u64, u64)>, Option<PlePrefetchHint>, f64) needs { std.sys.Fs, std.tasks.Tasks } {
     let (b_u64, l_u64) = (batch.to_u64(), seq_len.to_u64()); let total_toks = b_u64 * l_u64
-    let single_item: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: hdr.req_id, step_id: hdr.step_id, aux: hdr.aux }]
-    let items_ref: [qwen4_wire.BatchItem] = if hdr.msg_type == qwen4_wire.MSG_STEP_BATCH { batch_items } else { single_item }
     if total_toks == 0u64 || items_ref.len() != b_u64 { return (.None, .None, .None, 0.0f64) }
-    if total_toks <= PLE_ASYNC_MAX_TOKS && sh.ple_async is .Some(pa) {
-        if ple_mask_acquire(pa.free_mask) is .Some(slot) {
-            let hists = Shared.with_mutex(sh.ple_shadow) { mut st => st.prepare_step(hdr.msg_type, hdr.flags, items_ref, toks_ref, seq_len) }
-            let st_rids: [i64; 256] = [0i64; 256]; let post_hist0 = wk_fill_ple_rids_into(toks_ref, hists.view_of(), b_u64, l_u64, mut st_rids)
+    if sh.ple_async.is_none() && sh.ple_store.is_none() { return (.None, .None, .None, 0.0f64) }
+    if total_toks <= PLE_ASYNC_MAX_TOKS {
+        let hists = Shared.with_mutex(sh.ple_shadow) { mut st => st.prepare_step(hdr.flags, items_ref, toks_ref, seq_len) }
+        let st_rids: [i64; 256] = [0i64; 256]; let post_hist0 = wk_fill_ple_rids_into(toks_ref, hists.view_of(), b_u64, l_u64, mut st_rids)
+        if sh.ple_async is .Some(pa) && ple_mask_acquire(pa.free_mask) is .Some(slot) {
             let (sig, sent) = Shared.with_mutex(pa.next_sig) { mut ns =>
                 let s = ns + 1u64
                 if pa.job_tx.send(PleFetchJob { rids: st_rids, n_rids: total_toks * 16u64, dst_ptr: pa.slot_ptrs[slot], n_u16: total_toks * sh.ple_hidden_size, slot, sig: s }).is_ok() { ns = s; (s, true) } else { (0u64, false) }
             }
-            if sent { return (.None, .Some((slot, sig)), wk_make_ple_hint(hdr, b_u64, next_tokens_opt, post_hist0), 0.0f64) }
+            if sent { return (.None, .Some((slot, sig)), wk_make_ple_hint(b_u64, next_tokens_opt, post_hist0), 0.0f64) }
             ple_mask_release(pa.free_mask, slot)
         }
+        let .Some(sh_store) = sh.ple_store else { return (.None, .None, wk_make_ple_hint(b_u64, next_tokens_opt, post_hist0), 0.0f64) }
+        let (t0, out_u16) = (std.perf.now_ns(), Vec.filled<u16>(total_toks * sh.ple_hidden_size, 0u16))
+        let ok_all = Shared.with(sh_store) { store => (try qwen4_ple.lookup_rows(store, st_rids[0u64..(total_toks * 16u64)], mut out_u16.view_of_mut())).is_ok() }
+        let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+        return if ok_all { (.Some(move out_u16), .None, wk_make_ple_hint(b_u64, next_tokens_opt, post_hist0), dt_ms) } else { (.None, .None, .None, dt_ms) }
     }
     let .Some(sh_store) = sh.ple_store else { return (.None, .None, .None, 0.0f64) }
-    let t0 = std.perf.now_ns(); let hists = Shared.with_mutex(sh.ple_shadow) { mut st => st.prepare_step(hdr.msg_type, hdr.flags, items_ref, toks_ref, seq_len) }
-    let (post_hist0, out_u16) = (hists[0u64], Vec.filled<u16>(total_toks * sh.ple_hidden_size, 0u16))
-    let ok_all = Shared.with(sh_store) { store =>
-        if total_toks <= 16u64 {
-            let st_rids: [i64; 256] = [0i64; 256]; post_hist0 = wk_fill_ple_rids_into(toks_ref, hists.view_of(), b_u64, l_u64, mut st_rids)
-            (try qwen4_ple.lookup_rows(store, st_rids[0u64..(total_toks * 16u64)], mut out_u16.view_of_mut())).is_ok()
-        } else {
-            let all_rids = Vec.filled<i64>(total_toks * 16u64, 0i64); post_hist0 = wk_fill_ple_rids_into(toks_ref, hists.view_of(), b_u64, l_u64, mut all_rids.view_of_mut())
-            (try qwen4_ple.lookup_rows(store, all_rids.view_of(), mut out_u16.view_of_mut())).is_ok()
-        }
-    }
+    let t0 = std.perf.now_ns(); let hists = Shared.with_mutex(sh.ple_shadow) { mut st => st.prepare_step(hdr.flags, items_ref, toks_ref, seq_len) }
+    let (all_rids, out_u16) = (Vec.filled<i64>(total_toks * 16u64, 0i64), Vec.filled<u16>(total_toks * sh.ple_hidden_size, 0u16))
+    let post_hist0 = wk_fill_ple_rids_into(toks_ref, hists.view_of(), b_u64, l_u64, mut all_rids.view_of_mut())
+    let ok_all = Shared.with(sh_store) { store => (try qwen4_ple.lookup_rows(store, all_rids.view_of(), mut out_u16.view_of_mut())).is_ok() }
     let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
     if !ok_all { return (.None, .None, .None, dt_ms) }
-    (.Some(move out_u16), .None, wk_make_ple_hint(hdr, b_u64, next_tokens_opt, post_hist0), dt_ms)
+    (.Some(move out_u16), .None, wk_make_ple_hint(b_u64, next_tokens_opt, post_hist0), dt_ms)
 }
 
-priv fn wk_decode_token_or_h_step(recv_ns: u64, hdr: qwen4_wire.FrameHeader, pl_view: [u8], sh: RxShared) -> (WorkItem, Option<PlePrefetchHint>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn wk_decode_token_step(recv_ns: u64, hdr: qwen4_wire.FrameHeader, pl_view: [u8], sh: RxShared) -> (WorkItem, Option<PlePrefetchHint>) needs { std.sys.Fs, std.tasks.Tasks } {
     let dec = match (try qwen4_wire.unpack_payload(hdr.msg_type, pl_view)) { .Ok(d) => d, .Err(err) => return (WorkItem { recv_ns, header: hdr, raw_payload: std.bytes.Bytes.new(), decode_error: .Some("wire decode failed: ${std.text.show(err)}") }, .None) }
-    let (toks_opt, next_toks_opt, h_opt, batch, seq_len): (Option<Vec<i32>>, Option<Vec<i32>>, Option<Vec<u16>>, u32, u32) = (.None, .None, .None, 0u32, 0u32)
+    let (toks_opt, next_toks_opt, batch, seq_len): (Option<Vec<i32>>, Option<Vec<i32>>, u32, u32) = (.None, .None, 0u32, 0u32)
     for t in move dec.tensors {
         if t.name == "tokens" { if t.shape.len() >= 2u64 { batch = t.shape[0u64]; seq_len = t.shape[1u64] } else if t.shape.len() == 1u64 { batch = 1u32; seq_len = t.shape[0u64] }; if move t.data is .Int32 { values } { toks_opt = .Some(move values) } }
         else if t.name == "next_tokens" { if move t.data is .Int32 { values } { next_toks_opt = .Some(move values) } }
-        else if t.name == "h" { if t.shape.len() >= 2u64 { batch = t.shape[0u64]; seq_len = t.shape[1u64] }; if move t.data is .Bf16 { values } { h_opt = .Some(move values) } }
     }
     let (pre_ple, ple_slot, prefetch_hint, ple_ms): (Option<Vec<u16>>, Option<(u64, u64)>, Option<PlePrefetchHint>, f64) = if sh.has_ple && batch > 0u32 && seq_len > 0u32 && toks_opt is .Some(toks_ref) { wk_prepare_pre_ple(sh, hdr, dec.batch_items.view_of(), toks_ref.view_of(), next_toks_opt, batch, seq_len) } else { (.None, .None, .None, 0.0f64) }
-    (WorkItem { recv_ns, header: hdr, raw_payload: std.bytes.Bytes.new(), batch_items: move dec.batch_items, tokens: move toks_opt, h_in: move h_opt, batch, seq_len, pre_ple: move pre_ple, ple_slot, ple_ms, meta: move dec.meta }, move prefetch_hint)
+    (WorkItem { recv_ns, header: hdr, raw_payload: std.bytes.Bytes.new(), batch_items: move dec.batch_items, tokens: move toks_opt, batch, seq_len, pre_ple: move pre_ple, ple_slot, ple_ms, meta: move dec.meta }, move prefetch_hint)
 }
 
-priv linear struct RxConnStart { label: str, fd: std.os.Fd, sh: RxShared }
-priv fn wk_rx_conn_loop(move start: RxConnStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, SysmonSys } {
-    let _ = pin_thread_for_role(.NetHot); let RxConnStart { label, fd, sh } = move start
+priv fn wk_rx_conn_loop(label: str, move fd: std.os.Fd, sh: RxShared) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, SysmonSys } {
     let rx = rt_wire_rx_init(fd.borrow(), sh.rx_pool.share(), sh.rx_spin_us)
     while !rt_stop_requested(sh.stop) {
         let frame_opt = try { rt_wire_rx_recv(mut rx, fd.borrow(), WORKER_POLL_TIMEOUT_MS)? } catch {
@@ -469,17 +454,17 @@ priv fn wk_rx_conn_loop(move start: RxConnStart) needs { std.os.Libc, qwen4_wire
         let .Some((hdr, pl_off)) = frame_opt else { continue }
         let (recv_ns, mtype, plen) = (std.perf.now_ns(), hdr.msg_type, hdr.payload_len.to_u64())
         let (wait_ple_ctrl, need_refill, refill_large, trim_after) = (false, false, false, false)
-        let (item, pf_opt): (WorkItem, Option<PlePrefetchHint>) = if mtype != qwen4_wire.MSG_STEP && mtype != qwen4_wire.MSG_STEP_BATCH {
+        let (item, pf_opt): (WorkItem, Option<PlePrefetchHint>) = if mtype != qwen4_wire.MSG_STEP_BATCH {
             wait_ple_ctrl = sh.has_ple && (mtype == qwen4_wire.MSG_RESET || mtype == qwen4_wire.MSG_RESTORE_PREFIX)
             let (owned, off) = if plen > 0u64 { need_refill = true; (rt_wire_rx_take_buf(mut rx), pl_off) } else { (std.bytes.Bytes.new(), 0u64) }
             if mtype == qwen4_wire.MSG_RESET && hdr.req_id == 0u32 { trim_after = true }
             (WorkItem { recv_ns, header: hdr, raw_payload: move owned, raw_h_off: off, raw_h_len: plen, ple_ctrl_ack: wait_ple_ctrl }, .None)
-        } else if rt_wire_rx_parse_bf16(mut rx, hdr, pl_off) is .Some(p) {
+        } else if rt_wire_rx_parse_bf16(rx, hdr, pl_off) is .Some(p) {
             let (frame_large, owned) = ((pl_off + plen) > RT_RX_POOL_BUF_BYTES, rt_wire_rx_take_buf(mut rx))
             need_refill = true; refill_large = frame_large; trim_after = !frame_large && owned.len() > RT_RX_POOL_BUF_BYTES
-            (WorkItem { recv_ns, header: hdr, raw_payload: move owned, raw_h_off: p.h_off, raw_h_len: p.h_len, raw_taps_off: p.taps_off, raw_taps_len: p.taps_len, raw_taps_dim: p.taps_dim, batch_items: move p.batch_items, batch: p.batch, seq_len: p.seq_len, meta: move p.meta, decode_error: move p.q8_err }, .None)
+            (WorkItem { recv_ns, header: hdr, raw_payload: move owned, raw_h_off: p.h_off, raw_h_len: p.h_len, raw_taps_off: p.taps_off, raw_taps_len: p.taps_len, raw_taps_dim: p.taps_dim, batch_items: move p.batch_items, batch: p.batch, seq_len: p.seq_len, meta: move p.meta }, .None)
         } else {
-            let res = wk_decode_token_or_h_step(recv_ns, hdr, if plen > 0u64 { rx.cur_buf.view_of()[pl_off..(pl_off + plen)] } else { rx.cur_buf.view_of()[0u64..0u64] }, sh)
+            let res = wk_decode_token_step(recv_ns, hdr, if plen > 0u64 { rx.cur_buf.view_of()[pl_off..(pl_off + plen)] } else { rx.cur_buf.view_of()[0u64..0u64] }, sh)
             if (pl_off + plen) <= RT_RX_POOL_BUF_BYTES && rx.cur_buf.len() > RT_RX_POOL_BUF_BYTES { trim_after = true }; move res
         }
         // Wake GPU thread BEFORE refilling cur_buf from rx_pool!
@@ -489,38 +474,32 @@ priv fn wk_rx_conn_loop(move start: RxConnStart) needs { std.os.Libc, qwen4_wire
         if wait_ple_ctrl { while (Shared.with(sh.ple_ctrl_pending) { a => a.load(std.sync.Ordering.Acquire) }) != 0u64 && !rt_stop_requested(sh.stop) { rt_sleep_ns(100_000u64) } }
         if move pf_opt is .Some(pf) && sh.ple_store is .Some(sh_store) { let _ = Shared.with(sh_store) { store => try qwen4_ple.warmup_tokens(store, pf.tokens_i64.view_of(), pf.hist) } }
     }
-    rt_wire_rx_close(move rx, IO_RING_INGRESS_SLOTS * 2u64); rt_close_fd_quiet(move fd); sh.release()
+    rt_wire_rx_close(move rx, IO_RING_INGRESS_SLOTS * 2u64); rt_close_fd_quiet(move fd)
 }
 
 priv linear struct RxListenerStart { label: str, listen_host: str, listen_port: u16, upstream_host: str, buf_kb: u32, qos: str, listener_fd: Option<std.os.Fd>, sh: RxShared }
-priv fn wk_rx_listener_loop(move start: RxListenerStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, SysmonSys } {
+priv fn wk_rx_listener_loop(move start: RxListenerStart) needs { std.os.Libc, qwen4_wire.WireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, SysmonSys } {
+    let _ = pin_thread_for_role(.NetHot)
     let RxListenerStart { label, listen_host, listen_port, upstream_host, buf_kb, qos, listener_fd, sh } = move start
-    let (conn_threads, conn_seq) = (Vec.new_linear<std.sys.Thread<()>>(), 0u64)
     if !upstream_host.is_empty() {
         if move listener_fd is .Some(lfd) { rt_close_fd_quiet(move lfd) }
         std.sys.Stdio.eprintln("[$label] Reverse-dialing upstream $upstream_host:$listen_port")
         while !rt_stop_requested(sh.stop) {
             let .Some(fd) = rt_connect_until_stop(label, upstream_host, listen_port, buf_kb, qos, sh.stop) else { break }
-            wk_rx_conn_loop(RxConnStart { label: label.clone(), fd: move fd, sh: sh.share() })
+            wk_rx_conn_loop(label, move fd, sh)
             if !rt_stop_requested(sh.stop) { rt_sleep_ns(WORKER_RECONNECT_SLEEP_NS) }
         }
     } else if move listener_fd is .Some(lfd) {
-        let _ = pin_thread_for_role(.Utility); std.sys.Stdio.eprintln("[$label] Listening on $listen_host:$listen_port (buf=${buf_kb}KiB qos=$qos)")
+        std.sys.Stdio.eprintln("[$label] Listening on $listen_host:$listen_port (buf=${buf_kb}KiB qos=$qos)")
         while rt_poll_until_stop(lfd.borrow().raw_fd(), sh.stop, WORKER_POLL_TIMEOUT_MS) > 0i32 {
             match (try qwen4_wire.accept_tcp(lfd, buf_kb, qos)) {
-                .Ok(conn_fd) => {
-                    conn_seq += 1u64
-                    match std.sys.Thread.spawn(RxConnStart { label: "${label}:c${conn_seq}", fd: move conn_fd, sh: sh.share() }, std.sys.Thread.Options { name: .Some("qwen4.rx.c$conn_seq") }, { move st => wk_rx_conn_loop(move st) }) {
-                        .Ok(th) => conn_threads.push_linear(move th),
-                        .Err(err) => { let RxConnStart { fd: cfd, sh: csh, .. } = move err.arg; rt_close_fd_quiet(move cfd); csh.release() },
-                    }
-                },
+                .Ok(conn_fd) => wk_rx_conn_loop(label, move conn_fd, sh),
                 .Err(err) => if !rt_stop_requested(sh.stop) { std.sys.Stdio.eprintln("[$label] accept error: ${std.text.show(err)}"); rt_sleep_ns(WORKER_RECONNECT_SLEEP_NS) },
             }
         }
         rt_close_fd_quiet(move lfd)
     }
-    conn_threads.drain_with { move th => std.sys.Thread.join(move th) }; sh.release()
+    sh.release()
 }
 
 // ============================================================================
@@ -531,14 +510,15 @@ pub linear struct PipelineWorker {
     pub cfg: WorkerConfig, pub transport: HopTransport, pub bound_port: u16, pub model: qwen4_model.StageModel, pub io_ring: WorkerIoRing,
     priv rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, priv ple_store_shared: Option<Shared<qwen4_ple.PleStore>>, priv ple_async: Option<PleAsyncOwner>,
     priv ple_shadow: Shared<Mutex<PleShadowState>>, priv ple_ctrl_pending: Shared<Atomic<u64>>,
-    priv caches_by_req: Map<u32, qwen4_model.SequenceCache>, priv prefix_snaps: Map<u32, qwen4_model.SequenceSharedPrefix>,
-    priv snap_index: SnapshotIndex, priv evicted_tombstones: EvictedTombstoneRing,
+    priv caches_by_req: Map<u32, qwen4_model.SequenceCache>, priv prefix_snaps: SnapshotTable<qwen4_model.SequenceSharedPrefix>,
+    priv quarantined_caches: Vec<qwen4_model.SequenceCache> = [], priv gpu_faulted: bool = false,
+    priv evicted_tombstones: EvictedTombstoneRing,
     priv pair_eng: Option<PairEngine> = .None, priv tp_ple_buf: Option<qwen4_metal.GpuBuffer> = .None, priv tp_seq_tag: u32 = 1u32,
     priv work_rx: std.sync.Channel<WorkItem>, priv rx_thread: std.sys.Thread<()>, priv tx_sender: AsyncSender,
     priv split_head_srv: Option<SplitHeadServerHandle> = .None, priv stop: Shared<Atomic<bool>>,
     priv stats: WorkerStats, priv last_sysmon_ns: u64,
     priv cached_rss_gb: f64 = 0.0f64, priv cached_swap_mb: f64 = -1.0f64, priv cached_thermal: f64 = 0.0f64,
-    priv swap_base_mb: f64 = 0.0f64, priv last_swap_warn_mb: f64 = 0.0f64, priv cached_ple_hits: u64 = 0u64, priv cached_ple_misses: u64 = 0u64,
+    priv swap_tracker: SwapTracker = SwapTracker {}, priv cached_ple_hits: u64 = 0u64, priv cached_ple_misses: u64 = 0u64,
     priv meta_gpu_key: str, priv meta_q_key: str, priv meta_rss_key: str, priv meta_swap_key: str, priv meta_thermal_key: str,
 }
 
@@ -591,11 +571,11 @@ pub fn PipelineWorker.start(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> Pi
         .Ok(th) => th,
         .Err(err) => { let RxListenerStart { listener_fd, sh, .. } = move err.arg; if move listener_fd is .Some(lfd) { rt_close_fd_quiet(move lfd) }; sh.release(); if move ple_async_owner is .Some(ao) { ao.close() }; fail RuntimeError.Io { msg: "failed to spawn RX listener: ${err.error.kind}" } },
     }
-    let (pfx, init_swap_mb) = ("r${cfg.rank}", read_swap_used_mb()); let base_sw = if init_swap_mb >= 0.0f64 { init_swap_mb } else { 0.0f64 }
+    let (pfx, init_swap_mb) = ("r${cfg.rank}", read_swap_used_mb())
     PipelineWorker {
         cfg: cfg.clone(), transport: move transport, bound_port, model: move model, io_ring: move io_ring, rx_pool: move rx_pool, ple_store_shared: move ple_store_shared, ple_async: move ple_async_owner, ple_shadow: move ple_shadow, ple_ctrl_pending: move ple_ctrl_pending,
-        caches_by_req: Map.new(), prefix_snaps: Map.new(), snap_index: SnapshotIndex.new(12u64), evicted_tombstones: EvictedTombstoneRing.new(), pair_eng: move pair_eng, work_rx: move work_rx, rx_thread: move rx_thread, tx_sender: move tx_sender, split_head_srv: move split_head_srv,
-        stop: stop.share(), stats: WorkerStats {}, last_sysmon_ns: 0u64, cached_rss_gb: read_peak_rss_mb() / 1024.0f64, cached_swap_mb: init_swap_mb, cached_thermal: read_thermal_level_fast().to_f64(), swap_base_mb: base_sw, last_swap_warn_mb: base_sw,
+        caches_by_req: Map.new(), prefix_snaps: SnapshotTable.new(12u64), evicted_tombstones: EvictedTombstoneRing.new(), pair_eng: move pair_eng, work_rx: move work_rx, rx_thread: move rx_thread, tx_sender: move tx_sender, split_head_srv: move split_head_srv,
+        stop: stop.share(), stats: WorkerStats {}, last_sysmon_ns: 0u64, cached_rss_gb: read_peak_rss_mb() / 1024.0f64, cached_swap_mb: init_swap_mb, cached_thermal: read_thermal_level().to_f64(), swap_tracker: SwapTracker.new(init_swap_mb),
         meta_gpu_key: "${pfx}_gpu_ms", meta_q_key: "${pfx}_q_ms", meta_rss_key: "${pfx}_peak_rss_gb", meta_swap_key: "${pfx}_swap_used_mb", meta_thermal_key: "${pfx}_thermal",
     }
 }
@@ -603,12 +583,12 @@ pub fn PipelineWorker.stats(w: PipelineWorker) -> WorkerStats { WorkerStats { ac
 
 priv fn wk_drop_live_cache(mut w: PipelineWorker, rid: u32) needs { std.Unsafe, qwen4_metal.MetalSys } { if w.caches_by_req.remove(rid) is .Some(c) { if c.spec_tx.is_some() { let _ = try c.abort_spec_tx() }; c.free_all() } }
 priv fn wk_evict_req(mut w: PipelineWorker, rid: u32) needs { std.Unsafe, qwen4_metal.MetalSys } {
-    wk_drop_live_cache(mut w, rid); if w.prefix_snaps.remove(rid) is .Some(sp) { sp.free() }; let _ = w.snap_index.remove_req(rid.to_u64()); Shared.with_mutex(w.ple_shadow) { mut st => st.evict(rid) }
+    wk_drop_live_cache(mut w, rid); if w.prefix_snaps.remove_req(rid.to_u64()) is .Some(sp) { sp.free() }; Shared.with_mutex(w.ple_shadow) { mut st => st.evict(rid) }
 }
 priv fn wk_evict_all_reqs(mut w: PipelineWorker) needs { std.Unsafe, qwen4_metal.MetalSys } {
     for rid in w.caches_by_req.keys_view().to_vec() { wk_drop_live_cache(mut w, rid) }
-    for rid in w.prefix_snaps.keys_view().to_vec() { if w.prefix_snaps.remove(rid) is .Some(sp) { sp.free() } }
-    w.snap_index.reset(); Shared.with_mutex(w.ple_shadow) { mut st => st.evict(0u32) }
+    let drained = w.prefix_snaps.drain_all(); for sp in move drained { sp.free() }
+    Shared.with_mutex(w.ple_shadow) { mut st => st.evict(0u32) }
 }
 priv fn wk_put_cache(mut w: PipelineWorker, rid: u32, move cache: qwen4_model.SequenceCache) needs { qwen4_metal.MetalSys } { if w.caches_by_req.remove(rid) is .Some(old) { old.free_all() }; w.caches_by_req.insert(rid, move cache) }
 @inline(always) priv fn wk_is_tomb_bit(tomb_mask: u64, idx: u64) -> bool { idx < 64u64 && ((tomb_mask >> idx) & 1u64) != 0u64 }
@@ -623,6 +603,24 @@ priv fn wk_fail_step_rids(mut w: PipelineWorker, rids: [u32], move caches: Vec<q
 priv fn wk_fail_step(mut w: PipelineWorker, items: [qwen4_wire.BatchItem], move caches: Vec<qwen4_model.SequenceCache>, msg: str) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
     let rids = Vec.with_capacity<u32>(items.len()); for bi in items { rids.push(bi.req_id) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, msg)
 }
+/// Detects unresolved Metal GPU wait timeouts where GPU commands may still access egress/cache/scratch buffers.
+priv fn wk_is_gpu_wait_timeout(me: qwen4_model.ModelError) -> bool {
+    match me { .Metal { err: .CommandExecutionFailed { detail, .. } } => detail.contains("timed out"), _ => false }
+}
+/// Fail-closed GPU drain error handler: on unresolved Metal wait timeout, quarantines egress slot &
+/// caches (no free/reuse while GPU work could still be in flight) and halts the worker cleanly.
+priv fn wk_handle_drain_failure(mut w: PipelineWorker, rids: [u32], move caches: Vec<qwen4_model.SequenceCache>, slot_a: Option<u64>, me: qwen4_model.ModelError, seq_len: u32) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
+    if wk_is_gpu_wait_timeout(me) {
+        for qc in move caches { w.quarantined_caches.push(move qc) }
+        for rid in rids { wk_evict_req(mut w, rid) }
+        w.stats.errors += 1u64; w.gpu_faulted = true
+        Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
+        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: GPU wait timed out (B=${rids.len()} L=$seq_len); quarantining egress slot & caches and halting worker: ${std.text.show(me)}")
+        return
+    }
+    if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }
+    wk_fail_step_rids(mut w, rids, move caches, "Forward error (B=${rids.len()} L=$seq_len): ${std.text.show(me)}")
+}
 /// Fail-closed PLE slot release: never recycles `slot` if `mtl4_wait_event` times out.
 priv fn wk_release_ple_slot(w: PipelineWorker, ple_slot: Option<(u64, u64)>, wait_io: bool) -> bool needs { qwen4_metal.MetalSys } {
     if ple_slot is .Some((slot, sig)) && w.ple_async is .Some(pa) {
@@ -636,9 +634,9 @@ priv fn wk_ple_async_binding(w: PipelineWorker, ple_slot: Option<(u64, u64)>, ro
     match (ple_slot, w.ple_async) { (.Some((psl, psig)), .Some(pa)) => .Some((pa.slots[psl].slice(0u64, rows_u64 * w.model.weights.config.hidden_size.to_u64() * 2u64), pa.ple_ev, psig)), _ => .None }
 }
 
-priv fn wk_prepare_step_caches(mut w: PipelineWorker, items: [qwen4_wire.BatchItem], is_batch: bool, item_batch: u32, seq_len: u32, has_input: bool) -> Option<(Vec<qwen4_model.SequenceCache>, Vec<u32>, u64)> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
+priv fn wk_prepare_step_caches(mut w: PipelineWorker, items: [qwen4_wire.BatchItem], item_batch: u32, seq_len: u32, has_input: bool) -> Option<(Vec<qwen4_model.SequenceCache>, Vec<u32>, u64)> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
     let b_cnt = items.len()
-    if b_cnt == 0u64 || b_cnt > 64u64 || seq_len == 0u32 || (is_batch && b_cnt != item_batch.to_u64()) || !has_input { wk_fail_step(mut w, items, [], "Invalid step frame (B=$b_cnt batch=$item_batch L=$seq_len)"); return .None }
+    if b_cnt == 0u64 || b_cnt > 64u64 || seq_len == 0u32 || b_cnt != item_batch.to_u64() || !has_input { wk_fail_step(mut w, items, [], "Invalid step frame (B=$b_cnt batch=$item_batch L=$seq_len)"); return .None }
     let (tomb_mask, n_tomb) = (0u64, 0u64)
     for ti in 0u64..b_cnt { if w.evicted_tombstones.contains(items[ti].req_id) { tomb_mask = tomb_mask | (1u64 << ti); n_tomb += 1u64 } }
     if n_tomb == b_cnt { w.stats.tombstone_drops += n_tomb; return .None }
@@ -657,36 +655,49 @@ priv fn wk_prepare_step_caches(mut w: PipelineWorker, items: [qwen4_wire.BatchIt
 }
 
 priv struct WkStepPrep {
-    recv_ns: u64, header: qwen4_wire.FrameHeader, is_batch: bool, is_verify: bool, seq_len: u32,
+    recv_ns: u64, header: qwen4_wire.FrameHeader, is_verify: bool, save_prefix: bool, seq_len: u32,
     raw_payload: std.bytes.Bytes, raw_h_off: u64, raw_h_len: u64, raw_taps_off: u64, raw_taps_len: u64, raw_taps_dim: u32,
-    batch_items: Vec<qwen4_wire.BatchItem>, tokens: Option<Vec<i32>>, h_in: Option<Vec<u16>>, pre_ple: Option<Vec<u16>>,
+    batch_items: Vec<qwen4_wire.BatchItem>, tokens: Option<Vec<i32>>, pre_ple: Option<Vec<u16>>,
     ple_slot: Option<(u64, u64)>, ple_ms: f64, meta: Vec<qwen4_wire.WireMeta>,
     caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, tomb_mask: u64, slot_io: Option<u64>, out_tap_cols: u32,
 }
 
-/// Unified step validation, cache gather, lazy spec commit, and 4-slot IoRing acquisition shared by PP=4 `submit_one` and TP=2 `wk_tp_prepare_wave`.
+/// Unified step validation, flag guard, cache gather, lazy spec commit, and 4-slot IoRing acquisition.
 priv fn wk_prepare_work_step(mut w: PipelineWorker, move item: WorkItem) -> Option<WkStepPrep> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    let WorkItem { recv_ns, header: hdr, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, h_in, batch: item_batch, seq_len, pre_ple, ple_slot, ple_ms, meta, decode_error, .. } = move item
+    let WorkItem { recv_ns, header: hdr, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, batch: item_batch, seq_len, pre_ple, ple_slot, ple_ms, meta, decode_error, .. } = move item
+    let has_raw_h = raw_h_len > 0u64
     if decode_error is .Some(err_msg) {
         let _ = wk_release_ple_slot(w, ple_slot, true)
-        if raw_h_len > 0u64 { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
-        wk_fail_step(mut w, [qwen4_wire.BatchItem { req_id: hdr.req_id, step_id: hdr.step_id, aux: hdr.aux }], [], "RX decode error: $err_msg"); return .None
+        if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
+        wk_fail_step(mut w, batch_items.view_of(), [], "RX decode error: $err_msg"); return .None
     }
-    let (is_batch, has_raw_h) = (hdr.msg_type == qwen4_wire.MSG_STEP_BATCH, raw_h_len > 0u64)
-    let single_item: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: hdr.req_id, step_id: hdr.step_id, aux: hdr.aux }]
-    let eff_items_v: [qwen4_wire.BatchItem] = if is_batch { batch_items.view_of() } else { single_item }
-    let .Some((caches, rids, tomb_mask)) = wk_prepare_step_caches(mut w, eff_items_v, is_batch, item_batch, seq_len, has_raw_h || tokens.is_some() || h_in.is_some()) else {
+    // Reject combined FLAG_VERIFY | FLAG_SAVE_PREFIX before touching caches or executing GPU work (Astra #3).
+    if (hdr.flags & qwen4_wire.FLAG_VERIFY) != 0u8 && (hdr.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 {
+        let _ = wk_release_ple_slot(w, ple_slot, true)
+        if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
+        wk_fail_step(mut w, batch_items.view_of(), [], "Invalid frame flags: FLAG_VERIFY cannot be combined with FLAG_SAVE_PREFIX"); return .None
+    }
+    let .Some((caches, rids, tomb_mask)) = wk_prepare_step_caches(mut w, batch_items.view_of(), item_batch, seq_len, has_raw_h || tokens.is_some()) else {
         let _ = wk_release_ple_slot(w, ple_slot, true)
         if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
         return .None
     }
     let (rows_u64, h_dim) = (rids.len() * seq_len.to_u64(), w.model.weights.config.hidden_size)
     let (out_bytes, out_tap_cols) = (rows_u64 * (w.model.weights.config.hc_count * h_dim).to_u64() * 2u64, raw_taps_dim + w.model.local_tap_count() * h_dim)
-    let slot_io = wk_acquire_slot(mut w.io_ring, w.model.ctx, out_bytes, rows_u64 * out_tap_cols.to_u64() * 2u64, true)
+    let out_tap_bytes = rows_u64 * out_tap_cols.to_u64() * 2u64
+    let slot_io = wk_acquire_slot(mut w.io_ring, w.model.ctx, out_bytes, out_tap_bytes, true)
+    // Fail cleanly instead of silently omitting DFlash2 taps when tap egress buffer acquisition fails (Neon P2-2).
+    if out_tap_bytes > 0u64 && !(match slot_io { .Some(si) => w.io_ring.slot_buf(si, true).is_some(), .None => false }) {
+        let _ = wk_release_ple_slot(w, ple_slot, true)
+        if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }
+        if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
+        wk_fail_step_rids(mut w, rids.view_of(), move caches, "Failed to acquire tap egress buffer (out_bytes=$out_bytes, out_tap_bytes=$out_tap_bytes)"); return .None
+    }
     .Some(WkStepPrep {
-        recv_ns, header: hdr, is_batch, is_verify: ((hdr.flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32, seq_len,
+        recv_ns, header: hdr, is_verify: ((hdr.flags & qwen4_wire.FLAG_VERIFY) != 0u8) && seq_len > 1u32,
+        save_prefix: rids.len() == 1u64 && (hdr.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8, seq_len,
         raw_payload: move raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim,
-        batch_items: if is_batch { move batch_items } else { [] }, tokens: move tokens, h_in: move h_in, pre_ple: move pre_ple,
+        batch_items: move batch_items, tokens: move tokens, pre_ple: move pre_ple,
         ple_slot, ple_ms, meta: move meta, caches: move caches, rids: move rids, tomb_mask, slot_io, out_tap_cols,
     })
 }
@@ -713,9 +724,8 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
         let (taps_dim, taps_gpu_ptr, taps_byte_len): (u32, u64, u64) = if shared_slot.is_some() && out_tap_cols > 0u32 {
             match w.io_ring.slot_ptr(slot_idx, true) { .Some(tp) => (out_tap_cols, tp, out_shape[0u64].to_u64() * out_shape[1u64].to_u64() * out_tap_cols.to_u64() * 2u64), .None => (0u32, 0u64, 0u64) }
         } else { (0u32, 0u64, 0u64) }
-        let use_q8_taps = w.transport.compress_taps_q8 && taps_dim > 0u32 && taps_byte_len > 0u64
-        // Offload >= 32 KiB 2.5 GbE sends and opt-in Q8 tap encode to AsyncSender so GPU submits Wave N+1 immediately.
-        let (prefer_async_tx, handled) = (use_q8_taps || (w.transport.is_eth25g && (byte_len + taps_byte_len) >= 32_768u64), false)
+        // Offload >= 32 KiB 2.5 GbE sends to AsyncSender so GPU submits Wave N+1 immediately.
+        let (prefer_async_tx, handled) = (w.transport.is_eth25g && (byte_len + taps_byte_len) >= 32_768u64, false)
         if !prefer_async_tx && byte_len <= IO_RING_SLOT_BYTES && taps_byte_len <= w.io_ring.tap_slot_bytes {
             match w.tx_sender.try_send_inline_gpu_raw(hdr, batch_items.view_of(), out_shape, gpu_raw_ptr, byte_len, meta.view_of(), taps_dim, taps_gpu_ptr, taps_byte_len) {
                 .SentAll => { w.io_ring.return_egress_slot_sync(slot_idx); w.stats.raw_fast_tx_hits += 1u64; handled = true },
@@ -728,76 +738,72 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
             }
         }
         if !handled {
-            if w.tx_sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: move batch_items, slot_idx, gpu_raw_ptr, byte_len, shape: out_shape, meta: move meta, taps_dim, taps_gpu_ptr, taps_byte_len, compress_taps_q8: use_q8_taps }) { w.stats.raw_fast_tx_hits += 1u64 } else { w.io_ring.return_egress_slot_sync(slot_idx) }
+            if w.tx_sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: move batch_items, slot_idx, gpu_raw_ptr, byte_len, shape: out_shape, meta: move meta, taps_dim, taps_gpu_ptr, taps_byte_len }) { w.stats.raw_fast_tx_hits += 1u64 } else { w.io_ring.return_egress_slot_sync(slot_idx) }
         }
-    } else {
-        let pl_res = if hdr.msg_type == qwen4_wire.MSG_STEP_BATCH { try qwen4_wire.pack_batch_payload(batch_items.view_of(), hidden_bf16.view_of(), out_shape, meta.view_of()) } else { try qwen4_wire.pack_step_payload(hidden_bf16.view_of(), out_shape, meta.view_of()) }
-        if move pl_res is .Ok(pl) { let _ = w.tx_sender.send_raw(qwen4_wire.FrameHeader { payload_len: pl.len().to_u32(), ..hdr }, move pl) }
+    } else if (try qwen4_wire.pack_batch_payload(batch_items.view_of(), hidden_bf16.view_of(), out_shape, meta.view_of())) is .Ok(pl) {
+        let _ = w.tx_sender.send_raw(qwen4_wire.FrameHeader { payload_len: pl.len().to_u32(), ..hdr }, move pl)
     }
     if need_sysmon {
-        w.cached_rss_gb = read_peak_rss_mb() / 1024.0f64; w.cached_swap_mb = read_swap_used_mb(); w.cached_thermal = read_thermal_level_fast().to_f64()
-        if w.cached_swap_mb >= w.last_swap_warn_mb + 512.0f64 { std.sys.Stdio.eprintln("[rank${w.cfg.rank}] WARNING: swap grew +${(w.cached_swap_mb - w.swap_base_mb).to_u64()} MiB above baseline (now ${w.cached_swap_mb.to_u64()} MiB)"); w.last_swap_warn_mb = w.cached_swap_mb }
+        w.cached_rss_gb = read_peak_rss_mb() / 1024.0f64; w.cached_swap_mb = read_swap_used_mb(); w.cached_thermal = read_thermal_level().to_f64()
+        if w.swap_tracker.observe(w.cached_swap_mb) is .Some(delta_mb) { std.sys.Stdio.eprintln("[rank${w.cfg.rank}] WARNING: swap grew +${delta_mb.to_u64()} MiB above baseline (now ${w.cached_swap_mb.to_u64()} MiB)") }
         if w.ple_store_shared is .Some(sh) { let (h, m) = Shared.with(sh) { s => s.hit_miss_counts() }; w.cached_ple_hits = h; w.cached_ple_misses = m }
     }
 }
 
-priv fn wk_finalize_wave_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, is_batch: bool, save_prefix: bool, move batch_items: Vec<qwen4_wire.BatchItem>, move caches: Vec<qwen4_model.SequenceCache>, rids: [u32], tomb_mask: u64, move hidden_bf16: Vec<u16>, out_shape: [u32; 3], move meta: Vec<qwen4_wire.WireMeta>, gpu_ms: f64, q_wait_ms: f64, ple_ms: f64, ple_slot: Option<(u64, u64)>, shared_slot: Option<u64>, out_tap_cols: u32) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
+priv fn wk_finalize_wave_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, save_prefix: bool, move batch_items: Vec<qwen4_wire.BatchItem>, move caches: Vec<qwen4_model.SequenceCache>, rids: [u32], tomb_mask: u64, move hidden_bf16: Vec<u16>, out_shape: [u32; 3], move meta: Vec<qwen4_wire.WireMeta>, gpu_ms: f64, q_wait_ms: f64, ple_ms: f64, ple_slot: Option<(u64, u64)>, shared_slot: Option<u64>, out_tap_cols: u32) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
     let eff_ple_ms = if ple_slot.is_some() && w.ple_async is .Some(pa) { (Shared.with(pa.last_us) { a => a.load(std.sync.Ordering.Relaxed) }).to_f64() / 1000.0f64 } else { ple_ms }
     wk_emit_step_output(mut w, hdr, move batch_items, move hidden_bf16, out_shape, move meta, gpu_ms, q_wait_ms, eff_ple_ms, shared_slot, out_tap_cols)
-    if is_batch { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
-    if save_prefix {
+    if rids.len() > 1u64 { w.stats.steps_batch += 1u64 } else { w.stats.steps_single += 1u64 }
+    if save_prefix && !rids.is_empty() && !caches.is_empty() && caches[0u64].spec_tx.is_none() {
         match (try rt_freeze_and_bind_shared_prefix(mut w.model, mut caches[0u64])) {
-            .Ok(sp) => { let _ = rt_snap_cache_insert(mut w.snap_index, mut w.prefix_snaps, hdr.req_id, move sp, false); w.stats.prefix_saves += 1u64 },
-            .Err(me) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${hdr.req_id}): ${std.text.show(me)}"),
+            .Ok(sp) => { if rt_snap_table_put(mut w.prefix_snaps, rids[0u64], move sp) { w.stats.prefix_saves += 1u64 } },
+            .Err(me) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${rids[0u64]}): ${std.text.show(me)}"),
         }
     }
     let idx = 0u64; for c in move caches { if wk_is_tomb_bit(tomb_mask, idx) { c.free_all(); w.stats.tombstone_drops += 1u64 } else { wk_put_cache(mut w, rids[idx], move c) }; idx += 1u64 }
 }
 
 priv linear struct InFlightWorkerStep {
-    inflight: qwen4_model.WorkerInFlight, caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, tomb_mask: u64, is_batch: bool,
+    inflight: qwen4_model.WorkerInFlight, caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, tomb_mask: u64, save_prefix: bool,
     header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>,
     slot_a: Option<u64>, out_tap_cols: u32, ple_slot: Option<(u64, u64)>, q_wait_a: f64, ple_ms: f64, submit_ns: u64,
 }
 pub fn wk_rids_disjoint_item(in_flight_rids: [u32], item: WorkItem) -> bool {
-    if item.header.msg_type == qwen4_wire.MSG_STEP_BATCH { for bi in item.batch_items { for r in in_flight_rids { if bi.req_id == r { return false } } }; true }
-    else if item.header.msg_type == qwen4_wire.MSG_STEP { for r in in_flight_rids { if item.header.req_id == r { return false } }; true } else { false }
+    if item.header.msg_type != qwen4_wire.MSG_STEP_BATCH || item.batch_items.is_empty() { return false }
+    for bi in item.batch_items { for r in in_flight_rids { if bi.req_id == r { return false } } }; true
 }
 priv fn wk_item_offsets_within(w: PipelineWorker, item: WorkItem, max_past: u32) -> bool {
-    if item.header.msg_type == qwen4_wire.MSG_STEP_BATCH { for bi in item.batch_items { if w.caches_by_req.get_view(bi.req_id) is .Some(c) && c.offset > max_past { return false } } }
-    else if w.caches_by_req.get_view(item.header.req_id) is .Some(c) && c.offset > max_past { return false }
-    true
+    for bi in item.batch_items { if w.caches_by_req.get_view(bi.req_id) is .Some(c) && c.offset > max_past { return false } }; true
 }
 priv fn wk_item_can_async(w: PipelineWorker, item: WorkItem) -> bool {
-    if item.decode_error.is_some() || item.seq_len == 0u32 { return false }
-    if item.header.msg_type == qwen4_wire.MSG_STEP { (item.raw_h_len > 0u64 || item.tokens.is_some() || item.h_in.is_some()) && w.model.can_pipeline_worker(1u32, item.seq_len) }
-    else if item.header.msg_type == qwen4_wire.MSG_STEP_BATCH { let b = item.batch_items.len(); b > 0u64 && b <= 64u64 && b == item.batch.to_u64() && w.model.can_pipeline_worker(item.batch, item.seq_len) } else { false }
+    if item.header.msg_type != qwen4_wire.MSG_STEP_BATCH || item.decode_error.is_some() || item.seq_len == 0u32 { return false }
+    let b = item.batch_items.len(); b > 0u64 && b <= 64u64 && b == item.batch.to_u64() && (item.raw_h_len > 0u64 || item.tokens.is_some()) && w.model.can_pipeline_worker(item.batch, item.seq_len)
 }
 priv fn wk_can_overlap_with_pending(w: PipelineWorker, pending_rids: [u32], item: WorkItem) -> bool {
     wk_item_can_async(w, item) && wk_rids_disjoint_item(pending_rids, item) && wk_item_offsets_within(w, item, 131_072u32 + qwen4_model.KV_GROW_STEP)
 }
 
 priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
-    let InFlightWorkerStep { inflight, caches, rids, tomb_mask, is_batch, header, batch_items, meta, slot_a, out_tap_cols, ple_slot, q_wait_a, ple_ms, submit_ns, .. } = move step
+    let InFlightWorkerStep { inflight, caches, rids, tomb_mask, save_prefix, header, batch_items, meta, slot_a, out_tap_cols, ple_slot, q_wait_a, ple_ms, submit_ns, .. } = move step
     let (b_tot, seq_len) = (rids.len(), inflight.seq_len)
     let fwd_res = try w.model.forward_worker_finish(mut caches.view_of_mut(), move inflight)
     let (ple_ok, wall_gpu_ms) = (wk_release_ple_slot(w, ple_slot, fwd_res.is_err()), (std.perf.now_ns() - submit_ns).to_f64() / 1_000_000.0f64)
     let out = match move fwd_res {
         .Ok(o) => if ple_ok { move o } else { if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Async PLE I/O error (B=$b_tot L=$seq_len)"); return },
-        .Err(me) => { if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_tot L=$seq_len): ${std.text.show(me)}"); return },
+        .Err(me) => { wk_handle_drain_failure(mut w, rids.view_of(), move caches, slot_a, me, seq_len); return },
     }
     let rep_gpu_ms = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
     let stream_w = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
-    wk_finalize_wave_output(mut w, header, is_batch, !is_batch && (header.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8, move batch_items, move caches, rids.view_of(), tomb_mask, move out.hidden_bf16, [b_tot.to_u32(), seq_len, stream_w], move meta, rep_gpu_ms, q_wait_a + (if wall_gpu_ms > rep_gpu_ms { wall_gpu_ms - rep_gpu_ms } else { 0.0f64 }), ple_ms, ple_slot, slot_a, out_tap_cols)
+    wk_finalize_wave_output(mut w, header, save_prefix, move batch_items, move caches, rids.view_of(), tomb_mask, move out.hidden_bf16, [b_tot.to_u32(), seq_len, stream_w], move meta, rep_gpu_ms, q_wait_a + (if wall_gpu_ms > rep_gpu_ms { wall_gpu_ms - rep_gpu_ms } else { 0.0f64 }), ple_ms, ple_slot, slot_a, out_tap_cols)
 }
 priv fn wk_drain_inflight(mut w: PipelineWorker, move pending_gpu: Option<InFlightWorkerStep>) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } { if move pending_gpu is .Some(step) { wk_drain_step(mut w, move step) } }
 
 priv fn wk_try_restore_prefix(mut w: PipelineWorker, old_rid: u32, new_rid: u32) -> bool needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    match w.prefix_snaps.get_view(old_rid) {
-        .Some(sp) => match (try w.model.make_cache()) {
-            .Ok(new_c) => match (try new_c.attach_shared_prefix_kv(w.model.ctx, sp)) {
+    match w.prefix_snaps.idx_for_req(old_rid.to_u64()) {
+        .Some(si) => match (try w.model.make_cache()) {
+            .Ok(new_c) => match (try new_c.attach_shared_prefix_kv(w.model.ctx, w.prefix_snaps.entries[si].val)) {
                 .Ok(()) => {
-                    if w.snap_index.slot_for_req(old_rid.to_u64()) is .Some(sl) { w.snap_index.touch(sl) }
+                    w.prefix_snaps.touch(si)
                     if new_c.ple is .Some(p) { Shared.with_mutex(w.ple_shadow) { mut st => st.seed(new_rid, p.tok_hist) } }
                     else { Shared.with_mutex(w.ple_shadow) { mut st => st.on_restore_prefix(old_rid, new_rid) } }
                     wk_put_cache(mut w, new_rid, move new_c); w.stats.prefix_restores_ram += 1u64; true
@@ -831,33 +837,33 @@ priv fn wk_handle_control_item(mut w: PipelineWorker, move item: WorkItem) needs
     if ple_ctrl_ack { let _ = Shared.with(w.ple_ctrl_pending) { a => a.fetch_sub(1u64, std.sync.Ordering.Release) } }
 }
 priv fn wk_recv_next_item(w: PipelineWorker, mut pending: Option<WorkItem>) -> Option<WorkItem> {
+    if w.gpu_faulted || rt_stop_requested(w.stop) { return .None }
     if std.mem.replace(mut pending, .None) is .Some(p) { return .Some(move p) }
     loop { let r = w.work_rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS); if r is .Err(.Timeout) { if rt_stop_requested(w.stop) { return .None }; continue }; return std.Result.ok(move r) }
 }
 
 priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, allow_async: bool) -> Option<InFlightWorkerStep> needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
-    if item.decode_error.is_none() && item.header.msg_type != qwen4_wire.MSG_STEP && item.header.msg_type != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item); return .None }
+    if item.decode_error.is_none() && item.header.msg_type != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item); return .None }
     let .Some(p) = wk_prepare_work_step(mut w, move item) else { return .None }
-    let WkStepPrep { recv_ns, header: hdr, is_batch, is_verify, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, h_in, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
+    let WkStepPrep { recv_ns, header: hdr, is_verify, save_prefix, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
     let (b_cnt, has_raw_h) = (rids.len(), raw_h_len > 0u64)
-    let (t_vec, h_vec, p_vec) = (move tokens ?? [], move h_in ?? [], move pre_ple ?? [])
+    let (t_vec, p_vec) = (move tokens ?? [], move pre_ple ?? [])
     let t_opt: Option<[i32]> = if !t_vec.is_empty() { .Some(t_vec.view_of()) } else { .None }
-    let h_opt: Option<[u16]> = if !h_vec.is_empty() { .Some(h_vec.view_of()) } else { .None }
     let p_opt: Option<[u16]> = if !p_vec.is_empty() { .Some(p_vec.view_of()) } else { .None }
     let (buf, tap_buf): (Option<qwen4_metal.GpuBuffer>, Option<qwen4_metal.GpuBuffer>) = match slot_io { .Some(i) => (w.io_ring.slot_buf(i, false), w.io_ring.slot_buf(i, true)), .None => (.None, .None) }
     let in_taps: [u8] = if raw_taps_len > 0u64 { raw_payload.view_of()[raw_taps_off..(raw_taps_off + raw_taps_len)] } else { b"" }
     let submit_ns = std.perf.now_ns()
-    let sub_res = try w.model.forward_worker_submit(mut caches.view_of_mut(), t_opt, h_opt, p_opt, b_cnt.to_u32(), seq_len, is_verify, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)], buf, allow_async, tap_buf, in_taps, raw_taps_dim, wk_ple_async_binding(w, ple_slot, b_cnt * seq_len.to_u64()))
+    let sub_res = try w.model.forward_worker_submit(mut caches.view_of_mut(), t_opt, .None, p_opt, b_cnt.to_u32(), seq_len, is_verify, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)], buf, allow_async, tap_buf, in_taps, raw_taps_dim, wk_ple_async_binding(w, ple_slot, b_cnt * seq_len.to_u64()))
     if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64); w.stats.raw_fast_rx_hits += 1u64 }
     match move sub_res {
-        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, is_batch, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns }),
+        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns }),
         .Err(me) => { let _ = wk_release_ple_slot(w, ple_slot, true); if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_cnt): ${std.text.show(me)}"); .None },
     }
 }
 
 priv struct TpPreparedWave {
     caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, auxs: Vec<u32>, pos_ids: Vec<i32>, tomb_mask: u64, untiled_embed: bool,
-    is_batch: bool, save_prefix: bool, header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>,
+    save_prefix: bool, header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>,
     desc: PairWaveDesc, slot_io: Option<u64>, out_tap_cols: u32, ple_slot: Option<(u64, u64)>, ple_tokens: Vec<i32>, q_wait_ms: f64, ple_ms: f64,
 }
 priv fn wk_tp_record_ple_tokens(mut caches: [qwen4_model.SequenceCache], toks: [i32], seq_len: u32, is_verify: bool) {
@@ -872,18 +878,17 @@ priv fn wk_tp_record_ple_tokens(mut caches: [qwen4_model.SequenceCache], toks: [
 }
 priv fn wk_tp_prepare_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move item: WorkItem, ple_byte_off: u64 = 0u64) -> Option<TpPreparedWave> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
     let .Some(p) = wk_prepare_work_step(mut w, move item) else { return .None }
-    let WkStepPrep { recv_ns, header: hdr, is_batch, is_verify, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, h_in, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
+    let WkStepPrep { recv_ns, header: hdr, is_verify, save_prefix, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
     let (b_cnt, has_raw_h) = (rids.len(), raw_h_len > 0u64); let rows_u64 = b_cnt * seq_len.to_u64()
     let (auxs, pos_ids) = (Vec.with_capacity<u32>(b_cnt), Vec.with_capacity<i32>(rows_u64))
-    for bi in 0u64..b_cnt { auxs.push(if is_batch { batch_items[bi].aux } else { hdr.aux }); let bo = caches[bi].offset; for t in 0u32..seq_len { pos_ids.push((bo + t).to_i32()) } }
+    for bi in 0u64..b_cnt { auxs.push(batch_items[bi].aux); let bo = caches[bi].offset; for t in 0u32..seq_len { pos_ids.push((bo + t).to_i32()) } }
     let (h_idx, untiled_embed, ple_tokens): (u16, bool, Vec<i32>) = (PairEngine.h_buf_idx(slot, rows_u64), false, [])
     let load_ok = if tokens is .Some(tv) {
         if w.model.weights.manifest.has_ple { ple_tokens = tv.clone() }; untiled_embed = true
         if rows_u64 <= PAIR_DECODE_MAX_ROWS && w.model.weights.embed_tokens is .Some(emb_w) {
             match (try qwen4_model.gather_embed_rows(emb_w, tv.view_of(), false)) { .Ok(u16s) => (try pe.arena.wire_bufs[h_idx.to_u64()].write_u16_slice(0u64, u16s.view_of())).is_ok(), .Err(_) => false }
         } else { match (try w.model.tp_submit_embed_prelude(slot, tv.view_of(), pe.h_buf_ref(slot, rows_u64), false)) { .Ok(eh) => (try eh.wait()).is_ok(), .Err(_) => false } }
-    } else if has_raw_h { w.stats.raw_fast_rx_hits += 1u64; (try pe.arena.wire_bufs[h_idx.to_u64()].write_u8_slice(0u64, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)])).is_ok() }
-        else if h_in is .Some(hv) { (try pe.arena.wire_bufs[h_idx.to_u64()].write_u16_slice(0u64, hv.view_of())).is_ok() } else { false }
+    } else if has_raw_h { w.stats.raw_fast_rx_hits += 1u64; (try pe.arena.wire_bufs[h_idx.to_u64()].write_u8_slice(0u64, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)])).is_ok() } else { false }
     let (ple_ref, ple_wait): (Option<qwen4_metal.BufferRef>, Option<(qwen4_metal.ObjcHandle, u64)>) = match wk_ple_async_binding(w, ple_slot, rows_u64) {
         .Some((bref, ev, sig)) => (.Some(bref), .Some((ev, sig))),
         .None => if pre_ple is .Some(pv) && !pv.is_empty() {
@@ -902,53 +907,62 @@ priv fn wk_tp_prepare_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move
     if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
     let seq_tag = w.tp_seq_tag; w.tp_seq_tag = w.tp_seq_tag.wrapping_add(1u32); if w.tp_seq_tag == 0u32 { w.tp_seq_tag = 1u32 }
     .Some(TpPreparedWave {
-        caches: move caches, rids: move rids, auxs: move auxs, pos_ids: move pos_ids, tomb_mask, untiled_embed, is_batch, save_prefix: !is_batch && (hdr.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8,
+        caches: move caches, rids: move rids, auxs: move auxs, pos_ids: move pos_ids, tomb_mask, untiled_embed, save_prefix,
         header: hdr, batch_items: move batch_items, meta: move meta,
         desc: PairWaveDesc { seq_tag, batch: b_cnt.to_u32(), seq_len, is_verify, last_row_only: false, apply_final: true, want_head_in: false, tap_in_cols: raw_taps_dim, tap_out_cols: out_tap_cols, tap_buf_opt, ple_emb_opt: ple_ref, ple_wait_opt: ple_wait },
         slot_io, out_tap_cols, ple_slot, ple_tokens: move ple_tokens, q_wait_ms: (std.perf.now_ns() - recv_ns).to_f64() / 1_000_000.0f64, ple_ms,
     })
 }
-priv fn wk_tp_fail_wave(mut w: PipelineWorker, move pw: TpPreparedWave, move caches: Vec<qwen4_model.SequenceCache>, msg: str) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    let _ = wk_release_ple_slot(w, pw.ple_slot, true); if pw.slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, pw.rids.view_of(), move caches, msg)
+priv fn wk_tp_fail_wave(mut w: PipelineWorker, move pw: TpPreparedWave, move caches: Vec<qwen4_model.SequenceCache>, msg: str, quarantine: bool = false) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
+    let _ = wk_release_ple_slot(w, pw.ple_slot, !quarantine)
+    if quarantine {
+        for qc in move caches { w.quarantined_caches.push(move qc) }
+        for rid in pw.rids { wk_evict_req(mut w, rid) }
+        w.stats.errors += 1u64; w.gpu_faulted = true; Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
+        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: $msg (quarantined)")
+        return
+    }
+    if pw.slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, pw.rids.view_of(), move caches, msg)
 }
 priv fn wk_tp_finish_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move pw: TpPreparedWave, move caches: Vec<qwen4_model.SequenceCache>, stats: PairWaveStats, extra_q_ms: f64 = 0.0f64) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
-    let TpPreparedWave { rids, tomb_mask, is_batch, save_prefix, header, batch_items, meta, desc, slot_io, out_tap_cols, ple_slot, q_wait_ms, ple_ms, .. } = move pw
+    let TpPreparedWave { rids, tomb_mask, save_prefix, header, batch_items, meta, desc, slot_io, out_tap_cols, ple_slot, q_wait_ms, ple_ms, .. } = move pw
     if !wk_release_ple_slot(w, ple_slot, false) { if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "TP Async PLE I/O error"); return }
     let (rows_u64, stream_w) = ((desc.batch * desc.seq_len).to_u64(), w.model.weights.config.hc_count * w.model.weights.config.hidden_size); let h_idx = PairEngine.h_buf_idx(slot, rows_u64)
     let copied = if slot_io is .Some(si) && w.io_ring.slot_buf(si, false) is .Some(dst) { qwen4_metal.copy_shared_bytes(pe.arena.wire_bufs[h_idx.to_u64()], 0u64, dst, 0u64, rows_u64 * stream_w.to_u64() * 2u64); true } else { false }
     let fallback_h: Vec<u16> = if copied { [] } else { let out_u16 = Vec.filled<u16>(rows_u64 * stream_w.to_u64(), 0u16); let _ = try pe.arena.wire_bufs[h_idx.to_u64()].read_u16_slice(0u64, mut out_u16); move out_u16 }
     let eff_slot: Option<u64> = if copied { slot_io } else { if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; .None }
-    wk_finalize_wave_output(mut w, header, is_batch, save_prefix, move batch_items, move caches, rids.view_of(), tomb_mask, move fallback_h, [desc.batch, desc.seq_len, stream_w], move meta, stats.gpu_ms, q_wait_ms + extra_q_ms, ple_ms, ple_slot, eff_slot, out_tap_cols)
+    wk_finalize_wave_output(mut w, header, save_prefix, move batch_items, move caches, rids.view_of(), tomb_mask, move fallback_h, [desc.batch, desc.seq_len, stream_w], move meta, stats.gpu_ms, q_wait_ms + extra_q_ms, ple_ms, ple_slot, eff_slot, out_tap_cols)
 }
 priv fn wk_tp_item_is_pairable(item: WorkItem) -> bool {
-    let mt = item.header.msg_type; if mt != qwen4_wire.MSG_STEP && mt != qwen4_wire.MSG_STEP_BATCH { return false }
-    let b: u64 = if mt == qwen4_wire.MSG_STEP_BATCH { item.batch_items.len() } else { 1u64 }
-    !(mt == qwen4_wire.MSG_STEP && (item.header.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8) && item.decode_error.is_none() && b > 0u64 && item.seq_len > 0u32 && (b * item.seq_len.to_u64()) <= 8u64
+    if item.header.msg_type != qwen4_wire.MSG_STEP_BATCH || item.decode_error.is_some() { return false }
+    let b = item.batch_items.len()
+    !(b == 1u64 && (item.header.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8) && b > 0u64 && item.seq_len > 0u32 && (b * item.seq_len.to_u64()) <= 8u64
 }
 priv fn wk_tp_run_dynamic_leader(mut w: PipelineWorker, mut pe: PairEngine, move pw0_in: TpPreparedWave, dec0: bool, tw0: u64, mut pending: Option<WorkItem>) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, std.sys.Threads, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys } {
-    let (n_layers, r0, sl0, ver0, rids0_snap) = (w.model.weights.layers.len(), pw0_in.desc.batch * pw0_in.desc.seq_len, pw0_in.desc.seq_len, pw0_in.desc.is_verify, pw0_in.rids.clone())
+    let (r0, sl0, ver0, rids0_snap) = (pw0_in.desc.batch * pw0_in.desc.seq_len, pw0_in.desc.seq_len, pw0_in.desc.is_verify, pw0_in.rids.clone())
     let (ple_off1, max_off, c0_safe) = (r0.to_u64() * w.model.weights.config.hidden_size.to_u64() * 2u64, 131_072u32 + qwen4_model.KV_GROW_STEP, true)
     for c in pw0_in.caches { if c.offset > max_off { c0_safe = false; break } }
     let can_pair = dec0 && pe.peer_dual_scratch && c0_safe && w.model.tp_ensure_dual_scratch()
     let (c0, c1): (Vec<qwen4_model.SequenceCache>, Vec<qwen4_model.SequenceCache>) = (std.mem.replace(mut pw0_in.caches, []), [])
-    let (pw0_opt, pw1_opt, w0, w1): (Option<TpPreparedWave>, Option<TpPreparedWave>, Option<ActiveWave>, Option<ActiveWave>) = (.Some(move pw0_in), .None, .None, .None)
+    let (d0, pt0) = (pw0_in.desc, pw0_in.ple_tokens.clone())
+    let (pw0_opt, pw1_opt, tw1): (Option<TpPreparedWave>, Option<TpPreparedWave>, u64) = (.Some(move pw0_in), .None, 0u64)
     let run_res: Result<(), RuntimeError> = try {
-        pe_check_alive(pe)?; pe_prepare_caches(mut w.model, mut c0.view_of_mut(), sl0, ver0)?
-        if pw0_opt is .Some(p0) { wk_tp_record_ple_tokens(mut c0.view_of_mut(), p0.ple_tokens.view_of(), sl0, ver0); pe_put_wave(mut w0, pe_make_active(0u8, 0u8, p0.desc, n_layers)) }
-        let (turn, tw1) = (0u8, 0u64)
-        while !aw_done(w0) || !aw_done(w1) {
+        let lp = pe_slot_loop_start(mut pe, mut w.model, mut c0.view_of_mut(), d0, mut c1.view_of_mut(), .None, false, 2_000_000u64)?
+        errdefer pe_slot_loop_abort(move lp, mut pe)
+        wk_tp_record_ple_tokens(mut c0.view_of_mut(), pt0.view_of(), sl0, ver0)
+        while !pe_slot_loop_all_done(lp) {
             let admitted = false
-            if can_pair && w1.is_none() && !aw_done(w0) && aw_layer(w0) <= 3u64 && !w.caches_by_req.is_empty() {
-                while w1.is_none() && can_pair {
+            if can_pair && pe_slot_loop_can_join_slot1(lp, 3u64) && !w.caches_by_req.is_empty() {
+                while !pe_slot_loop_has_slot1(lp) && can_pair {
                     match w.work_rx.try_recv() {
                         .Ok(cand) => {
                             if cand.header.msg_type == qwen4_wire.MSG_PING { wk_handle_control_item(mut w, move cand); continue }
                             if wk_tp_item_is_pairable(cand) && wk_rids_disjoint_item(rids0_snap.view_of(), cand) && wk_item_offsets_within(w, cand, max_off) {
                                 if wk_tp_prepare_wave(mut w, pe, 1u8, move cand, ple_off1) is .Some(pw1) {
                                     tw1 = std.perf.now_ns(); let new_c1 = std.mem.replace(mut pw1.caches, []); let old_c1 = std.mem.replace(mut c1, move new_c1); for old in move old_c1 { old.free_all() }
-                                    let (d1, sl1, ver1) = (pw1.desc, pw1.desc.seq_len, pw1.desc.is_verify)
-                                    let r_start = try { pe.send_wave_start(1u8, d1, pw1.rids.view_of(), pw1.auxs.view_of(), pw1.pos_ids.view_of(), false, pw1.tomb_mask, pw1.untiled_embed)?; pe_prepare_caches(mut w.model, mut c1.view_of_mut(), sl1, ver1)?; wk_tp_record_ple_tokens(mut c1.view_of_mut(), pw1.ple_tokens.view_of(), sl1, ver1) }
-                                    pw1_opt = .Some(move pw1); r_start?; pe_put_wave(mut w1, pe_make_active(1u8, 1u8, d1, n_layers)); can_pair = false; admitted = true
+                                    let (d1, sl1, ver1, pt1) = (pw1.desc, pw1.desc.seq_len, pw1.desc.is_verify, pw1.ple_tokens.clone())
+                                    let r_start = try { pe.send_wave_start(1u8, d1, pw1.rids.view_of(), pw1.auxs.view_of(), pw1.pos_ids.view_of(), false, pw1.tomb_mask, pw1.untiled_embed)?; pe_slot_loop_admit_slot1(mut lp, mut w.model, mut c1.view_of_mut(), d1)?; wk_tp_record_ple_tokens(mut c1.view_of_mut(), pt1.view_of(), sl1, ver1) }
+                                    pw1_opt = .Some(move pw1); r_start?; can_pair = false; admitted = true
                                 } else { can_pair = false }
                             } else { pending = .Some(move cand); can_pair = false }
                         },
@@ -956,28 +970,27 @@ priv fn wk_tp_run_dynamic_leader(mut w: PipelineWorker, mut pe: PairEngine, move
                     }
                 }
             }
-            let (p0, _) = pe_poll_net_slots(mut pe, mut w0, mut w1)?
-            let p1 = pe_step_slots_turn(mut pe, mut w.model, mut w0, mut c0.view_of_mut(), mut w1, mut c1.view_of_mut(), mut turn)?
-            if aw_done(w0) && std.mem.replace(mut pw0_opt, .None) is .Some(fin_pw0) {
-                if (try pe_finalize_caches(w.model.ctx, mut c0.view_of_mut(), sl0, ver0)) is .Err(e) { pw0_opt = .Some(move fin_pw0); fail e }
-                let (s0, tw_ms) = (pe_take_stats(mut w0, n_layers, r0), (std.perf.now_ns() - tw0).to_f64() / 1_000_000.0f64)
+            let _ = pe_slot_loop_tick(mut lp, mut pe, mut w.model, mut c0.view_of_mut(), mut c1.view_of_mut(), false, admitted, true)?
+            if pe_slot_loop_slot0_ready(lp) && std.mem.replace(mut pw0_opt, .None) is .Some(fin_pw0) {
+                let s0 = match (try pe_slot_loop_finish_slot0(mut lp, mut w.model, mut c0.view_of_mut())) { .Ok(s) => s, .Err(e) => { pw0_opt = .Some(move fin_pw0); fail e } }
+                let tw_ms = (std.perf.now_ns() - tw0).to_f64() / 1_000_000.0f64
                 wk_tp_finish_wave(mut w, pe, 0u8, move fin_pw0, std.mem.replace(mut c0, []), s0, if tw_ms > s0.gpu_ms { tw_ms - s0.gpu_ms } else { 0.0f64 })
-                if sl0 > 16u32 { w.model.maybe_shrink_8gb_scratch() }; admitted = true
             }
-            if !admitted && !p0 && !p1 && (!aw_done(w0) || !aw_done(w1)) { let _ = pe_idle_wait_or_yield(mut pe, mut w0, mut w1, 2_000_000u64)? }
         }
         if std.mem.replace(mut pw1_opt, .None) is .Some(fin_pw1) {
-            let (r1, sl1, ver1) = (fin_pw1.desc.batch * fin_pw1.desc.seq_len, fin_pw1.desc.seq_len, fin_pw1.desc.is_verify)
-            if (try pe_finalize_caches(w.model.ctx, mut c1.view_of_mut(), sl1, ver1)) is .Err(e) { pw1_opt = .Some(move fin_pw1); fail e }
-            let (s1, tw_ms) = (pe_take_stats(mut w1, n_layers, r1), (std.perf.now_ns() - tw1).to_f64() / 1_000_000.0f64)
-            wk_tp_finish_wave(mut w, pe, 1u8, move fin_pw1, std.mem.replace(mut c1, []), s1, if tw_ms > s1.gpu_ms { tw_ms - s1.gpu_ms } else { 0.0f64 })
+            let s1_opt = match (try pe_slot_loop_finish_slot1(mut lp, w.model.ctx, mut c1.view_of_mut())) { .Ok(s) => s, .Err(e) => { pw1_opt = .Some(move fin_pw1); fail e } }
+            if s1_opt is .Some(s1) {
+                let tw_ms = (std.perf.now_ns() - tw1).to_f64() / 1_000_000.0f64
+                wk_tp_finish_wave(mut w, pe, 1u8, move fin_pw1, std.mem.replace(mut c1, []), s1, if tw_ms > s1.gpu_ms { tw_ms - s1.gpu_ms } else { 0.0f64 })
+            }
         }
+        pe_slot_loop_abort(move lp, mut pe)
     }
-    if move w0 is .Some(aw) { aw_abort(move aw) }; if move w1 is .Some(aw) { aw_abort(move aw) }
     if run_res is .Err(err) {
         pe.link.fail_timeout()
-        if move pw0_opt is .Some(pw0) { wk_tp_fail_wave(mut w, move pw0, std.mem.replace(mut c0, []), "TP dynamic wave failed: ${err.message()}") }
-        if move pw1_opt is .Some(pw1) { wk_tp_fail_wave(mut w, move pw1, std.mem.replace(mut c1, []), "TP dynamic pair failed: ${err.message()}") }
+        let is_tmo = err is .Timeout
+        if move pw0_opt is .Some(pw0) { wk_tp_fail_wave(mut w, move pw0, std.mem.replace(mut c0, []), "TP dynamic wave failed: ${err.message()}", is_tmo) }
+        if move pw1_opt is .Some(pw1) { wk_tp_fail_wave(mut w, move pw1, std.mem.replace(mut c1, []), "TP dynamic pair failed: ${err.message()}", is_tmo) }
     }
     for c in move c0 { c.free_all() }; for c in move c1 { c.free_all() }
 }
@@ -989,7 +1002,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
     let (pending_work, pending_gpu): (Option<WorkItem>, Option<InFlightWorkerStep>) = (.None, .None)
     if w.pair_eng.is_some() {
         while wk_recv_next_item(w, mut pending_work) is .Some(item0) {
-            let mt0 = item0.header.msg_type; if mt0 != qwen4_wire.MSG_STEP && mt0 != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item0); continue }
+            if item0.header.msg_type != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item0); continue }
             let .Some(pe) = std.mem.replace(mut w.pair_eng, .None) else { break }
             let dec0 = wk_tp_item_is_pairable(item0)
             let .Some(pw0) = wk_tp_prepare_wave(mut w, pe, 0u8, move item0, 0u64) else { wk_return_pair_eng(mut w, move pe); continue }
@@ -1002,7 +1015,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
     } else {
         loop {
             if std.mem.replace(mut pending_gpu, .None) is .Some(pg) {
-                if !pg.inflight.is_async() { wk_drain_step(mut w, move pg); continue }
+                if !pg.inflight.is_async() || w.gpu_faulted { wk_drain_step(mut w, move pg); if w.gpu_faulted { break }; continue }
                 let next_opt: Option<WorkItem> = match std.mem.replace(mut pending_work, .None) { .Some(p) => .Some(move p), .None => std.Result.ok(w.work_rx.try_recv()) }
                 // Bounded 250 us poll breaks immediately once `pg` completes on GPU (eliminates ema_gpu_ns runaway sleep).
                 if next_opt.is_none() && !w.caches_by_req.is_empty() && !rt_stop_requested(w.stop) {
@@ -1011,18 +1024,23 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
                     }
                 }
                 match move next_opt {
-                    .None => { wk_drain_step(mut w, move pg); continue },
+                    .None => { wk_drain_step(mut w, move pg); if w.gpu_faulted { break }; continue },
                     .Some(next_item) => {
                         if !pg.inflight.is_finished() && wk_can_overlap_with_pending(w, pg.rids.view_of(), next_item) && (pg.inflight.bank != 0u8 || w.model.try_ensure_scratch_bank1()) {
                             let submitted_next = w.submit_one(move next_item, true); wk_drain_step(mut w, move pg)
+                            if w.gpu_faulted {
+                                if move submitted_next is .Some(sn) { wk_drain_step(mut w, move sn) }
+                                break
+                            }
                             if move submitted_next is .Some(sn) { wk_drain_inflight(mut w, std.mem.replace(mut pending_gpu, .Some(move sn))) }
-                        } else { wk_drain_step(mut w, move pg); pending_work = .Some(move next_item) }
+                        } else { wk_drain_step(mut w, move pg); if w.gpu_faulted { if next_item.raw_h_len > 0u64 { rt_rx_pool_return(w.rx_pool, move next_item.raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }; break }; pending_work = .Some(move next_item) }
                         continue
                     },
                 }
             }
             let .Some(item) = wk_recv_next_item(w, mut pending_work) else { break }
             let allow_async = wk_item_can_async(w, item); wk_drain_inflight(mut w, std.mem.replace(mut pending_gpu, w.submit_one(move item, allow_async)))
+            if w.gpu_faulted { break }
         }
     }
     wk_drain_inflight(mut w, move pending_gpu)
@@ -1031,11 +1049,15 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
 
 pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }; let final_stats = w.stats(); wk_evict_all_reqs(mut w)
-    let PipelineWorker { model, io_ring, rx_pool, ple_store_shared, ple_async, ple_shadow, ple_ctrl_pending, pair_eng, tp_ple_buf, work_rx, rx_thread, tx_sender, split_head_srv, stop, .. } = move w
+    let PipelineWorker { model, io_ring, rx_pool, ple_store_shared, ple_async, ple_shadow, ple_ctrl_pending, pair_eng, tp_ple_buf, work_rx, rx_thread, tx_sender, split_head_srv, stop, quarantined_caches, gpu_faulted, .. } = move w
     if move pair_eng is .Some(pe) { pe.send_shutdown(); pe.close() }; if move tp_ple_buf is .Some(tb) { qwen4_metal.free_buffer(move tb) }; if move split_head_srv is .Some(sh) { sh.shutdown() }
     std.sync.Channel.close(work_rx); std.sys.Thread.join(move rx_thread); std.sync.Channel.release(move work_rx)
     if move ple_async is .Some(pa) { pa.close() }; tx_sender.close(); Shared.release_mutex(move rx_pool); Shared.release_mutex(move ple_shadow); Shared.release_atomic<u64>(move ple_ctrl_pending)
-    wk_release_opt_ple_share(move ple_store_shared); Shared.release_atomic(move stop); io_ring.free(); model.close(); final_stats
+    wk_release_opt_ple_share(move ple_store_shared); Shared.release_atomic(move stop); io_ring.free()
+    // Free quarantined caches before Metal teardown only if GPU was not left faulted/hung.
+    if !gpu_faulted { for qc in move quarantined_caches { qc.free_all() } }
+    model.close()
+    final_stats
 }
 
 pub fn run_worker(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> u8 needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
@@ -1146,33 +1168,57 @@ priv fn rt_test_write_stage_fixture(td: std.r#test.TempDir, rank: u32, has_qsa: 
     std.sys.Fs.close(move file)?; if saved is .Err(e) { fail e }
 }
 priv fn wk_test_cfg(weights_dir: str, down_port: u16) -> WorkerConfig needs { std.sys.Fs } {
-    WorkerConfig { rank: 1u32, listen_host: "127.0.0.1", listen_port: 0u16, next_host: "127.0.0.1", next_port: down_port, tcp_conns: 1u32, tcp_qos: "be", tcp_buf_kb: 256u32, wire_mode: "raw", kv_bits: qwen4_model.KV_MODE_Q8, weights_dir: weights_dir.clone(), shader_dir: wk_test_shader_dir(), ane_mode: "off", scratch_mb: 32u64, is_tail_rank: true, tail_rank: 1u32, pipeline_slots: 4u32, enable_warmup: false }
+    WorkerConfig { rank: 1u32, listen_host: "127.0.0.1", listen_port: 0u16, next_host: "127.0.0.1", next_port: down_port, tcp_qos: "be", tcp_buf_kb: 256u32, wire_mode: "raw", kv_bits: qwen4_model.KV_MODE_Q8, weights_dir: weights_dir.clone(), shader_dir: wk_test_shader_dir(), ane_mode: "off", scratch_mb: 32u64, is_tail_rank: true, tail_rank: 1u32, pipeline_slots: 4u32, enable_warmup: false }
+}
+priv fn wk_test_raw_h_bytes(h_u16: [u16]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(h_u16.len() * 2u64); qwen4_wire.push_bf16_u16_le_bytes(mut b, h_u16); move b
 }
 
 test "effective_hop_transport, EvictedTombstoneRing, PleShadowState, and build_ping_pong_payload" {
-    let base = WorkerConfig { rank: 1u32, listen_host: "0.0.0.0", listen_port: 19201u16, next_host: "10.10.21.12", next_port: 19202u16, tcp_conns: 1u32, tcp_qos: "be", tcp_buf_kb: 2048u32, wire_mode: "raw", kv_bits: 8u32, weights_dir: "", shader_dir: "", ane_mode: "auto", scratch_mb: 64u64 }
+    let base = WorkerConfig { rank: 1u32, listen_host: "0.0.0.0", listen_port: 19201u16, next_host: "10.10.21.12", next_port: 19202u16, tcp_qos: "be", tcp_buf_kb: 2048u32, wire_mode: "raw", kv_bits: 8u32, weights_dir: "", shader_dir: "", ane_mode: "auto", scratch_mb: 64u64 }
     let t_usb4 = effective_hop_transport(base)
-    assert IO_RING_EGRESS_SLOTS == 4u64 && t_usb4.is_usb4 && !t_usb4.is_eth25g && !t_usb4.compress_taps_q8 && t_usb4.buf_kb == qwen4_wire.USB4_TCP_BUF_KB && t_usb4.qos == "vo" && t_usb4.rx_spin_us == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
+    assert IO_RING_EGRESS_SLOTS == 4u64 && IO_RING_PREFILL_MAX_BYTES == 25_165_824u64 && t_usb4.is_usb4 && !t_usb4.is_eth25g && t_usb4.buf_kb == qwen4_wire.USB4_TCP_BUF_KB && t_usb4.qos == "vo" && t_usb4.rx_spin_us == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
     let t_eth = effective_hop_transport(WorkerConfig { next_host: "10.10.10.13", tcp_qos: "", ..base.clone() })
-    assert !t_eth.is_usb4 && t_eth.is_eth25g && !t_eth.compress_taps_q8 && t_eth.qos == "be" && effective_hop_transport(WorkerConfig { next_host: "10.10.10.13", tcp_qos: "vo", ..base.clone() }).qos == "be"
+    assert !t_eth.is_usb4 && t_eth.is_eth25g && t_eth.qos == "be" && effective_hop_transport(WorkerConfig { next_host: "10.10.10.13", tcp_qos: "vo", ..base.clone() }).qos == "be"
     assert WorkerConfig { rank: 1u32, tail_rank: 1u32, is_tail_rank: true, ..base.clone() }.effective_is_tail_rank()
     let ring = EvictedTombstoneRing.new(); for i in 1u32..270u32 { ring.record(i) }
     assert !ring.contains(13u32) && ring.contains(14u32) && ring.contains(269u32) && ring.active_len() == 256u64
     ring.remove(269u32); assert !ring.contains(269u32); ring.clear(); assert ring.active_len() == 0u64
     let st = PleShadowState.new(248_044i64); let item1: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: 7u32, step_id: 1u32, aux: 0u32 }]
-    assert st.prepare_step(qwen4_wire.MSG_STEP, qwen4_wire.FLAG_SAVE_PREFIX, item1, [10i32, 20i32, 30i32], 3u32)[0u64] == [248_044i64, 248_044i64]
-    assert st.prepare_step(qwen4_wire.MSG_STEP, qwen4_wire.FLAG_VERIFY, item1, [40i32, 50i32, 60i32, 70i32], 4u32)[0u64] == [20i64, 30i64]
-    assert st.prepare_step(qwen4_wire.MSG_STEP, 0u8, [qwen4_wire.BatchItem { req_id: 7u32, step_id: 2u32, aux: qwen4_wire.encode_commit_aux(4u32, 2u32) }], [80i32], 1u32)[0u64] == [40i64, 50i64]
-    st.on_restore_prefix(7u32, 99u32); assert st.prepare_step(qwen4_wire.MSG_STEP, 0u8, [qwen4_wire.BatchItem { req_id: 99u32, step_id: 1u32, aux: 0u32 }], [80i32], 1u32)[0u64] == [20i64, 30i64]
+    assert st.prepare_step(qwen4_wire.FLAG_SAVE_PREFIX, item1, [10i32, 20i32, 30i32], 3u32)[0u64] == [248_044i64, 248_044i64]
+    assert st.prepare_step(qwen4_wire.FLAG_VERIFY, item1, [40i32, 50i32, 60i32, 70i32], 4u32)[0u64] == [20i64, 30i64]
+    assert st.prepare_step(0u8, [qwen4_wire.BatchItem { req_id: 7u32, step_id: 2u32, aux: qwen4_wire.encode_commit_aux(4u32, 2u32) }], [80i32], 1u32)[0u64] == [40i64, 50i64]
+    st.on_restore_prefix(7u32, 99u32); assert st.prepare_step(0u8, [qwen4_wire.BatchItem { req_id: 99u32, step_id: 1u32, aux: 0u32 }], [80i32], 1u32)[0u64] == [20i64, 30i64]
     let snap = SysSnapshot { swap: SwapUsage { total_mb: 2048.0f64, used_mb: 12.5f64, avail_mb: 2035.5f64, valid: true }, rss_mb: 512.0f64, peak_rss_mb: 1024.0f64, hw_memsize_mb: 8192u64, wired_limit_mb: .Some(6144u64), memory_pressure: 0i32, thermal_level: 1i32 }
     assert qwen4_wire.unpack_payload(qwen4_wire.MSG_PONG, build_ping_pong_payload(3u32, build_ping_pong_payload(2u32, b"", snap).view_of(), snap).view_of())?.meta.len() >= 10u64
     assert std.bytes.cmp(build_ping_pong_payload(3u32, b"ping", snap).view_of(), b"ping") == .Equal
 }
 
-test "wk_rids_disjoint_item enforces strict disjointness across single, batch, and control frames" {
-    let it_s1 = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 10u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }
-    let it_s2 = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 20u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }
-    let it_b = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 30u32, step_id: 1u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 40u32, step_id: 1u32, aux: 0u32 }], batch: 2u32, seq_len: 1u32 }
+test "wk_prepare_pre_ple failed async job_tx.send does not double-advance PleShadowState" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w_ch = std.sync.Channel.new<WorkItem>(4u64); let w_tx = w_ch.sink()
+        let j_ch = std.sync.Channel.new<PleFetchJob>(2u64); let j_tx = j_ch.sink()
+        j_ch.close(); j_ch.release() // Force `pa.job_tx.send(...)` to fail cleanly!
+        let shadow = Shared.new_mutex(PleShadowState.new(248_044i64))
+        Shared.with_mutex(shadow) { mut st => st.seed(7u32, [10i64, 20i64]) }
+        let pa_rx = PleAsyncRx { job_tx: move j_tx, free_mask: Shared.new_mutex(0xFu64), slot_ptrs: [std.ffi.MutPtr.null<u8>(); 4], next_sig: Shared.new_mutex(0u64) }
+        let sh = RxShared { work_tx: move w_tx, rx_pool: rt_rx_pool_new(0u64), stop: Shared.new_atomic(false), rx_spin_us: 0u64, has_ple: true, ple_hidden_size: 2048u64, ple_shadow: shadow.share(), ple_store: .None, ple_async: .Some(move pa_rx), ple_ctrl_pending: Shared.new_atomic(0u64) }
+        let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 1u32, payload_len: 0u32 }
+        let items: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: 7u32, step_id: 1u32, aux: 0u32 }]
+        let (_, ple_slot, hint, _) = wk_prepare_pre_ple(sh, hdr, items, [30i32], .Some([40i32]), 1u32, 1u32)
+        assert ple_slot.is_none()
+        // Shadow history advanced ONCE: [10, 20] + 30 -> [20, 30] (never double-advanced to [30, 30]).
+        let final_hist = Shared.with_mutex(shadow) { st => st.hist.lookup(7u32) ?? [0i64, 0i64] }
+        assert final_hist == [20i64, 30i64]
+        assert match hint { .Some(h) => h.hist == [20i64, 30i64], .None => false }
+        sh.release(); Shared.release_mutex(move shadow); w_ch.release()
+    }
+}
+
+test "wk_rids_disjoint_item enforces strict disjointness across B=1, B>1, and control frames" {
+    let it_s1 = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 1u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 10u32, step_id: 1u32, aux: 0u32 }], batch: 1u32, seq_len: 1u32 }
+    let it_s2 = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 2u32, aux: 1u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 20u32, step_id: 1u32, aux: 0u32 }], batch: 1u32, seq_len: 1u32 }
+    let it_b = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 3u32, aux: 2u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 30u32, step_id: 1u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 40u32, step_id: 1u32, aux: 0u32 }], batch: 2u32, seq_len: 1u32 }
     assert !wk_rids_disjoint_item([10u32], it_s1) && wk_rids_disjoint_item([10u32], it_s2) && wk_rids_disjoint_item([10u32, 20u32], it_b)
     for ctrl in [qwen4_wire.MSG_PING, qwen4_wire.MSG_RESET, qwen4_wire.MSG_RESTORE_PREFIX] { assert !wk_rids_disjoint_item([10u32], WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: ctrl, flags: 0u8, req_id: 99u32, step_id: 0u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }) }
 }
@@ -1182,27 +1228,30 @@ test "WorkerIoRing StorageModeShared + AsyncSender live loopback zero-copy Metal
         let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
         let ring = WorkerIoRing.alloc(ctx, IO_RING_EGRESS_SLOTS, IO_RING_SLOT_BYTES, true)?; defer ring.free()
         assert ring.egress.len() == 4u64; let base_alloc = ctx.current_allocated_size()
-        let .Some(sp1) = wk_acquire_slot(mut ring, ctx, 524_288u64) else { assert false; return }
-        assert sp1 == IO_RING_PREFILL_SLOT && ring.slot_ptr(sp1).is_some(); ring.return_egress_slot(sp1); ring.release_prefill_if_idle()
-        assert ring.prefill_egress.is_none() && ctx.current_allocated_size() == base_alloc
+        // Neon P2-2: 24 MiB cap accommodates 5-tap prefill (16 MiB H + 20 MiB taps) and releases cleanly on idle.
+        let .Some(sp1) = wk_acquire_slot(mut ring, ctx, 16_777_216u64, 20_971_520u64) else { assert false; return }
+        assert sp1 == IO_RING_PREFILL_SLOT && ring.slot_ptr(sp1, false).is_some() && ring.slot_ptr(sp1, true).is_some()
+        ring.return_egress_slot(sp1); ring.release_prefill_if_idle()
+        assert ring.prefill_egress.is_none() && ring.tap_prefill_egress.is_none() && ctx.current_allocated_size() == base_alloc
         let (listener, port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?; defer rt_close_fd_quiet(move listener)
         let stop = Shared.new_atomic(false)
         let sender = match (try AsyncSender.start_with_gpu_return("test-tx", "127.0.0.1", port, 256u32, "vo", .Some(ring.share_egress_return()), stop)) { .Ok(s) => s, .Err(e) => { Shared.release_atomic(move stop); fail e } }
         defer { Shared.with(stop) { f => f.store(true, std.sync.Ordering.Release) }; sender.close(); Shared.release_atomic(move stop) }
         let h_raw = Vec.with_capacity<u16>(128u64); for i in 0u64..128u64 { h_raw.push(0x3F80u16 + (i & 7u64).to_u16()) }
-        let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: 4u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+        let items: [qwen4_wire.BatchItem; 1] = [qwen4_wire.BatchItem { req_id: 4u32, step_id: 1u32, aux: 0u32 }]
+        let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 1u32, payload_len: 0u32 }
         let .Some((slot_idx, gpu_ptr, byte_len)) = ring.try_stage_egress_gpu(h_raw.view_of()) else { assert false; return }
-        assert sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: [], slot_idx, gpu_raw_ptr: gpu_ptr, byte_len, shape: [1u32, 1u32, 128u32], meta: [qwen4_wire.WireMeta { key: "r2_gpu_ms", value: 4.5f64 }] })
+        assert sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: items.to_vec(), slot_idx, gpu_raw_ptr: gpu_ptr, byte_len, shape: [1u32, 1u32, 128u32], meta: [qwen4_wire.WireMeta { key: "r2_gpu_ms", value: 4.5f64 }] })
         let c0 = qwen4_wire.accept_tcp(listener, 256u32, "vo")?; defer rt_close_fd_quiet(move c0)
-        let f0 = qwen4_wire.recv_frame(c0.borrow())?; assert f0.header.msg_type == qwen4_wire.MSG_STEP && f0.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16
+        let f0 = qwen4_wire.recv_frame(c0.borrow())?; assert f0.header.msg_type == qwen4_wire.MSG_STEP_BATCH && f0.batch_items.len() == 1u64 && f0.batch_items[0u64].req_id == 4u32 && f0.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16
         match f0.tensors[0u64].data { .Bf16 { values } => assert values == h_raw, _ => assert false }
         let .Some((slot2, gpu_ptr2, byte_len2)) = ring.try_stage_egress_gpu(h_raw.view_of()) else { assert false; return }
         let taps_u16 = Vec.with_capacity<u16>(128u64); for i in 0u64..128u64 { taps_u16.push(qwen4_wire.f32_to_bf16_rne((i.to_f32() - 64.0f32) * 0.05f32)) }
         let .Some(tap_b) = ring.slot_buf(slot2, true) else { assert false; return }
         qwen4_metal.write_u16_slice(tap_b, 0u64, taps_u16.view_of())?
-        assert sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: [], slot_idx: slot2, gpu_raw_ptr: gpu_ptr2, byte_len: byte_len2, shape: [1u32, 1u32, 128u32], meta: [], taps_dim: 128u32, taps_gpu_ptr: tap_b.ptr.raw(), taps_byte_len: 256u64, compress_taps_q8: true })
-        let f1 = qwen4_wire.recv_frame(c0.borrow())?; assert f1.tensors.len() == 2u64 && f1.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16 && f1.tensors[1u64].wire_dtype == qwen4_wire.DTYPE_TAP_Q8
-        match f1.tensors[0u64].data { .Bf16 { values } => assert values == h_raw, _ => assert false }
+        assert sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: items.to_vec(), slot_idx: slot2, gpu_raw_ptr: gpu_ptr2, byte_len: byte_len2, shape: [1u32, 1u32, 128u32], meta: [], taps_dim: 128u32, taps_gpu_ptr: tap_b.ptr.raw(), taps_byte_len: 256u64 })
+        let f1 = qwen4_wire.recv_frame(c0.borrow())?; assert f1.tensors.len() == 2u64 && f1.tensors[0u64].wire_dtype == qwen4_wire.DTYPE_BF16 && f1.tensors[1u64].wire_dtype == qwen4_wire.DTYPE_BF16
+        match f1.tensors[1u64].data { .Bf16 { values } => assert values == taps_u16, _ => assert false }
     }
 }
 
@@ -1212,12 +1261,17 @@ priv fn wk_test_loopback_client(move c: WkLoopbackClient) -> Result<(), str> nee
     defer { Shared.with(stop) { f => f.store(true, std.sync.Ordering.Release) }; Shared.release_atomic(move stop); rt_close_fd_quiet(move down_listener) }
     match (try {
         let up_fd = qwen4_wire.connect_tcp("127.0.0.1", in_port, 256u32, "be", 2000u64)?; defer rt_close_fd_quiet(move up_fd)
-        let pl = qwen4_wire.pack_step_payload(Vec.filled<u16>(8192u64, 0x3C00u16).view_of(), [1u32, 1u32, 8192u32], [])?
-        for (rid, sid) in [(11u32, 1u32), (22u32, 1u32), (11u32, 2u32)] { qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: 0u8, req_id: rid, step_id: sid, aux: 0u32, payload_len: pl.len().to_u32() }, pl.view_of())? }
+        let h_ones = Vec.filled<u16>(8192u64, 0x3C00u16)
+        let seq = 1u32
+        for (rid, sid) in [(11u32, 1u32), (22u32, 1u32), (11u32, 2u32)] {
+            let pl = qwen4_wire.pack_batch_payload([qwen4_wire.BatchItem { req_id: rid, step_id: sid, aux: 0u32 }], h_ones.view_of(), [1u32, 1u32, 8192u32], [])?
+            qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: seq, aux: 1u32, payload_len: pl.len().to_u32() }, pl.view_of())?
+            seq += 1u32
+        }
         qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 0u32, step_id: 9u32, aux: 0u32, payload_len: 0u32 }, [])?
         qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 0u32, step_id: 10u32, aux: 0u32, payload_len: 0u32 }, [])?
         let down_fd = qwen4_wire.accept_tcp(down_listener, 256u32, "be")?; defer rt_close_fd_quiet(move down_fd)
-        for exp_rid in [11u32, 22u32, 11u32] { assert qwen4_wire.recv_frame(down_fd.borrow())?.header.req_id == exp_rid }
+        for exp_rid in [11u32, 22u32, 11u32] { let f = qwen4_wire.recv_frame(down_fd.borrow())?; assert f.batch_items.len() == 1u64 && f.batch_items[0u64].req_id == exp_rid }
         assert qwen4_wire.recv_frame(down_fd.borrow())?.header.msg_type == qwen4_wire.MSG_PONG
         qwen4_wire.send_frame(up_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 0u32, step_id: 11u32, aux: 0u32, payload_len: 0u32 }, [])?
         assert qwen4_wire.recv_frame(down_fd.borrow())?.header.msg_type == qwen4_wire.MSG_PONG
@@ -1246,7 +1300,7 @@ priv fn wk_test_bf16_max_diff(a: [u16], b: [u16]) -> f32 {
     for i in 0u64..a.len() { let d = std.f32.abs(qwen4_wire.bf16_to_f32(a[i]) - qwen4_wire.bf16_to_f32(b[i])); if d > md { md = d } }; md
 }
 
-test "live metal GPU: PipelineWorker zero-copy shared-prefix save, Cascade B=2 restore parity, Cancel-Preserve, and zero Metal leak" {
+test "live metal GPU: PipelineWorker zero-copy shared-prefix save, Cascade B=2 restore parity, flag/timeout guards, and zero Metal leak" {
     provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
         let td = std.r#test.TempDir.with_prefix("qwen4_wk_sh_pfx")?; defer std.r#test.TempDir.close_quiet(move td); rt_test_write_stage_fixture(td, 1u32, true, false)?
         let (down_listener, down_port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?; defer rt_close_fd_quiet(move down_listener)
@@ -1258,19 +1312,38 @@ test "live metal GPU: PipelineWorker zero-copy shared-prefix save, Cascade B=2 r
         let ref_c2: Vec<qwen4_model.SequenceCache> = [w.model.make_cache()?]; let _ = w.model.forward_prelude_and_layers(mut ref_c2.view_of_mut(), .None, .Some(h_pfx.view_of()), .None, 1u32, 16u32, false)?
         let ref_o2 = w.model.forward_prelude_and_layers(mut ref_c2.view_of_mut(), .None, .Some(h_d2.view_of()), .None, 1u32, 1u32, false)?; for c in move ref_c2 { c.free_all() }
         let base_alloc = w.model.ctx.current_allocated_size()
-        wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP, flags: qwen4_wire.FLAG_SAVE_PREFIX, req_id: 10u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), h_in: .Some(h_pfx.clone()), batch: 1u32, seq_len: 16u32 }, false))
+        // Astra #3: combined FLAG_VERIFY | FLAG_SAVE_PREFIX must be rejected before execution.
+        let bad_raw = wk_test_raw_h_bytes(h_pfx.view_of()); let bad_len = bad_raw.len()
+        let bad_inf = w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: qwen4_wire.FLAG_VERIFY | qwen4_wire.FLAG_SAVE_PREFIX, req_id: 0u32, step_id: 99u32, aux: 1u32, payload_len: 0u32 }, raw_payload: move bad_raw, raw_h_off: 0u64, raw_h_len: bad_len, batch_items: [qwen4_wire.BatchItem { req_id: 99u32, step_id: 1u32, aux: 0u32 }], batch: 1u32, seq_len: 16u32 }, false)
+        let bad_rejected = bad_inf.is_none(); wk_drain_inflight(mut w, move bad_inf)
+        assert bad_rejected && w.stats.errors == 1u64 && w.prefix_snaps.is_empty() && w.caches_by_req.is_empty()
+        w.stats.errors = 0u64
+        // Valid zero-copy shared-prefix save + Cascade B=2 restore parity.
+        let pfx_raw = wk_test_raw_h_bytes(h_pfx.view_of()); let pfx_len = pfx_raw.len()
+        wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: qwen4_wire.FLAG_SAVE_PREFIX, req_id: 0u32, step_id: 1u32, aux: 1u32, payload_len: 0u32 }, raw_payload: move pfx_raw, raw_h_off: 0u64, raw_h_len: pfx_len, batch_items: [qwen4_wire.BatchItem { req_id: 10u32, step_id: 1u32, aux: 0u32 }], batch: 1u32, seq_len: 16u32 }, false))
         let down_fd = qwen4_wire.accept_tcp(down_listener, 256u32, "be")?; defer rt_close_fd_quiet(move down_fd)
-        assert qwen4_wire.recv_frame(down_fd.borrow())?.header.req_id == 10u32 && w.stats.prefix_saves == 1u64
+        let f_save = qwen4_wire.recv_frame(down_fd.borrow())?
+        assert f_save.batch_items.len() == 1u64 && f_save.batch_items[0u64].req_id == 10u32 && w.stats.prefix_saves == 1u64
         for new_rid in [20u32, 30u32] {
             wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESTORE_PREFIX, flags: qwen4_wire.FLAG_RESTORE_OK, req_id: 10u32, step_id: 0u32, aux: new_rid, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }, false))
             assert (qwen4_wire.recv_frame(down_fd.borrow())?.header.flags & qwen4_wire.FLAG_RESTORE_OK) != 0u8
         }
         let h_b2 = Vec.with_capacity<u16>(16384u64); for v in h_d1 { h_b2.push(v) }; for v in h_d2 { h_b2.push(v) }
-        wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 2u32, aux: 2u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 20u32, step_id: 2u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 30u32, step_id: 2u32, aux: 0u32 }], h_in: .Some(move h_b2), batch: 2u32, seq_len: 1u32 }, false))
+        let b2_raw = wk_test_raw_h_bytes(h_b2.view_of()); let b2_len = b2_raw.len()
+        wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 2u32, aux: 2u32, payload_len: 0u32 }, raw_payload: move b2_raw, raw_h_off: 0u64, raw_h_len: b2_len, batch_items: [qwen4_wire.BatchItem { req_id: 20u32, step_id: 2u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 30u32, step_id: 2u32, aux: 0u32 }], batch: 2u32, seq_len: 1u32 }, false))
         match qwen4_wire.recv_frame(down_fd.borrow())?.tensors[0u64].data { .Bf16 { values } => assert wk_test_bf16_max_diff(values.view_of()[0u64..8192u64], ref_o1.hidden_bf16.view_of()) < 1e-3f32 && wk_test_bf16_max_diff(values.view_of()[8192u64..16384u64], ref_o2.hidden_bf16.view_of()) < 1e-3f32, _ => assert false }
         wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 0u32, step_id: 99u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }, false))
         let ok = w.caches_by_req.is_empty() && w.prefix_snaps.is_empty() && w.model.ctx.current_allocated_size() == base_alloc
+        // Astra #8: GPU wait timeout quarantines egress slot & cache and halts the worker without reusing the slot.
+        let .Some(q_slot) = wk_acquire_slot(mut w.io_ring, w.model.ctx, 16_384u64) else { assert false; return }
+        let free_before = w.io_ring.free_slots.len()
+        let qc = w.model.make_cache()?
+        wk_handle_drain_failure(mut w, [77u32], [move qc], .Some(q_slot), qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandExecutionFailed { status: qwen4_metal.MTL_CMD_STATUS_ERROR, detail: "Metal 4 shared event timed out" } }, 1u32)
+        wk_drain_returned_slots(mut w.io_ring)
+        let tmo_ok = w.gpu_faulted && rt_stop_requested(w.stop) && w.io_ring.free_slots.len() == free_before && w.quarantined_caches.len() == 1u64
+        // Release test-synthesized cache cleanly before teardown (no real hung GPU CB).
+        w.gpu_faulted = false
         let st = w.close()
-        assert ok && st.errors == 0u64
+        assert ok && tmo_ok && st.errors == 1u64
     }
 }

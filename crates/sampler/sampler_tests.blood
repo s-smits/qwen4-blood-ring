@@ -17,14 +17,6 @@ priv fn zero_alloc_oneshot_topk_call(logits: [u16], params: SampleParams) -> i32
     sample_logits_bf16_oneshot(logits, eh, eb, params)
 }
 
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_batch_scratch_call(
-    logits_flat: [u16], vocab_size: u64, rows: [SampleBatchRow], breakers: [u8],
-    mut scratches: [SamplerScratch], mut out_tokens: [i32],
-) -> u64 needs { std.tasks.Tasks } {
-    sample_logits_bf16_batch_with_scratch(logits_flat, vocab_size, rows, breakers, mut scratches, mut out_tokens)
-}
-
 test "bf16 roundtrip and special values" {
     assert bf16_to_f32(f32_to_bf16_rne(0.0f32)) == 0.0f32 && bf16_to_f32(f32_to_bf16_rne(1.5f32)) == 1.5f32 && bf16_to_f32(f32_to_bf16_rne(-12.25f32)) == -12.25f32
     assert bf16_to_f32(0x7F80u16).is_infinite() && bf16_to_f32(0xFF80u16).is_infinite() && bf16_to_f32(0x7FC0u16).is_nan()
@@ -121,30 +113,6 @@ test "rep_pen, pres_pen, freq_pen, and 2-pass DRY penalties (breaker-stopped and
     brk[16u64] = 1u8
     assert sample_logits_bf16(l4.view_of(), h5, brk.view_of(), p_dry, mut sc) == 4i32
     assert sample_logits_bf16(l4.view_of(), h5, brk.view_of(), greedy, mut sc) == 3i32
-}
-
-test "parallel sample_logits_bf16_batch matches sequential sample_logits_bf16" {
-    let vocab: u64 = 1024u64; let n_rows: u64 = 8u64
-    let flat: Vec<u16> = Vec.with_capacity<u16>(vocab * n_rows)
-    let rng: std.rand.Rng = std.rand.seeded(999u64)
-    for r in 0u64..n_rows {
-        for _j in 0u64..vocab { flat.push(f32_to_bf16_rne(((rng.next() & 0x3FFu64).to_f32() * 0.01f32) - 5.0f32)) }
-        flat[r * vocab + (r * 100u64 + 7u64)] = f32_to_bf16_rne(12.0f32)
-        flat[r * vocab + (r * 100u64 + 8u64)] = f32_to_bf16_rne(11.5f32)
-    }
-    let brk: Vec<u8> = Vec.filled<u8>(vocab, 0u8)
-    let rows: Vec<SampleBatchRow> = Vec.with_capacity<SampleBatchRow>(n_rows)
-    for r in 0u64..n_rows {
-        let p: SampleParams = if (r & 1u64) == 0u64 { SampleParams.greedy() }
-            else { SampleParams { temp: 0.8f32, top_k: 32i32, top_p: 0.9f32, min_p: 0.05f32, rep_pen: 1.15f32, dry_mult: 0.8f32, rng_seed: 1000u64 + r, ..SampleParams.greedy() } }
-        rows.push(SampleBatchRow { logits_offset: r * vocab, history: [(r * 100u64 + 7u64).to_i32(), 1i32, 2i32, 1i32, 2i32], params: p })
-    }
-    let par_out: Vec<i32> = provide { std.tasks.PoolTasks } { sample_logits_bf16_batch(flat.view_of(), vocab, rows.view_of(), brk.view_of()) }
-    assert par_out.len() == n_rows
-    let sc: SamplerScratch = SamplerScratch.new()
-    for r in 0u64..n_rows {
-        assert par_out[r] == sample_logits_bf16(flat.view_of()[(r * vocab)..((r + 1u64) * vocab)], rows[r].history.view_of(), brk.view_of(), rows[r].params, mut sc)
-    }
 }
 
 test "detect_thinking_loop exact cycles, 12-gram >=3x, and negative cases" {
@@ -297,42 +265,16 @@ test "edge cases: tiny temp, +Inf/-Inf, top_k > 256, long history > 2048, dead-z
     assert prompt_lookup_draft(dead.view_of(), 4i32, 6i32, 5i32, mut out_small) == 0i32
 }
 
-test "zero-alloc sample_logits_bf16_batch_with_scratch (B=1,4,8 + waves) and stack top-k fast path" {
-    let vocab: u64 = 2048u64; let n_rows: u64 = 8u64
-    let flat: Vec<u16> = Vec.with_capacity<u16>(vocab * n_rows)
+test "zero-alloc stack top-k oneshot fast path matches sample_logits_bf16" {
+    let vocab: u64 = 2048u64
+    let logits: Vec<u16> = Vec.with_capacity<u16>(vocab)
     let rng: std.rand.Rng = std.rand.seeded(4242u64)
-    for r in 0u64..n_rows {
-        for _j in 0u64..vocab { flat.push(f32_to_bf16_rne(((rng.next() & 0x3FFu64).to_f32() * 0.01f32) - 5.0f32)) }
-        flat[r * vocab + (r * 131u64 + 19u64)] = f32_to_bf16_rne(13.0f32)
-        flat[r * vocab + (r * 131u64 + 20u64)] = f32_to_bf16_rne(12.5f32)
-    }
-    let brk: Vec<u8> = Vec.filled<u8>(vocab, 0u8)
-    let rows: Vec<SampleBatchRow> = Vec.with_capacity<SampleBatchRow>(n_rows)
-    for r in 0u64..n_rows {
-        let p: SampleParams = if (r % 3u64) == 0u64 { SampleParams.greedy() }
-            else if (r % 3u64) == 1u64 { SampleParams { temp: 0.75f32, top_k: 40i32, top_p: 0.9f32, min_p: 0.05f32, rng_seed: 2000u64 + r, ..SampleParams.greedy() } }
-            else { SampleParams { temp: 0.8f32, top_k: 0i32, top_p: 0.92f32, min_p: 0.04f32, rep_pen: 1.15f32, pres_pen: 0.1f32, freq_pen: 0.05f32, dry_mult: 0.8f32, rng_seed: 3000u64 + r, ..SampleParams.greedy() } }
-        rows.push(SampleBatchRow { logits_offset: r * vocab, history: [(r * 131u64 + 19u64).to_i32(), 5i32, 6i32, 5i32, 6i32], params: p })
-    }
-
+    for _j in 0u64..vocab { logits.push(f32_to_bf16_rne(((rng.next() & 0x3FFu64).to_f32() * 0.01f32) - 5.0f32)) }
+    logits[150u64] = f32_to_bf16_rne(13.0f32); logits[151u64] = f32_to_bf16_rne(12.5f32)
+    let p: SampleParams = SampleParams { temp: 0.75f32, top_k: 40i32, top_p: 0.9f32, min_p: 0.05f32, rng_seed: 2001u64, ..SampleParams.greedy() }
     let sc_ref: SamplerScratch = SamplerScratch.new()
-    let row1_sl: [u16] = flat.view_of()[vocab..(2u64 * vocab)]
-    let eh: [i32; 0] = []
-    assert zero_alloc_oneshot_topk_call(row1_sl, rows[1u64].params) == sample_logits_bf16(row1_sl, eh, brk.view_of(), rows[1u64].params, mut sc_ref)
-
-    let pool8: Vec<SamplerScratch> = SamplerScratch.new_pool(8u64); let pool3: Vec<SamplerScratch> = SamplerScratch.new_pool(3u64)
-    let out8: [i32; 8] = [-1i32; 8]; let out_wave: [i32; 8] = [-1i32; 8]; let out1: [i32; 1] = [-1i32; 1]
-    provide { std.tasks.PoolTasks } {
-        assert sample_logits_bf16_batch_with_scratch(flat.view_of(), vocab, rows.view_of(), brk.view_of(), mut pool8.view_of_mut(), mut out8) == 8u64
-        assert zero_alloc_batch_scratch_call(flat.view_of(), vocab, rows.view_of(), brk.view_of(), mut pool8.view_of_mut(), mut out8) == 8u64
-        assert sample_logits_bf16_batch_with_scratch(flat.view_of(), vocab, rows.view_of(), brk.view_of(), mut pool3.view_of_mut(), mut out_wave) == 8u64
-        assert sample_logits_bf16_batch_with_scratch(flat.view_of(), vocab, rows.view_of()[0u64..1u64], brk.view_of(), mut pool8.view_of_mut(), mut out1) == 1u64
-    }
-    for r in 0u64..n_rows {
-        let seq: i32 = sample_logits_bf16(flat.view_of()[(r * vocab)..((r + 1u64) * vocab)], rows[r].history.view_of(), brk.view_of(), rows[r].params, mut sc_ref)
-        assert out8[r] == seq && out_wave[r] == seq
-    }
-    assert out1[0u64] == out8[0u64]
+    let eh: [i32; 0] = []; let eb: [u8; 0] = []
+    assert zero_alloc_oneshot_topk_call(logits.view_of(), p) == sample_logits_bf16(logits.view_of(), eh, eb, p, mut sc_ref)
 }
 
 test "single-pass prompt_lookup_draft matches header/recent boundary at len=65542 and longer header beats shorter recent" {
