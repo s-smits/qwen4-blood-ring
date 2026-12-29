@@ -66,6 +66,7 @@ pub struct GdnStateView {
     pub last_proj_alt: Option<qwen4_metal.BufferRef> = .None,
     pub ssm_mode: u32 = 0u32,
     pub pending_replay_keep: u32 = 0u32,
+    pub pending_replay_map: u32 = 0u32,
 }
 
 priv fn gdn_opt_ref(opt: Option<qwen4_metal.GpuBuffer>) -> Option<qwen4_metal.BufferRef> {
@@ -78,6 +79,7 @@ pub fn GdnStateView.from_state(gdn: GdnState) -> GdnStateView {
         snap_conv: gdn_opt_ref(gdn.snap_conv),
         last_proj: gdn_opt_ref(gdn.last_proj), last_proj_alt: gdn_opt_ref(gdn.last_proj_alt),
         ssm_mode: gdn.ssm_mode, pending_replay_keep: gdn.pending_replay_keep,
+        pending_replay_map: gdn.pending_replay_map,
     }
 }
 
@@ -189,6 +191,21 @@ priv struct GdnStepChunk {
     rproj: [u64; 4] = [0u64; 4],
     saved_proj: [u64; 4] = [0u64; 4],
     lane_meta: [u32; 4] = [0u32; 4],
+    row_off: [u32; 4] = [0u32; 4],
+    lane_steps: [u32; 4] = [0u32; 4],
+    tree_parent: [u32; 4] = [0u32; 4],
+    rep_map: [u32; 4] = [0u32; 4],
+}
+
+priv fn gdn_replay_need_rows(k_rep: u32, rep_map: u32) -> u64 {
+    if k_rep == 0u32 { return 0u64 }
+    if rep_map == 0u32 { return k_rep.to_u64() }
+    let max_idx = 0u32
+    for tr in 0u32..k_rep {
+        let idx = (rep_map >> (tr * 4u32)) & 0xFu32
+        if idx > max_idx { max_idx = idx }
+    }
+    max_idx.to_u64() + 1u64
 }
 
 priv fn gdn_step_sgs(batch: u32, steps: u32) -> u64 {
@@ -202,7 +219,7 @@ priv fn gdn_dispatch_step(
     ch: GdnStepChunk, batch: u32, steps: u32,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let d = gdn_dims(lw)
-    let args: [u8; 368] = [0u8; 368]
+    let args: [u8; 432] = [0u8; 432]
     let shared: [u64; 6] = [
         cmd.ensure_resident_addr(proj),
         cmd.ensure_resident_addr(lw.conv1d_w),
@@ -222,9 +239,13 @@ priv fn gdn_dispatch_step(
         gdn_put_u64(mut args, 240u64 + i * 8u64, ch.rproj[i])
         gdn_put_u64(mut args, 272u64 + i * 8u64, ch.saved_proj[i])
         put_u32_le(mut args, 304u64 + i * 4u64, ch.lane_meta[i])
+        put_u32_le(mut args, 320u64 + i * 4u64, ch.row_off[i])
+        put_u32_le(mut args, 336u64 + i * 4u64, ch.lane_steps[i])
+        put_u32_le(mut args, 352u64 + i * 4u64, ch.tree_parent[i])
+        put_u32_le(mut args, 368u64 + i * 4u64, ch.rep_map[i])
     }
     let vp = gdn_pack_verify(lw, batch, steps, d.total_proj.to_u32(), 0u32)
-    for i in 0u64..48u64 { args[320u64 + i] = vp[i] }
+    for i in 0u64..48u64 { args[384u64 + i] = vp[i] }
     cmd.set_pso(ctx, pso)?
     cmd.set_bytes(0u64, args)?
     cmd.dispatch_tg(1u64, 1u64, d.hv * batch.to_u64(), 32u64, gdn_step_sgs(batch, steps), 1u64)?
@@ -336,9 +357,10 @@ priv fn gdn_run_step(
                     let rp = gdn_req_buf(st.last_proj, "GDN inplace replay requires last_proj")?
                     let sc = gdn_req_buf(st.snap_conv, "GDN inplace commit requires snap_conv")?
                     if gdn_buf_aliases(st.conv_state, sc) { fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN inplace snap_conv aliases conv_state" } }
-                    gdn_check_buf(rp, k_u64 * compact_row_bytes, "GDN inplace rproj")?
+                    gdn_check_buf(rp, gdn_replay_need_rows(k_rep, st.pending_replay_map) * compact_row_bytes, "GDN inplace rproj")?
                     gdn_check_buf(sc, d.conv_bytes, "GDN inplace snap_conv")?
                     ch.rproj[ci] = cmd.ensure_resident_addr(rp)
+                    ch.rep_map[ci] = st.pending_replay_map
                     ch.conv_commit[ci] = cmd.ensure_resident_addr(sc)
                     ch.ssm_commit[ci] = ch.ssm_in[ci]
                 }
@@ -353,8 +375,9 @@ priv fn gdn_run_step(
                 // Non-spec decode / short prefill (with optional deferred rollback replay).
                 if k_rep > 0u32 {
                     let lp = gdn_req_buf(st.last_proj, "GDN replay requires last_proj")?
-                    gdn_check_buf(lp, k_u64 * compact_row_bytes, "GDN replay last_proj")?
+                    gdn_check_buf(lp, gdn_replay_need_rows(k_rep, st.pending_replay_map) * compact_row_bytes, "GDN replay last_proj")?
                     ch.rproj[ci] = cmd.ensure_resident_addr(lp)
+                    ch.rep_map[ci] = st.pending_replay_map
                 }
                 let cin = st.conv_state
                 let sin = st.ssm_state
@@ -430,6 +453,87 @@ pub fn encode_gdn_verify_batch_with_replay(
     gdn_run_step(mut cmd, ctx, mut scratch, lw, states, replay_keeps, x, out, steps, spec_tx_active, exchange)?
 }
 
+/// 0-ULP register-saved GDN speculative TREE + RAGGED verify (`B <= 4`, per-lane `lane_steps[b] in 1..=8`,
+/// `tree_parents[b]` packed 4-bit parent[t], 0xF=root; `M = sum(lane_steps)` flat rows, 0 DRAM checkpoints).
+pub fn encode_gdn_verify_tree_batch(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    lw: GdnLayerWeights, states: [GdnStateView], replay_keeps: [u32],
+    x: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+    row_offs: [u32], lane_steps: [u32], tree_parents: [u32],
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let b_u64 = states.len()
+    if b_u64 == 0u64 || b_u64 > 4u64 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree verify requires 1 <= B <= 4, got $b_u64" }
+    }
+    if row_offs.len() != b_u64 || lane_steps.len() != b_u64 || tree_parents.len() != b_u64
+        || (!replay_keeps.is_empty() && replay_keeps.len() != b_u64)
+    {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree verify slice length mismatch" }
+    }
+    let d = gdn_dims(lw)
+    let total_rows = 0u64; let max_steps = 0u32; let max_k_rep = 0u32
+    for i in 0u64..b_u64 {
+        let ls = lane_steps[i]
+        if ls == 0u32 || ls > GDN_MAX_VERIFY_STEPS {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree lane_steps[$i]=$ls outside 1..=$GDN_MAX_VERIFY_STEPS" }
+        }
+        total_rows += ls.to_u64()
+        if ls > max_steps { max_steps = ls }
+        let kr = if replay_keeps.is_empty() { 0u32 } else { replay_keeps[i] }
+        if kr > GDN_MAX_VERIFY_STEPS {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree replay_keep=$kr > $GDN_MAX_VERIFY_STEPS" }
+        }
+        if kr > max_k_rep { max_k_rep = kr }
+        for j in 0u64..i {
+            if gdn_lanes_alias(states[j], states[i]) {
+                fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree batch lanes $j and $i alias mutable state buffers" }
+            }
+        }
+    }
+    let m_u32 = total_rows.to_u32()
+    let ssm_mode = gdn_check_io_and_states(d, x, out, states, total_rows, "gdn_tree")?
+    let compact_row_bytes = d.compact_proj * 2u64
+
+    let temp_mark = scratch.offset
+    defer { scratch.offset = temp_mark }
+    let y_norm = scratch.alloc(total_rows * d.z_dim * 2u64)?
+    let proj = scratch.alloc(total_rows * d.total_proj * 2u64)?
+    encode_qlinear_fused4(mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32)?
+
+    let pso = gdn_step_pso(max_steps, max_k_rep, ssm_mode)
+    let ch = GdnStepChunk {}
+    for ci in 0u64..b_u64 {
+        let st = states[ci]
+        let ls = lane_steps[ci]
+        let k_rep = if replay_keeps.is_empty() { 0u32 } else { replay_keeps[ci] }
+        ch.conv_in[ci] = cmd.ensure_resident_addr(st.conv_state)
+        ch.ssm_in[ci] = cmd.ensure_resident_addr(st.ssm_state)
+        if k_rep > 0u32 {
+            let rp = gdn_req_buf(st.last_proj, "GDN tree replay requires last_proj")?
+            let sc = gdn_req_buf(st.snap_conv, "GDN tree commit requires snap_conv")?
+            if gdn_buf_aliases(st.conv_state, sc) { fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree snap_conv aliases conv_state" } }
+            gdn_check_buf(rp, gdn_replay_need_rows(k_rep, st.pending_replay_map) * compact_row_bytes, "GDN tree rproj")?
+            gdn_check_buf(sc, d.conv_bytes, "GDN tree snap_conv")?
+            ch.rproj[ci] = cmd.ensure_resident_addr(rp)
+            ch.rep_map[ci] = st.pending_replay_map
+            ch.conv_commit[ci] = cmd.ensure_resident_addr(sc)
+            ch.ssm_commit[ci] = ch.ssm_in[ci]
+        }
+        let lpa = gdn_req_buf(st.last_proj_alt, "GDN tree verify requires last_proj_alt")?
+        gdn_check_buf(lpa, ls.to_u64() * compact_row_bytes, "GDN tree last_proj_alt")?
+        if k_rep > 0u32 && gdn_buf_aliases(gdn_req_buf(st.last_proj, "last_proj")?, lpa) {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN tree last_proj_alt aliases last_proj" }
+        }
+        ch.saved_proj[ci] = cmd.ensure_resident_addr(lpa)
+        ch.lane_meta[ci] = k_rep | (ls << 8u32)
+        ch.row_off[ci] = row_offs[ci]
+        ch.lane_steps[ci] = ls
+        ch.tree_parent[ci] = tree_parents[ci]
+    }
+    gdn_dispatch_step(mut cmd, ctx, lw, pso, proj, y_norm, ch, b_u64.to_u32(), max_steps)?
+    encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
+}
+
 /// Standalone deferred speculative rollback replay (used before prefix snapshots or prefill).
 /// Does NOT clear `pending_replay_keep` until the caller commits and waits for GPU completion.
 pub fn encode_gdn_rollback_replay_view(
@@ -445,8 +549,9 @@ pub fn encode_gdn_rollback_replay_view(
     gdn_check_buf(snap_conv, d.conv_bytes, "replay snap_conv")?
     if gdn_buf_aliases(snap_conv, state.conv_state) { fail qwen4_metal.MetalError.InvalidArgument { detail: "rollback_replay: snap_conv aliases conv_state" } }
     let lp = gdn_req_buf(state.last_proj, "rollback_replay requires GdnState.last_proj")?
-    gdn_check_buf(lp, keep.to_u64() * d.compact_proj * 2u64, "replay last_proj")?
+    gdn_check_buf(lp, gdn_replay_need_rows(keep, state.pending_replay_map) * d.compact_proj * 2u64, "replay last_proj")?
     let ch = GdnStepChunk {}
+    ch.rep_map[0u64] = state.pending_replay_map
     ch.conv_in[0u64] = cmd.ensure_resident_addr(state.conv_state)
     ch.ssm_in[0u64] = cmd.ensure_resident_addr(state.ssm_state)
     ch.conv_commit[0u64] = cmd.ensure_resident_addr(snap_conv)

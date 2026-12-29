@@ -240,8 +240,11 @@ static_assert(sizeof(EpmPleGateParams) == 32u, "EpmPleGateParams must be 32 byte
 
 struct alignas(16) EpmPleConvParams {
     uint32_t batch, seq_len, channels, kernel_size, dilation, has_cache, update_cache, mode;
+    uint32_t row_off[4];       // per-lane flat row offset (used when has_cache & 0x20u)
+    uint32_t lane_len[4];      // per-lane node count <= 8 (used when has_cache & 0x20u)
+    uint32_t parent_packed[4]; // 4-bit parent[t] per node (0xF = root; used when has_cache & 0x20u)
 };
-static_assert(sizeof(EpmPleConvParams) == 32u, "EpmPleConvParams must be 32 bytes");
+static_assert(sizeof(EpmPleConvParams) == 80u, "EpmPleConvParams must be 80 bytes");
 
 struct alignas(16) EpmMtpFuseParams {
     uint32_t n_tokens, hidden_size, hc_count, _pad0;
@@ -576,10 +579,15 @@ kernel void qwen4_ple_depthwise_conv1d(
     const device ushort* norm1 = reinterpret_cast<const device ushort*>(normed);
 
     // Zero-blit in-place register-staged multi-step fast path for decode/verify (K=4, DIL=3, L<=8, B<=4):
-    // bit 4 of has_cache selects direct per-lane caches (cache0=conv_cache_out, cache1..3),
+    // bit 4 (0x10) of has_cache selects direct per-lane caches (cache0=conv_cache_out, cache1..3),
+    // bit 5 (0x20) enables tree + ragged verify using row_off/lane_len/parent_packed (0-ULP exact!),
     // bits 0..3 = per-lane has_conv_state, bits 8..11 = per-lane capture_spec into sci0..3.
     if ((p.has_cache & 0x10u) != 0u && K == 4u && DIL == 3u && L <= 8u && b < 4u) {
         if (t != 0u) return;
+        const bool is_tree = (p.has_cache & 0x20u) != 0u;
+        const uint lb = is_tree ? p.lane_len[b] : L;
+        if (lb == 0u || lb > 8u) return;
+        const size_t lane_norm_base = (is_tree ? size_t(p.row_off[b]) : (size_t(b) * size_t(L))) * Cs + size_t(c);
         const bool has_c = ((p.has_cache >> b) & 1u) != 0u;
         const bool cap_s = ((p.has_cache >> (8u + b)) & 1u) != 0u;
         device ushort* cache_p = reinterpret_cast<device ushort*>(
@@ -591,6 +599,39 @@ kernel void qwen4_ple_depthwise_conv1d(
         ushort st[9];
         #pragma unroll
         for (uint j = 0u; j < 9u; ++j) st[j] = has_c ? cache_p[size_t(j) * Cs] : 0u;
+
+        if (is_tree) {
+            const uint pp = p.parent_packed[b];
+            ushort nt_arr[8];
+            uint depth_arr[8];
+            for (uint ti = 0u; ti < lb; ++ti) {
+                const size_t n_idx = lane_norm_base + size_t(ti) * Cs;
+                const ushort nt = norm1[n_idx];
+                nt_arr[ti] = nt;
+                if (cap_s) sci_p[size_t(ti) * Cs] = nt;
+                const uint par = (pp != 0u) ? ((pp >> (ti * 4u)) & 0xFu) : ((ti == 0u) ? 0xFu : (ti - 1u));
+                const uint dep = (par == 0xFu || par >= ti) ? 0u : (depth_arr[par] + 1u);
+                depth_arr[ti] = dep;
+                // Walk ancestors at distance 3 and 6 (for K=4, DIL=3: taps at -9, -6, -3, 0).
+                uint cur = ti;
+                uint anc3 = 0xFu, anc6 = 0xFu;
+                if (dep >= 3u) {
+                    for (uint s = 0u; s < 3u; ++s) cur = (pp != 0u) ? ((pp >> (cur * 4u)) & 0xFu) : (cur - 1u);
+                    anc3 = cur;
+                    if (dep >= 6u) {
+                        for (uint s = 0u; s < 3u; ++s) cur = (pp != 0u) ? ((pp >> (cur * 4u)) & 0xFu) : (cur - 1u);
+                        anc6 = cur;
+                    }
+                }
+                const ushort t0 = st[dep];
+                const ushort t1 = (dep < 6u) ? st[dep + 3u] : nt_arr[anc6];
+                const ushort t2 = (dep < 3u) ? st[dep + 6u] : nt_arr[anc3];
+                const float acc = q4_bf16_to_f32(t0) * w.x + q4_bf16_to_f32(t1) * w.y
+                                + q4_bf16_to_f32(t2) * w.z + q4_bf16_to_f32(nt) * w.w;
+                epm_ple_conv_store(h, gv, n_idx, acc, p.mode);
+            }
+            return;
+        }
 
         for (uint ti = 0u; ti < L; ++ti) {
             const size_t n_idx = norm_b_base + size_t(ti) * Cs;

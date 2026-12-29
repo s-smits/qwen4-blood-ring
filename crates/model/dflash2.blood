@@ -1998,6 +1998,311 @@ pub fn DFlash2Model.run_selector_walk_with_probs(
 }
 
 // ============================================================================
+// 0-ULP General Speculative Tree + Ragged Joint Sequoia Builder & Verifier
+// ============================================================================
+
+/// Canonical per-lane speculative verification tree (`1 <= tokens.len() <= 8`, DFS pre-order).
+/// - `tokens[0]` is the verified anchor token (`parents[0] == -1`, `depths[0] == 0`).
+/// - Every `t >= 1` satisfies `0 <= parents[t] < t` and `depths[t] == depths[parents[t]] + 1`.
+/// - `parent_packed == 0u32 && tree_mask_packed == 0u64` iff the lane is strictly linear.
+pub struct SpecTreeLane {
+    pub tokens: Vec<i32>,
+    pub parents: Vec<i8>,
+    pub depths: Vec<u8>,
+    pub parent_packed: u32,
+    pub tree_mask_packed: u64,
+    pub expected_emit: f32,
+}
+
+/// Packs a topologically ordered (`parents[0] < 0`, `parents[t] < t`, `1 <= n <= 8`) tree into
+/// `SpecTreeLane` with `depths`, 4-bit `parent_packed`, and 8×8-bit `tree_mask_packed`.
+pub fn spec_tree_lane_from_parents(tokens: [i32], parents: [i8], expected_emit: f32 = 1.0f32) -> SpecTreeLane fails { ModelError } {
+    let n = tokens.len()
+    if n == 0u64 || n > 8u64 || parents.len() != n {
+        fail ModelError.InvalidInput { msg: "spec_tree_lane_from_parents requires 1 <= n <= 8 and matching parents" }
+    }
+    if parents[0u64] >= 0i8 {
+        fail ModelError.InvalidInput { msg: "spec_tree_lane_from_parents requires parents[0] < 0" }
+    }
+    let toks = Vec.with_capacity<i32>(n)
+    let pars = Vec.with_capacity<i8>(n)
+    let deps = Vec.filled<u8>(n, 0u8)
+    let masks: [u8; 8] = [0u8; 8]
+    let is_linear = true
+    let p_pack = 0xFu32
+    masks[0u64] = 1u8
+    toks.push(tokens[0u64]); pars.push(-1i8)
+    for t in 1u64..n {
+        let p = parents[t]
+        if p < 0i8 || p.to_u64() >= t {
+            fail ModelError.InvalidInput { msg: "spec_tree_lane_from_parents invalid parent[$t]=$p" }
+        }
+        let pu = p.to_u64()
+        if pu != t - 1u64 { is_linear = false }
+        toks.push(tokens[t]); pars.push(p)
+        deps[t] = deps[pu] + 1u8
+        masks[t] = masks[pu] | (1u8 << t.to_u8())
+        p_pack = p_pack | ((p.to_u32() & 0xFu32) << (t.to_u32() * 4u32))
+    }
+    let t_mask = 0u64
+    if !is_linear {
+        for t in 0u64..n {
+            t_mask = t_mask | (masks[t].to_u64() << (t * 8u64))
+        }
+    }
+    SpecTreeLane {
+        tokens: move toks, parents: move pars, depths: move deps,
+        parent_packed: if is_linear { 0u32 } else { p_pack },
+        tree_mask_packed: t_mask, expected_emit,
+    }
+}
+
+/// Reorders any arbitrary rooted tree (`1 <= n <= 8`, `parents[0] < 0`, `parents[i] < i`) into
+/// DFS pre-order so every node's first child immediately follows it (`<= 1` GDN branch point for
+/// `n <= 4`, `<= 3` for `n <= 8`, guaranteeing zero DRAM spills in `qwen4_gdn_step_*`).
+pub fn spec_tree_pack_dfs(tokens: [i32], parents: [i8], expected_emit: f32 = 1.0f32) -> SpecTreeLane fails { ModelError } {
+    let n = tokens.len()
+    if n == 0u64 || n > 8u64 || parents.len() != n {
+        fail ModelError.InvalidInput { msg: "spec_tree_pack_dfs requires 1 <= n <= 8" }
+    }
+    let out_tok = Vec.with_capacity<i32>(n)
+    let out_par = Vec.with_capacity<i8>(n)
+    let old_to_new: [i8; 8] = [-1i8; 8]
+    // Iterative DFS stack (push children in reverse order so lowest-index child visits first!)
+    let stk: [u64; 8] = [0u64; 8]
+    let top = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let u = stk[top]
+        let new_id = out_tok.len().to_i8()
+        old_to_new[u] = new_id
+        out_tok.push(tokens[u])
+        let op = parents[u]
+        out_par.push(if op < 0i8 { -1i8 } else { old_to_new[op.to_u64()] })
+        let c = n
+        while c > u + 1u64 {
+            c -= 1u64
+            if parents[c].to_i64() == u.to_i64() {
+                stk[top] = c; top += 1u64
+            }
+        }
+    }
+    spec_tree_lane_from_parents(out_tok.view_of(), out_par.view_of(), expected_emit)?
+}
+
+/// Exact `100%` greedy speculative tree verification: walks from root `0` following exact target
+/// greedy predictions `target_tokens[node]` through matching children, returning `(emitted_tokens, win_nodes)`.
+/// Guarantee: `emitted_tokens` is bit-identical to running target greedy decode sequentially!
+pub fn verify_tree_greedy(lane: SpecTreeLane, target_tokens: [i32]) -> (Vec<i32>, Vec<u32>) fails { ModelError } {
+    let n = lane.tokens.len()
+    if n == 0u64 || target_tokens.len() < n {
+        fail ModelError.InvalidInput { msg: "verify_tree_greedy target_tokens len (${target_tokens.len()}) < tree size ($n)" }
+    }
+    let emitted = Vec.with_capacity<i32>(n)
+    let win_nodes = Vec.with_capacity<u32>(n)
+    let cur = 0u64
+    while cur < n {
+        let pred = target_tokens[cur]
+        emitted.push(pred)
+        win_nodes.push(cur.to_u32())
+        let next_node = n
+        for c in (cur + 1u64)..n {
+            if lane.parents[c].to_i64() == cur.to_i64() && lane.tokens[c] == pred {
+                next_node = c; break
+            }
+        }
+        cur = next_node
+    }
+    (move emitted, move win_nodes)
+}
+
+/// Pure-CPU `CandidateSelector` transition scorer for one row (`16` candidates) given `prev` token,
+/// with optional pairwise weight `pair_w` (`0.75` lifts prose L4 `+0.95–1.52%`, `1.0` = exact reference).
+priv fn df2_score_row_tree(
+    pred_ptr: u64, pred_len: u64, succ_ptr: u64, succ_len: u64, vocab_size: u32,
+    prev: i32, cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
+    row: u64, pair_w: f32, mut out_probs: [f32],
+) needs { std.Unsafe } {
+    let r_u64 = 256u64; let k_u64 = 16u64; let row_bytes = 512u64
+    let g_vec: [f32; 256] = [0.0f32; 256]
+    let hp_off = row * r_u64
+    let prev_ok = prev >= 0i32 && prev.to_u32() < vocab_size && (prev.to_u64() + 1u64) * row_bytes <= pred_len
+    if prev_ok {
+        let p_row = pred_ptr + prev.to_u64() * row_bytes
+        let d = 0u64
+        while d < 256u64 {
+            g_vec[d]        = df2_round_bf16(df2_bf16_to_f32(df2_read_u16_raw(p_row, d))        * df2_bf16_to_f32(hp_bf16[hp_off + d]))
+            g_vec[d + 1u64] = df2_round_bf16(df2_bf16_to_f32(df2_read_u16_raw(p_row, d + 1u64)) * df2_bf16_to_f32(hp_bf16[hp_off + d + 1u64]))
+            g_vec[d + 2u64] = df2_round_bf16(df2_bf16_to_f32(df2_read_u16_raw(p_row, d + 2u64)) * df2_bf16_to_f32(hp_bf16[hp_off + d + 2u64]))
+            g_vec[d + 3u64] = df2_round_bf16(df2_bf16_to_f32(df2_read_u16_raw(p_row, d + 3u64)) * df2_bf16_to_f32(hp_bf16[hp_off + d + 3u64]))
+            d += 4u64
+        }
+    }
+    let scores: [f32; 16] = [-1.0e30f32; 16]
+    let max_s = -1.0e30f32
+    for ki in 0u64..k_u64 {
+        let cidx = row * k_u64 + ki
+        let cid = cand_ids[cidx]
+        if cid < 0i32 || cid.to_u32() >= vocab_size || (cid.to_u64() + 1u64) * row_bytes > succ_len { continue }
+        let s_row = succ_ptr + cid.to_u64() * row_bytes
+        let a0 = 0.0f32; let a1 = 0.0f32; let a2 = 0.0f32; let a3 = 0.0f32
+        let d = 0u64
+        while d < 256u64 {
+            a0 += g_vec[d]        * df2_bf16_to_f32(df2_read_u16_raw(s_row, d))
+            a1 += g_vec[d + 1u64] * df2_bf16_to_f32(df2_read_u16_raw(s_row, d + 1u64))
+            a2 += g_vec[d + 2u64] * df2_bf16_to_f32(df2_read_u16_raw(s_row, d + 2u64))
+            a3 += g_vec[d + 3u64] * df2_bf16_to_f32(df2_read_u16_raw(s_row, d + 3u64))
+            d += 4u64
+        }
+        let sc = unary_vals[cidx] + pair_w * df2_round_bf16((a0 + a1) + (a2 + a3))
+        if !sc.is_nan() { scores[ki] = sc; if sc > max_s { max_s = sc } }
+    }
+    let denom = 0.0f64
+    let exps: [f64; 16] = [0.0f64; 16]
+    for ki in 0u64..k_u64 {
+        if scores[ki] > -1.0e20f32 {
+            let e = std.f64.exp((scores[ki] - max_s).to_f64())
+            exps[ki] = e; denom += e
+        }
+    }
+    for ki in 0u64..k_u64 { out_probs[ki] = if denom > 0.0f64 { (exps[ki] / denom).to_f32() } else { 0.0f32 } }
+}
+
+/// Builds a **Joint Cross-Sequence Sequoia Optimal Probability Tree** (`sum_b N_b == total_budget`,
+/// `1 <= N_b <= max_per_lane <= 8`) across `B <= 4` lanes directly from DFlash 2's Top-16 logits
+/// and `CandidateSelector` hidden projections, with calibrated depth scales and optional per-lane
+/// straggler lag bias `lane_weights` (`1.0 + 0.015 * lag_tokens`). Returns DFS-preordered `SpecTreeLane`s!
+pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
+    m: DFlash2Model, anchors: [i32], cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
+    batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
+    lane_weights: [f32] = [], pair_w: f32 = 0.75f32,
+) -> Vec<SpecTreeLane> needs { std.Unsafe } fails { ModelError } {
+    let b_u64 = batch.to_u64(); let e_u64 = edges.to_u64()
+    if b_u64 == 0u64 || b_u64 > 4u64 || e_u64 == 0u64 || e_u64 > 7u64 {
+        fail ModelError.InvalidInput { msg: "build_joint_sequoia_trees_cpu invalid batch=$batch edges=$edges" }
+    }
+    let max_lane = if max_per_lane > 8u32 { 8u32 } else if max_per_lane < 1u32 { 1u32 } else { max_per_lane }
+    let tot_m = if total_budget < batch { batch } else if total_budget > batch * max_lane { batch * max_lane } else { total_budget }
+    let drafts_to_add = (tot_m - batch).to_u64()
+    // Empirical LOPO-calibrated depth decay factors (eight_prompts 8x256 real 40L)
+    let dscale: [f32; 7] = [0.99f32, 0.85f32, 0.80f32, 0.78f32, 0.77f32, 0.77f32, 0.78f32]
+    let cfg = m.weights.config
+
+    // Per-lane raw node lists (root 0 = anchor), plus frontier items: (w_prob, raw_prob, lane, depth, tok_id, parent_node)
+    let lane_toks: Vec<Vec<i32>> = Vec.with_capacity<Vec<i32>>(b_u64)
+    let lane_pars: Vec<Vec<i8>> = Vec.with_capacity<Vec<i8>>(b_u64)
+    let lane_exp: [f32; 4] = [1.0f32; 4]
+    let lw4: [f32; 4] = [1.0f32; 4]
+    for bi in 0u64..b_u64 {
+        if bi < lane_weights.len() && lane_weights[bi] > 0.0f32 { lw4[bi] = lane_weights[bi] }
+        let vt = Vec.with_capacity<i32>(max_lane.to_u64()); vt.push(anchors[bi])
+        let vp = Vec.with_capacity<i8>(max_lane.to_u64()); vp.push(-1i8)
+        lane_toks.push(move vt); lane_pars.push(move vp)
+    }
+
+    let f_wprob: Vec<f32> = []; let f_prob: Vec<f32> = []
+    let f_lane: Vec<u64> = []; let f_depth: Vec<u64> = []
+    let f_tid: Vec<i32> = []; let f_par: Vec<i8> = []
+    let f_used: Vec<bool> = []
+    let row_p: [f32; 16] = [0.0f32; 16]
+
+    // Seed frontier with edge 0 (depth 1) from each lane's anchor!
+    for bi in 0u64..b_u64 {
+        let row0 = bi * e_u64
+        df2_score_row_tree(
+            m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
+            cfg.vocab_size, anchors[bi], cand_ids, unary_vals, hp_bf16, row0, pair_w, mut row_p,
+        )
+        for ki in 0u64..16u64 {
+            let tid = cand_ids[row0 * 16u64 + ki]
+            let pr = row_p[ki] * dscale[0u64]
+            if tid < 0i32 || pr <= 1.0e-5f32 { continue }
+            let dup = false
+            for fi in 0u64..f_tid.len() {
+                if f_lane[fi] == bi && f_par[fi] == 0i8 && f_tid[fi] == tid { dup = true; break }
+            }
+            if !dup {
+                f_wprob.push(pr * lw4[bi]); f_prob.push(pr)
+                f_lane.push(bi); f_depth.push(1u64); f_tid.push(tid); f_par.push(0i8); f_used.push(false)
+            }
+        }
+    }
+
+    // Greedily pick top `drafts_to_add` nodes across ALL lanes (Sequoia joint tree)!
+    for _ in 0u64..drafts_to_add {
+        let best_i = f_tid.len(); let best_wp = -1.0f32
+        for fi in 0u64..f_tid.len() {
+            if f_used[fi] { continue }
+            let ln = f_lane[fi]
+            if lane_toks[ln].len() >= max_lane.to_u64() { continue }
+            if f_wprob[fi] > best_wp { best_wp = f_wprob[fi]; best_i = fi }
+        }
+        if best_i >= f_tid.len() { break }
+        f_used[best_i] = true
+        let ln = f_lane[best_i]; let dep = f_depth[best_i]; let tid = f_tid[best_i]; let pr = f_prob[best_i]
+        let new_nid = lane_toks[ln].len().to_i8()
+        lane_toks[ln].push(tid); lane_pars[ln].push(f_par[best_i])
+        lane_exp[ln] += pr
+        // Expand children at depth `dep + 1` (edge index `dep`) if `dep < edges`!
+        if dep < e_u64 && lane_toks[ln].len() < max_lane.to_u64() {
+            let row_e = ln * e_u64 + dep
+            df2_score_row_tree(
+                m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
+                cfg.vocab_size, tid, cand_ids, unary_vals, hp_bf16, row_e, pair_w, mut row_p,
+            )
+            for ki in 0u64..16u64 {
+                let ctid = cand_ids[row_e * 16u64 + ki]
+                let cpr = pr * row_p[ki] * dscale[dep]
+                if ctid < 0i32 || cpr <= 1.0e-5f32 { continue }
+                let dup = false
+                for fi in 0u64..f_tid.len() {
+                    if f_lane[fi] == ln && f_par[fi] == new_nid && f_tid[fi] == ctid { dup = true; break }
+                }
+                if !dup {
+                    f_wprob.push(cpr * lw4[ln]); f_prob.push(cpr)
+                    f_lane.push(ln); f_depth.push(dep + 1u64); f_tid.push(ctid); f_par.push(new_nid); f_used.push(false)
+                }
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<SpecTreeLane>(b_u64)
+    for bi in 0u64..b_u64 {
+        out.push(spec_tree_pack_dfs(lane_toks[bi].view_of(), lane_pars[bi].view_of(), lane_exp[bi])?)
+    }
+    out
+}
+
+/// End-to-end GPU+CPU Joint Sequoia Tree proposal (`commit_and_propose_batch` + DFS tree builder).
+/// Returns `(Vec<SpecTreeLane>, gpu_ms)` ready for `StageModel.forward_worker_tree`!
+pub fn DFlash2Model.commit_and_propose_joint_tree(
+    m: DFlash2Model, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    embed_w: QLinearWeights, lm_head: QLinearWeights, head_msb_opt: Option<qwen4_metal.BufferRef>,
+    mut kvs: [DFlash2KvCache], taps_buf_opt: Option<qwen4_metal.BufferRef>,
+    tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32], anchors: [i32],
+    block_size: u32, total_budget: u32, max_per_lane: u32 = 8u32,
+    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, use_msb4: bool = true,
+) -> (Vec<SpecTreeLane>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let b_u64 = anchors.len()
+    if b_u64 == 0u64 || b_u64 > 4u64 || kvs.len() < b_u64 {
+        fail ModelError.InvalidInput { msg: "commit_and_propose_joint_tree invalid batch=$b_u64" }
+    }
+    let st = m.commit_and_propose_body(
+        ctx, mut scratch, embed_w, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, anchors, block_size,
+    )?
+    let (ids, vals, h_ms) = m.run_local_half_top16(ctx, mut scratch, st, lm_head, head_msb_opt, 0u32, use_msb4)?
+    let cfg = m.weights.config
+    let n_hp = st.m_prop.to_u64() * cfg.selector_rank.to_u64()
+    let hp_u16 = Vec.filled<u16>(n_hp, 0u16)
+    try { scratch.buf.read_u16_slice(st.hp_off, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
+    let lanes = m.build_joint_sequoia_trees_cpu(
+        anchors, ids.view_of(), vals.view_of(), hp_u16.view_of(),
+        st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w,
+    )?
+    (move lanes, st.gpu_ms + h_ms)
+}
+
+// ============================================================================
 // Metal GPU + CPU Unit Tests (Fused Shaders, Blit Snapshot, CPU Walk)
 // ============================================================================
 

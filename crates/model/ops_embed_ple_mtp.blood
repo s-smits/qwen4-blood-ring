@@ -225,6 +225,21 @@ priv fn ple_encode_proj_and_gate(
     (gv_buf, normed_buf)
 }
 
+priv fn ple_pack_conv_params(
+    batch: u32, seq_len: u32, channels: u32, has_cache: u32, update_cache: u32, mode: u32,
+    row_offs: [u32; 4] = [0u32; 4], lane_lens: [u32; 4] = [0u32; 4], parent_packed: [u32; 4] = [0u32; 4],
+) -> [u8; 80] {
+    let out: [u8; 80] = [0u8; 80]
+    let hdr = params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), has_cache, update_cache, mode])
+    for i in 0u64..32u64 { out[i] = hdr[i] }
+    for i in 0u64..4u64 {
+        put_u32_le(mut out, 32u64 + i * 4u64, row_offs[i])
+        put_u32_le(mut out, 48u64 + i * 4u64, lane_lens[i])
+        put_u32_le(mut out, 64u64 + i * 4u64, parent_packed[i])
+    }
+    out
+}
+
 priv fn ple_dispatch_conv(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, ple_w: PleLayerWeights,
     h_buf: qwen4_metal.BufferRef, gv_buf: qwen4_metal.BufferRef, normed_buf: qwen4_metal.BufferRef,
@@ -235,7 +250,7 @@ priv fn ple_dispatch_conv(
     epm_threads(
         mut cmd, ctx, "qwen4_ple_depthwise_conv1d",
         [h_buf, gv_buf, normed_buf, ple_w.conv1d_w, cache_in, cache_out],
-        params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), if has_cache { 1u32 } else { 0u32 }, 1u32, 0u32]),
+        ple_pack_conv_params(batch, seq_len, channels, if has_cache { 1u32 } else { 0u32 }, 1u32, 0u32),
         channels.to_u64(), seq_len.to_u64(), batch.to_u64(),
     )?
 }
@@ -245,11 +260,12 @@ priv fn ple_dispatch_conv_inplace_bufs(
     h_buf: qwen4_metal.BufferRef, gv_buf: qwen4_metal.BufferRef, normed_buf: qwen4_metal.BufferRef,
     cs: [qwen4_metal.BufferRef; 4], scis: [qwen4_metal.BufferRef; 4],
     batch: u32, seq_len: u32, mask: u32,
+    row_offs: [u32; 4] = [0u32; 4], lane_lens: [u32; 4] = [0u32; 4], parent_packed: [u32; 4] = [0u32; 4],
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let channels = ple_w.key_proj.n
     cmd.set_pso(ctx, "qwen4_ple_depthwise_conv1d")?
     cmd.set_bufs(0u64, [h_buf, gv_buf, normed_buf, ple_w.conv1d_w, cs[0u64], cs[0u64]])?
-    cmd.set_bytes(6u64, params_32([batch, seq_len, channels, PLE_CONV_KERNEL.to_u32(), PLE_CONV_DILATION.to_u32(), mask, 1u32, 0u32]))?
+    cmd.set_bytes(6u64, ple_pack_conv_params(batch, seq_len, channels, mask, 1u32, 0u32, row_offs, lane_lens, parent_packed))?
     cmd.set_bufs(7u64, [cs[1u64], cs[2u64], cs[3u64], scis[0u64], scis[1u64], scis[2u64], scis[3u64]])?
     cmd.dispatch_threads(channels.to_u64(), 1u64, batch.to_u64(), min_u64(256u64, channels.to_u64()), 1u64, 1u64)?
 }
@@ -369,6 +385,60 @@ pub fn encode_ple_layer_batched(
         cmd.blit_copy(conv_out_all.slice(b * per_cache_bytes, per_cache_bytes), ple_caches[b].conv_cache.as_ref(), per_cache_bytes)?
         ple_caches[b].has_conv_state = true
     }
+}
+
+/// Tree + ragged PLE layer forward (`B <= 4`, per-lane `lane_lens[b] in 1..=8`, `total_rows = sum(lane_lens)`).
+/// Uses `parent_packed[b]` (4-bit parent per node, 0xF=root) for exact 0-ULP dilated depthwise Conv1d
+/// without mutating `conv_cache` (caller commits the winning path via `PleConvCache.commit_spec_path`).
+pub fn encode_ple_layer_tree_batched(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    ple_w: PleLayerWeights, mut ple_caches: [PleConvCache],
+    h_buf: qwen4_metal.BufferRef, ple_emb_buf: qwen4_metal.BufferRef,
+    row_offs: [u32], lane_lens: [u32], parent_packed: [u32],
+    ones_centered: bool, eps: f32, capture_spec: bool,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let b_u64 = ple_caches.len()
+    if b_u64 == 0u64 || b_u64 > 4u64 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_ple_layer_tree_batched requires 1 <= B <= 4, got $b_u64" }
+    }
+    if row_offs.len() != b_u64 || lane_lens.len() != b_u64 || parent_packed.len() != b_u64 {
+        fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_ple_layer_tree_batched slice length mismatch" }
+    }
+    let total_rows = 0u32; let max_len = 0u32
+    let ro4: [u32; 4] = [0u32; 4]; let ll4: [u32; 4] = [0u32; 4]; let pp4: [u32; 4] = [0u32; 4]
+    for b in 0u64..b_u64 {
+        let lb = lane_lens[b]
+        if lb == 0u32 || lb > 8u32 || ple_caches[b].state_len != 9u32 {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_ple_layer_tree_batched requires lane_len in 1..=8 and state_len==9" }
+        }
+        for j in 0u64..b {
+            if ple_caches[b].conv_cache.handle == ple_caches[j].conv_cache.handle {
+                fail qwen4_metal.MetalError.InvalidArgument { detail: "encode_ple_layer_tree_batched aliasing conv_cache lanes" }
+            }
+        }
+        ro4[b] = row_offs[b]; ll4[b] = lb; pp4[b] = parent_packed[b]
+        total_rows += lb; if lb > max_len { max_len = lb }
+    }
+    let saved_off = scratch.offset
+    defer { scratch.offset = saved_off }
+    let (gv_buf, normed_buf) = ple_encode_proj_and_gate(
+        mut cmd, ctx, mut scratch, ple_w, h_buf, ple_emb_buf, total_rows, ones_centered, eps,
+    )?
+    let c0 = ple_caches[0u64].conv_cache.as_ref()
+    let cs: [qwen4_metal.BufferRef; 4] = [c0; 4]
+    let scis: [qwen4_metal.BufferRef; 4] = [c0; 4]
+    let mask = 0x30u32 // 0x10 inplace + 0x20 tree/ragged
+    let ch_bytes = ple_w.key_proj.n.to_u64() * 2u64
+    for b in 0u64..b_u64 {
+        cs[b] = ple_caches[b].conv_cache.as_ref()
+        if ple_caches[b].has_conv_state { mask = mask | (1u32 << b.to_u32()) }
+        let need_sci = lane_lens[b].to_u64() * ch_bytes
+        if capture_spec && ple_caches[b].spec_conv_inputs is .Some(sci) && need_sci <= sci.len {
+            scis[b] = sci.as_ref()
+            mask = mask | (1u32 << (8u32 + b.to_u32()))
+        }
+    }
+    ple_dispatch_conv_inplace_bufs(mut cmd, ctx, ple_w, h_buf, gv_buf, normed_buf, cs, scis, b_u64.to_u32(), max_len, mask, ro4, ll4, pp4)?
 }
 
 // ============================================================================

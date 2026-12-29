@@ -23,6 +23,7 @@ constant constexpr uint QSA_FLAG_SCORE_SMALL_L = 0x400u, QSA_FLAG_QUEST_SCORE_PA
 constant constexpr uint QSA_FLAG_QUEST_SCORE_CAND = 0x1000u, QSA_FLAG_QUEST_PAGE_TOPK = 0x2000u, QSA_FLAG_QUEST_CAND_TOPK = 0x4000u;
 constant constexpr uint QSA_FLAG_CASCADE_PREFIX = 0x8000u, QSA_FLAG_SPLIT_OFFSET = 0x10000u;
 constant constexpr uint QSA_FLAG_SPARSE_PFX_ONLY = 0x20000u, QSA_FLAG_SPARSE_SFX_ONLY = 0x40000u, QSA_FLAG_UNION_VERIFY_BLOCKS = 0x80000u;
+constant constexpr uint QSA_FLAG_TREE_RAGGED = 0x100000u;
 constant constexpr uint QSA_SDPA_MODE_DIRECT = 0u, QSA_SDPA_MODE_SPARSE_P1 = 1u, QSA_SDPA_MODE_SPARSE_UNION4 = 2u, QSA_SDPA_MODE_SPARSE_SP = 3u;
 constant constexpr uint QSA_QUEST_PAGE_BLOCKS = 16u, QSA_QUEST_PAGE_ELEMS = 288u;
 constant constexpr uint QSA_KV_MODE_Q4 = 4u, QSA_KV_MODE_Q8 = 8u, QSA_KV_MODE_TQ4 = 44u;
@@ -66,6 +67,7 @@ struct alignas(16) QsaPrepArgs {
     device uint* k_w[4]; device bfloat *k_s[4], *k_b[4];
     device uint* v_w[4]; device bfloat *v_s[4], *v_b[4];
     QsaBatchMeta kv_bm, idx_bm; QsaParams p;
+    uint32_t row_offs[4], lane_lens[4];
 };
 struct alignas(16) QsaPoolArgs {
     const device bfloat* raw_k[4]; const device int* raw_p[4]; device bfloat* dst[4];
@@ -85,13 +87,15 @@ struct alignas(16) QsaSdpaArgs {
     const device uint* k_w[4]; const device bfloat *k_s[4], *k_b[4];
     const device uint* v_w[4]; const device bfloat *v_s[4], *v_b[4];
     QsaBatchMeta bm; QsaParams p;
+    uint32_t row_offs[4], lane_lens[4];
+    uint64_t tree_masks[4];
 };
 struct alignas(16) QsaP2Args {
     const device float *O_part, *M_part, *L_part; const device bfloat* Gate; device bfloat* Out; uint64_t _rsv0; QsaParams p;
 };
 static_assert(sizeof(QsaBatchMeta) == 48u && sizeof(QsaPoolIdxKParams) == 48u && sizeof(QsaPoolBatchMeta) == 64u, "QSA meta size");
-static_assert(sizeof(QsaPrepArgs) == 528u && sizeof(QsaPoolArgs) == 224u && sizeof(QsaScoreArgs) == 224u, "QSA args size 1");
-static_assert(sizeof(QsaRadixArgs) == 160u && sizeof(QsaSdpaArgs) == 384u && sizeof(QsaP2Args) == 128u, "QSA args size 2");
+static_assert(sizeof(QsaPrepArgs) == 560u && sizeof(QsaPoolArgs) == 224u && sizeof(QsaScoreArgs) == 224u, "QSA args size 1");
+static_assert(sizeof(QsaRadixArgs) == 160u && sizeof(QsaSdpaArgs) == 448u && sizeof(QsaP2Args) == 128u, "QSA args size 2");
 
 struct QsaKvPtrs {
     const device uint* kw; const device bfloat *ks, *kb; const device uint* vw; const device bfloat *vs, *vb;
@@ -232,6 +236,23 @@ static inline bfloat4 qsa_reg_mrope64_x4(bfloat4 bn, float pos, uint rot_dim, fl
     }
 }
 
+static inline bool qsa_prep_locate_lane(
+    constant QsaPrepArgs& a, uint flags, uint t, constant QsaBatchMeta& bm, thread uint& b, thread uint& dst_l
+) {
+    if ((flags & QSA_FLAG_TREE_RAGGED) != 0u) {
+        const uint nb = min(bm.batch, 4u);
+        for (uint i = 0u; i < nb; ++i) {
+            const uint ro = a.row_offs[i], ll = a.lane_lens[i];
+            if (t >= ro && t < ro + ll) { b = i; dst_l = t - ro; return true; }
+        }
+        return false;
+    }
+    const bool multi = (flags & QSA_FLAG_BATCH_MULTI) != 0u;
+    const uint seq_l = multi ? bm.seq_len : a.p.seq_len;
+    b = multi ? (t / seq_l) : 0u; dst_l = multi ? (t % seq_l) : t;
+    return !multi || (b < bm.batch);
+}
+
 // --- PSO 1: qwen4_qsa_prep (TG=64, 8 B SRAM, 1 barrier, all 5 KV modes, B=1..4) ---
 
 kernel void qwen4_qsa_prep(
@@ -251,19 +272,18 @@ kernel void qwen4_qsa_prep(
     const uint ik_beg = v_beg + ((fuse_kv || kv_only) ? hkv : 0u), iq_beg = ik_beg + (do_ik ? 1u : 0u);
     if (h >= iq_beg + (do_iq ? idx_hq : 0u)) return;
 
-    const bool multi = (flags & QSA_FLAG_BATCH_MULTI) != 0u;
     if ((kv_only && h >= k_beg && h < ik_beg) || (fuse_kv && h >= v_beg && h < ik_beg)) {
         const bool is_v = (h >= v_beg); const uint h_kv = is_v ? (h - v_beg) : (h - k_beg);
-        const uint seq_l = multi ? a.kv_bm.seq_len : a.p.seq_len, b = multi ? (t / seq_l) : 0u, dst_l = multi ? (t % seq_l) : t;
-        if (multi && b >= a.kv_bm.batch) return;
+        uint b = 0u, dst_l = 0u;
+        if (!qsa_prep_locate_lane(a, flags, t, a.kv_bm, b, dst_l)) return;
         const size_t slot = size_t(h_kv) * a.kv_bm.kv_caps[b] + size_t(a.kv_bm.past_lens[b] + dst_l);
         const uint2 u2 = *reinterpret_cast<const device uint2*>((is_v ? a.v_raw : a.k_raw) + (size_t(t) * hkv + h_kv) * D + lid * 4u);
         qsa_kv_quant_u2(a.p.kv_mode, is_v, u2, is_v ? a.v_w[b] : a.k_w[b], is_v ? a.v_s[b] : a.k_s[b], is_v ? a.v_b[b] : a.k_b[b], slot, lid, sg, lane);
         return;
     }
     if (do_ik && h == ik_beg) {
-        const uint seq_l = multi ? a.idx_bm.seq_len : a.p.seq_len, b = multi ? (t / seq_l) : 0u, dst_l = multi ? (t % seq_l) : t;
-        if (multi && b >= a.idx_bm.batch) return;
+        uint b = 0u, dst_l = 0u;
+        if (!qsa_prep_locate_lane(a, flags, t, a.idx_bm, b, dst_l)) return;
         uint dst_slot = a.idx_bm.past_lens[b] + dst_l; if (a.idx_bm.kv_caps[b] > 0u) dst_slot %= a.idx_bm.kv_caps[b];
         const size_t src_row = ((flags & QSA_FLAG_IDX_PACKED_QK) ? (size_t(t) * (idx_hq + 1u) + idx_hq) : size_t(t)) * D_IDX;
         if (lid < 32u) *reinterpret_cast<device ushort4*>(a.raw_k[b] + size_t(dst_slot) * D_IDX + lid * 4u) = *reinterpret_cast<const device ushort4*>(a.idx_qk + src_row + lid * 4u);
@@ -304,8 +324,8 @@ kernel void qwen4_qsa_prep(
     bfloat4 bn = bfloat4((q4_ld_bf16x4((is_q ? a.q_norm_w : a.k_norm_w) + base_d) + w_off) * (tx * inv_rms));
     if (sg == 0u) bn = qsa_reg_mrope64_x4<true>(bn, float(a.pos_ids[t]), rot_dim, theta, lane);
     if (!is_q && fuse_kv) {
-        const uint seq_l = multi ? a.kv_bm.seq_len : a.p.seq_len, b = multi ? (t / seq_l) : 0u, dst_l = multi ? (t % seq_l) : t;
-        if (multi && b >= a.kv_bm.batch) return;
+        uint b = 0u, dst_l = 0u;
+        if (!qsa_prep_locate_lane(a, flags, t, a.kv_bm, b, dst_l)) return;
         const size_t slot = size_t(h_kv) * a.kv_bm.kv_caps[b] + size_t(a.kv_bm.past_lens[b] + dst_l);
         qsa_kv_quant_u2(a.p.kv_mode, false, as_type<uint2>(bn), a.k_w[b], a.k_s[b], a.k_b[b], slot, lid, sg, lane);
         return;
@@ -766,15 +786,19 @@ static inline void qsa_rescale_o(thread simdgroup_float8x8 (&o)[4], const thread
     for (uint j = 0u; j < 4u; ++j) { simdgroup_float8x8 t; simdgroup_multiply(t, df, o[j]); o[j] = t; }
 }
 template <bool USE_LOG2E, bool ROUND_BF16>
-static inline void qsa_online_softmax(const threadgroup float* r0, const threadgroup float* r1, uint cnt, uint lane, float scm, thread float& m, thread float& l, thread float& al, thread uint& ns, thread float& w0, thread float& w1) {
+static inline void qsa_online_softmax_masked(const threadgroup float* r0, const threadgroup float* r1, bool ok0, bool ok1, float scm, thread float& m, thread float& l, thread float& al, thread uint& ns, thread float& w0, thread float& w1) {
     constexpr float es = USE_LOG2E ? Q4_LOG2E : 1.0f;
-    const float raw0 = (lane < cnt) ? ((*r0) * scm) : -INFINITY, raw1 = (lane + 32u < cnt) ? ((*r1) * scm) : -INFINITY;
-    const float sc0 = (lane < cnt) ? (ROUND_BF16 ? float(bfloat(raw0)) : raw0) : -INFINITY;
-    const float sc1 = (lane + 32u < cnt) ? (ROUND_BF16 ? float(bfloat(raw1)) : raw1) : -INFINITY;
+    const float raw0 = ok0 ? ((*r0) * scm) : -INFINITY, raw1 = ok1 ? ((*r1) * scm) : -INFINITY;
+    const float sc0 = ok0 ? (ROUND_BF16 ? float(bfloat(raw0)) : raw0) : -INFINITY;
+    const float sc1 = ok1 ? (ROUND_BF16 ? float(bfloat(raw1)) : raw1) : -INFINITY;
     const float mb = max(m, simd_max(max(sc0, sc1))); const bool ch = (m != -INFINITY) && (mb != m);
     al = (m == -INFINITY) ? 0.0f : (ch ? metal::fast::exp2((m - mb) * es) : 1.0f);
-    w0 = (lane < cnt) ? metal::fast::exp2((sc0 - mb) * es) : 0.0f; w1 = (lane + 32u < cnt) ? metal::fast::exp2((sc1 - mb) * es) : 0.0f;
+    w0 = ok0 ? metal::fast::exp2((sc0 - mb) * es) : 0.0f; w1 = ok1 ? metal::fast::exp2((sc1 - mb) * es) : 0.0f;
     l = l * al + simd_sum(w0 + w1); m = mb; ns = uint(ch);
+}
+template <bool USE_LOG2E, bool ROUND_BF16>
+static inline void qsa_online_softmax(const threadgroup float* r0, const threadgroup float* r1, uint cnt, uint lane, float scm, thread float& m, thread float& l, thread float& al, thread uint& ns, thread float& w0, thread float& w1) {
+    qsa_online_softmax_masked<USE_LOG2E, ROUND_BF16>(r0, r1, lane < cnt, lane + 32u < cnt, scm, m, l, al, ns, w0, w1);
 }
 template <bool AS_BF16>
 static inline void qsa_tq4_rot_q(const device bfloat* qp, threadgroup half* dst, float pre, uint lane) {
@@ -869,7 +893,7 @@ static inline void qsa_load_tile_f32(
 template <uint K_BITS, uint V_BITS, bool TQ4_C, bool IS_SPARSE, bool IS_DENSE_PF>
 static inline void qsa_sdpa_core(
     constant QsaSdpaArgs& a, QsaKvPtrs kv, uint q_row_off, uint seq_l, uint past_len, uint kv_cap, uint sp_off,
-    threadgroup uint* tg_mem, uint tid, uint sg, uint lane, uint2 tg_pos, uint2 tg_cnt
+    threadgroup uint* tg_mem, uint tid, uint sg, uint lane, uint2 tg_pos, uint2 tg_cnt, uint64_t lane_tmask = 0ul
 ) {
     #pragma clang fp contract(off)
     constexpr uint D = Q4_QSA_D, GQA = Q4_QSA_GQA, TILE_T = 64u;
@@ -1021,7 +1045,20 @@ static inline void qsa_sdpa_core(
             if (sg_active) simdgroup_store(s_acc, my_s_dst, 8ul);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float my_al, w0, w1; uint my_ns;
-            qsa_online_softmax<IS_DENSE_PF, IS_DENSE_PF>(s_rd0, s_rd1, cnt_max, lane, HALF_MMA ? 1.0f : sc_q, m_i, l_i, my_al, my_ns, w0, w1);
+            if (!IS_DENSE_PF && lane_tmask != 0ul) {
+                const uint tmask = uint((lane_tmask >> (l_base * 8u)) & 0xFFul);
+                bool ok0 = (lane < cnt_max), ok1 = (lane + 32u < cnt_max);
+                if (IS_SPARSE) {
+                    if (ok0) { const uint kt0 = src_t_sh[lane]; if (kt0 >= past_len && ((tmask >> min(kt0 - past_len, 7u)) & 1u) == 0u) ok0 = false; }
+                    if (ok1) { const uint kt1 = src_t_sh[lane + 32u]; if (kt1 >= past_len && ((tmask >> min(kt1 - past_len, 7u)) & 1u) == 0u) ok1 = false; }
+                } else {
+                    if (ok0 && (pos + lane >= past_len) && ((tmask >> min(pos + lane - past_len, 7u)) & 1u) == 0u) ok0 = false;
+                    if (ok1 && (pos + lane + 32u >= past_len) && ((tmask >> min(pos + lane + 32u - past_len, 7u)) & 1u) == 0u) ok1 = false;
+                }
+                qsa_online_softmax_masked<IS_DENSE_PF, IS_DENSE_PF>(s_rd0, s_rd1, ok0, ok1, HALF_MMA ? 1.0f : sc_q, m_i, l_i, my_al, my_ns, w0, w1);
+            } else {
+                qsa_online_softmax<IS_DENSE_PF, IS_DENSE_PF>(s_rd0, s_rd1, cnt_max, lane, HALF_MMA ? 1.0f : sc_q, m_i, l_i, my_al, my_ns, w0, w1);
+            }
             if (HALF_MMA) { p_h[sg][lane] = half(w0); p_h[sg][lane + 32u] = half(w1); }
             else          { p_f[sg][lane] = w0;       p_f[sg][lane + 32u] = w1; }
             if (lane < 8u) a_diag[sg][lane] = (lane == sg) ? my_al : 0.0f;
@@ -1106,10 +1143,14 @@ static inline void qsa_sdpa_core(
 template <uint KB, uint VB, bool TQ4_C>
 static inline void qsa_direct_dispatch(constant QsaSdpaArgs& a, threadgroup uint* tg_mem, uint3 tid2, uint sg, uint lane, uint3 tg_pos, uint3 tg_cnt) {
     const uint flags = a.p.flags; const bool is_cas = (flags & QSA_FLAG_CASCADE_PREFIX) != 0u, has_so = (flags & QSA_FLAG_SPLIT_OFFSET) != 0u;
-    const bool m = !is_cas && ((flags & QSA_FLAG_BATCH_MULTI) != 0u); const uint b = m ? tg_pos.z : 0u;
+    const bool is_tr = !is_cas && ((flags & QSA_FLAG_TREE_RAGGED) != 0u);
+    const bool m = !is_cas && (is_tr || ((flags & QSA_FLAG_BATCH_MULTI) != 0u)); const uint b = m ? tg_pos.z : 0u;
     if (m && b >= a.bm.batch) return;
-    const uint sl = m ? a.bm.seq_len : a.p.seq_len, past = m ? a.bm.past_lens[b] : a.p.past_len, cap = m ? a.bm.kv_caps[b] : a.p.kv_capacity;
-    qsa_sdpa_core<KB, VB, TQ4_C, false, false>(a, qsa_kv_ptrs_lane(a, b), b * sl, sl, past, cap, has_so ? a.bm.aux0 : 0u, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+    const uint ro = is_tr ? a.row_offs[b] : (b * (m ? a.bm.seq_len : a.p.seq_len));
+    const uint sl = is_tr ? a.lane_lens[b] : (m ? a.bm.seq_len : a.p.seq_len);
+    const uint past = m ? a.bm.past_lens[b] : a.p.past_len, cap = m ? a.bm.kv_caps[b] : a.p.kv_capacity;
+    const uint64_t tmask = is_tr ? a.tree_masks[b] : 0ul;
+    qsa_sdpa_core<KB, VB, TQ4_C, false, false>(a, qsa_kv_ptrs_lane(a, b), ro, sl, past, cap, has_so ? a.bm.aux0 : 0u, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy, tmask);
 }
 
 // --- PSO 5 & 6: Dedicated Apple7 Direct SDPA Hot Paths (Q8 & TQ4) ---
@@ -1271,7 +1312,7 @@ kernel void qwen4_qsa_sdpa_general(
             const bool is_cas = (flags & QSA_FLAG_CASCADE_PREFIX) != 0u, has_so = (flags & QSA_FLAG_SPLIT_OFFSET) != 0u;
             const bool multi = !is_cas && ((flags & QSA_FLAG_BATCH_MULTI) != 0u); const uint b = multi ? tg_pos.z : 0u;
             if (multi && b >= a.bm.batch) return;
-            if (!is_cas && !has_so && tg_cnt.x == 32u) {
+            if (!is_cas && !has_so && ((flags & QSA_FLAG_TREE_RAGGED) == 0u) && tg_cnt.x == 32u) {
                 constexpr uint D = Q4_QSA_D;
                 const uint sl = multi ? a.bm.seq_len : a.p.seq_len, past = multi ? a.bm.past_lens[b] : a.p.past_len, cap = multi ? a.bm.kv_caps[b] : a.p.kv_capacity;
                 const uint hkv = a.p.hkv ? a.p.hkv : Q4_QSA_HKV, sp = tg_pos.x, hq = hkv * Q4_QSA_GQA;
@@ -1303,15 +1344,19 @@ kernel void qwen4_qsa_sdpa_general(
         else                                  qsa_direct_dispatch<4u, 4u, false>(a, tg_mem, tid2, sg, lane, tg_pos, tg_cnt);
         return;
     }
-    const bool m = (flags & QSA_FLAG_BATCH_MULTI) != 0u; const uint b = m ? tg_pos.z : 0u;
+    const bool is_tr = (flags & QSA_FLAG_TREE_RAGGED) != 0u;
+    const bool m = is_tr || ((flags & QSA_FLAG_BATCH_MULTI) != 0u); const uint b = m ? tg_pos.z : 0u;
     if (m && b >= a.bm.batch) return;
-    const uint sl = m ? a.bm.seq_len : a.p.seq_len, past = m ? a.bm.past_lens[b] : a.p.past_len, cap = m ? a.bm.kv_caps[b] : a.p.kv_capacity;
+    const uint ro = is_tr ? a.row_offs[b] : (b * (m ? a.bm.seq_len : a.p.seq_len));
+    const uint sl = is_tr ? a.lane_lens[b] : (m ? a.bm.seq_len : a.p.seq_len);
+    const uint past = m ? a.bm.past_lens[b] : a.p.past_len, cap = m ? a.bm.kv_caps[b] : a.p.kv_capacity;
+    const uint64_t tmask = is_tr ? a.tree_masks[b] : 0ul;
     const QsaKvPtrs kv = qsa_kv_ptrs_lane(a, b);
     if (op == QSA_SDPA_MODE_SPARSE_UNION4) {
         const uint b_past = m ? reinterpret_cast<const device uint*>(a.row_lens)[4u + b] : a.p.past_len;
-        qsa_sdpa_union4_impl(a, kv, b, b * sl, sl, b_past, cap, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        qsa_sdpa_union4_impl(a, kv, b, ro, sl, b_past, cap, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
     } else {
-        qsa_sdpa_core<0u, 0u, false, true, false>(a, kv, b * sl, sl, past, cap, a.bm.aux0, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy);
+        qsa_sdpa_core<0u, 0u, false, true, false>(a, kv, ro, sl, past, cap, a.bm.aux0, tg_mem, tid2.x, sg, lane, tg_pos.xy, tg_cnt.xy, tmask);
     }
 }
 

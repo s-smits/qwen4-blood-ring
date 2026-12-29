@@ -168,6 +168,7 @@ pub struct GdnState {
     pub last_proj_alt: Option<qwen4_metal.GpuBuffer> = .None,
     pub conv_keep: u32, pub conv_dim: u32, pub hv: u32, pub dv: u32, pub dk: u32,
     pub proj_stride: u32, pub max_verify_steps: u32, pub pending_replay_keep: u32,
+    pub pending_replay_map: u32 = 0u32,
     pub ssm_mode: u32 = 0u32,
     priv awaiting_candidate: bool = false,
 }
@@ -258,16 +259,36 @@ pub fn GdnState.exchange_candidate(mut gdn: GdnState) {
         gdn.last_proj_alt = std.mem.replace(mut gdn.last_proj, .Some(move next_lp))
     }
     gdn.pending_replay_keep = 0u32
+    gdn.pending_replay_map = 0u32
 }
 
 pub fn GdnState.commit_spec(mut gdn: GdnState, keep: u32, block_size: u32) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
     if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
     gdn.pending_replay_keep = keep
+    gdn.pending_replay_map = 0u32
+}
+
+/// Tree-aware deferred GDN commit: records the exact winning node indices (`win_nodes`, e.g. `[0, 3]`
+/// when alt branch `d1b` wins in `Tree4`) packed into 4-bit nibbles (`pending_replay_map`) for 0-ULP replay!
+pub fn GdnState.commit_spec_path(mut gdn: GdnState, win_nodes: [u32], block_size: u32) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
+    let keep = win_nodes.len().to_u32()
+    if keep > block_size || keep > MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep, block_size } }
+    if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
+    let rmap = 0u32
+    let is_identity = true
+    for i in 0u64..win_nodes.len() {
+        let idx = win_nodes[i]
+        if idx >= block_size || idx >= MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep: idx + 1u32, block_size } }
+        if idx != i.to_u32() { is_identity = false }
+        rmap = rmap | ((idx & 0xFu32) << (i.to_u32() * 4u32))
+    }
+    gdn.pending_replay_keep = keep
+    gdn.pending_replay_map = if is_identity { 0u32 } else { rmap }
 }
 
 pub fn GdnState.reset(mut gdn: GdnState) needs { qwen4_metal.MetalSys, std.Unsafe } {
-    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32; gdn.awaiting_candidate = false
+    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32; gdn.pending_replay_map = 0u32; gdn.awaiting_candidate = false
 }
 
 priv fn GdnState.release_verify_storage(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
@@ -825,6 +846,66 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
     trim_n
 }
 
+/// Tree-aware QSA KV + Ring-Tail path compaction on UMA `StorageModeShared` (`~100 ns` CPU memcpy,
+/// 0 Metal syncs, all 5 KV modes, `0-ULP` exact). Compacts strictly increasing `win_nodes` (`0 = n_0 < n_1 < ...`)
+/// written at `start_off + win_nodes[j]` into contiguous slots `start_off + j` and rolls back `pooled_blocks`
+/// if any non-contiguous slot moved so the next wave cleanly re-pools the winning path.
+pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off: u32, win_nodes: [u32])
+    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
+{
+    let k = win_nodes.len().to_u32()
+    let target = start_off + k
+    let is_contiguous = true
+    for j in 0u64..win_nodes.len() {
+        if win_nodes[j] != j.to_u32() { is_contiguous = false; break }
+    }
+    if is_contiguous {
+        if cache.offset > target { let _ = cache.trim(cache.offset - target)? }
+        return
+    }
+    // Non-contiguous winning branch (e.g. [0, 3] for d1b): compact moved slots in place (j <= win_nodes[j] always!).
+    if start_off < cache.shared_prefix_len {
+        fail .InvalidKeepCount { keep: start_off, block_size: cache.shared_prefix_len }
+    }
+    let start_priv = (start_off - cache.shared_prefix_len).to_u64()
+    let cap = cache.kv_capacity.to_u64()
+    let hkv = cache.hkv.to_u64()
+    let k_rb = cache.k_row_bytes()
+    let v_rb = cache.v_row_bytes()
+    let sb_rb = cache.sb_row_bytes()
+    let idx_rb = cache.idx_head_dim.to_u64() * 2u64
+    let raw_cap = cache.raw_capacity.to_u64()
+    for j in 0u64..win_nodes.len() {
+        let src_rel = win_nodes[j].to_u64()
+        if src_rel == j { continue }
+        for h in 0u64..hkv {
+            let s_slot = h * cap + start_priv + src_rel
+            let d_slot = h * cap + start_priv + j
+            if cache.k_w is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * k_rb, b, d_slot * k_rb, k_rb) }
+            if cache.v_w is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * v_rb, b, d_slot * v_rb, v_rb) }
+            if cache.is_quantized() {
+                if cache.k_s is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * sb_rb, b, d_slot * sb_rb, sb_rb) }
+                if cache.v_s is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * sb_rb, b, d_slot * sb_rb, sb_rb) }
+                if cache.has_bias() {
+                    if cache.k_b is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * sb_rb, b, d_slot * sb_rb, sb_rb) }
+                    if cache.v_b is .Some(b) { qwen4_metal.copy_shared_bytes(b, s_slot * sb_rb, b, d_slot * sb_rb, sb_rb) }
+                }
+            }
+        }
+        let s_raw = if raw_cap > 0u64 { (start_off.to_u64() + src_rel) % raw_cap } else { start_off.to_u64() + src_rel }
+        let d_raw = if raw_cap > 0u64 { (start_off.to_u64() + j) % raw_cap } else { start_off.to_u64() + j }
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_k, s_raw * idx_rb, cache.raw_tail_k, d_raw * idx_rb, idx_rb)
+        qwen4_metal.copy_shared_bytes(cache.raw_tail_pos, s_raw * 4u64, cache.raw_tail_pos, d_raw * 4u64, 4u64)
+    }
+    cache.offset = target
+    cache.index_offset = target
+    let safe_blocks = start_off / cache.compress_ratio
+    if cache.pooled_blocks > safe_blocks {
+        cache.pooled_blocks = safe_blocks
+        invalidate_page_bounds_from(mut cache, safe_blocks)
+    }
+}
+
 pub fn RingTailQsaCache.snapshot_ring_tail_only(cache: RingTailQsaCache) -> RingTailIndexSnapshot
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
@@ -1088,6 +1169,47 @@ pub fn PleConvCache.commit_spec(mut ple: PleConvCache, keep: u32, block_size: u3
     ple.spec_input_ids.clear()
 }
 
+/// Tree-aware PLE commit: reconstructs `tok_hist` and `conv_cache` along arbitrary winning node indices
+/// `win_nodes` (`0 = n_0 < n_1 < ... < block_size`) from `snap_tok_hist`, `snap_conv`, and `spec_conv_inputs` (`0-ULP`).
+pub fn PleConvCache.commit_spec_path(mut ple: PleConvCache, win_nodes: [u32], block_size: u32)
+    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
+{
+    let k_u64 = win_nodes.len()
+    let keep = k_u64.to_u32()
+    if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
+    if keep == 0u32 {
+        ple.commit_spec(0u32, block_size)?
+        return
+    }
+    if ple.spec_input_ids.len() >= block_size.to_u64() {
+        let next_hist: [i64; 2] = [ple.eos_token_id, ple.eos_token_id]
+        for j in 0u64..2u64 {
+            let pos = k_u64 + j
+            next_hist[j] = if pos < 2u64 { ple.snap_tok_hist[pos] } else { ple.spec_input_ids[win_nodes[pos - 2u64].to_u64()] }
+        }
+        ple.tok_hist = next_hist
+    }
+    let .Some(sc) = ple.snap_conv else { fail .MissingRollbackBuffer { msg: "PleConvCache.snap_conv not initialized" } }
+    let .Some(sci) = ple.spec_conv_inputs else { fail .MissingRollbackBuffer { msg: "PleConvCache.spec_conv_inputs not initialized" } }
+    let s_u64 = ple.state_len.to_u64()
+    let row_bytes = ple.channels.to_u64() * 2u64
+    for r in 0u64..s_u64 {
+        let src_row = k_u64 + r
+        let dst_off = r * row_bytes
+        if src_row < s_u64 {
+            if ple.snap_has_conv { qwen4_metal.copy_shared_bytes(sc, src_row * row_bytes, ple.conv_cache, dst_off, row_bytes) }
+            else { qwen4_metal.zero_shared_bytes(ple.conv_cache, dst_off, row_bytes) }
+        } else {
+            let node_idx = win_nodes[src_row - s_u64].to_u64()
+            let in_off = node_idx * row_bytes
+            if in_off + row_bytes > sci.len { fail .InvalidKeepCount { keep, block_size } }
+            qwen4_metal.copy_shared_bytes(sci, in_off, ple.conv_cache, dst_off, row_bytes)
+        }
+    }
+    ple.has_conv_state = true
+    ple.spec_input_ids.clear()
+}
+
 pub fn PleConvCache.reset(mut ple: PleConvCache) needs { qwen4_metal.MetalSys, std.Unsafe } {
     ple.conv_cache.zero_cpu(); ple.tok_hist = [ple.eos_token_id, ple.eos_token_id]; ple.has_conv_state = false; ple.spec_input_ids.clear()
 }
@@ -1337,6 +1459,33 @@ pub fn SequenceCache.commit_spec_tx(mut seq: SequenceCache, keep: u32)
         with_opt_qsa(mut seq.mtp_qsa_cache, { mut mc =>
             try { if mc.offset > target_mtp { let _ = mc.trim(mc.offset - target_mtp)? } }
         })?
+    }
+    seq.offset = tx.start_offset + keep
+}
+
+/// Tree-aware speculative commit along winning node path `win_nodes` (`0 = n_0 < n_1 < ...`):
+/// updates GDN deferred `pending_replay_map`, compacts QSA KV + raw_tail on UMA shared memory,
+/// and reconstructs PLE `tok_hist` + `conv_cache` (`0-ULP` exact, 0 GPU syncs!).
+pub fn SequenceCache.commit_spec_tx_path(mut seq: SequenceCache, win_nodes: [u32])
+    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
+{
+    let .Some(tx) = std.mem.replace(mut seq.spec_tx, .None) else { fail .SpecTxNotActive }
+    let block_size = tx.block_size
+    let keep = win_nodes.len().to_u32()
+    if keep > block_size {
+        seq.spec_tx = .Some(move tx)
+        fail .InvalidKeepCount { keep, block_size }
+    }
+    for g in mut seq.gdn_states {
+        if !g.awaiting_candidate { g.commit_spec_path(win_nodes, block_size)? }
+        g.awaiting_candidate = false
+    }
+    for qi in 0u64..seq.qsa_caches.len() {
+        seq.qsa_caches[qi].compact_spec_path(tx.qsa_start_offsets[qi], win_nodes)?
+    }
+    with_opt_ple(mut seq.ple, { mut p => try p.commit_spec_path(win_nodes, block_size) })?
+    if tx.mtp_start_offset is .Some(ms) {
+        with_opt_qsa(mut seq.mtp_qsa_cache, { mut mc => try mc.compact_spec_path(ms, win_nodes) })?
     }
     seq.offset = tx.start_offset + keep
 }

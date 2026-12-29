@@ -1,0 +1,492 @@
+namespace qwen4_model
+
+// ============================================================================
+// 0-ULP Speculative Tree + Ragged Verification Tests (PLE, GDN, QSA, DFlash2)
+// ============================================================================
+
+test "tree spec: PLE ngram tree hashing + DFS packing + exact greedy tree verifier" {
+    // 1) PLE N-gram tree hashing: Tree5-d1b [r=100, d1a=200, d2a=300, d3a=400, d1b=500]
+    //    parents = [-1, 0, 1, 2, 0] -> node 4 (d1b) MUST hash with [hist[1], 100, 500], NOT [200, 300, 500]!
+    let hist: [i64; 2] = [11i64, 22i64]
+    let toks: [i64; 5] = [100i64, 200i64, 300i64, 400i64, 500i64]
+    let pars: [i8; 5] = [-1i8, 0i8, 1i8, 2i8, 0i8]
+    let tree_rids = Vec.filled<i64>(5u64 * 16u64, 0i64)
+    qwen4_ple.compute_ple_row_ids_tree_into(toks, pars, hist, mut tree_rids.view_of_mut())
+    let (main_rids, _) = qwen4_ple.compute_ple_row_ids([100i64, 200i64, 300i64, 400i64], hist)
+    let (alt_rids, _) = qwen4_ple.compute_ple_row_ids([100i64, 500i64], hist)
+    // Nodes 0..3 match main linear branch bit-exact; node 4 matches alt linear branch [100, 500] bit-exact!
+    for i in 0u64..(4u64 * 16u64) { assert tree_rids[i] == main_rids[i] }
+    for h in 0u64..16u64 { assert tree_rids[4u64 * 16u64 + h] == alt_rids[16u64 + h] }
+
+    // 2) BFS -> DFS pre-order packing: arbitrary 8-node Sequoia tree with 3 branch points!
+    //    BFS layout: 0(r), 1(p=0), 2(p=0), 3(p=1), 4(p=2), 5(p=1), 6(p=2), 7(p=3)
+    let bfs_toks: [i32; 8] = [10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32, 17i32]
+    let bfs_pars: [i8; 8] = [-1i8, 0i8, 0i8, 1i8, 2i8, 1i8, 2i8, 3i8]
+    let dfs = spec_tree_pack_dfs(bfs_toks, bfs_pars, 2.75f32)?
+    assert dfs.tokens.len() == 8u64 && dfs.tokens[0u64] == 10i32 && dfs.parents[0u64] == -1i8
+    assert dfs.parent_packed != 0u32 && dfs.tree_mask_packed != 0u64
+    // Verify DFS invariant: at most 3 branch points with non-immediate children (t > par + 1)
+    let br_cnt = 0u32
+    let seen_br: [bool; 8] = [false; 8]
+    for t in 1u64..8u64 {
+        let p = dfs.parents[t].to_u64()
+        assert p < t && dfs.depths[t] == dfs.depths[p] + 1u8
+        if t > p + 1u64 && !seen_br[p] { seen_br[p] = true; br_cnt += 1u32 }
+    }
+    assert br_cnt == 3u32
+
+    // 3) Exact greedy tree verification across ALL winning paths on Tree4-d1b [10, 20, 30, 21]
+    let t4 = spec_tree_lane_from_parents([10i32, 20i32, 30i32, 21i32], [-1i8, 0i8, 1i8, 0i8], 2.35f32)?
+    assert t4.depths[0u64] == 0u8 && t4.depths[1u64] == 1u8 && t4.depths[2u64] == 2u8 && t4.depths[3u64] == 1u8
+    // Path A: target disagrees at root (y1 = 99) -> emits [99], win_nodes = [0]
+    let (e_a, w_a) = verify_tree_greedy(t4, [99i32, 88i32, 77i32, 66i32])?
+    assert e_a.len() == 1u64 && e_a[0u64] == 99i32 && w_a.len() == 1u64 && w_a[0u64] == 0u32
+    // Path B: target matches alt branch d1b (y1 = 21, y2 = 55) -> emits [21, 55], win_nodes = [0, 3]
+    let (e_b, w_b) = verify_tree_greedy(t4, [21i32, 88i32, 77i32, 55i32])?
+    assert e_b.len() == 2u64 && e_b[0u64] == 21i32 && e_b[1u64] == 55i32
+    assert w_b.len() == 2u64 && w_b[0u64] == 0u32 && w_b[1u64] == 3u32
+    // Path C: target matches main branch d1a -> d2a (y1 = 20, y2 = 30, y3 = 40) -> emits [20, 30, 40], win_nodes = [0, 1, 2]
+    let (e_c, w_c) = verify_tree_greedy(t4, [20i32, 30i32, 40i32, 55i32])?
+    assert e_c.len() == 3u64 && e_c[0u64] == 20i32 && e_c[1u64] == 30i32 && e_c[2u64] == 40i32
+    assert w_c.len() == 3u64 && w_c[0u64] == 0u32 && w_c[1u64] == 1u32 && w_c[2u64] == 2u32
+}
+
+test "live metal GPU: 0-ULP GDN tree + ragged verify & alt-branch replay (FP32 + FP16)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let env = gdn_test_env(32u64)?
+        defer { for b in move env.w_bufs { b.free() }; env.scratch.free(); env.ctx.destroy() }
+        let row_bytes = 2048u64 * 2u64
+
+        // Test BOTH FP32 and FP16 SSM modes!
+        for mode in [GDN_SSM_MODE_FP32, GDN_SSM_MODE_FP16] {
+            // Prime 5 prefix tokens so conv_state & ssm_state are non-trivial!
+            let x_pfx = env.ctx.alloc_shared(5u64 * row_bytes)?
+            let y_tmp = env.ctx.alloc_shared(8u64 * row_bytes)?
+            let x_tree = env.ctx.alloc_shared(8u64 * row_bytes)?
+            let y_tree = env.ctx.alloc_shared(8u64 * row_bytes)?
+            let x_next = env.ctx.alloc_shared(2u64 * row_bytes)?
+            let y_next_got = env.ctx.alloc_shared(2u64 * row_bytes)?
+            let y_next_ref = env.ctx.alloc_shared(2u64 * row_bytes)?
+            defer {
+                x_pfx.free(); y_tmp.free(); x_tree.free(); y_tree.free()
+                x_next.free(); y_next_got.free(); y_next_ref.free()
+            }
+            gdn_fill_test_tokens(x_pfx, 5u64, 17u32 + mode)
+            gdn_fill_test_tokens(x_tree, 8u64, 103u32 + mode)
+            gdn_fill_test_tokens(x_next, 2u64, 311u32 + mode)
+
+            // Case A: B=2 RAGGED M=8 (5, 3) -> Lane 0 = Tree5-d1b [r, d1a, d2a, d3a, d1b], Lane 1 = Tree3-d1b [r, d1a, d1b]!
+            let l0 = spec_tree_lane_from_parents([0i32, 1i32, 2i32, 3i32, 4i32], [-1i8, 0i8, 1i8, 2i8, 0i8])?
+            let l1 = spec_tree_lane_from_parents([5i32, 6i32, 7i32], [-1i8, 0i8, 0i8])?
+            let st_got = gdn_new_test_batch(env.ctx, 2u64, mode, true)?
+            defer gdn_free_states(move st_got)
+            let cb0 = env.ctx.begin_batch()?
+            for bi in 0u64..2u64 {
+                gdn_run_decode_seq(mut cb0, env.ctx, mut env.scratch, env.lw, st_got[bi], x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+            }
+            let _ = cb0.commit_and_wait()?
+
+            // Execute B=2 Ragged Tree verify in ONE GPU dispatch!
+            let cb_tr = env.ctx.begin_batch()?
+            encode_gdn_verify_tree_batch(
+                mut cb_tr, env.ctx, mut env.scratch, env.lw,
+                [GdnStateView.from_state(st_got[0u64]), GdnStateView.from_state(st_got[1u64])],
+                [0u32, 0u32], x_tree.as_ref(), y_tree.as_ref(),
+                [0u32, 5u32], [5u32, 3u32], [l0.parent_packed, l1.parent_packed],
+            )?
+            let _ = cb_tr.commit_and_wait()?
+            st_got[0u64].exchange_candidate(); st_got[1u64].exchange_candidate()
+            let got_all = gdn_read_u16(y_tree, 8u64 * 2048u64)?
+
+            // Verify EVERY SINGLE BRANCH against M=8 padded linear verify (same skinny8 QLinear -> MUST BE 0-ULP!)
+            // Branches: Lane0 main [0,1,2,3], Lane0 alt [0,4], Lane1 main [5,6], Lane1 alt [5,7]
+            let x_pad = env.ctx.alloc_shared(8u64 * row_bytes)?
+            defer x_pad.free()
+            let x_src = gdn_read_u16(x_tree, 8u64 * 2048u64)?
+            let branches: [(Vec<u64>, u64); 4] = [
+                ([0u64, 1u64, 2u64, 3u64], 0u64),
+                ([0u64, 4u64], 0u64),
+                ([5u64, 6u64], 1u64),
+                ([5u64, 7u64], 1u64),
+            ]
+            for (path, _lane_i) in branches {
+                let st_ref = gdn_new_test_state(env.ctx, mode, true)?
+                defer st_ref.free()
+                for pi in 0u64..8u64 {
+                    let row = if pi < path.len() { path[pi] } else { 0u64 }
+                    x_pad.write_u16_slice(pi * row_bytes, x_src.view_of()[(row * 2048u64)..((row + 1u64) * 2048u64)])?
+                }
+                let cb_r = env.ctx.begin_batch()?
+                gdn_run_decode_seq(mut cb_r, env.ctx, mut env.scratch, env.lw, st_ref, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+                encode_gdn_verify_batch_with_replay(mut cb_r, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st_ref)], [0u32], x_pad.as_ref(), y_tmp.as_ref(), 8u32, false, false)?
+                let _ = cb_r.commit_and_wait()?
+                let ref_vals = gdn_read_u16(y_tmp, path.len() * 2048u64)?
+                for pi in 0u64..path.len() {
+                    let row = path[pi]
+                    for d in 0u64..2048u64 {
+                        assert got_all[row * 2048u64 + d] == ref_vals[pi * 2048u64 + d]
+                    }
+                }
+            }
+
+            // Now commit ALT BRANCHES on BOTH lanes: Lane 0 wins [0, 4] (d1b!), Lane 1 wins [0, 2] (d1b!)
+            // Then run next decode token via fused rep_map replay and verify 0-ULP parity vs M=8 linear commit_spec(2)!
+            st_got[0u64].commit_spec_path([0u32, 4u32], 5u32)?
+            st_got[1u64].commit_spec_path([0u32, 2u32], 3u32)?
+            assert st_got[0u64].pending_replay_keep == 2u32 && st_got[0u64].pending_replay_map != 0u32
+            assert st_got[1u64].pending_replay_keep == 2u32 && st_got[1u64].pending_replay_map != 0u32
+            let cb_n = env.ctx.begin_batch()?
+            cb_n.independent_rows = true
+            encode_gdn_decode_batch_with_replay(
+                mut cb_n, env.ctx, mut env.scratch, env.lw,
+                [GdnStateView.from_state(st_got[0u64]), GdnStateView.from_state(st_got[1u64])],
+                [st_got[0u64].pending_replay_keep, st_got[1u64].pending_replay_keep],
+                x_next.as_ref(), y_next_got.as_ref(), true,
+            )?
+            let _ = cb_n.commit_and_wait()?
+            let got_next = gdn_read_u16(y_next_got, 2u64 * 2048u64)?
+
+            // Linear reference for Lane 0 ([pfx, row0, row4] via M=8 linear + commit_spec(2) + x_next[0]) & Lane 1
+            let ref_paths: [(u64, u64, u64); 2] = [(0u64, 4u64, 0u64), (5u64, 7u64, 1u64)]
+            for (r0, r1, ln) in ref_paths {
+                let st_r = gdn_new_test_state(env.ctx, mode, true)?
+                defer st_r.free()
+                x_pad.write_u16_slice(0u64, x_src.view_of()[(r0 * 2048u64)..((r0 + 1u64) * 2048u64)])?
+                x_pad.write_u16_slice(row_bytes, x_src.view_of()[(r1 * 2048u64)..((r1 + 1u64) * 2048u64)])?
+                let cb_r = env.ctx.begin_batch()?
+                gdn_run_decode_seq(mut cb_r, env.ctx, mut env.scratch, env.lw, st_r, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+                encode_gdn_verify_batch_with_replay(mut cb_r, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st_r)], [0u32], x_pad.as_ref(), y_tmp.as_ref(), 8u32, true, true)?
+                let _ = cb_r.commit_and_wait()?
+                st_r.exchange_candidate()
+                st_r.commit_spec(2u32, 8u32)?
+                let cb_r2 = env.ctx.begin_batch()?
+                cb_r2.independent_rows = true
+                encode_gdn_decode_batch_with_replay(mut cb_r2, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st_r)], [st_r.pending_replay_keep],
+                    x_next.slice(ln * row_bytes, row_bytes), y_next_ref.slice(ln * row_bytes, row_bytes), true)?
+                let _ = cb_r2.commit_and_wait()?
+            }
+            let ref_next = gdn_read_u16(y_next_ref, 2u64 * 2048u64)?
+            assert got_next == ref_next
+
+            // Case B: General 8-node Sequoia tree with 3 branch points (DFS packed) -> 0-ULP vs M=8 linear!
+            let seq8 = spec_tree_pack_dfs([0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32], [-1i8, 0i8, 0i8, 1i8, 2i8, 1i8, 2i8, 3i8])?
+            let st8 = gdn_new_test_state(env.ctx, mode, true)?
+            defer st8.free()
+            let cb8 = env.ctx.begin_batch()?
+            gdn_run_decode_seq(mut cb8, env.ctx, mut env.scratch, env.lw, st8, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+            encode_gdn_verify_tree_batch(
+                mut cb8, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st8)], [0u32],
+                x_tree.as_ref(), y_tree.as_ref(), [0u32], [8u32], [seq8.parent_packed],
+            )?
+            let _ = cb8.commit_and_wait()?
+            let got8 = gdn_read_u16(y_tree, 8u64 * 2048u64)?
+            // Check every node 0..7 against its exact root->node path padded to M=8!
+            for leaf in 0u64..8u64 {
+                let chain: Vec<u64> = []
+                let cur = leaf.to_i64()
+                while cur >= 0i64 { chain.push(cur.to_u64()); cur = seq8.parents[cur.to_u64()].to_i64() }
+                let clen = chain.len()
+                for pi in 0u64..8u64 {
+                    let nd = if pi < clen { chain[clen - 1u64 - pi] } else { 0u64 }
+                    x_pad.write_u16_slice(pi * row_bytes, x_src.view_of()[(nd * 2048u64)..((nd + 1u64) * 2048u64)])?
+                }
+                let st_r = gdn_new_test_state(env.ctx, mode, true)?
+                defer st_r.free()
+                let cbr = env.ctx.begin_batch()?
+                gdn_run_decode_seq(mut cbr, env.ctx, mut env.scratch, env.lw, st_r, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+                encode_gdn_verify_batch_with_replay(mut cbr, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st_r)], [0u32], x_pad.as_ref(), y_tmp.as_ref(), 8u32, false, false)?
+                let _ = cbr.commit_and_wait()?
+                let ref_leaf = gdn_read_u16(y_tmp, clen * 2048u64)?
+                let base_r = (clen - 1u64) * 2048u64
+                for d in 0u64..2048u64 { assert got8[leaf * 2048u64 + d] == ref_leaf[base_r + d] }
+            }
+
+            // Case C: B=1 M=4 Tree4-d1b with independent_rows=true -> strict 0-ULP even vs pure L=1 sequential decode!
+            let t4 = spec_tree_lane_from_parents([0i32, 1i32, 2i32, 3i32], [-1i8, 0i8, 1i8, 0i8])?
+            let st4 = gdn_new_test_state(env.ctx, mode, true)?
+            defer st4.free()
+            let cb4 = env.ctx.begin_batch()?
+            gdn_run_decode_seq(mut cb4, env.ctx, mut env.scratch, env.lw, st4, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+            cb4.independent_rows = true
+            encode_gdn_verify_tree_batch(
+                mut cb4, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st4)], [0u32],
+                x_tree.slice(0u64, 4u64 * row_bytes), y_tree.slice(0u64, 4u64 * row_bytes), [0u32], [4u32], [t4.parent_packed],
+            )?
+            let _ = cb4.commit_and_wait()?
+            let got4 = gdn_read_u16(y_tree, 4u64 * 2048u64)?
+            let p4s: [Vec<u64>; 2] = [[0u64, 1u64, 2u64], [0u64, 3u64]]
+            for path in p4s {
+                let st_r = gdn_new_test_state(env.ctx, mode, false)?
+                defer st_r.free()
+                let cbr = env.ctx.begin_batch()?
+                gdn_run_decode_seq(mut cbr, env.ctx, mut env.scratch, env.lw, st_r, x_pfx, y_tmp, 0u64, 0u64, 5u64)?
+                for pi in 0u64..path.len() {
+                    let row = path[pi]
+                    encode_gdn_decode_batch(mut cbr, env.ctx, mut env.scratch, env.lw, [GdnStateView.from_state(st_r)],
+                        x_tree.slice(row * row_bytes, row_bytes), y_tmp.slice(pi * row_bytes, row_bytes))?
+                }
+                let _ = cbr.commit_and_wait()?
+                let rv = gdn_read_u16(y_tmp, path.len() * 2048u64)?
+                for pi in 0u64..path.len() {
+                    let row = path[pi]
+                    for d in 0u64..2048u64 { assert got4[row * 2048u64 + d] == rv[pi * 2048u64 + d] }
+                }
+            }
+        }
+    }
+}
+
+test "live metal GPU: 0-ULP QSA tree + ragged verify & alt-branch compact (Q8 + TQ4 + BF16)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let env = qt_env_new(32u64, 64u64)?
+        defer qt_env_free(move env)
+        let row_b = 256u64 * 2u64 // qt_env hidden_size = 256
+
+        // B=2 Ragged M=8 (5, 3): Lane 0 = Tree5-d1b [0,1,2,3,4] (p=[-1,0,1,2,0]), Lane 1 = Tree3-d1b [5,6,7] (p=[-1,0,0])
+        let l0 = spec_tree_lane_from_parents([0i32, 1i32, 2i32, 3i32, 4i32], [-1i8, 0i8, 1i8, 2i8, 0i8])?
+        let l1 = spec_tree_lane_from_parents([5i32, 6i32, 7i32], [-1i8, 0i8, 0i8])?
+        let x_pfx = env.ctx.alloc_shared(12u64 * row_b)?
+        let x_tree = env.ctx.alloc_shared(8u64 * row_b)?
+        let y_tree = env.ctx.alloc_shared(8u64 * row_b)?
+        let y_ref = env.ctx.alloc_shared(12u64 * row_b)?
+        let p_tree = env.ctx.alloc_shared(8u64 * 4u64)?
+        let p_ref = env.ctx.alloc_shared(12u64 * 4u64)?
+        let x_next = env.ctx.alloc_shared(2u64 * row_b)?
+        let y_next_got = env.ctx.alloc_shared(2u64 * row_b)?
+        let y_next_ref = env.ctx.alloc_shared(2u64 * row_b)?
+        defer {
+            x_pfx.free(); x_tree.free(); y_tree.free(); y_ref.free()
+            p_tree.free(); p_ref.free(); x_next.free(); y_next_got.free(); y_next_ref.free()
+        }
+        qt_fill_x(x_pfx, 12u64, 41u32)
+        qt_fill_x(x_tree, 8u64, 211u32)
+        qt_fill_x(x_next, 2u64, 509u32)
+
+        for mode in [KV_MODE_Q8, KV_MODE_TQ4, KV_MODE_BF16] {
+            let c0 = qt_cache(env.ctx, mode, true)?
+            let c1 = qt_cache(env.ctx, mode, true)?
+            let cs = [move c0, move c1]
+            defer { for c in move cs { c.free() } }
+            // Prime different prefix lengths on lane 0 (12) and lane 1 (9) -> tests unequal past_lens too!
+            qt_fill_pos(p_ref, 0i32, 12u64)
+            let cbp = env.ctx.begin_batch()?
+            encode_qsa_layer_single(mut cbp, env.ctx, mut env.scratch, env.w, mut cs[0u64], x_pfx.slice(0u64, 12u64 * row_b), p_ref.slice(0u64, 12u64 * 4u64), y_ref.slice(0u64, 12u64 * row_b), 12u32, env.cfg, .None)?
+            encode_qsa_layer_single(mut cbp, env.ctx, mut env.scratch, env.w, mut cs[1u64], x_pfx.slice(0u64, 9u64 * row_b), p_ref.slice(0u64, 9u64 * 4u64), y_ref.slice(0u64, 9u64 * row_b), 9u32, env.cfg, .None)?
+            let _ = cbp.commit_and_wait()?
+            let p0_start = cs[0u64].offset; let p1_start = cs[1u64].offset
+            assert p0_start == 12u32 && p1_start == 9u32
+
+            // Fill tree pos_ids: Lane 0 = [12, 13, 14, 15, 13], Lane 1 = [9, 10, 10]
+            let pos_v: [i32; 8] = [12i32, 13i32, 14i32, 15i32, 13i32, 9i32, 10i32, 10i32]
+            p_tree.write_i32_slice(0u64, pos_v)?
+            let cbt = env.ctx.begin_batch()?
+            encode_qsa_layer_tree_caches(
+                mut cbt, env.ctx, mut env.scratch, env.w, mut cs, x_tree.as_ref(), p_tree.as_ref(), y_tree.as_ref(),
+                [0u32, 5u32], [5u32, 3u32], [l0.tree_mask_packed, l1.tree_mask_packed], env.cfg,
+            )?
+            let _ = cbt.commit_and_wait()?
+            let got_all = qt_read_u16(y_tree, 0u64, 8u64 * 256u64)?
+
+            // Verify EVERY branch (main & alt!) against M=8 padded linear run (same skinny8 QLinear + split-K -> 0-ULP!)
+            let cases: [(u32, Vec<u64>); 4] = [
+                (12u32, [0u64, 1u64, 2u64, 3u64]),
+                (12u32, [0u64, 4u64]),
+                (9u32,  [5u64, 6u64]),
+                (9u32,  [5u64, 7u64]),
+            ]
+            let x_src = qt_read_u16(x_tree, 0u64, 8u64 * 256u64)?
+            for (plen, path) in cases {
+                let cr = qt_cache(env.ctx, mode, true)?
+                let crs = [move cr]
+                defer { for c in move crs { c.free() } }
+                let x_lin = env.ctx.alloc_shared(8u64 * row_b)?
+                defer x_lin.free()
+                for pi in 0u64..8u64 {
+                    let r = if pi < path.len() { path[pi] } else { 0u64 }
+                    x_lin.write_u16_slice(pi * row_b, x_src.view_of()[(r * 256u64)..((r + 1u64) * 256u64)])?
+                }
+                qt_fill_pos(p_ref, 0i32, plen.to_u64())
+                let cbr1 = env.ctx.begin_batch()?
+                encode_qsa_layer_single(mut cbr1, env.ctx, mut env.scratch, env.w, mut crs[0u64], x_pfx.slice(0u64, plen.to_u64() * row_b), p_ref.slice(0u64, plen.to_u64() * 4u64), y_ref.slice(0u64, plen.to_u64() * row_b), plen, env.cfg, .None)?
+                let _ = cbr1.commit_and_wait()?
+                qt_fill_pos(p_ref, plen.to_i32(), 8u64)
+                let cbr2 = env.ctx.begin_batch()?
+                // Use M=8 linear (mask 0) so exact same skinny8 QLinear + split-K as tree dispatch!
+                encode_qsa_layer_tree_caches(mut cbr2, env.ctx, mut env.scratch, env.w, mut crs, x_lin.as_ref(), p_ref.slice(0u64, 8u64 * 4u64), y_ref.slice(0u64, 8u64 * row_b), [0u32], [8u32], [0u64], env.cfg)?
+                let _ = cbr2.commit_and_wait()?
+                let ref_v = qt_read_u16(y_ref, 0u64, path.len() * 256u64)?
+                for pi in 0u64..path.len() {
+                    let r = path[pi]
+                    for d in 0u64..256u64 { assert got_all[r * 256u64 + d] == ref_v[pi * 256u64 + d] }
+                }
+            }
+
+            // Now compact ALT BRANCHES on BOTH lanes: Lane 0 wins [0, 4], Lane 1 wins [0, 2]!
+            cs[0u64].compact_spec_path(p0_start, [0u32, 4u32])?
+            cs[1u64].compact_spec_path(p1_start, [0u32, 2u32])?
+            assert cs[0u64].offset == 14u32 && cs[1u64].offset == 11u32
+            // Decode 1 next token on each lane and assert 0-ULP match vs fresh M=8 padded linear [pfx, r0, alt] + rollback + next!
+            p_tree.write_i32_slice(0u64, [14i32, 11i32])?
+            let cbn = env.ctx.begin_batch()?
+            encode_qsa_layer_single(mut cbn, env.ctx, mut env.scratch, env.w, mut cs[0u64], x_next.slice(0u64, row_b), p_tree.slice(0u64, 4u64), y_next_got.slice(0u64, row_b), 1u32, env.cfg, .None)?
+            encode_qsa_layer_single(mut cbn, env.ctx, mut env.scratch, env.w, mut cs[1u64], x_next.slice(row_b, row_b), p_tree.slice(4u64, 4u64), y_next_got.slice(row_b, row_b), 1u32, env.cfg, .None)?
+            let _ = cbn.commit_and_wait()?
+            let got_n = qt_read_u16(y_next_got, 0u64, 2u64 * 256u64)?
+
+            let alt_chk: [(u32, u64, u64, u64); 2] = [(12u32, 0u64, 4u64, 0u64), (9u32, 5u64, 7u64, 1u64)]
+            for (plen, r0, r1, ln) in alt_chk {
+                let cr = qt_cache(env.ctx, mode, true)?; defer cr.free()
+                let x_lin = env.ctx.alloc_shared(8u64 * row_b)?; defer x_lin.free()
+                x_lin.write_u16_slice(0u64, x_src.view_of()[(r0 * 256u64)..((r0 + 1u64) * 256u64)])?
+                x_lin.write_u16_slice(row_b, x_src.view_of()[(r1 * 256u64)..((r1 + 1u64) * 256u64)])?
+                for k in 2u64..8u64 { x_lin.write_u16_slice(k * row_b, x_src.view_of()[0u64..256u64])? }
+                qt_fill_pos(p_ref, 0i32, plen.to_u64())
+                let c1 = env.ctx.begin_batch()?
+                encode_qsa_layer_single(mut c1, env.ctx, mut env.scratch, env.w, mut cr, x_pfx.slice(0u64, plen.to_u64() * row_b), p_ref.slice(0u64, plen.to_u64() * 4u64), y_ref.slice(0u64, plen.to_u64() * row_b), plen, env.cfg, .None)?
+                let _ = c1.commit_and_wait()?
+                qt_fill_pos(p_ref, plen.to_i32(), 8u64)
+                let c2 = env.ctx.begin_batch()?
+                encode_qsa_layer_single(mut c2, env.ctx, mut env.scratch, env.w, mut cr, x_lin.as_ref(), p_ref.slice(0u64, 8u64 * 4u64), y_ref.slice(0u64, 8u64 * row_b), 8u32, env.cfg, .None)?
+                let _ = c2.commit_and_wait()?
+                let _ = cr.trim(6u32)?
+                qt_fill_pos(p_ref, (plen + 2u32).to_i32(), 1u64)
+                let c3 = env.ctx.begin_batch()?
+                encode_qsa_layer_single(mut c3, env.ctx, mut env.scratch, env.w, mut cr, x_next.slice(ln * row_b, row_b), p_ref.slice(0u64, 4u64), y_next_ref.slice(ln * row_b, row_b), 1u32, env.cfg, .None)?
+                let _ = c3.commit_and_wait()?
+            }
+            let ref_n = qt_read_u16(y_next_ref, 0u64, 2u64 * 256u64)?
+            assert got_n == ref_n
+        }
+    }
+}
+
+test "live metal GPU: 0-ULP PLE depthwise conv1d tree + ragged verify & alt-branch commit" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "embed_ple_mtp.metal"], [qlinear_kernel_names(), embed_ple_mtp_kernel_names()])?
+
+        let d = 128u32; let sw = 512u32; let sw_u64 = sw.to_u64(); let d_u64 = d.to_u64()
+        let kw = (d / 4u32).to_u64(); let kg = (d / 64u32).to_u64()
+        let kpw = ctx.alloc_shared(sw_u64 * kw * 4u64)?; let kps = ctx.alloc_shared(sw_u64 * kg * 2u64)?; let kpb = ctx.alloc_shared(sw_u64 * kg * 2u64)?
+        let vpw = ctx.alloc_shared(d_u64 * kw * 4u64)?; let vps = ctx.alloc_shared(d_u64 * kg * 2u64)?; let vpb = ctx.alloc_shared(d_u64 * kg * 2u64)?
+        let nq = ctx.alloc_shared(sw_u64 * 2u64)?; let nk = ctx.alloc_shared(sw_u64 * 2u64)?; let nc = ctx.alloc_shared(sw_u64 * 2u64)?
+        let cw = ctx.alloc_shared(sw_u64 * 4u64 * 2u64)?
+        defer { kpw.free(); kps.free(); kpb.free(); vpw.free(); vps.free(); vpb.free(); nq.free(); nk.free(); nc.free(); cw.free() }
+        let st = 0x55AA_1234_9876_CAFEu64
+        for r in 0u64..sw_u64 {
+            let rw = Vec.with_capacity<i32>(kw); for _ in 0u64..kw { rw.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
+            let rs = Vec.with_capacity<u16>(kg); let rb = Vec.with_capacity<u16>(kg)
+            for _ in 0u64..kg {
+                let v = epm_test_lcg(mut st)
+                rs.push(f32_to_bf16_rne((((v >> 40u64) & 31u64).to_f32() + 1.0f32) * 0.0002f32))
+                rb.push(f32_to_bf16_rne((((v >> 32u64) & 31u64).to_f32() - 16.0f32) * 0.002f32))
+            }
+            kpw.write_i32_slice(r * kw * 4u64, rw.view_of())?; kps.write_u16_slice(r * kg * 2u64, rs.view_of())?; kpb.write_u16_slice(r * kg * 2u64, rb.view_of())?
+            if r < d_u64 { vpw.write_i32_slice(r * kw * 4u64, rw.view_of())?; vps.write_u16_slice(r * kg * 2u64, rs.view_of())?; vpb.write_u16_slice(r * kg * 2u64, rb.view_of())? }
+        }
+        let n_h = Vec.with_capacity<u16>(sw_u64)
+        for _ in 0u64..sw_u64 { n_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.01f32)) }
+        nq.write_u16_slice(0u64, n_h.view_of())?; nk.write_u16_slice(0u64, n_h.view_of())?; nc.write_u16_slice(0u64, n_h.view_of())?
+        let cw_h = Vec.with_capacity<u16>(sw_u64 * 4u64)
+        for _ in 0u64..(sw_u64 * 4u64) { cw_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.02f32)) }
+        cw.write_u16_slice(0u64, cw_h.view_of())?
+
+        let ple_w = PleLayerWeights {
+            key_proj: QLinearWeights { w: kpw.as_ref(), s: kps.as_ref(), b: kpb.as_ref(), n: sw, k: d, bits: 8u32, gs: 64u32 },
+            value_proj: QLinearWeights { w: vpw.as_ref(), s: vps.as_ref(), b: vpb.as_ref(), n: d, k: d, bits: 8u32, gs: 64u32 },
+            norm_key: nk.as_ref(), norm_query: nq.as_ref(), norm_conv: nc.as_ref(), conv1d_w: cw.as_ref(),
+        }
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8u64 * 1024u64 * 1024u64)?; defer scratch.free()
+
+        // Ragged B=2 M=8 (5, 3): Lane 0 = Tree5-d1b [0..4], Lane 1 = Tree3-d1b [5..7]
+        let l0 = spec_tree_lane_from_parents([10i32, 20i32, 30i32, 40i32, 21i32], [-1i8, 0i8, 1i8, 2i8, 0i8])?
+        let l1 = spec_tree_lane_from_parents([50i32, 60i32, 61i32], [-1i8, 0i8, 0i8])?
+        let h_init = Vec.with_capacity<u16>(8u64 * sw_u64)
+        for _ in 0u64..(8u64 * sw_u64) { h_init.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 127u64).to_f32() - 64.0f32) * 0.015f32)) }
+        let e_init = Vec.with_capacity<u16>(8u64 * d_u64)
+        for _ in 0u64..(8u64 * d_u64) { e_init.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 127u64).to_f32() - 64.0f32) * 0.015f32)) }
+        let seed_c0 = Vec.with_capacity<u16>(9u64 * sw_u64)
+        for _ in 0u64..(9u64 * sw_u64) { seed_c0.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.02f32)) }
+        let seed_c1 = Vec.with_capacity<u16>(9u64 * sw_u64)
+        for _ in 0u64..(9u64 * sw_u64) { seed_c1.push(f32_to_bf16_rne((((epm_test_lcg(mut st) >> 40u64) & 63u64).to_f32() - 32.0f32) * 0.02f32)) }
+
+        let h_got = ctx.alloc_shared(8u64 * sw_u64 * 2u64)?; let emb = ctx.alloc_shared(8u64 * d_u64 * 2u64)?
+        defer { h_got.free(); emb.free() }
+        h_got.write_u16_slice(0u64, h_init.view_of())?; emb.write_u16_slice(0u64, e_init.view_of())?
+
+        let pc0 = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?; pc0.conv_cache.write_u16_slice(0u64, seed_c0.view_of())?; pc0.has_conv_state = true; pc0.snapshot_for_spec(ctx)?; pc0.record_spec_tokens([10i64, 20i64, 30i64, 40i64, 21i64])
+        let pc1 = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?; pc1.conv_cache.write_u16_slice(0u64, seed_c1.view_of())?; pc1.has_conv_state = true; pc1.snapshot_for_spec(ctx)?; pc1.record_spec_tokens([50i64, 60i64, 61i64])
+        let pcs = [move pc0, move pc1]
+        defer { for p in move pcs { p.free() } }
+
+        let cbt = ctx.begin_batch()?
+        encode_ple_layer_tree_batched(
+            mut cbt, ctx, mut scratch, ple_w, mut pcs, h_got.as_ref(), emb.as_ref(),
+            [0u32, 5u32], [5u32, 3u32], [l0.parent_packed, l1.parent_packed], false, 1e-6f32, true,
+        )?
+        let _ = cbt.commit_and_wait()?
+        let got_h = Vec.filled<u16>(8u64 * sw_u64, 0u16); h_got.read_u16_slice(0u64, mut got_h)?
+
+        // Verify ALL 4 branches bit-exact (0-ULP) vs M=8 padded linear encode_ple_layer_ex (same skinny8 QLinear!)
+        let p_cases: [(u64, Vec<u64>); 4] = [
+            (0u64, [0u64, 1u64, 2u64, 3u64]),
+            (0u64, [0u64, 4u64]),
+            (1u64, [5u64, 6u64]),
+            (1u64, [5u64, 7u64]),
+        ]
+        for (ln, path) in p_cases {
+            let hr = ctx.alloc_shared(8u64 * sw_u64 * 2u64)?; let er = ctx.alloc_shared(8u64 * d_u64 * 2u64)?
+            let pr = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
+            defer { hr.free(); er.free(); pr.free() }
+            pr.conv_cache.write_u16_slice(0u64, if ln == 0u64 { seed_c0.view_of() } else { seed_c1.view_of() })?; pr.has_conv_state = true
+            for pi in 0u64..8u64 {
+                let r = if pi < path.len() { path[pi] } else { 0u64 }
+                hr.write_u16_slice(pi * sw_u64 * 2u64, h_init.view_of()[(r * sw_u64)..((r + 1u64) * sw_u64)])?
+                er.write_u16_slice(pi * d_u64 * 2u64, e_init.view_of()[(r * d_u64)..((r + 1u64) * d_u64)])?
+            }
+            let cbr = ctx.begin_batch()?
+            encode_ple_layer_ex(mut cbr, ctx, mut scratch, ple_w, mut pr, hr.as_ref(), er.as_ref(), 1u32, 8u32, false, 1e-6f32, false)?
+            let _ = cbr.commit_and_wait()?
+            let rv = Vec.filled<u16>(path.len() * sw_u64, 0u16); hr.read_u16_slice(0u64, mut rv)?
+            for pi in 0u64..path.len() {
+                let r = path[pi]
+                for c in 0u64..sw_u64 { assert got_h[r * sw_u64 + c] == rv[pi * sw_u64 + c] }
+            }
+        }
+
+        // Commit alt branches ([0, 4] on Lane 0, [0, 2] on Lane 1) -> verify tok_hist AND next-token 0-ULP!
+        pcs[0u64].commit_spec_path([0u32, 4u32], 5u32)?
+        pcs[1u64].commit_spec_path([0u32, 2u32], 3u32)?
+        assert pcs[0u64].tok_hist[0u64] == 10i64 && pcs[0u64].tok_hist[1u64] == 21i64
+        assert pcs[1u64].tok_hist[0u64] == 50i64 && pcs[1u64].tok_hist[1u64] == 61i64
+
+        let hn_got = ctx.alloc_shared(sw_u64 * 2u64)?; let hn_ref = ctx.alloc_shared(sw_u64 * 2u64)?
+        let en = ctx.alloc_shared(d_u64 * 2u64)?
+        let pr_alt = PleConvCache.new(ctx, 9u32, sw, 248_044i64)?
+        defer { hn_got.free(); hn_ref.free(); en.free(); pr_alt.free() }
+        pr_alt.conv_cache.write_u16_slice(0u64, seed_c0.view_of())?; pr_alt.has_conv_state = true; pr_alt.snapshot_for_spec(ctx)?
+        let h8 = ctx.alloc_shared(8u64 * sw_u64 * 2u64)?; let e8 = ctx.alloc_shared(8u64 * d_u64 * 2u64)?
+        defer { h8.free(); e8.free() }
+        h8.write_u16_slice(0u64, h_init.view_of()[0u64..sw_u64])?; h8.write_u16_slice(sw_u64 * 2u64, h_init.view_of()[(4u64 * sw_u64)..(5u64 * sw_u64)])?
+        e8.write_u16_slice(0u64, e_init.view_of()[0u64..d_u64])?; e8.write_u16_slice(d_u64 * 2u64, e_init.view_of()[(4u64 * d_u64)..(5u64 * d_u64)])?
+        for k in 2u64..8u64 {
+            h8.write_u16_slice(k * sw_u64 * 2u64, h_init.view_of()[0u64..sw_u64])?
+            e8.write_u16_slice(k * d_u64 * 2u64, e_init.view_of()[0u64..d_u64])?
+        }
+        let cba = ctx.begin_batch()?
+        encode_ple_layer_ex(mut cba, ctx, mut scratch, ple_w, mut pr_alt, h8.as_ref(), e8.as_ref(), 1u32, 8u32, false, 1e-6f32, true)?
+        let _ = cba.commit_and_wait()?
+        pr_alt.commit_spec(2u32, 8u32)?
+        hn_got.write_u16_slice(0u64, h_init.view_of()[(2u64 * sw_u64)..(3u64 * sw_u64)])?
+        hn_ref.write_u16_slice(0u64, h_init.view_of()[(2u64 * sw_u64)..(3u64 * sw_u64)])?
+        en.write_u16_slice(0u64, e_init.view_of()[(2u64 * d_u64)..(3u64 * d_u64)])?
+        let cbn = ctx.begin_batch()?
+        encode_ple_layer_ex(mut cbn, ctx, mut scratch, ple_w, mut pcs[0u64], hn_got.as_ref(), en.as_ref(), 1u32, 1u32, false, 1e-6f32, false)?
+        encode_ple_layer_ex(mut cbn, ctx, mut scratch, ple_w, mut pr_alt, hn_ref.as_ref(), en.as_ref(), 1u32, 1u32, false, 1e-6f32, false)?
+        let _ = cbn.commit_and_wait()?
+        let vg = Vec.filled<u16>(sw_u64, 0u16); let vr = Vec.filled<u16>(sw_u64, 0u16)
+        hn_got.read_u16_slice(0u64, mut vg)?; hn_ref.read_u16_slice(0u64, mut vr)?
+        assert vg == vr
+    }
+}
