@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Blood v0.0.25 migration linter and safe deterministic auto-rewriter.
+"""Blood v0.0.26 migration linter and safe deterministic auto-rewriter.
 
 Combines three verification engines:
-  1. Toolchain `blood lint --json` (handles both v0.0.25 schema_version=1 findings
-     and stage="check" compiler diagnostics such as v0.0.24/v0.0.25 `view_escapes`).
+  1. Toolchain `blood lint --json` (handles both v0.0.26 schema_version=1 findings
+     and stage="check" compiler diagnostics such as `view_escapes` and `#8925` `undeclared_dep`).
   2. Toolchain `blood rewrite` dry-run passes (`namespace-semicolon`,
      `explicit-visibility`, `bare-match-variant`, `callable-type`,
-     `attribute-syntax`, optional `--pass leading-dot`, and `--to 0.0.24`).
-  3. Fast, comment/string-aware custom Blood v0.0.25 AST/lexical rules with
+     `attribute-syntax`, `drop-batches`, optional `--pass leading-dot`).
+  3. Fast, comment/string-aware custom Blood v0.0.25/v0.0.26 AST/lexical rules with
      zero-false-positive safe `--fix` auto-rewrites and `--dry-run` diffs.
 
 Usage:
@@ -34,7 +34,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 
 SCHEMA_VERSION = 1
-TARGET_TOOLCHAIN = "0.0.25"
+TARGET_TOOLCHAIN = "0.0.26"
 
 SEVERITY_RANK = {
     "error": 4,
@@ -50,6 +50,7 @@ FAST_REWRITE_PASSES = (
     "bare-match-variant",
     "callable-type",
     "attribute-syntax",
+    "drop-batches",
 )
 
 # Stdlib/core functions whose `[u8]` parameter auto-borrows `str` directly.
@@ -84,6 +85,16 @@ REMOVED_V024_SYMBOLS = (
     (r"\botel\.(?:TraceId|SpanId|SpanContext|TraceFlags|TRACEPARENT_LEN|format_traceparent|parse_traceparent)\b", "migrated in v0.0.24 to std.log.{TraceId,SpanId,SpanContext} / otel.TraceContext"),
     (r"\bvt\.KITTY_(?:PLACEHOLDER|DIACRITIC_COUNT)\b", "moved in v0.0.24 to ui.tokens.*"),
     (r"\bimage\.png\.(?:GEN_LIT_SIZE|GEN_LIT_CAP|build_gen_lit|build_gen_soa13_pair|try_fast_inflate|try_fast_zlib_inflate)\b", "removed in v0.0.24; use image.png.inflate_rows"),
+)
+
+# Removed or renamed symbols from the v0.0.26 migration manifest (`to-0.0.26.blood`).
+REMOVED_V026_SYMBOLS = (
+    (r"\bstd\.bytes\.Writer\b", "std.bytes.Writer removed in v0.0.26 (#8654); use Vec<u8> directly (push_byte/push_str/push_u64/into_str_lossy)"),
+    (r"\bstd\.sys\.FileAdvice\b", "unified in v0.0.26 into std.sys.AccessAdvice"),
+    (r"\bstd\.MmapAdvice\b", "unified in v0.0.26 into std.sys.AccessAdvice"),
+    (r"\bstd\.compress\.gzip\.Bits\b", "moved in v0.0.26 to std.compress.deflate.Bits"),
+    (r"\bpush_subtree_cv\b", "Blake3.push_subtree_cv removed in v0.0.26"),
+    (r"\bpal_watch_linux_add_watch_batch\b", "removed in v0.0.26"),
 )
 
 
@@ -301,6 +312,11 @@ RE_TOP_LEVEL_BARE = re.compile(
     r"(?:linear[ \t]+)?(fn|const|struct|enum|type|trait|service|layer)[ \t]+([A-Za-z_][A-Za-z0-9_.]*)"
 )
 RE_LOOP_HEADER = re.compile(r"\b(?:for\b[^{;\n]*|while\b[^{;\n]*|loop)\s*\{")
+RE_V026_VARIANT_OR_STRUCT_OPEN = re.compile(
+    r"(?:(?<![A-Za-z0-9_])\.[A-Z][A-Za-z0-9_]*|\b[A-Z][A-Za-z0-9_]*)\s*\{"
+)
+RE_V026_CONST_SHORTHAND_ITEM = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+RE_V026_UTF8_LOSSY_VIEW = re.compile(r"\bstd\.text\.from_utf8_lossy\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\.view_of\s*\(\s*\)\s*\)")
 
 
 def parse_semver(v: str) -> Tuple[int, int, int]:
@@ -839,6 +855,79 @@ def analyze_blood_file(
             )
             edits.append(TextEdit(m.start(), m.end(), variant, "v025_bare_match_variant"))
 
+    # 14. Removed/renamed v0.0.26 APIs (`std.bytes.Writer`, `FileAdvice`/`MmapAdvice`, etc.)
+    if "v026_legacy_v026_apis" in enabled:
+        for pat, desc in REMOVED_V026_SYMBOLS:
+            for m in re.finditer(pat, masked):
+                line, col = offset_to_line_col(src, m.start())
+                findings.append(
+                    Finding(
+                        rule="v026_legacy_v026_apis",
+                        severity="error",
+                        source="custom",
+                        file=rel,
+                        line=line,
+                        col=col,
+                        message=f"removed/renamed v0.0.26 API `{src[m.start():m.end()]}`: {desc}",
+                        suggestion=desc,
+                        fixable=False,
+                    )
+                )
+
+    # 15. Silent v0.0.26 `#7118` pattern trap: `{ CONST }` always binds a local, never matches a const
+    if "v026_shorthand_const_pattern" in enabled:
+        for m in RE_V026_VARIANT_OR_STRUCT_OPEN.finditer(masked):
+            brace_open = m.end() - 1
+            brace_close = find_matching_brace(masked, brace_open)
+            if brace_close == -1 or brace_close - brace_open > 240:
+                continue
+            if not is_pattern_context_for_bare_variant(masked, m.start(), brace_close + 1):
+                head_ctx = masked[max(0, m.start() - 40):m.start()]
+                if not re.search(r"\b(?:let|catch)\s+(?:move\s+)?$", head_ctx):
+                    continue
+            inner = masked[brace_open + 1:brace_close]
+            if any(tok in inner for tok in (";", "+", "-", "*", "/", "(", ")", "[", "]")):
+                continue
+            cursor = brace_open + 1
+            for part in inner.split(","):
+                stripped = part.strip()
+                if RE_V026_CONST_SHORTHAND_ITEM.match(stripped):
+                    off = cursor + part.find(stripped)
+                    line, col = offset_to_line_col(src, off)
+                    findings.append(
+                        Finding(
+                            rule="v026_shorthand_const_pattern",
+                            severity="warning",
+                            source="custom",
+                            file=rel,
+                            line=line,
+                            col=col,
+                            message=f"v0.0.26 `#7118`: shorthand `{{ {stripped} }}` binds a new local `{stripped}` instead of matching a constant",
+                            suggestion=f"write `{{ {stripped}: {stripped} }}` to match the constant value, or rename the local binding",
+                            fixable=False,
+                        )
+                    )
+                cursor += len(part) + 1
+
+    # 16. `std.text.from_utf8_lossy(buf.view_of())` -> check if owned `Vec<u8>.into_str_lossy()` avoids a copy
+    if "v026_copying_utf8_lossy_bytes" in enabled:
+        for m in RE_V026_UTF8_LOSSY_VIEW.finditer(masked):
+            line, col = offset_to_line_col(src, m.start())
+            var = m.group(1)
+            findings.append(
+                Finding(
+                    rule="v026_copying_utf8_lossy_bytes",
+                    severity="perf",
+                    source="custom",
+                    file=rel,
+                    line=line,
+                    col=col,
+                    message=f"`std.text.from_utf8_lossy({var}.view_of())` copies bytes; v0.0.26 `Vec<u8>.into_str_lossy()` is zero-copy on valid UTF-8",
+                    suggestion=f"if `{var}` is an owned `Vec<u8>` (or `std.mem.take(mut {var})`), call `.into_str_lossy()` directly",
+                    fixable=False,
+                )
+            )
+
     return findings, edits
 
 
@@ -890,8 +979,11 @@ def run_blood_lint(
     toolchain: str,
     db_dir: Optional[str],
     slot: Optional[str],
+    offline: bool = False,
 ) -> Tuple[List[Finding], Dict[str, object]]:
     cmd = [blood_bin, "lint", "--json"]
+    if offline:
+        cmd.append("--offline")
     if db_dir:
         cmd.extend(["--db", db_dir])
     if slot:
@@ -984,6 +1076,7 @@ def run_blood_rewrite_dry_run(
     passes: Sequence[str],
     db_dir: Optional[str],
     slot: Optional[str],
+    offline: bool = False,
 ) -> Tuple[List[Finding], Dict[str, object]]:
     findings: List[Finding] = []
     meta: Dict[str, object] = {}
@@ -991,6 +1084,8 @@ def run_blood_rewrite_dry_run(
 
     for p in passes:
         cmd = [blood_bin, "rewrite", "--pass", p, "--allow-dirty", "--json"]
+        if offline:
+            cmd.append("--offline")
         if db_dir:
             cmd.extend(["--db", db_dir])
         if slot:
@@ -1050,6 +1145,9 @@ ALL_CUSTOM_RULES = {
     "v025_str_byte_in_loop",
     "v025_bare_top_level_vis",
     "v025_bare_match_variant",
+    "v026_legacy_v026_apis",
+    "v026_shorthand_const_pattern",
+    "v026_copying_utf8_lossy_bytes",
 }
 
 
@@ -1066,7 +1164,7 @@ def discover_blood_files(repo_root: Path) -> List[Path]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Blood v0.0.25 migration linter and safe deterministic auto-rewriter."
+        description="Blood v0.0.26 migration linter and safe deterministic auto-rewriter."
     )
     ap.add_argument("repo_root", nargs="?", default=".", help="Workspace root directory (default: .)")
     mode = ap.add_mutually_exclusive_group()
@@ -1075,6 +1173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="With --fix, print unified diffs without modifying files")
     ap.add_argument("--json", action="store_true", help="Emit structured JSON report")
     ap.add_argument("--skip-blood", action="store_true", help="Skip invoking `blood lint`/`blood rewrite` (fast static check only)")
+    ap.add_argument("--offline", action="store_true", help="Pass `--offline` to v0.0.26 `blood lint`/`blood rewrite` commands")
     ap.add_argument("--with-leading-dot", action="store_true", help="Also run slow type-checked `blood rewrite --pass leading-dot`")
     ap.add_argument("--with-blood-fix", action="store_true", help="With --fix, also run `blood lint --fix` and safe `blood rewrite --apply` passes")
     ap.add_argument("--toolchain", default="local", help="BLOOD_TOOLCHAIN value (default: local)")
@@ -1188,11 +1287,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if (repo_root / "crates").is_dir():
                         shutil.copytree(repo_root / "crates", ws_copy / "crates")
                     iso_db = str(td_path / "db")
-                    blood_findings, blood_meta = run_blood_lint(ws_copy, blood_bin, args.toolchain, iso_db, None)
-                    rewrite_findings, rewrite_meta = run_blood_rewrite_dry_run(ws_copy, blood_bin, args.toolchain, passes, iso_db, None)
+                    blood_findings, blood_meta = run_blood_lint(ws_copy, blood_bin, args.toolchain, iso_db, None, args.offline)
+                    rewrite_findings, rewrite_meta = run_blood_rewrite_dry_run(ws_copy, blood_bin, args.toolchain, passes, iso_db, None, args.offline)
             else:
-                blood_findings, blood_meta = run_blood_lint(repo_root, blood_bin, args.toolchain, args.db, args.slot)
-                rewrite_findings, rewrite_meta = run_blood_rewrite_dry_run(repo_root, blood_bin, args.toolchain, passes, args.db, args.slot)
+                blood_findings, blood_meta = run_blood_lint(repo_root, blood_bin, args.toolchain, args.db, args.slot, args.offline)
+                rewrite_findings, rewrite_meta = run_blood_rewrite_dry_run(repo_root, blood_bin, args.toolchain, passes, args.db, args.slot, args.offline)
 
     all_findings = [
         f for f in (custom_findings + blood_findings + rewrite_findings)

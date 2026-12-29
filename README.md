@@ -1,8 +1,8 @@
 # qwen4-blood-ring
 
-Pure-Blood (`v0.0.25`) + native Metal 4.0 (macOS 26+) + optional Apple Neural Engine (ANE) distributed inference server for **Qwen4-35B-A3B** (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) across four wired Apple Silicon Macs (two 16 GB and two 8 GB fanless M1 MacBook Airs connected over 2.5 GbE and `2 x 2` 40 Gb/s USB4).
+Pure-Blood (`v0.0.26`) + native Metal 4.0 (macOS 26+) + optional Apple Neural Engine (ANE) distributed inference server for **Qwen4-35B-A3B** (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) across four wired Apple Silicon Macs (two 16 GB and two 8 GB fanless M1 MacBook Airs connected over 2.5 GbE and `2 x 2` 40 Gb/s USB4).
 
-The serving runtime in [crates/](crates/) and [shaders/](shaders/) spans `~72.6k` lines of Blood and Metal Shading Language with no Python, MLX, C, or Objective-C in the serving path. Small Python helper scripts under [scripts/](scripts/) handle offline weight extraction, DFlash 2 quantization, and Blood `v0.0.25` linting.
+The serving runtime in [crates/](crates/) and [shaders/](shaders/) spans `~49.6k` lines of Blood and Metal Shading Language with no Python, MLX, C, or Objective-C in the serving path. Small Python helper scripts under [scripts/](scripts/) handle offline weight extraction, DFlash 2 quantization, and Blood `v0.0.26` linting.
 
 ## Topologies
 
