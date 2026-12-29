@@ -1370,7 +1370,7 @@ kernel void dflash2_mtp_union_q6_stage2(
     }
 }
 
-// Fused 1-Pass Zero-Logits-Buffer MSB-4 PACKED_V2 Top-16 + Z Stage 1 (M = 1..2, K = 2048).
+// Fused 1-Pass Zero-Logits-Buffer MSB-4 PACKED_V2 Top-16 + Z Stage 1 (M = 1, 2, 4, K = 2048).
 template <uint M>
 kernel void dflash2_mtp_union_stage1_msb4_h16(
     const device bfloat* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
@@ -1487,6 +1487,8 @@ kernel void dflash2_mtp_union_stage1_msb4_h16(
 template [[host_name("dflash2_mtp_union_stage1_msb4_h16_m1")]] kernel void dflash2_mtp_union_stage1_msb4_h16<1u>(
     const device bfloat*, const device uint32_t*, device float*, device int*, device float*, constant Df2Top16Params&, uint3, uint, uint);
 template [[host_name("dflash2_mtp_union_stage1_msb4_h16_m2")]] kernel void dflash2_mtp_union_stage1_msb4_h16<2u>(
+    const device bfloat*, const device uint32_t*, device float*, device int*, device float*, constant Df2Top16Params&, uint3, uint, uint);
+template [[host_name("dflash2_mtp_union_stage1_msb4_h16_m4")]] kernel void dflash2_mtp_union_stage1_msb4_h16<4u>(
     const device bfloat*, const device uint32_t*, device float*, device int*, device float*, constant Df2Top16Params&, uint3, uint, uint);
 
 // ============================================================================
