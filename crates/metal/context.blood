@@ -225,16 +225,62 @@ pub fn MetalContext.end_residency(ctx: MetalContext) needs { MetalSys } {
 pub fn MetalContext.residency_count(ctx: MetalContext) -> u64 needs { MetalSys } {
     if ctx.residency_set.is_null() { return 0u64 }
     let tot = MetalSys.residency_allocation_count(ctx.residency_set)
-    let slots = mtl4_slot_count(ctx.mtl4_state)
-    if tot > slots { tot - slots } else { 0u64 }
+    let internal = mtl4_internal_residency_count(ctx.mtl4_state)
+    if tot > internal { tot - internal } else { 0u64 }
 }
 
 pub fn MetalContext.residency_allocated_size(ctx: MetalContext) -> u64 needs { MetalSys } {
     if ctx.residency_set.is_null() { 0u64 } else { MetalSys.residency_allocated_size(ctx.residency_set) }
 }
 
-/// Compiles MSL source at runtime (Metal 4.0 + MTLMathModeFast) and registers each named kernel PSO.
-pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names: [str]) needs { MetalSys, std.sys.Stdio } fails { MetalError } {
+pub fn pso_max_total_threads(pso: ObjcHandle) -> u64 needs { MetalSys } {
+    if pso.is_null() { 0u64 } else { MetalSys.pso_max_total_threads(pso) }
+}
+
+pub fn pso_thread_execution_width(pso: ObjcHandle) -> u64 needs { MetalSys } {
+    if pso.is_null() { 0u64 } else { MetalSys.pso_thread_exec_width(pso) }
+}
+
+pub fn MetalContext.pso_max_threads(ctx: MetalContext, name: str) -> u64 needs { MetalSys } fails { MetalError } {
+    pso_max_total_threads(ctx.get_pso(name)?)
+}
+
+/// Returns sorted `(kernel_name, maxTotalThreadsPerThreadgroup)` entries below `threshold`
+/// (default `1024`) so Apple7 GPR-spill occupancy regressions are immediately visible.
+pub fn MetalContext.pso_spill_report(ctx: MetalContext, threshold: u64 = 1024u64) -> Vec<(str, u64)> needs { MetalSys } {
+    let out: Vec<(str, u64)> = []
+    let ks = ctx.psos.keys_view()
+    let vs = ctx.psos.values_view()
+    for i in 0u64..ks.len() {
+        let mt = pso_max_total_threads(vs[i])
+        if mt < threshold { out.push((ks[i].clone(), mt)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn pso_allows_tg_mult_exec_width(name: str) -> bool {
+    (name.starts_with("qwen4_") || name.starts_with("dflash"))
+        && name != "qwen4_hc_aux"
+        && name != "qwen4_embed_q8_g64_tile4"
+        && name != "qwen4_ple_depthwise_conv1d"
+        && name != "qwen4_mtp_fuse_add"
+        && name != "qwen4_gather_last_rows"
+}
+
+priv fn build_pso_with_desc(dev: ObjcHandle, func: ObjcHandle, tg_mult: bool, mut pso_err: Option<ObjcHandle>) -> Option<ObjcHandle> needs { MetalSys } {
+    let .Some(desc) = MetalSys.new_objc(MetalSys.compute_pso_desc_cls()) else {
+        return MetalSys.new_pso(dev, func, mut pso_err)
+    }
+    defer MetalSys.release(desc)
+    MetalSys.pso_desc_set_func(desc, func)
+    if tg_mult { MetalSys.pso_desc_set_tg_mult_exec_width(desc, 1u8) }
+    MetalSys.new_pso_desc(dev, desc, 0u64, .None, mut pso_err)
+}
+
+/// Compiles MSL source at runtime (Metal 4.0 + MTLMathModeFast) via `MTLComputePipelineDescriptor`
+/// and registers each named kernel PSO.
+pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names: [str], tg_mult_exec_width: bool = false) needs { MetalSys, std.sys.Stdio } fails { MetalError } {
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let .Some(opts) = MetalSys.new_objc(MetalSys.compile_options_cls()) else { fail MetalError.CompileOptionsFailed }
     defer MetalSys.release(opts)
@@ -258,7 +304,7 @@ pub fn MetalContext.compile_msl(mut ctx: MetalContext, source: str, kernel_names
             }
             defer MetalSys.release(func)
             let pso_err: Option<ObjcHandle> = .None
-            let .Some(pso) = MetalSys.new_pso(ctx.device, func, mut pso_err) else {
+            let .Some(pso) = build_pso_with_desc(ctx.device, func, tg_mult_exec_width, mut pso_err) else {
                 let detail = nserror_description(pso_err)
                 std.sys.Stdio.eprintln("qwen4_metal: PSO create failed for ${kname}:\n${detail}")
                 fail MetalError.PsoCreateFailed { name: kname.clone(), detail }
@@ -298,7 +344,7 @@ priv const QOS_CLASS_USER_INITIATED_GCD: i64 = 0x19i64
 priv const LIB_JOB_HDR: u64 = 4u64
 priv const LIB_JOB_STRIDE: u64 = 4u64
 priv const PSO_JOB_HDR: u64 = 4u64
-priv const PSO_JOB_STRIDE: u64 = 5u64
+priv const PSO_JOB_STRIDE: u64 = 6u64
 
 /// Stage-1 GCD worker: compiles one MSL source file into an `MTLLibrary` concurrently on a P-core.
 /// `buf` layout: `[0]=dev`, per file `4 + i*4`: `[+0]=src_ns, [+1]=out_lib, [+2]=out_err_kind (0=ok,1=opts,2=compile), [+3]=out_err_ns`.
@@ -333,8 +379,9 @@ priv fn par_lib_worker(ctx_addr: u64, file_idx: u64) {
     }
 }
 
-/// Stage-2 GCD worker: builds one `MTLComputePipelineState` from `(lib, fn_ns)` concurrently across all P-cores.
-/// `buf` layout: `[0]=dev`, per kernel `4 + k*5`: `[+0]=lib, [+1]=fn_ns, [+2]=out_pso, [+3]=out_err_kind (0=ok,3=fn,4=pso), [+4]=out_err_ns`.
+/// Stage-2 GCD worker: builds one `MTLComputePipelineState` via `MTLComputePipelineDescriptor`
+/// concurrently across all P-cores.
+/// `buf` layout: `[0]=dev`, per kernel `4 + k*6`: `[+0]=lib, [+1]=fn_ns, [+2]=out_pso, [+3]=out_err_kind (0=ok,3=fn,4=pso), [+4]=out_err_ns, [+5]=tg_mult_flag`.
 @c_fn("qwen4_metal_par_pso_worker")
 priv fn par_pso_worker(ctx_addr: u64, k_idx: u64) {
     provide { std.Unsafe, MetalSys } {
@@ -344,6 +391,7 @@ priv fn par_pso_worker(ctx_addr: u64, k_idx: u64) {
         let slot = PSO_JOB_HDR + k_idx * PSO_JOB_STRIDE
         let lib = ObjcHandle { raw: buf.read_at(slot) }
         let fn_ns = ObjcHandle { raw: buf.read_at(slot + 1u64) }
+        let tg_mult = buf.read_at(slot + 5u64) != 0u64
 
         let .Some(func) = MetalSys.new_function(lib, fn_ns) else {
             buf.write_at(slot + 3u64, 3u64)
@@ -352,7 +400,7 @@ priv fn par_pso_worker(ctx_addr: u64, k_idx: u64) {
         defer MetalSys.release(func)
 
         let pso_err: Option<ObjcHandle> = .None
-        let .Some(pso) = MetalSys.new_pso(dev, func, mut pso_err) else {
+        let .Some(pso) = build_pso_with_desc(dev, func, tg_mult, mut pso_err) else {
             buf.write_at(slot + 3u64, 4u64)
             if pso_err is .Some(e) && !e.is_null() {
                 if MetalSys.error_localized_description(e) is .Some(d) {
@@ -377,7 +425,10 @@ pub fn MetalContext.load_shader_dir(mut ctx: MetalContext, shader_dir: str, file
     let common_h = if (try { std.sys.Fs.exists(common_path)? } catch { std.sys.IoError { .. } => false }) { read_shader_text(common_path, "common.h")? } else { "" }
     let header = if preamble.is_empty() { move common_h } else { "$preamble\n$common_h" }
     if n_files == 1u64 {
-        ctx.compile_msl(preprocess_msl(header, read_shader_text(std.path.join(shader_dir, files[0u64]), "shader file")?), kernel_names_per_file[0u64].view_of())?
+        let ks = kernel_names_per_file[0u64].view_of()
+        let all_mult = !ks.is_empty()
+        for kn in ks { if !pso_allows_tg_mult_exec_width(kn) { all_mult = false; break } }
+        ctx.compile_msl(preprocess_msl(header, read_shader_text(std.path.join(shader_dir, files[0u64]), "shader file")?), ks, all_mult)?
         return
     }
 
@@ -434,6 +485,7 @@ pub fn MetalContext.load_shader_dir(mut ctx: MetalContext, shader_dir: str, file
             let slot = PSO_JOB_HDR + k_idx * PSO_JOB_STRIDE
             pso_buf[slot] = lib_raw
             pso_buf[slot + 1u64] = nsstring_from_str(kname)?.raw_bits()
+            pso_buf[slot + 5u64] = if pso_allows_tg_mult_exec_width(kname) { 1u64 } else { 0u64 }
             flat_names.push(kname.clone())
             k_idx += 1u64
         }
@@ -474,6 +526,17 @@ pub fn MetalContext.load_shader_dir(mut ctx: MetalContext, shader_dir: str, file
         ctx.libs.push(ObjcHandle { raw: lib_buf[LIB_JOB_HDR + i * LIB_JOB_STRIDE + 1u64] })
     }
     ctx.rebuild_pso_cache()
+    let low_occ = ctx.pso_spill_report(1024u64)
+    if !low_occ.is_empty() {
+        let lt512 = 0u64
+        let min_name = low_occ[0u64].0.clone()
+        let min_thr = low_occ[0u64].1
+        for pair in low_occ {
+            if pair.1 < 512u64 { lt512 += 1u64 }
+            if pair.1 < min_thr { min_thr = pair.1; min_name = pair.0.clone() }
+        }
+        std.sys.Stdio.eprintln("qwen4_metal: PSO maxTotalThreadsPerThreadgroup < 1024: ${low_occ.len()}/${ctx.psos.len()} (<512: $lt512, min=$min_name:$min_thr)")
+    }
 }
 
 /// Zero-copy wraps a 16 KiB page-aligned `PROT_READ` `mmap` region (`deallocator: nil`).

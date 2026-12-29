@@ -484,3 +484,301 @@ test "live metal 4 StorageModePrivate alloc_private compute/blit round-trip, fai
         assert ctx.current_allocated_size() <= base_alloc
     }
 }
+
+test "live metal 4 Astra #5: >256 KiB uniform bytes in one batch via on-demand overflow slabs + zero leak" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32"], true)?
+
+        let n = 64u64
+        let nbytes = n * 4u64
+        let src = ctx.alloc_shared(nbytes)?; defer src.free()
+        let dst = ctx.alloc_shared(nbytes)?; defer dst.free()
+        let host_in = Vec.with_capacity<f32>(n)
+        for i in 0u64..n { host_in.push((i + 1u64).to_f32()) }
+        src.write_f32_slice(0u64, host_in.view_of())?
+
+        let base_res = ctx.residency_count()
+        let base_alloc = ctx.current_allocated_size()
+
+        // 80 dispatches x 4096 B uniform payload = 320 KiB (> 256 KiB primary ring -> spills to overflow slab).
+        let cb = ctx.begin_batch()?
+        cb.set_pso(ctx, "affine_f32")?
+        let big_p = Vec.filled<u8>(4096u64, 0u8)
+        for step in 0u64..80u64 {
+            let p16 = pack_affine_params(1.0f32, 1.0f32, n.to_u32())
+            for j in 0u64..16u64 { big_p[j] = p16[j] }
+            let in_ref = if (step & 1u64) == 0u64 { src.as_ref() } else { dst.as_ref() }
+            let out_ref = if (step & 1u64) == 0u64 { dst.as_ref() } else { src.as_ref() }
+            cb.set_bufs(0u64, [in_ref, out_ref])?
+            cb.set_bytes(2u64, big_p.view_of())?
+            cb.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        }
+        assert cb.commit_and_wait()? > 0.0f64
+        // 80 steps: even final output lands in `src`, each step added +1.0f32.
+        let got = Vec.filled<f32>(n, 0.0f32)
+        src.read_f32_slice(0u64, mut got)?
+        for i in 0u64..n { assert got[i] == (i + 1u64).to_f32() + 80.0f32 }
+        // Overflow slab must be released and untracked cleanly once the batch finishes.
+        assert ctx.residency_count() == base_res
+        assert ctx.current_allocated_size() <= base_alloc
+
+        // Also verify discard_batch releases overflow slabs immediately.
+        let cb_d = ctx.begin_batch()?
+        for _ in 0u64..70u64 { cb_d.set_bytes(2u64, big_p.view_of())? }
+        cb_d.discard()
+        assert ctx.residency_count() == base_res
+        assert ctx.current_allocated_size() <= base_alloc
+    }
+}
+
+test "live metal 4 Astra #8: GPU wait timeout returns CommandTimeout and quarantines slot" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32"], true)?
+        let .Some(gate_ev) = MetalSys.new_shared_event(ctx.device) else { assert false; return }
+        defer MetalSys.release(gate_ev)
+
+        let buf = ctx.alloc_shared(256u64)?; defer buf.free()
+        buf.write_f32_slice(0u64, [1.0f32; 64])?
+        let p = pack_affine_params(2.0f32, 3.0f32, 64u32)
+
+        // Commit a command buffer blocked on `gate_ev >= 1` and force a short 10 ms wait timeout.
+        let b0 = ctx.begin_batch()?
+        let slot0 = b0.m4_slot
+        b0.wait_event(gate_ev, 1u64)
+        b0.set_pso(ctx, "affine_f32")?
+        b0.set_bufs(0u64, [buf.as_ref(), buf.as_ref()])?
+        b0.set_bytes(2u64, p.view_of())?
+        b0.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let tk0 = b0.commit_async()
+
+        mtl4_set_wait_timeout_ms(ctx.mtl4_state, 10u64)
+        let wait_res = try wait_cmd(tk0)
+        mtl4_set_wait_timeout_ms(ctx.mtl4_state, 60_000u64)
+        assert wait_res is .Err(MetalError.CommandTimeout { .. })
+        assert mtl4_slot_is_quarantined(ctx.mtl4_state, slot0)
+
+        // Opening all remaining `slot_count - 1` slots must never reuse quarantined `slot0`,
+        // and requesting one more slot must fail closed with `CommandTimeout`.
+        let n_slots = mtl4_slot_count(ctx.mtl4_state)
+        let held: Vec<CmdBatch> = Vec.with_capacity<CmdBatch>(n_slots)
+        for _ in 0u64..(n_slots - 1u64) {
+            let bi = ctx.begin_batch()?
+            assert bi.m4_slot != slot0
+            held.push(move bi)
+        }
+        assert (try ctx.begin_batch()) is .Err(MetalError.CommandTimeout { .. })
+        while held.len() > 0u64 {
+            if (try held.pop()) is .Ok(bi) { bi.discard() }
+        }
+
+        // Unblock `gate_ev` so the in-flight GPU work finishes cleanly before `ctx.destroy()`.
+        MetalSys.event_set_signaled_value(gate_ev, 1u64)
+        let _ = wait_cmd(tk0)?
+        let out: [f32; 4] = [0.0f32; 4]
+        buf.read_f32_slice(0u64, mut out)?
+        assert out == [5.0f32, 5.0f32, 5.0f32, 5.0f32]
+    }
+}
+
+test "live metal 4 Astra #9: open_slots_mask protects held slot across full rotations and fails cleanly when full" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32"], true)?
+
+        let n = 64u64; let nbytes = n * 4u64
+        let in0 = ctx.alloc_shared(nbytes)?; defer in0.free()
+        let out0 = ctx.alloc_shared(nbytes)?; defer out0.free()
+        let scratch = ctx.alloc_shared(nbytes)?; defer scratch.free()
+        in0.write_f32_slice(0u64, [2.0f32; 64])?
+        out0.zero_cpu(); scratch.write_f32_slice(0u64, [1.0f32; 64])?
+
+        // Hold slot 0 open with encoded dispatch & uniform params (2.0 * 7.0 + 5.0 = 19.0).
+        let b0 = ctx.begin_batch()?
+        let held_slot = b0.m4_slot
+        let p0 = pack_affine_params(7.0f32, 5.0f32, n.to_u32())
+        b0.set_pso(ctx, "affine_f32")?
+        b0.set_bufs(0u64, [in0.as_ref(), out0.as_ref()])?
+        b0.set_bytes(2u64, p0.view_of())?
+        b0.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+
+        // Cycle through 2 complete allocator rotations while `b0` stays open.
+        let n_slots = mtl4_slot_count(ctx.mtl4_state)
+        let p_other = pack_affine_params(1.0f32, 1.0f32, n.to_u32())
+        for _ in 0u64..(n_slots * 2u64) {
+            let bi = ctx.begin_batch()?
+            assert bi.m4_slot != held_slot
+            bi.set_pso(ctx, "affine_f32")?
+            bi.set_bufs(0u64, [scratch.as_ref(), scratch.as_ref()])?
+            bi.set_bytes(2u64, p_other.view_of())?
+            bi.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+            let _ = bi.commit_and_wait()?
+        }
+
+        // Fill all remaining `n_slots - 1` slots simultaneously; the next open must fail cleanly.
+        let extras: Vec<CmdBatch> = Vec.with_capacity<CmdBatch>(n_slots)
+        for _ in 0u64..(n_slots - 1u64) {
+            let bi = ctx.begin_batch()?
+            assert bi.m4_slot != held_slot
+            extras.push(move bi)
+        }
+        assert (try ctx.begin_batch()) is .Err(MetalError.CommandBufferFailed)
+        while extras.len() > 0u64 {
+            if (try extras.pop()) is .Ok(bi) { bi.discard() }
+        }
+
+        // Now commit `b0` and verify its command buffer, arg table, and uniform bytes stayed intact.
+        assert b0.commit_and_wait()? > 0.0f64
+        let got0: [f32; 4] = [0.0f32; 4]
+        out0.read_f32_slice(0u64, mut got0)?
+        assert got0 == [19.0f32, 19.0f32, 19.0f32, 19.0f32]
+    }
+}
+
+test "live metal 4 Astra #10: unpinning live buffers while batch is open re-registers across dispatch, indirect, and blit" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32"], true)?
+
+        let n = 64u64; let nbytes = n * 4u64
+        let src = ctx.alloc_shared(nbytes)?; defer src.free()
+        let mid = ctx.alloc_shared(nbytes)?; defer mid.free()
+        let dst = ctx.alloc_shared(nbytes)?; defer dst.free()
+        let grid = ctx.alloc_shared(16u64)?; defer grid.free()
+        src.write_f32_slice(0u64, [3.0f32; 64])?
+        mid.zero_cpu(); dst.zero_cpu()
+        grid.write_i32_slice(0u64, [1i32, 1i32, 1i32, 0i32])?
+
+        // Open batch BEFORE unpinning (snapshot gen == 0) and pre-bind slot 0 (`src`).
+        let b = ctx.begin_batch()?
+        b.set_pso(ctx, "affine_f32")?
+        b.set_buf(0u64, src.as_ref())?
+
+        // Evict all 4 live buffers from residency while the batch is already open.
+        ctx.unpin_residency([src.as_ref(), mid.as_ref(), dst.as_ref(), grid.as_ref()])
+        assert MetalSys.residency_contains(ctx.residency_set, src.handle) == 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, mid.handle) == 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, dst.handle) == 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, grid.handle) == 0u8
+
+        // 1) Direct dispatch reading pre-bound `src` + newly bound `mid`:
+        let p1 = pack_affine_params(2.0f32, 1.0f32, n.to_u32())
+        b.set_buf(1u64, mid.as_ref())?
+        b.set_bytes(2u64, p1.view_of())?
+        b.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        // 2) Indirect dispatch reading `mid` -> `mid` using unpinned `grid`:
+        let p2 = pack_affine_params(3.0f32, 2.0f32, n.to_u32())
+        b.set_bufs(0u64, [mid.as_ref(), mid.as_ref()])?
+        b.set_bytes(2u64, p2.view_of())?
+        b.dispatch_indirect(grid.as_ref(), 64u64, 1u64, 1u64)?
+        // 3) Blit copy (`mid` -> `dst`) + blit zero (`mid`):
+        b.blit_copy(mid.as_ref(), dst.as_ref(), nbytes)?
+        b.blit_zero(mid.as_ref(), nbytes)?
+        assert b.commit_and_wait()? > 0.0f64
+
+        assert MetalSys.residency_contains(ctx.residency_set, src.handle) != 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, mid.handle) != 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, dst.handle) != 0u8
+        assert MetalSys.residency_contains(ctx.residency_set, grid.handle) != 0u8
+
+        let got_dst: [f32; 4] = [0.0f32; 4]
+        let got_mid: [f32; 4] = [1.0f32; 4]
+        dst.read_f32_slice(0u64, mut got_dst)?
+        mid.read_f32_slice(0u64, mut got_mid)?
+        // (3*2 + 1)*3 + 2 = 23.0
+        assert got_dst == [23.0f32, 23.0f32, 23.0f32, 23.0f32]
+        assert got_mid == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "live metal 4 Tier 1C & Tier 2: pipeline descriptor occupancy helpers and deferred exact-stage barriers" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; errdefer ctx.destroy()
+        ctx.compile_msl(TEST_COMPUTE_MSL, ["affine_f32", "tg_sum_add_f32"], true)?
+
+        let pso_aff = ctx.get_pso("affine_f32")?
+        assert ctx.pso_max_threads("affine_f32")? >= 256u64
+        assert pso_max_total_threads(pso_aff) == ctx.pso_max_threads("affine_f32")?
+        assert pso_thread_execution_width(pso_aff) == 32u64
+        let high_bar = ctx.pso_spill_report(4096u64)
+        assert high_bar.len() == 2u64
+
+        // Mixed concurrent group + explicit memory_barrier_buffers across dispatch & blit stages.
+        {
+            let n = 1024u64; let nbytes = n * 4u64
+            let a = ctx.alloc_shared(nbytes)?; defer a.free()
+            let b1 = ctx.alloc_shared(nbytes)?; defer b1.free()
+            let b2 = ctx.alloc_shared(nbytes)?; defer b2.free()
+            let c = ctx.alloc_shared(nbytes)?; defer c.free()
+            a.write_f32_slice(0u64, [4.0f32; 1024])?
+            b1.zero_cpu(); b2.zero_cpu(); c.zero_cpu()
+
+            let p = pack_affine_params(2.0f32, 1.0f32, n.to_u32())
+            let cb = ctx.begin_batch_concurrent()?
+            cb.auto_barrier = true
+            cb.set_pso(ctx, "affine_f32")?
+            // Stage 1: write `b1 = 2*a + 1 = 9.0`
+            cb.set_bufs(0u64, [a.as_ref(), b1.as_ref()])?; cb.set_bytes(2u64, p.view_of())?
+            cb.dispatch_tg(n / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+            // Concurrent group mixing BOTH dispatch (`a -> c = 9.0`) AND blit (`b1 -> b2 = 9.0`) after barrier:
+            cb.begin_concurrent_group()?
+            cb.set_bufs(0u64, [a.as_ref(), c.as_ref()])?; cb.set_bytes(2u64, p.view_of())?
+            cb.dispatch_tg(n / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+            cb.blit_copy(b1.as_ref(), b2.as_ref(), nbytes)?
+            cb.end_concurrent_group()
+            // Consume both `b2` (from BLIT) and `c` (from DISPATCH) -> `(9 + 9) * 2 = 36.0`:
+            cb.set_pso(ctx, "tg_sum_add_f32")?
+            cb.set_bufs(0u64, [b2.as_ref(), c.as_ref(), a.as_ref()])?; cb.set_tg_mem(0u64, 256u64)?
+            cb.dispatch_tg(n / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+            cb.memory_barrier_buffers()?
+            let tk = cb.commit_async()
+            let wall_or_hw_ms = wait_cmd(tk)?
+            assert wall_or_hw_ms > 0.0f64
+            if mtl4_ticket_feedback(tk, 100u64) is .Some((g0, g1, has_err)) {
+                assert !has_err && g0 > 0.0f64 && g1 >= g0
+                std.sys.Stdio.eprintln("[metal4-feedback] PASS: GPUStartTime=${g0} GPUEndTime=${g1} gpu_ms=${(g1 - g0) * 1000.0f64} wait_ms=${wall_or_hw_ms}")
+            } else {
+                assert false
+            }
+
+            let out: [f32; 4] = [0.0f32; 4]
+            a.read_f32_slice(0u64, mut out)?
+            assert out == [36.0f32, 36.0f32, 36.0f32, 36.0f32]
+
+            // Exercise >128 commits across full `M4_TICKETS` wraparound to verify safe `MTL4CommitFeedback` reuse & drain.
+            let p_id = pack_affine_params(1.0f32, 0.0f32, 64u32)
+            let wrap0_tk = ObjcHandle.zero()
+            let last_tk = ObjcHandle.zero()
+            for it in 0u64..132u64 {
+                let cw = ctx.begin_batch()?
+                cw.set_pso(ctx, "affine_f32")?
+                cw.set_bufs(0u64, [a.as_ref(), b1.as_ref()])?; cw.set_bytes(2u64, p_id.view_of())?
+                cw.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+                let ctk = cw.commit_async()
+                let _ = wait_cmd(ctk)?
+                if it == 3u64 { let _ = mtl4_ticket_feedback(ctk, 100u64) }
+                if it == 127u64 { wrap0_tk = ctk }
+                last_tk = ctk
+            }
+            let fb_w0 = mtl4_ticket_feedback(wrap0_tk, 100u64)
+            let fb_last = mtl4_ticket_feedback(last_tk, 100u64)
+            std.sys.Stdio.eprintln("[metal4-feedback-wrap] w0_some=${fb_w0.is_some()} last_some=${fb_last.is_some()}")
+            if fb_w0 is .Some((g0w, g1w, err_w)) {
+                assert !err_w && g0w > 0.0f64 && g1w >= g0w
+            } else {
+                assert false
+            }
+            if fb_last is .Some((g0l, g1l, err_l)) {
+                assert !err_l && g0l > 0.0f64 && g1l >= g0l
+            } else {
+                assert false
+            }
+        }
+        // Assert feedback drain completes cleanly (< 500 ms, never hitting the 2 s safety timeout).
+        let t_d0 = std.perf.now_ns()
+        ctx.destroy()
+        let destroy_ms = (std.perf.now_ns() - t_d0).to_f64() / 1_000_000.0f64
+        assert destroy_ms < 500.0f64
+    }
+}

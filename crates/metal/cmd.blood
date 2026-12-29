@@ -10,6 +10,8 @@ pub struct CmdBatch {
     priv concurrent: bool = false,
     priv group_concurrent: bool = false,
     priv dirty_stages: u64 = 0u64,
+    priv pending_barrier_dispatch: u64 = 0u64,
+    priv pending_barrier_blit: u64 = 0u64,
     priv comp_enc: ObjcHandle, priv current_pso: ObjcHandle,
     priv bound_mask: u32 = 0u32,
     priv bound: [ObjcHandle; 32] = [ObjcHandle.zero(); 32], priv offsets: [u64; 32] = [0u64; 32],
@@ -44,7 +46,8 @@ priv fn trace_boundary(mut b: CmdBatch, name: str) needs { MetalSys } fails { Me
         b.samples.push(OpTiming { name: b.trace_name.clone(), gpu_ms: mtl4_ticket_wait(tk)? })
         let (slot, cb, enc, at, uptr, ugpu, ucap) = mtl4_begin_slot(b.m4_state)?
         b.cmd = cb; b.comp_enc = enc; b.current_pso = ObjcHandle.zero()
-        b.bound_mask = 0u32; b.tg_mem_mask = 0u8; b.dirty_stages = 0u64; b.group_concurrent = false
+        b.bound_mask = 0u32; b.tg_mem_mask = 0u8
+        b.dirty_stages = 0u64; b.pending_barrier_dispatch = 0u64; b.pending_barrier_blit = 0u64; b.group_concurrent = false
         b.m4_unpin_gen = mtl4_unpin_gen(b.m4_state)
         b.m4_slot = slot; b.m4_at = at; b.m4_uni_ptr = uptr; b.m4_uni_gpu = ugpu; b.m4_uni_cap = ucap; b.m4_uni_cur = 0u64
         b.m4_pre_ev = ObjcHandle.zero(); b.m4_pre_val = 0u64; b.m4_post_ev = ObjcHandle.zero(); b.m4_post_val = 0u64
@@ -69,20 +72,41 @@ pub fn set_pso_handle(mut b: CmdBatch, pso: ObjcHandle) needs { MetalSys } fails
 }
 
 @inline(always)
+priv fn sync_unpin_gen(mut b: CmdBatch) needs { MetalSys } {
+    let live_gen = mtl4_unpin_gen(b.m4_state)
+    if live_gen != b.m4_unpin_gen {
+        let m = b.bound_mask
+        if m != 0u32 {
+            for i in 0u64..31u64 {
+                if (m & (1u32 << i.to_u32())) != 0u32 && !b.bound[i].is_null() {
+                    let _ = mtl4_ensure_resident(b.m4_state, b.bound[i])
+                }
+            }
+        }
+        b.bound_mask = 0u32
+        b.m4_unpin_gen = live_gen
+    }
+}
+
+@inline(always)
 pub fn CmdBatch.ensure_resident_addr(b: CmdBatch, r: BufferRef) -> u64 needs { MetalSys } {
     if r.handle.is_null() { return 0u64 }
-    if r.gpu_addr != 0u64 && b.m4_unpin_gen == 0u64 { return r.gpu_addr + r.offset }
+    if r.gpu_addr != 0u64 && mtl4_unpin_gen(b.m4_state) == 0u64 { return r.gpu_addr + r.offset }
     mtl4_ensure_resident(b.m4_state, r.handle) + r.offset
 }
 
 @inline(always)
 priv fn bind_buffer(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } {
     if idx >= 31u64 { fail MetalError.OutOfBounds { offset: idx, len: 1u64, capacity: 31u64 } }
+    sync_unpin_gen(mut b)
     let bit = 1u32 << idx.to_u32()
     if !r.handle.is_null() && (b.bound_mask & bit) != 0u32 && b.bound[idx] == r.handle && b.offsets[idx] == r.offset { return }
     b.bound_mask = if r.handle.is_null() { b.bound_mask & (bit ^ 0xFFFF_FFFFu32) } else { b.bound_mask | bit }
     b.bound[idx] = r.handle; b.offsets[idx] = r.offset
-    MetalSys.mtl4_at_set_addr(b.m4_at, b.ensure_resident_addr(r), idx)
+    let addr = if r.handle.is_null() { 0u64 }
+        else if r.gpu_addr != 0u64 && b.m4_unpin_gen == 0u64 { r.gpu_addr + r.offset }
+        else { mtl4_ensure_resident(b.m4_state, r.handle) + r.offset }
+    MetalSys.mtl4_at_set_addr(b.m4_at, addr, idx)
 }
 
 pub fn set_buf(mut b: CmdBatch, idx: u64, r: BufferRef) needs { MetalSys } fails { MetalError } { bind_buffer(mut b, idx, r)? }
@@ -96,7 +120,8 @@ pub fn set_bytes(mut b: CmdBatch, idx: u64, bytes: [u8]) needs { MetalSys } fail
     if n == 0u64 || n > 4096u64 { fail MetalError.OutOfBounds { offset: 0u64, len: n, capacity: 4096u64 } }
     let aligned = (n + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
     if b.m4_uni_cur + aligned > b.m4_uni_cap {
-        fail MetalError.ScratchOverflow { requested: aligned, remaining: b.m4_uni_cap - b.m4_uni_cur }
+        let (uptr, ugpu, ucap) = mtl4_slot_alloc_uniform_slab(b.m4_state, b.m4_slot, aligned)?
+        b.m4_uni_ptr = uptr; b.m4_uni_gpu = ugpu; b.m4_uni_cap = ucap; b.m4_uni_cur = 0u64
     }
     let off = b.m4_uni_cur; b.m4_uni_cur += aligned
     let _ = MetalSys.write_u8_addr(b.m4_uni_ptr + off, bytes, n)
@@ -116,9 +141,18 @@ pub fn set_tg_mem(mut b: CmdBatch, idx: u64, bytes: u64) needs { MetalSys } fail
 
 @inline(always)
 priv fn prep_dispatch(mut b: CmdBatch) -> ObjcHandle needs { MetalSys } {
-    if b.dirty_stages != 0u64 && (!b.concurrent || (b.auto_barrier && !b.group_concurrent)) {
-        MetalSys.mtl4_barrier_enc(b.comp_enc, b.dirty_stages, MTL_STAGE_DISPATCH, MTL4_VISIBILITY_DEVICE)
-        b.dirty_stages = MTL_STAGE_DISPATCH
+    sync_unpin_gen(mut b)
+    let auto_flush = !b.concurrent || (b.auto_barrier && !b.group_concurrent)
+    let wait_after = if auto_flush { b.pending_barrier_dispatch | b.dirty_stages } else { b.pending_barrier_dispatch }
+    if wait_after != 0u64 {
+        MetalSys.mtl4_barrier_enc(b.comp_enc, wait_after, MTL_STAGE_DISPATCH, MTL4_VISIBILITY_DEVICE)
+        b.pending_barrier_dispatch = 0u64
+        if auto_flush {
+            b.pending_barrier_blit = b.pending_barrier_blit | b.dirty_stages
+            b.dirty_stages = MTL_STAGE_DISPATCH
+        } else {
+            b.dirty_stages = b.dirty_stages | MTL_STAGE_DISPATCH
+        }
     } else {
         b.dirty_stages = b.dirty_stages | MTL_STAGE_DISPATCH
     }
@@ -141,19 +175,27 @@ pub fn dispatch_threads(mut b: CmdBatch, gx: u64, gy: u64, gz: u64, tx: u64, ty:
 priv fn prep_blit(mut b: CmdBatch, dst: BufferRef, size: u64) -> ObjcHandle needs { MetalSys } fails { MetalError } {
     if size > dst.len { fail MetalError.OutOfBounds { offset: dst.offset, len: size, capacity: dst.len } }
     if b.tracing { trace_boundary(mut b, "blit")? }
-    if b.dirty_stages != 0u64 && (!b.concurrent || (b.auto_barrier && !b.group_concurrent)) {
-        MetalSys.mtl4_barrier_enc(b.comp_enc, b.dirty_stages, MTL_STAGE_BLIT, MTL4_VISIBILITY_DEVICE)
-        b.dirty_stages = MTL_STAGE_BLIT
+    let auto_flush = !b.concurrent || (b.auto_barrier && !b.group_concurrent)
+    let wait_after = if auto_flush { b.pending_barrier_blit | b.dirty_stages } else { b.pending_barrier_blit }
+    if wait_after != 0u64 {
+        MetalSys.mtl4_barrier_enc(b.comp_enc, wait_after, MTL_STAGE_BLIT, MTL4_VISIBILITY_DEVICE)
+        b.pending_barrier_blit = 0u64
+        if auto_flush {
+            b.pending_barrier_dispatch = b.pending_barrier_dispatch | b.dirty_stages
+            b.dirty_stages = MTL_STAGE_BLIT
+        } else {
+            b.dirty_stages = b.dirty_stages | MTL_STAGE_BLIT
+        }
     } else {
         b.dirty_stages = b.dirty_stages | MTL_STAGE_BLIT
     }
-    if dst.gpu_addr == 0u64 || b.m4_unpin_gen != 0u64 { let _ = mtl4_ensure_resident(b.m4_state, dst.handle) }
+    let _ = b.ensure_resident_addr(dst)
     b.comp_enc
 }
 pub fn blit_copy(mut b: CmdBatch, src: BufferRef, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } {
     if size == 0u64 { return }
     if size > src.len { fail MetalError.OutOfBounds { offset: src.offset, len: size, capacity: src.len } }
-    if src.gpu_addr == 0u64 || b.m4_unpin_gen != 0u64 { let _ = mtl4_ensure_resident(b.m4_state, src.handle) }
+    let _ = b.ensure_resident_addr(src)
     MetalSys.blit_copy(prep_blit(mut b, dst, size)?, src.handle, src.offset, dst.handle, dst.offset, size)
 }
 pub fn blit_zero(mut b: CmdBatch, dst: BufferRef, size: u64) needs { MetalSys } fails { MetalError } { blit_fill(mut b, dst, size, 0u8)? }
@@ -167,11 +209,14 @@ pub fn commit_async(move b: CmdBatch) -> ObjcHandle needs { MetalSys } {
 }
 pub fn wait_cmd(cmd: ObjcHandle) -> f64 needs { MetalSys } fails { MetalError } { mtl4_ticket_wait(cmd)? }
 pub fn commit_and_wait(move b: CmdBatch) -> f64 needs { MetalSys } fails { MetalError } { wait_cmd(commit_async(move b))? }
-pub fn discard_batch(move b: CmdBatch) needs { MetalSys } { mtl4_discard_slot(b.cmd, b.comp_enc, b.m4_state) }
+pub fn discard_batch(move b: CmdBatch) needs { MetalSys } { mtl4_discard_slot(b.cmd, b.comp_enc, b.m4_state, b.m4_slot) }
 
+/// Defers the RAW device-visibility barrier until the exact next consumer stage (`MTL_STAGE_DISPATCH`
+/// or `MTL_STAGE_BLIT`), avoiding over-broad `MTL_STAGE_ALL_COMPUTE` and end-of-batch drains.
 pub fn memory_barrier_buffers(mut b: CmdBatch) needs { MetalSys } fails { MetalError } {
     if b.concurrent && b.dirty_stages != 0u64 {
-        MetalSys.mtl4_barrier_enc(b.comp_enc, b.dirty_stages, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
+        b.pending_barrier_dispatch = b.pending_barrier_dispatch | b.dirty_stages
+        b.pending_barrier_blit = b.pending_barrier_blit | b.dirty_stages
         b.dirty_stages = 0u64
     }
 }

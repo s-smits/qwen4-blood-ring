@@ -8,28 +8,23 @@ namespace qwen4_model
 //   2. `tp_submit_moe_step`: fuses `(local_attn + peer_attn)` into `mlp_hc`, runs the identical
 //      256-expert router + local `[expert_lo, expert_hi)` OXIL/Zinc (+ leader-only shared expert),
 //      and writes local MoE branch output directly into the pre-registered TX slot.
-// Dual scratch banks (`bank = 0` -> `m.scratch`, `bank = 1` -> `m.scratch_bank1`) allow depth-2
-// alternating wave execution to overlap GPU compute on one slot with USB4 AllReduce on the other.
+// Dual scratch banks (`bank = 0` -> `m.scratch`/`m.priv_scratch`, `bank = 1` -> `m.scratch_bank1`/`m.priv_scratch_bank1`)
+// allow depth-2 alternating wave execution to overlap GPU compute on one slot with USB4 AllReduce on the other,
+// keeping all TP2/PP2 GPU layer intermediates on `StorageModePrivate`.
 
 priv fn tp_swap_in_bank(mut m: StageModel, bank: u8) -> bool needs { qwen4_metal.MetalSys } fails { ModelError } {
     if bank == 0u8 { return false }
     if !m.try_ensure_scratch_bank1() {
         fail ModelError.InvalidInput { msg: "failed to allocate scratch_bank1 for TP slot 1" }
     }
-    let .Some(b1) = std.mem.replace(mut m.scratch_bank1, .None) else {
+    if !stage_swap_bank1(mut m) {
         fail ModelError.MissingComponent { what: "StageModel.scratch_bank1" }
     }
-    let b0 = std.mem.replace(mut m.scratch, move b1)
-    m.scratch_bank1 = .Some(move b0)
     true
 }
 
 priv fn tp_swap_out_bank(mut m: StageModel, swapped: bool) {
-    if !swapped { return }
-    if std.mem.replace(mut m.scratch_bank1, .None) is .Some(b0) {
-        let b1 = std.mem.replace(mut m.scratch, move b0)
-        m.scratch_bank1 = .Some(move b1)
-    }
+    if swapped { let _ = stage_swap_bank1(mut m) }
 }
 
 /// Ensures both scratch banks are allocated before depth-2 alternating TP execution begins.
@@ -75,7 +70,7 @@ pub fn StageModel.tp_submit_ple_step(
     let total_rows = batch * seq_len
     let swapped = tp_swap_in_bank(mut m, bank)?
     defer tp_swap_out_bank(mut m, swapped)
-    m.scratch.reset()
+    m.priv_scratch.reset()
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     cmd.independent_rows = total_rows >= 2u32 && total_rows <= 4u32 && (seq_len == 1u32 || (seq_len == 2u32 && is_verify))
     errdefer cmd.discard()
@@ -86,7 +81,7 @@ pub fn StageModel.tp_submit_ple_step(
         try { encode_hc_write_only(mut cmd, m.ctx, h_buf, b_ref, i_ref, total_rows, prev_moe_peer)? }
             catch { err => fail ModelError.Metal { err } }
     }
-    stage_run_ple_for_caches(mut cmd, m.ctx, mut m.scratch, ple_w, mut caches, h_buf, pe_buf, seq_len, m.weights.rmsnorm_ones_centered(), m.weights.config.rms_norm_eps, is_verify)?
+    stage_run_ple_for_caches(mut cmd, m.ctx, mut m.priv_scratch, ple_w, mut caches, h_buf, pe_buf, seq_len, m.weights.rmsnorm_ones_centered(), m.weights.config.rms_norm_eps, is_verify)?
     qwen4_metal.InFlightHandle.from_cmd(cmd.commit_async())
 }
 
@@ -107,10 +102,10 @@ pub fn StageModel.tp_submit_attn_step(
     let total_rows = batch * seq_len
     let swapped = tp_swap_in_bank(mut m, bank)?
     defer tp_swap_out_bank(mut m, swapped)
-    if li == 0u64 && bank == 0u8 && m.scratch.buf.len < m.scratch_bytes {
+    if li == 0u64 && bank == 0u8 && (m.scratch.buf.len < m.scratch_bytes || m.priv_scratch.buf.len < m.priv_scratch_bytes) {
         for cache in caches { ensure_worker_scratch(mut m, batch, seq_len, cache.offset)? }
     }
-    m.scratch.reset()
+    m.priv_scratch.reset()
 
     let lw = m.weights.layers[li]
     let ones_centered = m.weights.rmsnorm_ones_centered()
@@ -124,7 +119,7 @@ pub fn StageModel.tp_submit_attn_step(
 
     let (mixed_a, _) = try {
         encode_hc_forward_ex(
-            mut cmd, m.ctx, mut m.scratch, lw.attn_hc, h_buf, prev_moe_local, prev_inj_m, total_rows, ones_centered,
+            mut cmd, m.ctx, mut m.priv_scratch, lw.attn_hc, h_buf, prev_moe_local, prev_inj_m, total_rows, ones_centered,
             prev_moe_peer, .None, .Some(out_inj_a),
         )?
     } catch { err => fail ModelError.Metal { err } }
@@ -139,41 +134,16 @@ pub fn StageModel.tp_submit_attn_step(
 
     if lw.is_linear {
         let .Some(gdn_w) = lw.gdn else { fail ModelError.MissingComponent { what: "LayerWeights[${lw.layer_idx}].gdn" } }
-        if (seq_len == 1u32 && !is_verify) || is_verify || (batch > 1u32 && seq_len <= GDN_MAX_VERIFY_STEPS) {
-            let views = Vec.with_capacity<GdnStateView>(batch.to_u64())
-            let keeps = Vec.with_capacity<u32>(batch.to_u64())
-            stage_collect_gdn_views(caches, li, batch.to_u64(), mut views, mut keeps)
-            try {
-                if seq_len == 1u32 && !is_verify {
-                    encode_gdn_decode_batch_with_replay(mut cmd, m.ctx, mut m.scratch, gdn_w, views.view_of(), keeps.view_of(), mixed_a, out_attn_tx, stage_can_exchange_conv(caches))?
-                } else {
-                    encode_gdn_verify_batch_with_replay(mut cmd, m.ctx, mut m.scratch, gdn_w, views.view_of(), keeps.view_of(), mixed_a, out_attn_tx, seq_len, is_verify, is_verify)?
-                }
-            } catch { err => fail ModelError.Metal { err } }
-        } else if batch == 1u32 {
-            let gdn_slot = caches[0u64].layer_slot[li]
-            let has_init = caches[0u64].offset > 0u32
-            stage_replay_gdn_if_pending(mut cmd, m.ctx, gdn_w, mut caches[0u64].gdn_states[gdn_slot])?
-            try { encode_gdn_prefill(mut cmd, m.ctx, mut m.scratch, gdn_w, GdnStateView.from_state(caches[0u64].gdn_states[gdn_slot]), mixed_a, out_attn_tx, seq_len, has_init, .None)? }
-                catch { err => fail ModelError.Metal { err } }
-        } else {
-            let views = Vec.with_capacity<GdnStateView>(batch.to_u64())
-            let inits = Vec.with_capacity<bool>(batch.to_u64())
-            for b in 0u64..batch.to_u64() {
-                let sb = caches[b].layer_slot[li]
-                stage_replay_gdn_if_pending(mut cmd, m.ctx, gdn_w, mut caches[b].gdn_states[sb])?
-                views.push(GdnStateView.from_state(caches[b].gdn_states[sb])); inits.push(caches[b].offset > 0u32)
-            }
-            try { encode_gdn_prefill_batch(mut cmd, m.ctx, mut m.scratch, gdn_w, views.view_of(), inits.view_of(), mixed_a, out_attn_tx, seq_len)? }
-                catch { err => fail ModelError.Metal { err } }
-        }
+        let gdn_views = Vec.with_capacity<GdnStateView>(batch.to_u64())
+        let replay_keeps = Vec.with_capacity<u32>(batch.to_u64())
+        stage_encode_gdn_gpu(mut cmd, m.ctx, mut m.priv_scratch, gdn_w, mut caches, li, batch, seq_len, is_verify, mixed_a, out_attn_tx, mut gdn_views, mut replay_keeps)?
     } else {
         let .Some(qsa_w) = lw.qsa else { fail ModelError.MissingComponent { what: "LayerWeights[${lw.layer_idx}].qsa" } }
         let qsa_slot = caches[0u64].layer_slot[li]
         if batch == 1u32 {
-            encode_qsa_layer_single(mut cmd, m.ctx, mut m.scratch, qsa_w, mut caches[0u64].qsa_caches[qsa_slot], mixed_a, pos_ids_buf, out_attn_tx, seq_len, qsa_cfg, .None)?
+            encode_qsa_layer_single(mut cmd, m.ctx, mut m.priv_scratch, qsa_w, mut caches[0u64].qsa_caches[qsa_slot], mixed_a, pos_ids_buf, out_attn_tx, seq_len, qsa_cfg, .None)?
         } else {
-            encode_qsa_layer_seqs(mut cmd, m.ctx, mut m.scratch, qsa_w, mut caches, qsa_slot, mixed_a, pos_ids_buf, out_attn_tx, seq_len, qsa_cfg, .None)?
+            encode_qsa_layer_seqs(mut cmd, m.ctx, mut m.priv_scratch, qsa_w, mut caches, qsa_slot, mixed_a, pos_ids_buf, out_attn_tx, seq_len, qsa_cfg, .None)?
         }
     }
 
@@ -196,7 +166,7 @@ pub fn StageModel.tp_submit_moe_step(
     let total_rows = batch * seq_len
     let swapped = tp_swap_in_bank(mut m, bank)?
     defer tp_swap_out_bank(mut m, swapped)
-    m.scratch.reset()
+    m.priv_scratch.reset()
 
     let lw = m.weights.layers[li]
     let ones_centered = m.weights.rmsnorm_ones_centered()
@@ -219,12 +189,12 @@ pub fn StageModel.tp_submit_moe_step(
 
     let (mixed_m, _) = try {
         encode_hc_forward_ex(
-            mut cmd, m.ctx, mut m.scratch, lw.mlp_hc, mlp_h, .Some(mlp_loc), .Some(mlp_inj),
+            mut cmd, m.ctx, mut m.priv_scratch, lw.mlp_hc, mlp_h, .Some(mlp_loc), .Some(mlp_inj),
             mlp_rows, ones_centered, .Some(mlp_peer), .None, .Some(out_inj_m),
         )?
     } catch { err => fail ModelError.Metal { err } }
 
-    try { encode_moe_forward(mut cmd, m.ctx, mut m.scratch, lw.moe, mixed_m, mlp_out, mlp_rows, .None)? }
+    try { encode_moe_forward(mut cmd, m.ctx, mut m.priv_scratch, lw.moe, mixed_m, mlp_out, mlp_rows, .None)? }
         catch { err => fail ModelError.Metal { err } }
 
     qwen4_metal.InFlightHandle.from_cmd(cmd.commit_async())
@@ -247,7 +217,7 @@ pub fn StageModel.tp_submit_finish_stage(
     }
     let swapped = tp_swap_in_bank(mut m, bank)?
     defer tp_swap_out_bank(mut m, swapped)
-    m.scratch.reset()
+    m.priv_scratch.reset()
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(rows))?
     cmd.independent_rows = rows >= 2u32 && rows <= 4u32 && (seq_len == 1u32 || (seq_len == 2u32 && is_verify))
     errdefer cmd.discard()
@@ -255,7 +225,7 @@ pub fn StageModel.tp_submit_finish_stage(
         let .Some(fm) = m.weights.final_mixer else { fail ModelError.MissingComponent { what: "StageWeights.final_mixer" } }
         let _ = try {
             encode_hc_forward_ex(
-                mut cmd, m.ctx, mut m.scratch, fm, h_buf, .Some(local_moe), .Some(inj_m),
+                mut cmd, m.ctx, mut m.priv_scratch, fm, h_buf, .Some(local_moe), .Some(inj_m),
                 rows, m.weights.rmsnorm_ones_centered(), .Some(peer_moe), .Some(head_dst), .None,
             )?
         } catch { err => fail ModelError.Metal { err } }
@@ -264,4 +234,57 @@ pub fn StageModel.tp_submit_finish_stage(
             catch { err => fail ModelError.Metal { err } }
     }
     qwen4_metal.InFlightHandle.from_cmd(cmd.commit_async())
+}
+
+test "live metal GPU: tp_step dual-bank StorageModePrivate scratch swap and Bank-0/Bank-1 parity" {
+    provide {
+        std.Unsafe, std.sys.Host, std.os.Libc, std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_tp_priv_bank_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sdir = model_test_shader_dir("embed_ple_mtp.metal")
+        stage_test_build_synth_stage(td, false, false, false, true, 64u32, false, false, true)?
+
+        let m = StageModel.load(td.path(), sdir, 0u32, KV_MODE_Q8, "off", 32u64)?
+        defer { StageModel.close(move m) }
+        assert m.priv_scratch.buf.is_private() && !m.scratch.buf.is_private()
+        assert m.tp_ensure_dual_scratch()
+        let (sh0, pr0) = (m.scratch.buf.handle.raw_bits(), m.priv_scratch.buf.handle.raw_bits())
+        let pr1_is_priv = match m.priv_scratch_bank1 { .Some(pb1) => pb1.buf.is_private(), .None => false }
+        assert pr1_is_priv
+        let swapped = tp_swap_in_bank(mut m, 1u8)?
+        assert swapped && m.scratch.buf.handle.raw_bits() != sh0 && m.priv_scratch.buf.handle.raw_bits() != pr0 && m.priv_scratch.buf.is_private()
+        tp_swap_out_bank(mut m, swapped)
+        assert m.scratch.buf.handle.raw_bits() == sh0 && m.priv_scratch.buf.handle.raw_bits() == pr0
+
+        let h_seed = stage_test_make_h(41u64, 1u64)
+        let h_buf = m.ctx.alloc_shared(8192u64 * 2u64)?; defer h_buf.free()
+        let pos_buf = m.ctx.alloc_shared(4u64)?; defer pos_buf.free()
+        let attn_tx = m.ctx.alloc_shared(2048u64 * 2u64)?; defer attn_tx.free()
+        let inj_a = m.ctx.alloc_shared(4u64 * 2u64)?; defer inj_a.free()
+        let moe_tx = m.ctx.alloc_shared(2048u64 * 2u64)?; defer moe_tx.free()
+        let inj_m = m.ctx.alloc_shared(4u64 * 2u64)?; defer inj_m.free()
+        let head_out = m.ctx.alloc_shared(2048u64 * 2u64)?; defer head_out.free()
+        pos_buf.write_i32_slice(0u64, [0i32])?
+
+        let out_b0 = Vec.filled<u16>(2048u64, 0u16)
+        let out_b1 = Vec.filled<u16>(2048u64, 0u16)
+        for bank in [0u8, 1u8] {
+            h_buf.write_u16_slice(0u64, h_seed.view_of())?
+            let caches: Vec<SequenceCache> = [m.make_cache()?]
+            defer { for c in move caches { c.free_all() } }
+            stage_prepare_caches(m.ctx, mut caches.view_of_mut(), 1u32, false, m.is_8gb_host)?
+            let h_a = m.tp_submit_attn_step(bank, mut caches.view_of_mut(), 0u64, h_buf.as_ref(), pos_buf.as_ref(), .None, .None, .None, attn_tx.as_ref(), inj_a.as_ref(), 1u32, 1u32, false)?
+            let _ = h_a.wait()?
+            let h_m = m.tp_submit_moe_step(bank, 0u64, h_buf.as_ref(), attn_tx.as_ref(), attn_tx.as_ref(), inj_a.as_ref(), moe_tx.as_ref(), inj_m.as_ref(), 1u32, 1u32, false)?
+            let _ = h_m.wait()?
+            let h_f = m.tp_submit_finish_stage(bank, mut caches.view_of_mut(), h_buf.as_ref(), moe_tx.as_ref(), moe_tx.as_ref(), inj_m.as_ref(), .Some(head_out.as_ref()), 1u32, 1u32, true)?
+            let _ = h_f.wait()?
+            assert caches[0u64].offset == 1u32
+            if bank == 0u8 { head_out.read_u16_slice(0u64, mut out_b0)? } else { head_out.read_u16_slice(0u64, mut out_b1)? }
+        }
+        assert out_b0 == out_b1
+    }
 }
