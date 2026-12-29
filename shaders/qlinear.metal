@@ -174,10 +174,11 @@ static inline bool ql_select_fused4_in(
     thread const device uint32_t*& w_sel, thread const device bfloat*& s_sel, thread const device bfloat*& b_sel,
     thread uint& local_off, thread uint& proj_N
 ) {
-    const uint c0 = (p.N0 + unit_size - 1u) / unit_size;
-    const uint c1 = (p.N1 + unit_size - 1u) / unit_size;
-    const uint c2 = (p.N2 + unit_size - 1u) / unit_size;
-    const uint c3 = (p.N3 + unit_size - 1u) / unit_size;
+    const uint skip = (p.flags >> 12u) & 0xFu;
+    const uint c0 = ((skip & 1u) != 0u) ? 0u : ((p.N0 + unit_size - 1u) / unit_size);
+    const uint c1 = ((skip & 2u) != 0u) ? 0u : ((p.N1 + unit_size - 1u) / unit_size);
+    const uint c2 = ((skip & 4u) != 0u) ? 0u : ((p.N2 + unit_size - 1u) / unit_size);
+    const uint c3 = ((skip & 8u) != 0u) ? 0u : ((p.N3 + unit_size - 1u) / unit_size);
     if (unit_idx < c0) {
         w_sel = w0; s_sel = s0; b_sel = b0;
         local_off = unit_idx * unit_size;
@@ -207,9 +208,10 @@ static inline void ql_select_fused4_out(
     thread device bfloat*& y_base, thread uint& local_off, thread uint& proj_N,
     thread uint& out_stride, thread uint& out_col_off
 ) {
-    const uint c0 = (p.N0 + unit_size - 1u) / unit_size;
-    const uint c1 = (p.N1 + unit_size - 1u) / unit_size;
-    const uint c2 = (p.N2 + unit_size - 1u) / unit_size;
+    const uint skip = (p.flags >> 12u) & 0xFu;
+    const uint c0 = ((skip & 1u) != 0u) ? 0u : ((p.N0 + unit_size - 1u) / unit_size);
+    const uint c1 = ((skip & 2u) != 0u) ? 0u : ((p.N1 + unit_size - 1u) / unit_size);
+    const uint c2 = ((skip & 4u) != 0u) ? 0u : ((p.N2 + unit_size - 1u) / unit_size);
     device bfloat* y_sel;
     uint global_off;
     if (unit_idx < c0) {
@@ -361,7 +363,7 @@ static inline void ql_qmv_dispatch(
         return;
     }
 
-    if ((BITS == 8u || BITS == 4u) && M >= 2u && M <= 4u && valid_r == 4u) {
+    if ((BITS == 8u || BITS == 6u || BITS == 4u) && M >= 2u && M <= 4u && valid_r == 4u) {
         if (BITS == 8u && M == 2u && GS == 64u && K == 2048u && Kw == 512ul && Kg == 32ul)
             ql_full4<8u, 64u, 2u>(x, w, scales, biases, y_base, 2048u, 512ul, 32ul, out_stride, out_col_off, out_row, epilogue_flags, simd_lid);
         else if (M == 2u)
@@ -504,10 +506,11 @@ QL_GREEDY(qwen4_q6_greedy_3, 3)
 #undef QL_GREEDY
 
 // =============================================================================
-// SECTION 2: Zero-Copy Fused 4-Output Q8 g64 Projection (Decode/Verify QMV)
+// SECTION 2: Zero-Copy Fused 4-Output Q8/Q6 g64 Projection (Decode/Verify QMV)
 // =============================================================================
 
-kernel void qwen4_qmv_fused4_q8_g64(
+template <uint BITS>
+kernel void ql_qmv_fused4(
     const device bfloat* x [[buffer(0)]],
     const device uint32_t* w0 [[buffer(1)]], const device bfloat* s0 [[buffer(2)]], const device bfloat* b0 [[buffer(3)]],
     const device uint32_t* w1 [[buffer(4)]], const device bfloat* s1 [[buffer(5)]], const device bfloat* b1 [[buffer(6)]],
@@ -527,10 +530,23 @@ kernel void qwen4_qmv_fused4_q8_g64(
                           w2, s2, b2, y2, w3, s3, b3, y3,
                           w_sel, s_sel, b_sel, y_base, local_row, proj_N, out_stride, out_col_off)) return;
 
-    ql_qmv_dispatch<8u, 64u>(
+    ql_qmv_dispatch<BITS, 64u>(
         x, w_sel, s_sel, b_sel, y_base, p.M, p.K, proj_N, p.w_stride, p.g_stride,
         out_stride, out_col_off, local_row, p.flags & Q4_INDEPENDENT_ROWS, simd_lid);
 }
+
+#define QL_QMV_FUSED4(NAME, BITS) \
+    template [[host_name(#NAME)]] kernel void ql_qmv_fused4<BITS>( \
+        const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        device bfloat*, device bfloat*, device bfloat*, device bfloat*, \
+        constant QLinearFused4Params&, uint3, uint, uint);
+QL_QMV_FUSED4(qwen4_qmv_fused4_q8_g64, 8u)
+QL_QMV_FUSED4(qwen4_qmv_fused4_q6_g64, 6u)
+#undef QL_QMV_FUSED4
 
 // =============================================================================
 // SECTION 3: Four simdgroups per QMM tile, BK = 64 / 128
@@ -1690,6 +1706,7 @@ QL_QMM(qwen4_qmm_skinny8_q6_g64, 6, 64, 8, 32)
 QL_QMM(qwen4_qmm_skinny8_q8_g64, 8, 64, 8, 32)
 QL_QMM(qwen4_qmm_skinny8_q8_g128, 8, 128, 8, 32)
 QL_FUSED4(qwen4_qmm_skinny8_fused4_q8_g64, 8, 32, 8)
+QL_FUSED4(qwen4_qmm_skinny8_fused4_q6_g64, 8, 32, 6)
 QL_FUSED4(qwen4_qmm_skinny8_fused4_q4_g64, 8, 32, 4)
 
 QL_QMM(qwen4_qmm_skinny16_q4_g64, 4, 64, 16, 32)
@@ -1697,6 +1714,7 @@ QL_QMM(qwen4_qmm_skinny16_q6_g64, 6, 64, 16, 32)
 QL_QMM(qwen4_qmm_skinny16_q8_g64, 8, 64, 16, 32)
 QL_QMM(qwen4_qmm_skinny16_q8_g128, 8, 128, 16, 32)
 QL_FUSED4(qwen4_qmm_skinny16_fused4_q8_g64, 16, 32, 8)
+QL_FUSED4(qwen4_qmm_skinny16_fused4_q6_g64, 16, 32, 6)
 QL_FUSED4(qwen4_qmm_skinny16_fused4_q4_g64, 16, 32, 4)
 
 QL_QMM(qwen4_qmm_q4_g64, 4, 64, 32, 64)
@@ -1704,6 +1722,7 @@ QL_QMM(qwen4_qmm_q6_g64, 6, 64, 32, 64)
 QL_QMM(qwen4_qmm_q8_g64, 8, 64, 32, 64)
 QL_QMM(qwen4_qmm_q8_g128, 8, 128, 32, 64)
 QL_FUSED4(qwen4_qmm_fused4_q8_g64, 32, 64, 8)
+QL_FUSED4(qwen4_qmm_fused4_q6_g64, 32, 64, 6)
 QL_FUSED4(qwen4_qmm_fused4_q4_g64, 32, 64, 4)
 #undef QL_FUSED4
 #undef QL_QMM
@@ -1929,7 +1948,8 @@ kernel void ql_qmm64(
         m_tile * 64u, n_tile * 64u, p.flags, simd_gid, simd_lid, smem_h);
 }
 
-kernel void qwen4_qmm64_fused4_q8_g64(
+template <uint BITS>
+kernel void ql_qmm64_fused4(
     const device bfloat* x [[buffer(0)]],
     const device uint32_t* w0 [[buffer(1)]], const device bfloat* s0 [[buffer(2)]], const device bfloat* b0 [[buffer(3)]],
     const device uint32_t* w1 [[buffer(4)]], const device bfloat* s1 [[buffer(5)]], const device bfloat* b1 [[buffer(6)]],
@@ -1942,7 +1962,11 @@ kernel void qwen4_qmm64_fused4_q8_g64(
     uint simd_lid [[thread_index_in_simdgroup]]
 ) {
     alignas(16) threadgroup half smem_h[2u * 64u * 40u]; // 10,240 B -> 3 TGs/core on Apple7
-    const uint grid_n = ((p.N0 + 63u) >> 6u) + ((p.N1 + 63u) >> 6u) + ((p.N2 + 63u) >> 6u) + ((p.N3 + 63u) >> 6u);
+    const uint skip = (p.flags >> 12u) & 0xFu;
+    const uint grid_n = (((skip & 1u) != 0u) ? 0u : ((p.N0 + 63u) >> 6u))
+                      + (((skip & 2u) != 0u) ? 0u : ((p.N1 + 63u) >> 6u))
+                      + (((skip & 4u) != 0u) ? 0u : ((p.N2 + 63u) >> 6u))
+                      + (((skip & 8u) != 0u) ? 0u : ((p.N3 + 63u) >> 6u));
     const uint grid_m = (p.M + 63u) >> 6u;
     uint n_tile, m_tile;
     ql_swizzle_tiles(tgid.xy, grid_n, grid_m, n_tile, m_tile);
@@ -1953,10 +1977,23 @@ kernel void qwen4_qmm64_fused4_q8_g64(
     if (!ql_select_fused4(n_tile, 64u, p, w0, s0, b0, y0, w1, s1, b1, y1,
                           w2, s2, b2, y2, w3, s3, b3, y3,
                           w_sel, s_sel, b_sel, y_base, local_col, proj_N, out_stride, out_col_off)) return;
-    ql_qmm64_tile<8u, 64u>(
+    ql_qmm64_tile<BITS, 64u>(
         x, w_sel, s_sel, b_sel, y_base, p.M, p.K, proj_N, p.w_stride, p.g_stride,
         out_stride, out_col_off, m_tile * 64u, local_col, 0u, simd_gid, simd_lid, smem_h);
 }
+
+#define QL_QMM64_FUSED4(NAME, BITS) \
+    template [[host_name(#NAME)]] kernel void ql_qmm64_fused4<BITS>( \
+        const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        device bfloat*, device bfloat*, device bfloat*, device bfloat*, \
+        constant QLinearFused4Params&, uint3, uint, uint);
+QL_QMM64_FUSED4(qwen4_qmm64_fused4_q8_g64, 8u)
+QL_QMM64_FUSED4(qwen4_qmm64_fused4_q6_g64, 6u)
+#undef QL_QMM64_FUSED4
 
 #define QL_QMM64(NAME, BITS, GS) \
     template [[host_name(#NAME)]] kernel void ql_qmm64<BITS, GS>( \
