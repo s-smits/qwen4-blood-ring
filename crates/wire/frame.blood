@@ -1,13 +1,15 @@
 namespace qwen4_wire
 
 // Exact 18-byte `!BBIIII` lossless raw BF16 / int32 wire framing protocol.
-// Unified `MSG_STEP_BATCH` (`B >= 1`) + zero-alloc stack packing for 1-syscall scatter-gather `writev`.
+// Unified `MSG_STEP_BATCH` (`B >= 1`), 1-way `MSG_KEEPWARM` pre-wake,
+// and zero-alloc stack packing for 1-syscall scatter-gather `writev`.
 
 pub const MSG_RESET: u8 = 2u8
 pub const MSG_PING: u8 = 3u8
 pub const MSG_PONG: u8 = 4u8
 pub const MSG_RESTORE_PREFIX: u8 = 5u8
 pub const MSG_STEP_BATCH: u8 = 6u8
+pub const MSG_KEEPWARM: u8 = 7u8
 
 pub const FLAG_VERIFY: u8 = 1u8
 pub const FLAG_RESTORE_OK: u8 = 2u8
@@ -112,18 +114,12 @@ pub fn pack_meta_only_payload(meta: [WireMeta]) -> Vec<u8> {
 @overflow(wrap)
 pub fn push_bf16_u16_le_bytes(mut out: std.bytes.Bytes, src: [u16]) {
     let n = src.len(); if n == 0u64 { return }
-    let _ = out.write_spare(n * 2u64) { mut w =>
-        let (tmp, i) = ([0u8; 1024], 0u64)
-        while i < n {
-            let (chunk, j, off) = (std.num.min(n - i, 512u64), 0u64, 0u64)
-            while chunk - j >= 4u64 && n - (i + j) >= 4u64 && 1024u64 - off >= 8u64 {
-                let word = src[i + j].to_u64() | (src[i + j + 1u64].to_u64() << 16u64) | (src[i + j + 2u64].to_u64() << 32u64) | (src[i + j + 3u64].to_u64() << 48u64)
-                std.bytes.store_u64_le_slice(mut tmp, off, word); j += 4u64; off += 8u64
-            }
-            while j < chunk && i + j < n && 1024u64 - off >= 2u64 { std.bytes.store_u16_le_slice(mut tmp, off, src[i + j]); j += 1u64; off += 2u64 }
-            w.push_bytes(tmp[0u64..off]); i += chunk
-        }
+    let base = out.len(); out.resize(base + n * 2u64, 0u8); let (dst, i) = (out.slice_mut(base, base + n * 2u64), 0u64)
+    while n - i >= 4u64 {
+        let w = src[i].to_u64() | (src[i + 1u64].to_u64() << 16u64) | (src[i + 2u64].to_u64() << 32u64) | (src[i + 3u64].to_u64() << 48u64)
+        std.bytes.store_u64_le_slice(mut dst, i << 1u64, w); i += 4u64
     }
+    while i < n { std.bytes.store_u16_le_slice(mut dst, i << 1u64, src[i]); i += 1u64 }
 }
 
 @overflow(wrap)
@@ -132,34 +128,22 @@ priv fn write_i32_tensor(mut out: std.bytes.Bytes, name: str, rows: u32, cols: u
     out.push_u16_be(nb.len().to_u16()); out.push_bytes(nb); out.push_byte(DTYPE_INT32); out.push_byte(2u8)
     out.push_u32_be(rows); out.push_u32_be(cols); out.push_u32_be((n * 4u64).to_u32())
     if n == 0u64 { return }
-    let _ = out.write_spare(n * 4u64) { mut w =>
-        let (tmp, i) = ([0u8; 1024], 0u64)
-        while i < n {
-            let (chunk, j, off) = (std.num.min(n - i, 256u64), 0u64, 0u64)
-            while chunk - j >= 2u64 && n - (i + j) >= 2u64 && 1024u64 - off >= 8u64 {
-                std.bytes.store_u64_le_slice(mut tmp, off, vals[i + j].to_u32().to_u64() | (vals[i + j + 1u64].to_u32().to_u64() << 32u64)); j += 2u64; off += 8u64
-            }
-            while j < chunk && i + j < n && 1024u64 - off >= 4u64 { std.bytes.store_u32_le_slice(mut tmp, off, vals[i + j].to_u32()); j += 1u64; off += 4u64 }
-            w.push_bytes(tmp[0u64..off]); i += chunk
-        }
-    }
+    let base = out.len(); out.resize(base + n * 4u64, 0u8); let dst = out.slice_mut(base, base + n * 4u64)
+    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i << 2u64, vals[i].to_u32()) }
 }
 
 pub fn pack_batch_payload(items: [BatchItem], h_bf16: [u16], shape: [u32], meta: [WireMeta]) -> Vec<u8> fails { WireError } {
-    let n_elems = checked_num_elems(shape)?
-    if h_bf16.len() != n_elems { fail .LengthMismatch { expected: n_elems, actual: h_bf16.len() } }
+    let n_elems = checked_num_elems(shape)?; if h_bf16.len() != n_elems { fail .LengthMismatch { expected: n_elems, actual: h_bf16.len() } }
     let total = 4u64 + 12u64 * items.len() + 13u64 + 4u64 * shape.len() + n_elems * 2u64 + meta_byte_len(meta)
     if total > MAX_FRAME_BYTES { fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES } }
     let out = std.bytes.Bytes.with_capacity(total); write_batch_prefix(mut out, items)
-    out.push_u16_be(1u16); out.push_u16_be(meta.len().to_u16())
-    out.push_u16_be(1u16); out.push_byte(104u8); out.push_byte(DTYPE_BF16); out.push_byte(shape.len().to_u8())
+    out.push_u16_be(1u16); out.push_u16_be(meta.len().to_u16()); out.push_u16_be(1u16); out.push_byte(104u8); out.push_byte(DTYPE_BF16); out.push_byte(shape.len().to_u8())
     for d in shape { out.push_u32_be(d) }
     out.push_u32_be((n_elems * 2u64).to_u32()); push_bf16_u16_le_bytes(mut out, h_bf16); write_meta_entries(mut out, meta); out.into_vec()
 }
 
 pub fn pack_tokens_batch_payload_into(items: [BatchItem], tokens_flat: [i32], batch_size: u32, seq_len: u32, mut out: std.bytes.Bytes, next_tokens: Option<[i32]> = .None, meta: [WireMeta] = []) fails { WireError } {
-    let expected = batch_size.to_u64() * seq_len.to_u64()
-    if tokens_flat.len() != expected { fail .LengthMismatch { expected, actual: tokens_flat.len() } }
+    let expected = batch_size.to_u64() * seq_len.to_u64(); if tokens_flat.len() != expected { fail .LengthMismatch { expected, actual: tokens_flat.len() } }
     let extra: u64 = match next_tokens { .Some(nt) => 27u64 + nt.len() * 4u64, .None => 0u64 }
     let total = 4u64 + 12u64 * items.len() + 26u64 + expected * 4u64 + extra + meta_byte_len(meta)
     if total > MAX_FRAME_BYTES { fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES } }
@@ -175,8 +159,8 @@ pub fn pack_raw_bf16_with_taps_stack(
     hdr: FrameHeader, batch_items: [BatchItem], h_shape: [u32], h_byte_len: u64,
     taps_dim: u32, taps_byte_len: u64, meta: [WireMeta], mut hdr_dst: [u8], mut mid_dst: [u8], mut suf_dst: [u8],
 ) -> Option<(u64, u64, u64)> fails { WireError } {
-    let n_elems = checked_num_elems(h_shape)?
-    if h_byte_len != n_elems * 2u64 { fail .LengthMismatch { expected: n_elems * 2u64, actual: h_byte_len } }
+    let h_exp = checked_num_elems(h_shape)? * 2u64
+    if h_byte_len != h_exp { fail .LengthMismatch { expected: h_exp, actual: h_byte_len } }
     let has_taps = taps_dim > 0u32 || taps_byte_len > 0u64
     if has_taps {
         if h_shape.len() != 3u64 { fail .InvalidShape { reason: "raw BF16 taps frame requires 3D h shape" } }
@@ -188,24 +172,20 @@ pub fn pack_raw_bf16_with_taps_stack(
     let total_payload = prefix_len + h_byte_len + mid_len + (if has_taps { taps_byte_len } else { 0u64 }) + suf_len
     if total_payload > MAX_FRAME_BYTES { fail .FrameTooLarge { len: total_payload, max: MAX_FRAME_BYTES } }
     if hdr_dst.len() < total_hdr || mid_dst.len() < mid_len || suf_dst.len() < suf_len { return .None }
-
     let _ = std.slice.copy_from(mut hdr_dst[0u64..18u64], pack_header(FrameHeader { msg_type: MSG_STEP_BATCH, payload_len: total_payload.to_u32(), ..hdr }))
     let off = 18u64; std.bytes.store_u32_be_slice(mut hdr_dst, off, batch_items.len().to_u32()); off += 4u64
     for it in batch_items {
         std.bytes.store_u32_be_slice(mut hdr_dst, off, it.req_id); std.bytes.store_u32_be_slice(mut hdr_dst, off + 4u64, it.step_id)
         std.bytes.store_u32_be_slice(mut hdr_dst, off + 8u64, it.aux); off += 12u64
     }
-    std.bytes.store_u16_be_slice(mut hdr_dst, off, if has_taps { 2u16 } else { 1u16 })
-    std.bytes.store_u16_be_slice(mut hdr_dst, off + 2u64, meta.len().to_u16()); std.bytes.store_u16_be_slice(mut hdr_dst, off + 4u64, 1u16)
-    hdr_dst[off + 6u64] = 104u8; hdr_dst[off + 7u64] = DTYPE_BF16; hdr_dst[off + 8u64] = h_shape.len().to_u8(); off += 9u64
+    std.bytes.store_u16_be_slice(mut hdr_dst, off, if has_taps { 2u16 } else { 1u16 }); std.bytes.store_u16_be_slice(mut hdr_dst, off + 2u64, meta.len().to_u16())
+    std.bytes.store_u16_be_slice(mut hdr_dst, off + 4u64, 1u16); hdr_dst[off + 6u64] = 104u8; hdr_dst[off + 7u64] = DTYPE_BF16; hdr_dst[off + 8u64] = h_shape.len().to_u8(); off += 9u64
     for d in h_shape { std.bytes.store_u32_be_slice(mut hdr_dst, off, d); off += 4u64 }
     std.bytes.store_u32_be_slice(mut hdr_dst, off, h_byte_len.to_u32())
-
     if has_taps {
-        std.bytes.store_u16_be_slice(mut mid_dst, 0u64, 4u16)
-        mid_dst[2u64] = 116u8; mid_dst[3u64] = 97u8; mid_dst[4u64] = 112u8; mid_dst[5u64] = 115u8; mid_dst[6u64] = DTYPE_BF16; mid_dst[7u64] = 3u8
-        std.bytes.store_u32_be_slice(mut mid_dst, 8u64, h_shape[0u64]); std.bytes.store_u32_be_slice(mut mid_dst, 12u64, h_shape[1u64])
-        std.bytes.store_u32_be_slice(mut mid_dst, 16u64, taps_dim); std.bytes.store_u32_be_slice(mut mid_dst, 20u64, taps_byte_len.to_u32())
+        std.bytes.store_u16_be_slice(mut mid_dst, 0u64, 4u16); mid_dst[2u64] = 116u8; mid_dst[3u64] = 97u8; mid_dst[4u64] = 112u8; mid_dst[5u64] = 115u8
+        mid_dst[6u64] = DTYPE_BF16; mid_dst[7u64] = 3u8; std.bytes.store_u32_be_slice(mut mid_dst, 8u64, h_shape[0u64])
+        std.bytes.store_u32_be_slice(mut mid_dst, 12u64, h_shape[1u64]); std.bytes.store_u32_be_slice(mut mid_dst, 16u64, taps_dim); std.bytes.store_u32_be_slice(mut mid_dst, 20u64, taps_byte_len.to_u32())
     }
     let soff = 0u64
     for m in meta {
@@ -260,9 +240,8 @@ priv fn parse_payload_meta(payload: [u8], mut off: u64, n_m: u64) -> Vec<WireMet
     move meta
 }
 
-priv fn parse_raw_bf16_tensor3d(payload: [u8], mut off: u64, name: [u8]) -> Option<(u32, u32, u32, u64, u64)> {
-    let (nlen, buf_len) = (name.len(), payload.len())
-    let hdr_bytes = 2u64 + nlen + 18u64
+priv fn parse_bf16_tensor3d(payload: [u8], mut off: u64, name: [u8]) -> Option<(u32, u32, u32, u64, u64)> {
+    let (nlen, buf_len) = (name.len(), payload.len()); let hdr_bytes = 2u64 + nlen + 18u64
     if off + hdr_bytes > buf_len || std.bytes.load_u16_be(payload, off) != nlen.to_u16() || !std.bytes.eq(payload[(off + 2u64)..(off + 2u64 + nlen)], name) { return .None }
     let p = off + 2u64 + nlen
     if payload[p] != DTYPE_BF16 || payload[p + 1u64] != 3u8 { return .None }
@@ -274,41 +253,36 @@ priv fn parse_raw_bf16_tensor3d(payload: [u8], mut off: u64, name: [u8]) -> Opti
 }
 
 pub fn try_parse_raw_bf16_view(msg_type: u8, payload: [u8]) -> Option<RawBf16View> {
-    let off = 0u64
-    if msg_type != MSG_STEP_BATCH || payload.len() < 16u64 { return .None }
+    let off = 0u64; if msg_type != MSG_STEP_BATCH || payload.len() < 16u64 { return .None }
     let .Ok((batch_items, n_t, n_m)) = (try parse_payload_prefix(msg_type, payload, mut off)) else { return .None }
     if n_t != 1u64 && n_t != 2u64 { return .None }
-    let .Some((d0, d1, _, data_off, dlen)) = parse_raw_bf16_tensor3d(payload, mut off, b"h") else { return .None }
+    let .Some((d0, d1, _, data_off, dlen)) = parse_bf16_tensor3d(payload, mut off, b"h") else { return .None }
     let (taps_off, taps_len, taps_dim) = if n_t == 2u64 {
-        let .Some((td0, td1, td2, toff, tlen)) = parse_raw_bf16_tensor3d(payload, mut off, b"taps") else { return .None }
-        if td0 != d0 || td1 != d1 || td2 == 0u32 { return .None }
-        (toff, tlen, td2)
+        let .Some((td0, td1, td2, toff, tlen)) = parse_bf16_tensor3d(payload, mut off, b"taps") else { return .None }
+        if td0 != d0 || td1 != d1 || td2 == 0u32 { return .None }; (toff, tlen, td2)
     } else { (0u64, 0u64, 0u32) }
     let .Ok(meta) = (try parse_payload_meta(payload, mut off, n_m)) else { return .None }
     .Some(RawBf16View { batch_items: move batch_items, batch: d0, seq_len: d1, data_off, data_len: dlen, taps_off, taps_len, taps_dim, meta: move meta })
 }
 
 pub fn unpack_payload(msg_type: u8, payload: [u8]) -> DecodedPayload fails { WireError } {
-    let (buf_len, off) = (payload.len(), 0u64)
-    if buf_len == 0u64 { return DecodedPayload { batch_items: [], tensors: [], meta: [] } }
+    let (buf_len, off) = (payload.len(), 0u64); if buf_len == 0u64 { return DecodedPayload { batch_items: [], tensors: [], meta: [] } }
     let (batch_items, n_t, n_m) = parse_payload_prefix(msg_type, payload, mut off)?
     let tensors = Vec.with_capacity<WireTensor>(n_t)
     for _i in 0u64..n_t {
-        let name = read_utf8_at(payload, mut off)?
-        if off + 2u64 > buf_len { fail .Truncated { expected: off + 2u64, actual: buf_len } }
-        let (code, ndim) = (payload[off], payload[off + 1u64]); off += 2u64
-        if ndim < 1u8 || ndim > 6u8 { fail .InvalidNdim { ndim } }
+        let name = read_utf8_at(payload, mut off)?; if off + 2u64 > buf_len { fail .Truncated { expected: off + 2u64, actual: buf_len } }
+        let (code, ndim) = (payload[off], payload[off + 1u64]); off += 2u64; if ndim < 1u8 || ndim > 6u8 { fail .InvalidNdim { ndim } }
         if off + ndim.to_u64() * 4u64 + 4u64 > buf_len { fail .Truncated { expected: off + ndim.to_u64() * 4u64 + 4u64, actual: buf_len } }
         let shape = Vec.with_capacity<u32>(ndim.to_u64()); for _d in 0u64..ndim.to_u64() { shape.push(std.bytes.load_u32_be(payload, off)); off += 4u64 }
         let (n_elems, dlen) = (checked_num_elems(shape.view_of())?, std.bytes.load_u32_be(payload, off).to_u64()); off += 4u64
-        let exp_dlen = if code == DTYPE_BF16 { n_elems * 2u64 } else if code == DTYPE_INT32 { n_elems * 4u64 } else { fail .InvalidDtype { code } }
-        if dlen != exp_dlen { fail .LengthMismatch { expected: exp_dlen, actual: dlen } }
         if off + dlen > buf_len { fail .Truncated { expected: off + dlen, actual: buf_len } }
         let data: TensorData = if code == DTYPE_BF16 {
+            if dlen != n_elems * 2u64 { fail .LengthMismatch { expected: n_elems * 2u64, actual: dlen } }
             let vals = Vec.filled<u16>(n_elems, 0u16); unpack_bf16_le_into(payload, off, mut vals); .Bf16 { values: move vals }
-        } else {
+        } else if code == DTYPE_INT32 {
+            if dlen != n_elems * 4u64 { fail .LengthMismatch { expected: n_elems * 4u64, actual: dlen } }
             let vals = Vec.filled<i32>(n_elems, 0i32); for j in 0u64..n_elems { vals[j] = std.bytes.load_u32_le(payload, off + j * 4u64).to_i32() }; .Int32 { values: move vals }
-        }
+        } else { fail .InvalidDtype { code } }
         off += dlen; tensors.push(WireTensor { name: move name, dtype: code, wire_dtype: code, shape: move shape, data: move data })
     }
     DecodedPayload { batch_items: move batch_items, tensors: move tensors, meta: parse_payload_meta(payload, mut off, n_m)? }
