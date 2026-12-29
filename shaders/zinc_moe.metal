@@ -82,11 +82,11 @@ static inline void zn_emit_local(device uint* ids, device float* scores, uint ts
     scores[ts] = own ? score : 0.0f;
 }
 
-static inline void zn_dq8_h4(uint4 pw, half sc, half bi, threadgroup half4* dst) {
-    dst[0] = fma(q4_q8_unpack4_h4(pw.x), sc, bi);
-    dst[1] = fma(q4_q8_unpack4_h4(pw.y), sc, bi);
-    dst[2] = fma(q4_q8_unpack4_h4(pw.z), sc, bi);
-    dst[3] = fma(q4_q8_unpack4_h4(pw.w), sc, bi);
+static inline void zn_dq8_h4(uint4 pw, float sc, float bi, threadgroup half4* dst) {
+    dst[0] = q4_clamp_h4(fma(q4_q8_unpack_swar(pw.x), sc, bi));
+    dst[1] = q4_clamp_h4(fma(q4_q8_unpack_swar(pw.y), sc, bi));
+    dst[2] = q4_clamp_h4(fma(q4_q8_unpack_swar(pw.z), sc, bi));
+    dst[3] = q4_clamp_h4(fma(q4_q8_unpack_swar(pw.w), sc, bi));
 }
 
 template <uint MAX_T, bool IS_SHGATE>
@@ -367,7 +367,7 @@ static inline void zn_route_gu_mma_impl(
     threadgroup half* my_W = ((sg < 2u) ? Wgs : Wus) + ((sg & 1u) * 8u) * BK_PAD;
 
     uint4 pf_w0 = w4[0], pf_w1 = w4[4];
-    half sc = half(float(ss[0])), bi = half(float(bs[0]));
+    float sc = float(ss[0]), bi = float(bs[0]);
     ushort4 pf_x4_0 = (TILE_M == 8u) ? (xr4[0] & ushort(xm32)) : ushort4(0u), pf_x4_1 = (TILE_M == 8u) ? (xr4[16] & ushort(xm32)) : ushort4(0u);
     uint4   pf_x8_0 = (TILE_M == 16u) ? (xr8[0] & xm32) : uint4(0u),          pf_x8_1 = (TILE_M == 16u) ? (xr8[8] & xm32) : uint4(0u);
 
@@ -389,7 +389,7 @@ static inline void zn_route_gu_mma_impl(
         if (k + 128u < Q4_HIDDEN_SIZE) {
             const uint ng = (k + 128u) >> 7u;
             if (TILE_M == 8u) pf_x4_1 = xr4[(k + 192u) >> 2u] & ushort(xm32); else pf_x8_1 = xr8[(k + 192u) >> 3u] & xm32;
-            pf_w1 = w4[(k + 192u) >> 4u]; sc = half(float(ss[ng])); bi = half(float(bs[ng]));
+            pf_w1 = w4[(k + 192u) >> 4u]; sc = float(ss[ng]); bi = float(bs[ng]);
         }
         zn_mma_pipe_k64<NM, BK_PAD>(Xs, my_W, acc);
     }
