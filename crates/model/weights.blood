@@ -77,6 +77,8 @@ pub struct MoeLayerWeights {
     pub has_shared_expert: bool = true,
     pub expert_lo: u32 = 0u32,
     pub expert_hi: u32 = 256u32,
+    pub gu_packed: bool = false,
+    pub down_packed: bool = false,
 }
 
 pub fn empty_qlinear() -> QLinearWeights {
@@ -428,19 +430,71 @@ priv fn TensorResolver.qsa(r: TensorResolver, prefix: str, cfg: qwen4_safetensor
     }
 }
 
+priv fn TensorResolver.oxil_packed_pair(
+    r: TensorResolver, prefix: str, local_e: u32, inter: u32, hidden: u32,
+) -> Option<(QLinearWeights, QLinearWeights, QLinearWeights, bool, bool)> fails { WeightsError } {
+    let gu_opt = r.sf.get_tensor_view("$prefix.gu_packed")
+    let dn_opt = r.sf.get_tensor_view("$prefix.down_packed")
+    if gu_opt.is_none() && dn_opt.is_none() { return .None }
+    let empty = qwen4_metal.BufferRef.new(qwen4_metal.ObjcHandle.zero(), 0u64, 0u64)
+    let (sw_gate, sw_up, gu_packed) = match gu_opt {
+        .Some(gi) => {
+            check_dtype(gi, .U8)?
+            if inter != 512u32 || hidden != 2048u32 || gi.ndim != 3u8
+                || gi.shape[0] != local_e.to_u64() || gi.shape[1] != 256u64 || gi.shape[2] != 4480u64
+                || gi.data_offset % 128u64 != 0u64
+            {
+                fail quant_err("$prefix.gu_packed", "expected 128B-aligned U8 [$local_e, 256, 4480] gu_packed")
+            }
+            let gr = r.to_ref(gi)?
+            (
+                QLinearWeights { w: gr, s: empty, b: empty, n: inter, k: hidden, bits: 4u32, gs: 64u32, affine24: true },
+                QLinearWeights { w: empty, s: empty, b: empty, n: inter, k: hidden, bits: 4u32, gs: 64u32, affine24: true },
+                true,
+            )
+        },
+        .None => (
+            r.qlinear("$prefix.gate_proj", local_e, inter, hidden)?,
+            r.qlinear("$prefix.up_proj", local_e, inter, hidden)?,
+            false,
+        ),
+    }
+    let (sw_down, down_packed) = match dn_opt {
+        .Some(di) => {
+            check_dtype(di, .U8)?
+            if inter != 512u32 || hidden != 2048u32 || di.ndim != 3u8
+                || di.shape[0] != local_e.to_u64() || di.shape[1] != 128u64 || di.shape[2] != 4480u64
+                || di.data_offset % 128u64 != 0u64
+            {
+                fail quant_err("$prefix.down_packed", "expected 128B-aligned U8 [$local_e, 128, 4480] down_packed")
+            }
+            let dr = r.to_ref(di)?
+            (QLinearWeights { w: dr, s: empty, b: empty, n: hidden, k: inter, bits: 4u32, gs: 64u32, affine24: true }, true)
+        },
+        .None => (r.qlinear("$prefix.down_proj", local_e, hidden, inter)?, false),
+    }
+    .Some((sw_gate, sw_up, sw_down, gu_packed, down_packed))
+}
+
 priv fn TensorResolver.moe(
     r: TensorResolver, prefix: str, cfg: qwen4_safetensors.ModelTextConfig,
     expert_lo: u32, expert_hi: u32, owns_shared_expert: bool,
 ) -> MoeLayerWeights fails { WeightsError } {
     let local_e = expert_hi - expert_lo
     let gate_bf16 = r.dense("$prefix.gate.weight", false, 2u8, cfg.num_experts, cfg.hidden_size)?
-    let (sw_gate, sw_up, sw_down) = r.swiglu("$prefix.switch_mlp", local_e, cfg.moe_intermediate_size, cfg.hidden_size)?
+    let (sw_gate, sw_up, sw_down, gu_packed, down_packed) = match r.oxil_packed_pair("$prefix.switch_mlp", local_e, cfg.moe_intermediate_size, cfg.hidden_size)? {
+        .Some(v) => v,
+        .None => {
+            let (g, u, d) = r.swiglu("$prefix.switch_mlp", local_e, cfg.moe_intermediate_size, cfg.hidden_size)?
+            (g, u, d, false, false)
+        },
+    }
     if !owns_shared_expert {
         let z = empty_qlinear()
         return MoeLayerWeights {
             gate_bf16, sw_gate, sw_up, sw_down,
             se_gate: z, se_up: z, se_down: z, se_router_gate: z,
-            has_shared_expert: false, expert_lo, expert_hi,
+            has_shared_expert: false, expert_lo, expert_hi, gu_packed, down_packed,
         }
     }
     let g_info = r.require("$prefix.shared_expert.gate_proj.weight")?
@@ -460,7 +514,7 @@ priv fn TensorResolver.moe(
     }
     MoeLayerWeights {
         gate_bf16, sw_gate, sw_up, sw_down, se_gate, se_up, se_down, se_router_gate,
-        has_shared_expert: true, expert_lo, expert_hi,
+        has_shared_expert: true, expert_lo, expert_hi, gu_packed, down_packed,
     }
 }
 

@@ -15,6 +15,8 @@ constant constexpr uint Q4_INDEPENDENT_ROWS        = 256u;
 constant constexpr uint Q4_OX_FLAG_NORM_TOPK       = 1u << 0u;   // 1u
 constant constexpr uint Q4_OX_FLAG_ADD_SHARED      = 1u << 1u;   // 2u
 constant constexpr uint Q4_OX_FLAG_SHARED_PREGATED = 1u << 3u;   // 8u
+constant constexpr uint Q4_OX_FLAG_GU_PACKED       = 1u << 9u;   // 512u
+constant constexpr uint Q4_OX_FLAG_DN_PACKED       = 1u << 10u;  // 1024u
 constant constexpr uint Q4_OX_FLAG_ANE_S32_OUT     = 1u << 13u;  // 8192u
 constant constexpr uint Q4_HIDDEN_SIZE      = 2048u;
 constant constexpr uint Q4_HC_COUNT         = 4u;
@@ -157,6 +159,10 @@ static inline float4 q4_dequant_q8_x4(uint32_t w, float sc, float bi) {
 // Each routed projection can independently retain BF16 scales/biases or
 // use the lossless two-plane encoding from scripts/pack_affine24.py.
 constant constexpr uint Q4_GATE = 32u, Q4_UP = 64u, Q4_DOWN = 128u;
+constant constexpr uint Q4_GU_PACKED_BLK_BYTES = 4480u;      // 2 rows x (1024 Wg + 1024 Wu + 96 Sg/Bg + 96 Su/Bu) = 35 x 128 B
+constant constexpr uint Q4_DN_PACKED_BLK_BYTES = 4480u;      // 16 rows x (256 Wd + 16 Sd + 8 Bd) = 35 x 128 B
+constant constexpr ulong Q4_GU_PACKED_EXP_BYTES = 1146880ul; // 256 x 4480 B = 70 x 16 KiB
+constant constexpr ulong Q4_DN_PACKED_EXP_BYTES = 573440ul;  // 128 x 4480 B = 35 x 16 KiB
 
 static inline bool q4_packed(uint flags, uint projection) {
 #ifdef Q4_EXPERT_MASK
@@ -164,6 +170,28 @@ static inline bool q4_packed(uint flags, uint projection) {
 #else
     return (flags & projection) != 0u;
 #endif
+}
+
+static inline bool q4_gu_packed(uint flags) {
+#ifdef Q4_EXPERT_MASK
+    return (Q4_EXPERT_MASK & Q4_OX_FLAG_GU_PACKED) != 0u;
+#else
+    return (flags & Q4_OX_FLAG_GU_PACKED) != 0u;
+#endif
+}
+
+static inline bool q4_dn_packed(uint flags) {
+#ifdef Q4_EXPERT_MASK
+    return (Q4_EXPERT_MASK & Q4_OX_FLAG_DN_PACKED) != 0u;
+#else
+    return (flags & Q4_OX_FLAG_DN_PACKED) != 0u;
+#endif
+}
+
+static inline float2 q4_decode_affine24(uint code, uint lo) {
+    const uint scale = (code & 0x8000u) | (0x3a80u + (code & 0x3ffu));
+    const uint bias  = ((code & 0x4000u) << 1u) | (0x3400u + ((code >> 2u) & 0xf00u) + lo);
+    return as_type<float2>(uint2(scale << 16u, bias << 16u));
 }
 
 struct Q4Affine {

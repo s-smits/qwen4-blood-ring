@@ -39,11 +39,10 @@ pub fn hc_kernel_names() -> Vec<str> {
     ]
 }
 
-/// Canonical Zinc + Prefill MoE kernel names in `shaders/zinc_moe.metal` (12 PSOs).
+/// Canonical Zinc + Prefill MoE kernel names in `shaders/zinc_moe.metal` (9 PSOs).
 pub fn zinc_moe_kernel_names() -> Vec<str> {
     [
         "qwen4_zinc_v3_rtr_multi", "qwen4_zinc_route_gu", "qwen4_zinc_route_gu_mma", "qwen4_zinc_route_gu_mma16",
-        "qwen4_zinc_topk_down", "qwen4_zinc_gu_pairs_affine", "qwen4_zinc_v3_down_pairs",
         "qwen4_moe_prefill_router_bf16", "qwen4_moe_prefill_group",
         "qwen4_moe_prefill_grouped_q4", "qwen4_moe_prefill_qmv_q4", "qwen4_moe_aux",
     ]
@@ -330,10 +329,14 @@ pub fn encode_hc_write_only(
 
 @derive(Copy)
 priv enum SharedExpertMode { GpuFused, AnePregated { shared_y: qwen4_metal.BufferRef }, RoutedOnly }
-priv enum MoeRoute { Auto, ZincPairs, Oxil }
+priv enum MoeRoute { Auto, Oxil }
 
 priv fn expert_flags(moe: MoeLayerWeights) -> u32 {
-    (if moe.sw_gate.affine24 { 32u32 } else { 0u32 }) | (if moe.sw_up.affine24 { 64u32 } else { 0u32 }) | (if moe.sw_down.affine24 { 128u32 } else { 0u32 })
+    (if moe.sw_gate.affine24 { 32u32 } else { 0u32 })
+        | (if moe.sw_up.affine24 { 64u32 } else { 0u32 })
+        | (if moe.sw_down.affine24 { 128u32 } else { 0u32 })
+        | (if moe.gu_packed { ZN_FLAG_GU_PACKED } else { 0u32 })
+        | (if moe.down_packed { ZN_FLAG_DN_PACKED } else { 0u32 })
 }
 priv fn expert_preamble(weights: StageWeights) -> str {
     if weights.layers.is_empty() { return "" }
@@ -387,22 +390,21 @@ priv fn encode_moe_impl(
         fail qwen4_metal.MetalError.InvalidArgument { detail: "invalid MoE token count or expert interval" }
     }
     let oxil = match route {
-        .Auto => num_tokens >= 4u32 && num_tokens <= OXIL_MOE_MAX_TOKENS && (try ctx.get_pso("qwen4_oxil_route_pack_256")).is_ok(),
-        .Oxil => true, .ZincPairs => false,
+        .Auto => num_tokens <= OXIL_MOE_MAX_TOKENS,
+        .Oxil => true,
+    }
+    if oxil {
+        encode_oxil_moe_full(mut cmd, ctx, mut scratch, moe, x, y, num_tokens, mode)?
+        return
     }
     let saved = scratch.offset; defer { scratch.offset = saved }
-    let tu = num_tokens.to_u64(); let pu = ((num_tokens + 1u32) / 2u32).to_u64()
+    let tu = num_tokens.to_u64()
     let need_sh = mode is .GpuFused; let se_n = moe.se_gate.n
     let rbits = (if elo != 0u32 || ehi != 256u32 { 0x8000u32 | (elo << 16u32) | ((ehi - 1u32) << 24u32) } else { 0u32 }) | (if se_n == 256u32 { ZN_FLAG_SE_HALF } else { 0u32 })
     let zf = moe_flags_u32(moe, mode, cmd.independent_rows, rbits)
-    let zp = pack_zinc_params(num_tokens, 2048u32, 512u32, 256u32, 8u32, 64u32, (num_tokens + 1u32) / 2u32, zf)
 
-    let join_se = (num_tokens <= 4u32 || (oxil && num_tokens <= 16u32)) && need_sh && (se_n == 512u32 || se_n == 256u32)
-        && qlinear_matches(moe.se_router_gate, 1u32, 2048u32, 8u32, 64u32) && qlinear_matches(moe.se_gate, se_n, 2048u32, 8u32, 128u32)
-        && qlinear_matches(moe.se_up, se_n, 2048u32, 8u32, 128u32) && qlinear_matches(moe.se_down, 2048u32, se_n, 8u32, 128u32)
-    let ovl_se = oxil && !join_se && need_sh && moe.se_gate.bits == 8u32 && moe.se_gate.gs == 128u32 && moe.se_up.bits == 8u32 && moe.se_up.gs == 128u32
     let shared_y = match mode {
-        .GpuFused => { let sy = scratch.alloc(tu * 4096u64)?; if !join_se && !ovl_se { encode_shared_expert_gpu(mut cmd, ctx, mut scratch, moe, x, sy, num_tokens)? }; sy }
+        .GpuFused => { let sy = scratch.alloc(tu * 4096u64)?; encode_shared_expert_gpu(mut cmd, ctx, mut scratch, moe, x, sy, num_tokens)?; sy }
         .AnePregated { shared_y } => shared_y, .RoutedOnly => y,
     }
 
@@ -410,69 +412,33 @@ priv fn encode_moe_impl(
     let inds = scratch.alloc(tu * 32u64)?; let scores = scratch.alloc(tu * 32u64)?; let h_mid = scratch.alloc(tu * 8192u64)?
     let g = moe.se_router_gate
     let (shw, shs, shb) = (if g.w.handle.is_null() { moe.gate_bf16 } else { g.w }, if g.s.handle.is_null() { moe.gate_bf16 } else { g.s }, if g.b.handle.is_null() { moe.gate_bf16 } else { g.b })
-    let se_h = if join_se || ovl_se { scratch.alloc(tu * se_n.to_u64() * 2u64)? } else { shared_y }
-    let short = oxil || num_tokens <= 16u32 || route is .ZincPairs
-    let r_only_mma = !join_se && !ovl_se && !need_sh && num_tokens >= 5u32 && num_tokens <= 16u32
-    let r_mma = (join_se || r_only_mma) && num_tokens >= 5u32 && num_tokens <= 16u32
-    let r_mma16 = r_mma && num_tokens > 8u32; let z = null_buf()
+    let z = null_buf()
 
-    if join_se {
-        let rk = if r_mma16 { "qwen4_zinc_route_gu_mma16" } else if r_mma { "qwen4_zinc_route_gu_mma" } else { "qwen4_zinc_route_gu" }
-        let (gx, gy, tx, ty) = if r_mma { (9u64 + (se_n.to_u64() / 16u64), ceil_div_u64(tu, if r_mma16 { 16u64 } else { 8u64 }), 128u64, 1u64) }
-            else { (129u64 + (se_n.to_u64() / 4u64), 1u64, 32u64, 2u64) }
-        dispatch_k(mut cmd, ctx, rk, [x, moe.gate_bf16, shw, shs, shb, logits, out_sh, moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, se_h], zp, gx, gy, 1u64, tx, ty, 1u64)?
-    } else if r_only_mma {
-        let rk = if r_mma16 { "qwen4_zinc_route_gu_mma16" } else { "qwen4_zinc_route_gu_mma" }
-        dispatch_k(mut cmd, ctx, rk, [x, moe.gate_bf16, shw, shs, shb, logits, logits, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, moe.gate_bf16, logits], zp, 8u64, ceil_div_u64(tu, if r_mma16 { 16u64 } else { 8u64 }), 1u64, 128u64, 1u64, 1u64)?
-    } else if ovl_se {
-        let inter = moe.se_gate.n.to_u64(); let sp = pack_qlinear_params(num_tokens, moe.se_gate.n, moe.se_gate.k, 8u32, 128u32, moe.se_gate.w_stride(), moe.se_gate.g_stride(), 0u32)
-        let qmv = num_tokens <= 4u32
-        let (sgx, sgy, stx, sty) = if qmv { (ceil_div_u64(inter, 4u64), 1u64, 32u64, 2u64) } else { (ceil_div_u64(inter, 32u64), ceil_div_u64(tu, 32u64), 128u64, 1u64) }
-        cmd.begin_concurrent_group()?
-        dispatch_k(mut cmd, ctx, if qmv { "qwen4_se_gu_swiglu_q8_g128" } else { "qwen4_se_gu_swiglu_qmm_q8_g128" }, [x, moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, se_h], sp, sgx, sgy, 1u64, stx, sty, 1u64)?
-        dispatch_k(mut cmd, ctx, "qwen4_zinc_v3_rtr_multi", [x, moe.gate_bf16, shw, shs, shb, logits, out_sh], zp, 1u64, 33u64, 1u64, 32u64, 8u64, 1u64)?
-        cmd.end_concurrent_group()
-    } else if short {
-        dispatch_k(mut cmd, ctx, "qwen4_zinc_v3_rtr_multi", [x, moe.gate_bf16, shw, shs, shb, logits, out_sh], zp, 1u64, if need_sh { 33u64 } else { 32u64 }, 1u64, 32u64, 8u64, 1u64)?
-    } else {
-        let ra = [0u8; 64]; pack_ptrs_u32(cmd, mut ra, [x, moe.gate_bf16, shs, shb, shw, logits, out_sh], [num_tokens, zf])
-        dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_router_bf16", ra, if need_sh { 9u64 } else { 8u64 }, ceil_div_u64(tu, 32u64), 1u64, 32u64, 4u64, 1u64)?
-    }
+    let ra = [0u8; 64]; pack_ptrs_u32(cmd, mut ra, [x, moe.gate_bf16, shs, shb, shw, logits, out_sh], [num_tokens, zf])
+    dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_router_bf16", ra, if need_sh { 9u64 } else { 8u64 }, ceil_div_u64(tu, 32u64), 1u64, 32u64, 4u64, 1u64)?
 
-    if oxil {
-        encode_oxil_moe_stages(mut cmd, ctx, mut scratch, moe, x, y, logits, inds, scores, h_mid, shared_y, out_sh, se_h, num_tokens, zp, join_se || ovl_se)?
-    } else if short {
-        let pm = scratch.alloc(pu * 4u64)?; let td = [0u8; 80]
-        pack_ptrs_u32(cmd, mut td, [logits, se_h, moe.se_down.s, moe.se_down.b, moe.se_down.w, inds, pm, scores, shared_y], [num_tokens, zf])
-        dispatch_args(mut cmd, ctx, "qwen4_zinc_topk_down", td, if join_se { 256u64 + pu } else { pu }, 1u64, 1u64, 32u64, 2u64, 1u64)?
-        let ga = [0u8; 96]; pack_ptrs_u32(cmd, mut ga, [x, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.s, inds, pm, moe.sw_gate.w, moe.sw_up.w, moe.sw_up.b, h_mid], [num_tokens, zf, 0u32, 0u32])
-        dispatch_args(mut cmd, ctx, "qwen4_zinc_gu_pairs_affine", ga, 1u64, 128u64, tu * 8u64, 32u64, 2u64, 1u64)?
-        let da = [0u8; 96]; pack_ptrs_u32(cmd, mut da, [h_mid, moe.sw_down.s, moe.sw_down.b, shared_y, inds, pm, moe.sw_down.w, scores, out_sh, y], [num_tokens, zf, 0u32, 0u32])
-        dispatch_args(mut cmd, ctx, "qwen4_zinc_v3_down_pairs", da, 128u64, 1u64, pu, 32u64, 8u64, 1u64)?
+    let aa = [0u8; 64]; pack_ptrs_u32(cmd, mut aa, [logits, inds, scores, z, z], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
+    dispatch_args(mut cmd, ctx, "qwen4_moe_aux", aa, tu, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    let eo = scratch.alloc(257u64 * 4u64)?; let sts = scratch.alloc(tu * 32u64)?; let dp = scratch.alloc(tu * 32768u64)?
+    let ga = [0u8; 48]; let gua = [0u8; 112]; let dna = [0u8; 112]
+    if num_tokens >= 128u32 {
+        pack_ptrs_u32(cmd, mut ga, [inds, eo, sts, z, z], [num_tokens, zf])
+        dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_group", ga, 1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        pack_ptrs_u32(cmd, mut gua, [x, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.s, moe.sw_up.b, eo, sts, z, moe.sw_gate.w, moe.sw_up.w, h_mid], [num_tokens, zf, 1u32, 0u32, 0u32, 0u32])
+        dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_grouped_q4", gua, 8u64, (ehi - elo).to_u64(), 1u64, 32u64, 8u64, 1u64)?
+        pack_ptrs_u32(cmd, mut dna, [h_mid, moe.sw_down.s, moe.sw_down.b, z, z, eo, sts, z, moe.sw_down.w, z, dp], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
+        dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_grouped_q4", dna, 16u64, (ehi - elo).to_u64(), 1u64, 32u64, 8u64, 1u64)?
     } else {
-        let aa = [0u8; 64]; pack_ptrs_u32(cmd, mut aa, [logits, inds, scores, z, z], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
-        dispatch_args(mut cmd, ctx, "qwen4_moe_aux", aa, tu, 1u64, 1u64, 32u64, 1u64, 1u64)?
-        let eo = scratch.alloc(257u64 * 4u64)?; let sts = scratch.alloc(tu * 32u64)?; let dp = scratch.alloc(tu * 32768u64)?
-        let ga = [0u8; 48]; let gua = [0u8; 112]; let dna = [0u8; 112]
-        if num_tokens >= 128u32 {
-            pack_ptrs_u32(cmd, mut ga, [inds, eo, sts, z, z], [num_tokens, zf])
-            dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_group", ga, 1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-            pack_ptrs_u32(cmd, mut gua, [x, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.s, moe.sw_up.b, eo, sts, z, moe.sw_gate.w, moe.sw_up.w, h_mid], [num_tokens, zf, 1u32, 0u32, 0u32, 0u32])
-            dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_grouped_q4", gua, 8u64, (ehi - elo).to_u64(), 1u64, 32u64, 8u64, 1u64)?
-            pack_ptrs_u32(cmd, mut dna, [h_mid, moe.sw_down.s, moe.sw_down.b, z, z, eo, sts, z, moe.sw_down.w, z, dp], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
-            dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_grouped_q4", dna, 16u64, (ehi - elo).to_u64(), 1u64, 32u64, 8u64, 1u64)?
-        } else {
-            let ae = scratch.alloc(1024u64)?; let ia = scratch.alloc(24u64)?
-            pack_ptrs_u32(cmd, mut ga, [inds, eo, sts, ae, ia], [num_tokens, zf])
-            dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_group", ga, 1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-            pack_ptrs_u32(cmd, mut gua, [x, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.s, moe.sw_up.b, eo, sts, ae, moe.sw_gate.w, moe.sw_up.w, h_mid], [num_tokens, zf, 1u32, 0u32, 0u32, 0u32])
-            dispatch_args_indirect(mut cmd, ctx, "qwen4_moe_prefill_qmv_q4", gua, ia, 32u64, 2u64, 1u64)?
-            pack_ptrs_u32(cmd, mut dna, [h_mid, moe.sw_down.s, moe.sw_down.b, z, z, eo, sts, ae, moe.sw_down.w, z, dp], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
-            dispatch_args_indirect(mut cmd, ctx, "qwen4_moe_prefill_qmv_q4", dna, ia.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
-        }
-        pack_ptrs_u32(cmd, mut aa, [dp, scores, shared_y, out_sh, y], [num_tokens, zf, 2u32, 0u32, 0u32, 0u32])
-        dispatch_args(mut cmd, ctx, "qwen4_moe_aux", aa, 2u64, tu, 1u64, 128u64, 1u64, 1u64)?
+        let ae = scratch.alloc(1024u64)?; let ia = scratch.alloc(24u64)?
+        pack_ptrs_u32(cmd, mut ga, [inds, eo, sts, ae, ia], [num_tokens, zf])
+        dispatch_args(mut cmd, ctx, "qwen4_moe_prefill_group", ga, 1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        pack_ptrs_u32(cmd, mut gua, [x, moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.s, moe.sw_up.b, eo, sts, ae, moe.sw_gate.w, moe.sw_up.w, h_mid], [num_tokens, zf, 1u32, 0u32, 0u32, 0u32])
+        dispatch_args_indirect(mut cmd, ctx, "qwen4_moe_prefill_qmv_q4", gua, ia, 32u64, 2u64, 1u64)?
+        pack_ptrs_u32(cmd, mut dna, [h_mid, moe.sw_down.s, moe.sw_down.b, z, z, eo, sts, ae, moe.sw_down.w, z, dp], [num_tokens, zf, 0u32, 0u32, 0u32, 0u32])
+        dispatch_args_indirect(mut cmd, ctx, "qwen4_moe_prefill_qmv_q4", dna, ia.try_slice(12u64, 12u64)?, 32u64, 2u64, 1u64)?
     }
+    pack_ptrs_u32(cmd, mut aa, [dp, scores, shared_y, out_sh, y], [num_tokens, zf, 2u32, 0u32, 0u32, 0u32])
+    dispatch_args(mut cmd, ctx, "qwen4_moe_aux", aa, 2u64, tu, 1u64, 128u64, 1u64, 1u64)?
 }
 
 pub fn encode_moe_forward(
@@ -743,7 +709,7 @@ test "live metal GPU: HC v5, split16+up MMA, prefill, 0-ULP oxil_reduce_write_{n
 test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + deferred add_shared" {
     provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
         let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
-        ctx.load_shader_dir("shaders", ["qlinear.metal", "zinc_moe.metal"], [qlinear_kernel_names(), zinc_moe_kernel_names()])?
+        ctx.load_shader_dir("shaders", ["qlinear.metal", "zinc_moe.metal", "oxil_moe_pack256.metal"], [qlinear_kernel_names(), zinc_moe_kernel_names(), oxil_moe_kernel_names()])?
         let gate_b = ctx.alloc_shared(256u64 * 4096u64)?; defer gate_b.free(); gate_b.zero_cpu()
         for e in 0u64..8u64 { gate_b.write_u16_slice(e * 4096u64, [f32_to_bf16_rne(2.0f32)])? }
         let sw_g = ql_test_alloc_uniform(ctx, 256u64, 512u32, 2048u32, 4u32, 64u32, 1u32, 1.0f32 / 1024.0f32, 0.0f32)?
@@ -767,7 +733,7 @@ test "live metal GPU: encode_moe_forward across all 3 regimes + ANE override + d
         let scratch = qwen4_metal.ScratchArena.new(ctx, 16u64 * 1024u64 * 1024u64)?; defer scratch.free()
         let aw = f32_to_bf16_rne(3.5f32)
         for nt in [1u32, 2u32, 3u32, 4u32, 20u32, 32u32, 33u32, 64u32, 127u32, 128u32, 129u32] {
-            let cnt = nt.to_u64() * 2048u64; let gw = f32_to_bf16_rne(if nt <= 16u32 { 2.640625f32 } else { 2.625f32 })
+            let cnt = nt.to_u64() * 2048u64; let gw = f32_to_bf16_rne(if nt <= 32u32 { 2.640625f32 } else { 2.625f32 })
             scratch.reset(); yb.zero_cpu(); let c1 = ctx.begin_batch()?
             encode_moe_forward(mut c1, ctx, mut scratch, moe, xb.as_ref(), yb.as_ref(), nt, .None)?; assert scratch.offset == 0u64; let _ = c1.commit_and_wait()?; assert_all_u16_eq(yb, cnt, gw)?
             if nt <= 4u32 {
