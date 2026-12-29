@@ -637,10 +637,13 @@ static __attribute__((noinline)) void ql_qmm_fallback_fp32(
 
 template <uint BITS, uint BM, uint BN, uint GS = 64u>
 static inline constexpr uint ql_half_bk() {
-    // Direct register-W tiles (BM <= 16): BM=8 and skinny16 Q8_g128 (BN=32) use BK=128
-    // (2,176-4,352 B TG SRAM -> 7-8 TGs/core, coalesced 2x uint4 bursts, half K-loop barriers).
-    // skinny16 Q8_g64 uses BK=64 (2,304 B TG SRAM -> 8 TGs/core, 1-shot 16-row Xs load).
-    return (BM == 8u || (BM == 16u && BITS == 8u && BN == 32u && GS == 128u)) ? 128u : 64u;
+    // Direct register-W tiles (BM <= 16):
+    //   - skinny8 Q8 (BN=32, g64 & g128): BK=256 (4,224 B = 7 TGs/core, half K-loop barriers, 2-uint4 in flight)
+    //   - skinny8 Q4/Q6 & BM=8 BN=64 & skinny16 Q8_g128: BK=128 (2,176-4,352 B = 7-8 TGs/core)
+    //   - skinny16 Q8_g64 & BM=32: BK=64 (2,304 B = 8 TGs/core for skinny16 Q8_g64)
+    return (BM == 8u && BITS == 8u && BN == 32u) ? 256u
+        : (BM == 8u || (BM == 16u && BITS == 8u && BN == 32u && GS == 128u)) ? 128u
+        : 64u;
 }
 
 template <uint BITS, uint BM, uint BN, uint GS = 64u>
@@ -1122,30 +1125,28 @@ static inline uint ql_qmm_compute_tile_half(
     return tg_ovf_arr[0] | tg_ovf_arr[1] | tg_ovf_arr[2] | tg_ovf_arr[3];
 }
 
-// Dedicated Apple7 zero-shuffle centered-integer-Q8 skinny8 tile (BM=8, BN=32, BK=128):
-// 2,176 B TG SRAM (sx sums packed into the 4 free padding floats per row at Xs[xr*136+128] -> 8 TGs/core, maxThr=1024),
-// 100% coalesced uint4 loads, exact centered (q-128) integer MMA + FP32 group-scale fma(sc, tg, (128*sc+bi)*sx)
-// (0% FP16 weight truncation, exact for subnormal scales < 2^-14), and raw IEEE-754 overflow rescue.
-template <uint GS>
+// Dedicated Apple7 zero-shuffle centered-integer-Q8 skinny8 tile (BM=8, BN=32, BK=256):
+// 4,224 B TG SRAM (sx sums packed into the 4 free padding floats per row at Xs[xr*264+256] -> 7 TGs/core,
+// half K-loop barriers vs BK=128), 100% coalesced uint4 loads, exact centered (q-128) integer MMA + FP32
+// group-scale fma(sc, tg, (128*sc+bi)*sx), and raw IEEE-754 overflow rescue.
+// CROSS_ITER_PF=true hides DRAM latency on 64-TG standalone g64 projections; false keeps 2-uint4 in-iter load on fused4 & g128.
+template <uint GS, bool CROSS_ITER_PF>
 static inline uint ql_qmm_skinny8_q8_core(
     const device bfloat* x, const device uint32_t* w,
     const device bfloat* scales, const device bfloat* biases,
     uint M, uint K, uint N, uint w_stride_in, uint g_stride_in,
     uint y_row, uint y_col, uint tile_idx, uint sg, uint lane, threadgroup float* smem
 ) {
-    constexpr uint BM = 8u, BK = 128u, BK_PAD = 136u, ROW_F = BK_PAD / 2u, STAGE_LD = 36u;
+    constexpr uint BM = 8u, BK = 256u, BK_PAD = 264u, ROW_F = BK_PAD / 2u, STAGE_LD = 36u;
     constexpr uint GS_SH = ql_gs_shift<GS>();
     constexpr uint W_STEP = (GS == 64u) ? 4u : 1u;
     threadgroup half* Xs = reinterpret_cast<threadgroup half*>(smem);
     const uint tid = sg * 32u + lane;
-    const uint xr = tid >> 4u, xc = (tid & 15u) << 3u;
+    const uint xr = tid >> 4u, xc0 = (tid & 15u) << 4u;
     const uint gm = y_row + xr;
     const uint xm32 = (gm < M) ? 0xFFFFFFFFu : 0u;
     const uint gm_s = min(gm, M - 1u);
-    const uint x_dst_off = (GS == 64u)
-        ? (xr * BK_PAD + (xc & 64u) + (((xc & 15u) >> 1u) << 3u) + (((xc & 63u) >> 4u) << 1u))
-        : (xr * BK_PAD + (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u));
-    threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(Xs + x_dst_off);
+    const uint gx = xc0 >> 6u, col_x = (xc0 & 63u) >> 4u;
 
     const uint qid = lane >> 2u;
     const uint sm  = (qid & 4u) + ((lane >> 1u) & 3u);
@@ -1157,71 +1158,109 @@ static inline uint ql_qmm_skinny8_q8_core(
     const ulong Kw = (w_stride_in != 0u) ? ulong(w_stride_in) : ulong(K >> 2u);
     const ulong Kg = (g_stride_in != 0u) ? ulong(g_stride_in) : ulong(K >> GS_SH);
 
-    const device uint4* xp = reinterpret_cast<const device uint4*>(x + ulong(gm_s) * K + xc);
+    const device uint4* xp = reinterpret_cast<const device uint4*>(x + ulong(gm_s) * K + xc0);
     const device uint4* wp = reinterpret_cast<const device uint4*>(w + ulong(gn_s) * Kw + ((GS == 64u) ? (col << 2u) : (col << 3u)));
     const device ushort* sp = reinterpret_cast<const device ushort*>(scales + ulong(gn_s) * Kg);
     const device ushort* bp = reinterpret_cast<const device ushort*>(biases + ulong(gn_s) * Kg);
 
+    (void)tile_idx;
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint sx0_off = (col * 2u) * ROW_F + 128u;
 
-    const bool pow2 = (K & (K - 1u)) == 0u;
-    const uint k_mask = pow2 ? (K - 1u) : 0xFFFFFFFFu;
-    const uint k0 = pow2 ? ((tile_idx * BK) & k_mask) : 0u;
-
-    uint4 pw0 = wp[k0 >> 4u], pw1 = wp[(k0 >> 4u) + W_STEP];
-    ushort2 psb0 = ushort2(sp[k0 >> GS_SH], bp[k0 >> GS_SH]) & wm;
-    ushort2 psb1 = (GS == 64u) ? (ushort2(sp[(k0 >> GS_SH) + 1u], bp[(k0 >> GS_SH) + 1u]) & wm) : psb0;
+    uint4 pw0 = CROSS_ITER_PF ? wp[0] : uint4(0u);
+    uint4 pw1 = CROSS_ITER_PF ? wp[W_STEP] : uint4(0u);
 
     for (uint ki = 0u; ki < K; ki += BK) {
-        const uint k = (ki + k0) & k_mask;
-        float4 f0, f1;
-        q4_uint4_to_f32x2(xp[k >> 3u] & xm32, f0, f1);
-        xd2[0] = half2(f0.xy); xd2[4] = half2(f0.zw); xd2[8] = half2(f1.xy); xd2[12] = half2(f1.zw);
-        const float4 s4 = f0 + f1;
-        float sx = (s4.x + s4.y) + (s4.z + s4.w);
-        sx += simd_shuffle_xor(sx, ushort(1u));
-        sx += simd_shuffle_xor(sx, ushort(2u));
-        sx += simd_shuffle_xor(sx, ushort(4u));
-        if (GS == 128u) {
-            sx += simd_shuffle_xor(sx, ushort(8u));
-            if ((lane & 15u) == 0u) smem[xr * ROW_F + 64u] = sx;
-        } else {
-            if ((lane & 7u) == 0u) smem[xr * ROW_F + 64u + ((lane >> 3u) & 1u)] = sx;
+        const device uint4* xk = xp + (ki >> 3u);
+        float sv = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+            float4 f0, f1;
+            q4_uint4_to_f32x2(xk[j] & xm32, f0, f1);
+            const uint xoff = (GS == 64u)
+                ? (xr * BK_PAD + gx * 64u + j * 32u + (col_x << 1u))
+                : (xr * BK_PAD + (xc0 & 128u) + ((((xc0 + j * 8u) & 31u) >> 1u) << 3u) + ((((xc0 + j * 8u) & 127u) >> 5u) << 1u));
+            threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(Xs + xoff);
+            xd2[0] = half2(f0.xy); xd2[4] = half2(f0.zw); xd2[8] = half2(f1.xy); xd2[12] = half2(f1.zw);
+            const float4 s4 = f0 + f1;
+            sv += (s4.x + s4.y) + (s4.z + s4.w);
         }
+        sv += simd_shuffle_xor(sv, ushort(1u));
+        sv += simd_shuffle_xor(sv, ushort(2u));
+        if (GS == 128u) {
+            sv += simd_shuffle_xor(sv, ushort(4u));
+            if ((lane & 7u) == 0u) smem[xr * ROW_F + 128u + ((lane >> 3u) & 1u)] = sv;
+        } else {
+            if ((lane & 3u) == 0u) smem[xr * ROW_F + 128u + gx] = sv;
+        }
+        const uint kw0 = ki >> 4u;
+        const uint4 pre0 = CROSS_ITER_PF ? uint4(0u) : wp[kw0];
+        const uint4 pre1 = CROSS_ITER_PF ? uint4(0u) : wp[kw0 + W_STEP];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint4 w0 = pw0, w1 = pw1;
-        const float2 sf0 = as_type<float2>(uint2(psb0) << 16u);
-        const float2 sf1 = as_type<float2>(uint2(psb1) << 16u);
         const uint nki = ki + BK;
-        if (nki < K) {
-            const uint nk = (nki + k0) & k_mask;
-            pw0 = wp[nk >> 4u];
-            pw1 = wp[(nk >> 4u) + W_STEP];
-            const uint ng = nk >> GS_SH;
-            psb0 = ushort2(sp[ng], bp[ng]) & wm;
-            if (GS == 64u) psb1 = ushort2(sp[ng + 1u], bp[ng + 1u]) & wm;
-        }
-        const uint sx0_off = (col * 2u) * ROW_F + 64u;
+        const uint4 c0 = CROSS_ITER_PF ? pw0 : pre0;
+        const uint4 c1 = CROSS_ITER_PF ? pw1 : pre1;
+        const uint4 c2 = wp[kw0 + 8u];
+        const uint4 c3 = wp[kw0 + 8u + W_STEP];
         if (GS == 64u) {
-            const float bi0 = fma(128.0f, sf0.x, sf0.y);
-            simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            ql_mma_q8c_u4_tm(w0, Xs, BK_PAD, 0u, tg0);
-            acc.thread_elements()[0] += fma(sf0.x, tg0.thread_elements()[0], bi0 * smem[sx0_off]);
-            acc.thread_elements()[1] += fma(sf0.x, tg0.thread_elements()[1], bi0 * smem[sx0_off + ROW_F]);
-
-            const float bi1 = fma(128.0f, sf1.x, sf1.y);
-            tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            ql_mma_q8c_u4_tm(w1, Xs, BK_PAD, 64u, tg0);
-            acc.thread_elements()[0] += fma(sf1.x, tg0.thread_elements()[0], bi1 * smem[sx0_off + 1u]);
-            acc.thread_elements()[1] += fma(sf1.x, tg0.thread_elements()[1], bi1 * smem[sx0_off + ROW_F + 1u]);
+            const uint g0 = ki >> 6u;
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 0u], bp[g0 + 0u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c0, Xs, BK_PAD, 0u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 0u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 0u]);
+            }
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 1u], bp[g0 + 1u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c1, Xs, BK_PAD, 64u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 1u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 1u]);
+            }
+            if (CROSS_ITER_PF && nki < K) {
+                pw0 = wp[nki >> 4u];
+                pw1 = wp[(nki >> 4u) + 4u];
+            }
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 2u], bp[g0 + 2u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c2, Xs, BK_PAD, 128u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 2u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 2u]);
+            }
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 3u], bp[g0 + 3u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c3, Xs, BK_PAD, 192u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 3u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 3u]);
+            }
         } else {
-            const float bi0 = fma(128.0f, sf0.x, sf0.y);
-            simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            ql_mma_q8c_u4_tm(w0, Xs, BK_PAD, 0u,  tg0);
-            ql_mma_q8c_u4_tm(w1, Xs, BK_PAD, 64u, tg0);
-            acc.thread_elements()[0] += fma(sf0.x, tg0.thread_elements()[0], bi0 * smem[sx0_off]);
-            acc.thread_elements()[1] += fma(sf0.x, tg0.thread_elements()[1], bi0 * smem[sx0_off + ROW_F]);
+            const uint g0 = ki >> 7u;
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 0u], bp[g0 + 0u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c0, Xs, BK_PAD, 0u,  tg0);
+                ql_mma_q8c_u4_tm(c1, Xs, BK_PAD, 64u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 0u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 0u]);
+            }
+            {
+                const float2 sf = as_type<float2>(uint2(ushort2(sp[g0 + 1u], bp[g0 + 1u]) & wm) << 16u);
+                const float bi = fma(128.0f, sf.x, sf.y);
+                simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                ql_mma_q8c_u4_tm(c2, Xs, BK_PAD, 128u, tg0);
+                ql_mma_q8c_u4_tm(c3, Xs, BK_PAD, 192u, tg0);
+                acc.thread_elements()[0] += fma(sf.x, tg0.thread_elements()[0], bi * smem[sx0_off + 1u]);
+                acc.thread_elements()[1] += fma(sf.x, tg0.thread_elements()[1], bi * smem[sx0_off + ROW_F + 1u]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1384,7 +1423,7 @@ static inline void ql_qmm_compute_tile(
         return;
     }
     const uint ovf_band_mask = (BITS == 8u && BM == 8u && BN == 32u && !MSB4_Q6)
-        ? ql_qmm_skinny8_q8_core<GS>(
+        ? ql_qmm_skinny8_q8_core<GS, (GS == 64u && !FUSED)>(
             x, w, scales, biases, M, K, N, w_stride_in, g_stride_in, y_row, y_col, tile_idx, simd_gid, simd_lid, smem)
         : (BITS == 8u && BM == 16u && BN == 32u && !MSB4_Q6)
         ? ql_qmm_skinny16_q8_core<GS>(
@@ -1821,7 +1860,7 @@ kernel void ql_qmm_fused4(
             return;
         }
         const uint ovf_mask = (BITS == 8u && BM == 8u && BN == 32u)
-            ? ql_qmm_skinny8_q8_core<64u>(
+            ? ql_qmm_skinny8_q8_core<64u, false>(
                 x, w_sel, s_sel, b_sel, p.M, p.K, proj_N, p.w_stride, p.g_stride,
                 y_row, local_col, local_col / BN, simd_gid, simd_lid, smem)
             : (BITS == 8u && BM == 16u && BN == 32u)
