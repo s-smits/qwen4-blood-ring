@@ -136,7 +136,8 @@ case "$cmd" in
       "--pipeline-slots:${PIPELINE_SLOTS:-}" "--micro-batch-max:${MICRO_BATCH_MAX:-}" \
       "--prefill-chunk:${PREFILL_CHUNK:-}" "--adaptive-k0-at:${ADAPTIVE_K0_AT:-}" \
       "--default-draft-k:${DEFAULT_DRAFT_K:-}" "--batch-draft-k:${BATCH_DRAFT_K:-}" \
-      "--mtp-prime-tail-tokens:${MTP_PRIME_TAIL_TOKENS:-}" "--dflash-dir:${QWEN4_DFLASH_DIR:-}"; do
+      "--mtp-prime-tail-tokens:${MTP_PRIME_TAIL_TOKENS:-}" "--dflash-dir:${QWEN4_DFLASH_DIR:-}" \
+      "--tree-budget:${QWEN4_TREE_BUDGET:-}" "--tree-lag-bias:${QWEN4_TREE_LAG_BIAS:-}"; do
       fl="${pair%%:*}"; val="${pair#*:}"
       [ -n "$val" ] && COORD_OVR="$COORD_OVR $fl $val"
     done
@@ -154,7 +155,7 @@ case "$cmd" in
         --dflash-taps) WORKER_OVR="$WORKER_OVR --dflash-taps $2"; HAS_TAPS_OVR=1; shift 2 ;;
         --drafter) DRAFTER_OVR="$2"; COORD_OVR="$COORD_OVR --drafter $2"; shift 2 ;;
         --wire-mode|--tcp-qos|--tcp-buf-kb|--ple-cache-rows|--os-reserve-mb) SHARED_OVR="$SHARED_OVR $1 $2"; shift 2 ;;
-        --draft-lm-head-bits|--pipeline-slots|--micro-batch-max|--max-concurrency|--max-ring-inflight|--max-active-tokens|--prefill-chunk|--default-draft-k|--batch-draft-k|--adaptive-k0-at|--mtp-prime-tail-tokens|--dflash-dir|--dflash-block-size|--dflash-head)
+        --draft-lm-head-bits|--pipeline-slots|--micro-batch-max|--max-concurrency|--max-ring-inflight|--max-active-tokens|--prefill-chunk|--default-draft-k|--batch-draft-k|--adaptive-k0-at|--mtp-prime-tail-tokens|--dflash-dir|--dflash-block-size|--dflash-head|--tree-budget|--tree-lag-bias)
           COORD_OVR="$COORD_OVR $1 $2"; shift 2 ;;
         --no-mtp|--fast-verify|--no-fast-verify|--swap-r0-r1|--no-swap-r0-r1)
           COORD_OVR="$COORD_OVR $1"; shift ;;

@@ -1421,17 +1421,43 @@ priv fn stage_build_tree_pos_ids(
     buf_ref
 }
 
+priv fn stage_record_ple_tokens_tree(mut caches: [SequenceCache], lanes: [SpecTreeLane]) {
+    let stack_i64: [i64; 8] = [0i64; 8]
+    for b in 0u64..lanes.len() {
+        let n = lanes[b].tokens.len()
+        for t in 0u64..n { stack_i64[t] = lanes[b].tokens[t].to_i64() }
+        if std.mem.replace(mut caches[b].ple, .None) is .Some(p) {
+            p.record_spec_tokens(stack_i64[0u64..n])
+            caches[b].ple = .Some(move p)
+        }
+    }
+}
+
 priv fn stage_prepare_ple_embeddings_tree(
     mut ple_store_opt: Option<qwen4_ple.PleStore>, has_stage_ple: bool, h_dim: u64,
     mut scratch: qwen4_metal.ScratchArena, mut caches: [SequenceCache],
     lanes: [SpecTreeLane], total_rows: u64,
+    ple_emb_opt: Option<[u16]> = .None, ple_pre_buf_opt: Option<qwen4_metal.BufferRef> = .None,
 ) -> Option<qwen4_metal.BufferRef>
     needs { qwen4_metal.MetalSys, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { ModelError }
 {
     if !has_stage_ple { return .None }
+    let need_u16 = total_rows * h_dim
+    if ple_pre_buf_opt is .Some(pre_buf) {
+        if pre_buf.len < need_u16 * 2u64 { fail ModelError.InvalidInput { msg: "ple_pre_buf tree length ${pre_buf.len} < ${need_u16 * 2u64}" } }
+        stage_record_ple_tokens_tree(mut caches, lanes)
+        return .Some(pre_buf.slice(0u64, need_u16 * 2u64))
+    }
+    if ple_emb_opt is .Some(pre) {
+        if pre.len() < need_u16 { fail ModelError.InvalidInput { msg: "ple_emb tree length ${pre.len()} < $need_u16" } }
+        stage_record_ple_tokens_tree(mut caches, lanes)
+        let buf = stage_alloc_scratch(mut scratch, need_u16 * 2u64)?
+        stage_write_u16(scratch.buf, buf.offset, pre[0u64..need_u16])?
+        return .Some(buf)
+    }
     let .Some(store) = move ple_store_opt else { ple_store_opt = .None; return .None }
     let res: Result<Option<qwen4_metal.BufferRef>, ModelError> = try {
-        let buf = stage_alloc_scratch(mut scratch, total_rows * h_dim * 2u64)?
+        let buf = stage_alloc_scratch(mut scratch, need_u16 * 2u64)?
         let stack_i64: [i64; 8] = [0i64; 8]
         let row_off = 0u64
         for b in 0u64..lanes.len() {
@@ -1510,6 +1536,27 @@ pub fn StageModel.copy_coda_taps_to(m: StageModel, dst: qwen4_metal.GpuBuffer, d
     match m.coda_taps_buf {
         .Some(b) => if b.len >= nbytes { qwen4_metal.copy_shared_bytes(b, 0u64, dst, dst_off, nbytes); true } else { false },
         .None => false,
+    }
+}
+
+/// Compacts a non-contiguous winning tree branch (`win_nodes`, e.g. `[0, 3]`) in-place inside
+/// `coda_taps_buf` starting at `tap_row_off` so DFlash 2 reads `[tap_row_off .. tap_row_off + keep]`
+/// contiguously with `0-ULP` fidelity (no-op when already contiguous).
+pub fn StageModel.compact_coda_taps_path(m: StageModel, tap_row_off: u32, win_nodes: [u32]) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    if m.coda_taps_cols == 0u32 || win_nodes.is_empty() { return }
+    let contig = true
+    for j in 0u64..win_nodes.len() { if win_nodes[j] != j.to_u32() { contig = false; break } }
+    if contig { return }
+    let .Some(tbuf) = m.coda_taps_buf else { return }
+    let row_bytes = m.coda_taps_cols.to_u64() * 2u64
+    let base = tap_row_off.to_u64()
+    for j in 0u64..win_nodes.len() {
+        let src_rel = win_nodes[j].to_u64()
+        if src_rel == j { continue }
+        let (src_off, dst_off) = ((base + src_rel) * row_bytes, (base + j) * row_bytes)
+        if src_off + row_bytes <= tbuf.len && dst_off + row_bytes <= tbuf.len {
+            qwen4_metal.copy_shared_bytes(tbuf, src_off, tbuf, dst_off, row_bytes)
+        }
     }
 }
 
@@ -1870,6 +1917,10 @@ pub fn StageModel.can_pipeline_worker(m: StageModel, batch: u32, seq_len: u32) -
         .None => false,
     }
     !ane_prefill
+}
+
+pub fn StageModel.can_pipeline_worker_tree(m: StageModel, total_rows: u32) -> bool {
+    !m.trace_ops && total_rows > 0u32 && total_rows <= 16u32 && !m.weights.manifest.has_head && !m.weights.manifest.has_mtp
 }
 
 pub fn StageModel.has_scratch_bank1(m: StageModel) -> bool { m.scratch_bank1.is_some() }
@@ -2268,20 +2319,37 @@ pub fn StageModel.forward_coda_sampled(
     }
 }
 
-/// 0-ULP speculative TREE + RAGGED prelude/worker stage forward (`1 <= B <= 4`, `1 <= N_b <= 8`,
-/// total flat rows `M = sum(N_b)`). Accepts either token trees (`use_embed = true`, Rank 0) or
-/// upstream hidden states `h_in` (`[M * hc_count * hidden_size]` BF16, Ranks 1..3).
-pub fn StageModel.forward_worker_tree(
+priv fn stage_encode_worker_tree_prelude(
     mut m: StageModel, mut caches: [SequenceCache], lanes: [SpecTreeLane],
-    h_in_opt: Option<[u16]>,
-) -> StageOutput needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
+    h_in_opt: Option<[u16]>, ple_emb_opt: Option<[u16]>, raw: [u8], slot: Option<qwen4_metal.GpuBuffer>,
+    trace: bool,
+    tap_slot: Option<qwen4_metal.GpuBuffer> = .None, in_taps_raw: [u8] = [], in_tap_cols: u32 = 0u32,
+    ple_async_opt: Option<(qwen4_metal.BufferRef, qwen4_metal.ObjcHandle, u64)> = .None,
+) -> (StageTreeMeta, qwen4_metal.CmdBatch, qwen4_metal.BufferRef, u64, u64, Vec<qwen4_metal.ObjcHandle>, AneSubmittedChain)
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError }
+{
     let tm = stage_build_tree_meta(lanes)?
     let b_u64 = tm.batch.to_u64()
     if caches.len() != b_u64 { fail ModelError.InvalidInput { msg: "forward_worker_tree caches.len() != lanes.len()" } }
     let rows_u64 = tm.total_rows.to_u64()
-    let h_dim = m.weights.config.hidden_size.to_u64()
+    let h_dim_u32 = m.weights.config.hidden_size
+    let h_dim = h_dim_u32.to_u64()
     let h_elems = rows_u64 * m.weights.config.hc_count.to_u64() * h_dim
     let h_bytes = h_elems * 2u64
+    let out_tap_cols = in_tap_cols + m.local_tap_count() * h_dim_u32
+    let tap_bytes = rows_u64 * out_tap_cols.to_u64() * 2u64
+    if !raw.is_empty() && (raw.len() != h_bytes || h_in_opt.is_some()) { fail ModelError.InvalidInput { msg: "invalid raw tree activation length or conflicting inputs" } }
+    if slot is .Some(buf) && buf.len < h_bytes { fail ModelError.InvalidInput { msg: "invalid shared tree activation slot" } }
+    let tap_ref_opt: Option<qwen4_metal.BufferRef> = if out_tap_cols > 0u32 {
+        match tap_slot {
+            .Some(tb) => {
+                if tb.len < tap_bytes { fail ModelError.InvalidInput { msg: "invalid shared tree tap slot (${tb.len} < $tap_bytes)" } }
+                stage_copy_in_taps(tb, in_taps_raw, rows_u64, in_tap_cols, out_tap_cols)?
+                .Some(tb.slice(0u64, tap_bytes))
+            },
+            .None => .None,
+        }
+    } else { .None }
     for b in 0u64..b_u64 {
         let nb = tm.lane_lens[b]
         try {
@@ -2290,32 +2358,111 @@ pub fn StageModel.forward_worker_tree(
         } catch { err => fail ModelError.Cache { err } }
     }
     m.scratch.reset(); m.priv_scratch.reset()
-    let h_buf = stage_alloc_scratch(mut m.scratch, h_bytes)?
+    let h_buf = match slot { .Some(buf) => buf.slice(0u64, h_bytes), .None => stage_alloc_scratch(mut m.scratch, h_bytes)? }
     let pos_ids_buf = stage_build_tree_pos_ids(mut m.scratch, caches, lanes, rows_u64)?
-    let flat_toks: Vec<i32> = Vec.with_capacity<i32>(rows_u64)
-    for b in 0u64..b_u64 { for tk in lanes[b].tokens.view_of() { flat_toks.push(tk) } }
-    let ple_buf_opt: Option<qwen4_metal.BufferRef> = if h_in_opt.is_none() {
-        stage_prepare_ple_embeddings_tree(mut m.ple_store, m.weights.manifest.has_ple, h_dim, mut m.scratch, mut caches, lanes, rows_u64)?
+    let use_tokens = h_in_opt.is_none() && raw.is_empty()
+    let flat_toks: Vec<i32> = if use_tokens {
+        let v = Vec.with_capacity<i32>(rows_u64)
+        for b in 0u64..b_u64 { for tk in lanes[b].tokens.view_of() { v.push(tk) } }
+        move v
+    } else { [] }
+    let (ple_pre_buf_opt, ple_wait_opt): (Option<qwen4_metal.BufferRef>, Option<(qwen4_metal.ObjcHandle, u64)>) = match ple_async_opt {
+        .Some((pb, pev, psig)) => (.Some(pb), .Some((pev, psig))),
+        .None => (.None, .None),
+    }
+    let ple_buf_opt: Option<qwen4_metal.BufferRef> = if use_tokens {
+        stage_prepare_ple_embeddings_tree(mut m.ple_store, m.weights.manifest.has_ple, h_dim, mut m.scratch, mut caches, lanes, rows_u64, ple_emb_opt, ple_pre_buf_opt)?
     } else { .None }
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(tm.total_rows))?
-    let tok_opt: Option<[i32]> = if h_in_opt.is_none() { .Some(flat_toks.view_of()) } else { .None }
-    if (try stage_encode_worker_inputs(mut cmd, m.ctx, mut m.scratch, m.weights.embed_tokens, h_buf, tok_opt, h_in_opt, [], .None, tm.total_rows, rows_u64, h_elems)) is .Err(e) {
+    if trace { cmd.start_trace(m.ctx) }
+    let tok_opt: Option<[i32]> = if use_tokens { .Some(flat_toks.view_of()) } else { .None }
+    if (try stage_encode_worker_inputs(mut cmd, m.ctx, mut m.scratch, m.weights.embed_tokens, h_buf, tok_opt, h_in_opt, raw, slot, tm.total_rows, rows_u64, h_elems)) is .Err(e) {
         cmd.discard(); fail e
     }
     let prelude_end = m.weights.manifest.prelude.len()
     let (cmd_done, _, _, _, early_cbs, ane_chain) = stage_run_layers(
         mut m, mut caches, move cmd, h_buf, pos_ids_buf, ple_buf_opt, tm.batch, tm.max_len, true, false,
-        0u64, prelude_end, true, .AllRows, .None, 0u32, 0u32, .None, .Some(tm),
+        0u64, prelude_end, true, .AllRows, tap_ref_opt, in_tap_cols, out_tap_cols, ple_wait_opt, .Some(tm),
     )?
-    let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd_done, move early_cbs, move ane_chain, 0u64, prelude_end, tm.max_len, true, false)?
-    let hidden_out = stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)?
+    (tm, move cmd_done, h_buf, h_elems, prelude_end, move early_cbs, move ane_chain)
+}
+
+/// 0-ULP speculative TREE + RAGGED prelude/worker stage forward (`1 <= B <= 4`, `1 <= N_b <= 8`,
+/// total flat rows `M = sum(N_b)`). Accepts either token trees (`use_embed = true`, Rank 0/1) or
+/// upstream hidden states (`h_in_opt` or raw BF16 bytes, Ranks 2..3), with optional shared egress/tap slots.
+pub fn StageModel.forward_worker_tree(
+    mut m: StageModel, mut caches: [SequenceCache], lanes: [SpecTreeLane],
+    h_in_opt: Option<[u16]>,
+    ple_emb_opt: Option<[u16]> = .None, raw: [u8] = [], slot: Option<qwen4_metal.GpuBuffer> = .None,
+    tap_slot: Option<qwen4_metal.GpuBuffer> = .None, in_taps_raw: [u8] = [], in_tap_cols: u32 = 0u32,
+    ple_async_opt: Option<(qwen4_metal.BufferRef, qwen4_metal.ObjcHandle, u64)> = .None,
+) -> StageOutput needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
+    if m.bank_busy[0u64] { fail ModelError.InvalidInput { msg: "forward_worker_tree called while Bank-0 async step is in flight" } }
+    let (tm, cmd_done, h_buf, h_elems, prelude_end, early_cbs, ane_chain) = stage_encode_worker_tree_prelude(
+        mut m, mut caches, lanes, h_in_opt, ple_emb_opt, raw, slot, m.trace_ops,
+        tap_slot, in_taps_raw, in_tap_cols, ple_async_opt,
+    )?
+    let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd_done, move early_cbs, move ane_chain, 0u64, prelude_end, tm.max_len, true, m.trace_ops)?
+    let hidden_out: Vec<u16> = if slot.is_some() { [] } else { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? }
     StageOutput { hidden_bf16: move hidden_out, batch: tm.batch, seq_len: tm.total_rows, gpu_ms: fin_ms }
 }
 
+/// Async Bank-0 / Bank-1 pipelined `forward_worker_tree_submit` (mirrors `forward_worker_submit`,
+/// returning `WorkerInFlight` compatible with `forward_worker_finish` for zero-bubble depth-2 GPU overlap!).
+pub fn StageModel.forward_worker_tree_submit(
+    mut m: StageModel, mut caches: [SequenceCache], lanes: [SpecTreeLane],
+    h_in_opt: Option<[u16]>, ple_emb_opt: Option<[u16]>, raw: [u8], slot: Option<qwen4_metal.GpuBuffer>,
+    allow_async: bool,
+    tap_slot: Option<qwen4_metal.GpuBuffer> = .None, in_taps_raw: [u8] = [], in_tap_cols: u32 = 0u32,
+    ple_async_opt: Option<(qwen4_metal.BufferRef, qwen4_metal.ObjcHandle, u64)> = .None,
+) -> WorkerInFlight needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
+    let tm0 = stage_build_tree_meta(lanes)?
+    let (needs_large_scratch, max_decode_past) = (false, 131_072u32 + KV_GROW_STEP)
+    for cache in caches { if cache.offset > max_decode_past { needs_large_scratch = true; break } }
+    if !(allow_async && !needs_large_scratch && m.can_pipeline_worker_tree(tm0.total_rows)) {
+        let out = m.forward_worker_tree(mut caches, lanes, h_in_opt, ple_emb_opt, raw, slot, tap_slot, in_taps_raw, in_tap_cols, ple_async_opt)?
+        return WorkerInFlight {
+            handle: .None, sync_out: .Some(move out), batch: tm0.batch, seq_len: tm0.max_len,
+            h_offset: 0u64, h_elems: 0u64, bank: 0u8, slot_used: slot.is_some(),
+            prior_ms: 0.0f64, layer_start: 0u64, layer_end: 0u64, is_verify: true,
+        }
+    }
+    let target_bank: u8 = if !m.bank_busy[0u64] { 0u8 }
+        else if !m.bank_busy[1u64] { 1u8 }
+        else { fail ModelError.InvalidInput { msg: "both decode scratch banks are already in flight" } }
+    if target_bank == 1u8 && !m.try_ensure_scratch_bank1() {
+        let req_bytes = if m.is_8gb_host { 8u64 * 1_048_576u64 } else { 32u64 * 1_048_576u64 }
+        fail ModelError.Metal { err: qwen4_metal.MetalError.BufferAllocFailed { bytes: req_bytes } }
+    }
+    let swapped_bank1 = if target_bank == 1u8 {
+        if !stage_swap_bank1(mut m) { fail ModelError.MissingComponent { what: "StageModel.scratch_bank1" } }
+        true
+    } else { false }
+    defer { if swapped_bank1 { let _ = stage_swap_bank1(mut m) } }
+
+    let (tm, cmd_done, h_buf, h_elems, prelude_end, early_cbs, ane_chain) = stage_encode_worker_tree_prelude(
+        mut m, mut caches, lanes, h_in_opt, ple_emb_opt, raw, slot, false,
+        tap_slot, in_taps_raw, in_tap_cols, ple_async_opt,
+    )?
+    if ane_chain.steps == 0u64 { stage_drain_ane_quiet(move ane_chain, m.ctx.shared_event); ane_chain = stage_ane_chain_empty() }
+    let handle = qwen4_metal.InFlightHandle.from_cmd(qwen4_metal.commit_async(move cmd_done))
+    m.active_bank = target_bank
+    m.bank_busy[target_bank.to_u64()] = true
+    WorkerInFlight {
+        handle: .Some(move handle), early_cbs: move early_cbs, ane_chain: move ane_chain, sync_out: .None,
+        batch: tm.batch, seq_len: tm.max_len, h_offset: h_buf.offset, h_elems, bank: target_bank,
+        slot_used: slot.is_some(), prior_ms: 0.0f64, layer_start: 0u64, layer_end: prelude_end, is_verify: true,
+    }
+}
+
 /// 0-ULP speculative TREE + RAGGED coda + full-vocab `lm_head` forward (`1 <= B <= 4`, `M = sum(N_b)`).
+/// Supports raw BF16 hidden bytes, DFlash 2 tap accumulation (`coda_taps_buf`), and Split `lm_head` (`skip_head && return_head_input`).
 pub fn StageModel.forward_coda_tree(
     mut m: StageModel, mut caches: [SequenceCache], lanes: [SpecTreeLane],
     h_in: [u16], greedy: bool,
+    need_raw_hidden: bool = true, h_in_raw: Option<[u8]> = .None,
+    in_taps_raw: [u8] = [], in_tap_cols: u32 = 0u32,
+    skip_head: bool = false, return_head_input: bool = false,
 ) -> CodaOutput needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError } {
     let tm = stage_build_tree_meta(lanes)?
     let b_u64 = tm.batch.to_u64()
@@ -2326,7 +2473,14 @@ pub fn StageModel.forward_coda_tree(
     let h_dim = m.weights.config.hidden_size.to_u64()
     let stream_w = m.weights.config.hc_count.to_u64() * h_dim
     let h_elems = rows_u64 * stream_w
-    if h_in.len() < h_elems { fail ModelError.InvalidInput { msg: "forward_coda_tree h_in length ${h_in.len()} < $h_elems" } }
+    let h_bytes = h_elems * 2u64
+    let raw_bytes: [u8] = match h_in_raw { .Some(rb) => rb, .None => [] }
+    let use_raw = !raw_bytes.is_empty()
+    if use_raw {
+        if raw_bytes.len() < h_bytes { fail ModelError.InvalidInput { msg: "forward_coda_tree h_in_raw length ${raw_bytes.len()} < $h_bytes" } }
+    } else if h_in.len() < h_elems {
+        fail ModelError.InvalidInput { msg: "forward_coda_tree h_in length ${h_in.len()} < $h_elems" }
+    }
     for b in 0u64..b_u64 {
         let nb = tm.lane_lens[b]
         try {
@@ -2334,24 +2488,54 @@ pub fn StageModel.forward_coda_tree(
             for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(m.ctx, nb)? }
         } catch { err => fail ModelError.Cache { err } }
     }
+    m.coda_hidden_rows = 0u64
+    m.coda_taps_rows = 0u64
+    m.coda_taps_cols = 0u32
+    let out_tap_cols = in_tap_cols + m.local_tap_count() * h_dim.to_u32()
+    let tap_ref_opt: Option<qwen4_metal.BufferRef> = if out_tap_cols > 0u32 {
+        let tap_bytes = rows_u64 * out_tap_cols.to_u64() * 2u64
+        let tbuf = stage_ensure_shared_buf(m.ctx, mut m.coda_taps_buf, tap_bytes, 327_680u64)?
+        stage_copy_in_taps(tbuf, in_taps_raw, rows_u64, in_tap_cols, out_tap_cols)?
+        .Some(tbuf.slice(0u64, tap_bytes))
+    } else { .None }
     m.scratch.reset(); m.priv_scratch.reset()
-    let h_buf = stage_alloc_scratch(mut m.scratch, h_elems * 2u64)?
-    stage_write_u16(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])?
+    let h_buf = stage_alloc_scratch(mut m.scratch, h_bytes)?
+    if use_raw { try { m.scratch.buf.write_u8_slice(h_buf.offset, raw_bytes[0u64..h_bytes])? } catch { err => fail ModelError.Metal { err } } }
+    else { stage_write_u16(m.scratch.buf, h_buf.offset, h_in[0u64..h_elems])? }
     let pos_ids_buf = stage_build_tree_pos_ids(mut m.scratch, caches, lanes, rows_u64)?
     let cmd0 = stage_begin_batch(m.ctx, stage_wants_concurrent(tm.total_rows))?
     let (coda_start, coda_end) = (m.weights.manifest.prelude.len(), m.weights.layers.len())
     let (cmd, pending_branch, pending_inj, pending_oxil, early_cbs, ane_chain) = stage_run_layers(
         mut m, mut caches, move cmd0, h_buf, pos_ids_buf, .None, tm.batch, tm.max_len, true, true,
-        coda_start, coda_end, true, .AllRows, .None, 0u32, 0u32, .None, .Some(tm),
+        coda_start, coda_end, true, .AllRows, tap_ref_opt, in_tap_cols, out_tap_cols, .None, .Some(tm),
     )?
     let final_sig = ane_chain.final_sig
+    let want_shared_head_in = skip_head && return_head_input
     let head_in_res: Result<qwen4_metal.BufferRef, qwen4_metal.MetalError> = try {
-        let (mixed_all, _) = encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, final_mixer, h_buf, pending_branch, pending_inj, tm.total_rows, m.weights.rmsnorm_ones_centered(), .None, .None, .None, .None, pending_oxil)?
+        let mixed_dst: Option<qwen4_metal.BufferRef> = if want_shared_head_in {
+            .Some(m.scratch.alloc(rows_u64 * h_dim * 2u64)?)
+        } else { .None }
+        let (mixed_all, _) = encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, final_mixer, h_buf, pending_branch, pending_inj, tm.total_rows, m.weights.rmsnorm_ones_centered(), .None, mixed_dst, .None, .None, pending_oxil)?
         mixed_all
     }
     let head_in = match head_in_res {
         .Ok(b) => b,
         .Err(err) => { cmd.discard(); stage_drain_early_cbs_quiet(early_cbs.view_of(), m.ctx.shared_event, final_sig); stage_drain_ane_quiet(move ane_chain, m.ctx.shared_event); fail ModelError.Metal { err } },
+    }
+    if skip_head {
+        let fin_ms = stage_finish_layer_batch(mut m, mut caches, move cmd, move early_cbs, move ane_chain, coda_start, coda_end, tm.max_len, true, m.trace_ops)?
+        if out_tap_cols > 0u32 { m.coda_taps_rows = rows_u64; m.coda_taps_cols = out_tap_cols }
+        let head_raw: Vec<u8> = if return_head_input {
+            let buf = Vec.filled<u8>(rows_u64 * h_dim * 2u64, 0u8)
+            try { m.scratch.buf.read_u8_slice(head_in.offset, mut buf)? } catch { err => fail ModelError.Metal { err } }
+            move buf
+        } else { [] }
+        return CodaOutput {
+            logits_bf16: [],
+            raw_hidden_bf16: if need_raw_hidden { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? } else { [] },
+            head_input_raw_bf16: move head_raw,
+            batch: tm.batch, seq_len: tm.total_rows, logits_rows: if return_head_input { tm.total_rows } else { 0u32 }, gpu_ms: fin_ms,
+        }
     }
     let early_guard = move early_cbs
     defer stage_drain_early_cbs_quiet(early_guard.view_of(), m.ctx.shared_event, final_sig)
@@ -2362,9 +2546,10 @@ pub fn StageModel.forward_coda_tree(
     let ecbs = std.mem.replace(mut early_guard, [])
     let early_ms = stage_wait_early_cbs(ecbs.view_of())?
     stage_finalize_layers(m.ctx, mut caches, coda_start, coda_end, tm.max_len, true)?
+    if out_tap_cols > 0u32 { m.coda_taps_rows = rows_u64; m.coda_taps_cols = out_tap_cols }
     CodaOutput {
         greedy_tokens: move tokens, logits_bf16: move logits_out,
-        raw_hidden_bf16: stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)?,
+        raw_hidden_bf16: if need_raw_hidden { stage_read_u16(m.scratch.buf, h_buf.offset, h_elems)? } else { [] },
         batch: tm.batch, seq_len: tm.total_rows, logits_rows: tm.total_rows, gpu_ms: early_ms + tail_ms,
     }
 }

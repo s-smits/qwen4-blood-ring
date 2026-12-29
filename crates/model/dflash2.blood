@@ -2057,6 +2057,42 @@ pub fn spec_tree_lane_from_parents(tokens: [i32], parents: [i8], expected_emit: 
     }
 }
 
+/// Reconstructs a `SpecTreeLane` from wire-packed `(lane_len, parent_packed)` plus optional tokens
+/// (pass `.None` on hidden-only worker ranks R2/R3 where tokens are unused).
+pub fn spec_tree_lane_from_packed(tokens_opt: Option<[i32]>, lane_len: u32, parent_packed: u32) -> SpecTreeLane fails { ModelError } {
+    let n = lane_len.to_u64()
+    if n == 0u64 || n > 8u64 {
+        fail ModelError.InvalidInput { msg: "spec_tree_lane_from_packed invalid lane_len=$lane_len" }
+    }
+    let toks = Vec.with_capacity<i32>(n)
+    match tokens_opt {
+        .Some(ts) => {
+            if ts.len() < n { fail ModelError.InvalidInput { msg: "spec_tree_lane_from_packed tokens len ${ts.len()} < $n" } }
+            for t in 0u64..n { toks.push(ts[t]) }
+        },
+        .None => { for _ in 0u64..n { toks.push(0i32) } },
+    }
+    let pars = Vec.with_capacity<i8>(n)
+    pars.push(-1i8)
+    for t in 1u64..n {
+        let p: u32 = if parent_packed == 0u32 { (t - 1u64).to_u32() } else { (parent_packed >> (t.to_u32() * 4u32)) & 0xFu32 }
+        if p.to_u64() >= t { fail ModelError.InvalidInput { msg: "spec_tree_lane_from_packed invalid parent[$t]=$p (packed=$parent_packed)" } }
+        pars.push(p.to_i8())
+    }
+    spec_tree_lane_from_parents(toks.view_of(), pars.view_of(), 1.0f32)?
+}
+
+/// Truncates any DFS-preordered `SpecTreeLane` (`parents[t] < t`) to its first `new_len` nodes (`1 <= new_len <= n`).
+pub fn spec_tree_lane_truncate(lane: SpecTreeLane, new_len: u32) -> SpecTreeLane fails { ModelError } {
+    let n = lane.tokens.len()
+    let nl = new_len.to_u64()
+    if nl == 0u64 || nl > n {
+        fail ModelError.InvalidInput { msg: "spec_tree_lane_truncate new_len=$new_len out of range 1..=$n" }
+    }
+    if nl == n { return lane.clone() }
+    spec_tree_lane_from_parents(lane.tokens.view_of()[0u64..nl], lane.parents.view_of()[0u64..nl], lane.expected_emit)?
+}
+
 /// Reorders any arbitrary rooted tree (`1 <= n <= 8`, `parents[0] < 0`, `parents[i] < i`) into
 /// DFS pre-order so every node's first child immediately follows it (`<= 1` GDN branch point for
 /// `n <= 4`, `<= 3` for `n <= 8`, guaranteeing zero DRAM spills in `qwen4_gdn_step_*`).
@@ -2171,11 +2207,13 @@ priv fn df2_score_row_tree(
 /// Builds a **Joint Cross-Sequence Sequoia Optimal Probability Tree** (`sum_b N_b == total_budget`,
 /// `1 <= N_b <= max_per_lane <= 8`) across `B <= 4` lanes directly from DFlash 2's Top-16 logits
 /// and `CandidateSelector` hidden projections, with calibrated depth scales and optional per-lane
-/// straggler lag bias `lane_weights` (`1.0 + 0.015 * lag_tokens`). Returns DFS-preordered `SpecTreeLane`s!
+/// straggler lag bias `lane_weights`. When `min_auto_budget > 0`, chooses dynamic `M` in
+/// `max(batch, min_auto_budget)..=total_budget` maximizing `(sum w_i * E[emit_i]) / T_stage(M)`.
+/// Returns DFS-preordered `SpecTreeLane`s!
 pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     m: DFlash2Model, anchors: [i32], cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
     batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32,
+    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
 ) -> Vec<SpecTreeLane> needs { std.Unsafe } fails { ModelError } {
     let b_u64 = batch.to_u64(); let e_u64 = edges.to_u64()
     if b_u64 == 0u64 || b_u64 > 4u64 || e_u64 == 0u64 || e_u64 > 7u64 {
@@ -2186,6 +2224,8 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     let drafts_to_add = (tot_m - batch).to_u64()
     // Empirical LOPO-calibrated depth decay factors (eight_prompts 8x256 real 40L)
     let dscale: [f32; 7] = [0.99f32, 0.85f32, 0.80f32, 0.78f32, 0.77f32, 0.77f32, 0.78f32]
+    // Calibrated 7-core M1 12L stage latency curve (M = 0..8, ms) for adaptive budget selection
+    let stage_ms: [f32; 9] = [13.96f32, 13.96f32, 17.32f32, 20.61f32, 24.22f32, 26.26f32, 28.69f32, 30.67f32, 33.08f32]
     let cfg = m.weights.config
 
     // Per-lane raw node lists (root 0 = anchor), plus frontier items: (w_prob, raw_prob, lane, depth, tok_id, parent_node)
@@ -2193,8 +2233,10 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     let lane_pars: Vec<Vec<i8>> = Vec.with_capacity<Vec<i8>>(b_u64)
     let lane_exp: [f32; 4] = [1.0f32; 4]
     let lw4: [f32; 4] = [1.0f32; 4]
+    let base_w_sum = 0.0f32
     for bi in 0u64..b_u64 {
         if bi < lane_weights.len() && lane_weights[bi] > 0.0f32 { lw4[bi] = lane_weights[bi] }
+        base_w_sum += lw4[bi]
         let vt = Vec.with_capacity<i32>(max_lane.to_u64()); vt.push(anchors[bi])
         let vp = Vec.with_capacity<i8>(max_lane.to_u64()); vp.push(-1i8)
         lane_toks.push(move vt); lane_pars.push(move vp)
@@ -2229,6 +2271,9 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     }
 
     // Greedily pick top `drafts_to_add` nodes across ALL lanes (Sequoia joint tree)!
+    let pick_lane: Vec<u64> = Vec.with_capacity<u64>(drafts_to_add)
+    let pick_prob: Vec<f32> = Vec.with_capacity<f32>(drafts_to_add)
+    let pick_wprob: Vec<f32> = Vec.with_capacity<f32>(drafts_to_add)
     for _ in 0u64..drafts_to_add {
         let best_i = f_tid.len(); let best_wp = -1.0f32
         for fi in 0u64..f_tid.len() {
@@ -2243,6 +2288,7 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
         let new_nid = lane_toks[ln].len().to_i8()
         lane_toks[ln].push(tid); lane_pars[ln].push(f_par[best_i])
         lane_exp[ln] += pr
+        pick_lane.push(ln); pick_prob.push(pr); pick_wprob.push(f_wprob[best_i])
         // Expand children at depth `dep + 1` (edge index `dep`) if `dep < edges`!
         if dep < e_u64 && lane_toks[ln].len() < max_lane.to_u64() {
             let row_e = ln * e_u64 + dep
@@ -2266,6 +2312,34 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
         }
     }
 
+    // Adaptive M in [min_auto_budget..=tot_m]: Sequoia greedy prefix is strictly nested, so we evaluate
+    // E[weighted emit] / T_stage(M) in O(M) and pop trailing picks after the argmax prefix!
+    if min_auto_budget > 0u32 && tot_m <= 8u32 && !pick_lane.is_empty() {
+        let min_m = if min_auto_budget < batch { batch } else if min_auto_budget > tot_m { tot_m } else { min_auto_budget }
+        let min_k = (min_m - batch).to_u64()
+        let max_k = pick_lane.len()
+        let cum_w = base_w_sum
+        let best_k = min_k
+        let best_score = -1.0f32
+        for k in 0u64..(max_k + 1u64) {
+            if k > 0u64 { cum_w += pick_wprob[k - 1u64] }
+            if k >= min_k {
+                let m_cur = b_u64 + k
+                let t_ms = if m_cur <= 8u64 { stage_ms[m_cur] } else { stage_ms[8u64] }
+                let sc = cum_w / t_ms
+                if sc > best_score { best_score = sc; best_k = k }
+            }
+        }
+        let drop_i = max_k
+        while drop_i > best_k {
+            drop_i -= 1u64
+            let ln = pick_lane[drop_i]
+            let _ = try lane_toks[ln].pop()
+            let _ = try lane_pars[ln].pop()
+            lane_exp[ln] -= pick_prob[drop_i]
+        }
+    }
+
     let out = Vec.with_capacity<SpecTreeLane>(b_u64)
     for bi in 0u64..b_u64 {
         out.push(spec_tree_pack_dfs(lane_toks[bi].view_of(), lane_pars[bi].view_of(), lane_exp[bi])?)
@@ -2273,7 +2347,25 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     out
 }
 
-/// End-to-end GPU+CPU Joint Sequoia Tree proposal (`commit_and_propose_batch` + DFS tree builder).
+/// Phase 3 tree builder for Split-Head or single-head DFlash 2 from merged Top-16 logits.
+pub fn DFlash2Model.run_joint_sequoia_trees_from_top16(
+    m: DFlash2Model, scratch: qwen4_metal.ScratchArena,
+    st: Df2SplitBodyState, merged_ids: [i32], merged_vals: [f32],
+    total_budget: u32, max_per_lane: u32 = 8u32,
+    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
+) -> Vec<SpecTreeLane> needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    let cfg = m.weights.config
+    let n_hp = st.m_prop.to_u64() * cfg.selector_rank.to_u64()
+    let hp_u16 = Vec.filled<u16>(n_hp, 0u16)
+    try { scratch.buf.read_u16_slice(st.hp_off, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
+    m.build_joint_sequoia_trees_cpu(
+        st.anchors.view_of(), merged_ids, merged_vals, hp_u16.view_of(),
+        st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget,
+    )?
+}
+
+/// End-to-end **single-`MTLCommandBuffer`** GPU+CPU Joint Sequoia Tree proposal
+/// (overlapped tap commit + 5-layer body + Top-16 LM head + `hidden_proj` in 1 CB, then CPU Sequoia DFS builder).
 /// Returns `(Vec<SpecTreeLane>, gpu_ms)` ready for `StageModel.forward_worker_tree`!
 pub fn DFlash2Model.commit_and_propose_joint_tree(
     m: DFlash2Model, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
@@ -2281,25 +2373,74 @@ pub fn DFlash2Model.commit_and_propose_joint_tree(
     mut kvs: [DFlash2KvCache], taps_buf_opt: Option<qwen4_metal.BufferRef>,
     tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32], anchors: [i32],
     block_size: u32, total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, use_msb4: bool = true,
+    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, use_msb4: bool = true, min_auto_budget: u32 = 0u32,
 ) -> (Vec<SpecTreeLane>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
-    let b_u64 = anchors.len()
-    if b_u64 == 0u64 || b_u64 > 4u64 || kvs.len() < b_u64 {
-        fail ModelError.InvalidInput { msg: "commit_and_propose_joint_tree invalid batch=$b_u64" }
+    let b_u64 = kvs.len()
+    let np_u64 = anchors.len()
+    if np_u64 == 0u64 || np_u64 > 4u64 || b_u64 > 4u64 || np_u64 > b_u64
+        || keep_lens.len() != b_u64 || tap_row_offs.len() != b_u64 || start_positions.len() != b_u64
+    {
+        fail ModelError.InvalidInput { msg: "commit_and_propose_joint_tree invalid batch=$np_u64/$b_u64" }
     }
-    let st = m.commit_and_propose_body(
-        ctx, mut scratch, embed_w, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, anchors, block_size,
-    )?
-    let (ids, vals, h_ms) = m.run_local_half_top16(ctx, mut scratch, st, lm_head, head_msb_opt, 0u32, use_msb4)?
-    let cfg = m.weights.config
-    let n_hp = st.m_prop.to_u64() * cfg.selector_rank.to_u64()
+    let active_keeps = 0u32; let total_keep = 0u32
+    for keep in keep_lens {
+        if keep > 0u32 {
+            if taps_buf_opt.is_none() { fail ModelError.MissingComponent { what: "DFlash2 committed taps" } }
+            active_keeps += 1u32; total_keep += keep
+        }
+    }
+    let saved_offs = Vec.with_capacity<u32>(b_u64)
+    let saved_vs = Vec.with_capacity<u32>(b_u64)
+    for bi in 0u64..b_u64 { kvs[bi].ensure_allocated(ctx)?; saved_offs.push(kvs[bi].offset); saved_vs.push(kvs[bi].valid_start) }
+
+    scratch.reset()
+    let cmd = try { ctx.begin_batch_concurrent()? } catch { err => fail ModelError.Metal { err } }
+    cmd.auto_barrier = true
+    let do_overlap = taps_buf_opt.is_some() && active_keeps > 0u32 && total_keep <= 16u32 && b_u64 <= 4u64
+    let res: Result<(qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef), ModelError> = try {
+        if taps_buf_opt.is_some() && active_keeps > 0u32 && !do_overlap {
+            df2_encode_commits(m, mut cmd, ctx, mut scratch, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep)?
+        }
+        let batch_seen = df2_observe_batch_vocab(m, mut kvs[0u64..np_u64], anchors)
+        let ov_taps: Option<qwen4_metal.BufferRef> = if do_overlap { taps_buf_opt } else { .None }
+        let out = df2_encode_propose_body_and_top16(
+            m, mut cmd, ctx, mut scratch, embed_w, lm_head, head_msb_opt, kvs, np_u64,
+            anchors, block_size, use_msb4, batch_seen, ov_taps, tap_row_offs, start_positions, keep_lens, active_keeps, total_keep,
+        )?
+        if do_overlap { df2_apply_committed_offsets(mut kvs, start_positions, keep_lens) }
+        out
+    }
+    let (cand_ids_ref, unary_ref, hp_ref) = match res {
+        .Ok(r) => r,
+        .Err(e) => { cmd.discard(); for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi]; kvs[bi].valid_start = saved_vs[bi] }; fail e },
+    }
+    let gpu_ms = match (try cmd.commit_and_wait()) {
+        .Ok(ms) => ms,
+        .Err(err) => {
+            for bi in 0u64..b_u64 {
+                kvs[bi].offset = saved_offs[bi]
+                kvs[bi].valid_start = if keep_lens[bi] > 0u32 && saved_offs[bi] > 0u32 { saved_offs[bi] } else { saved_vs[bi] }
+            }
+            fail ModelError.Metal { err }
+        },
+    }
+    let edges = block_size - 1u32
+    let m_prop = np_u64 * edges.to_u64()
+    let n_t16 = m_prop * DFLASH2_SELECTOR_TOP_K.to_u64()
+    let n_hp = m_prop * m.weights.config.selector_rank.to_u64()
+    let cids = Vec.filled<i32>(n_t16, 0i32)
+    let uvals = Vec.filled<f32>(n_t16, 0.0f32)
     let hp_u16 = Vec.filled<u16>(n_hp, 0u16)
-    try { scratch.buf.read_u16_slice(st.hp_off, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
+    try {
+        scratch.buf.read_i32_slice(cand_ids_ref.offset, mut cids)?
+        scratch.buf.read_f32_slice(unary_ref.offset, mut uvals)?
+        scratch.buf.read_u16_slice(hp_ref.offset, mut hp_u16)?
+    } catch { err => fail ModelError.Metal { err } }
     let lanes = m.build_joint_sequoia_trees_cpu(
-        anchors, ids.view_of(), vals.view_of(), hp_u16.view_of(),
-        st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w,
+        anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(),
+        np_u64.to_u32(), edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget,
     )?
-    (move lanes, st.gpu_ms + h_ms)
+    (move lanes, gpu_ms)
 }
 
 // ============================================================================

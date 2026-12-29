@@ -45,6 +45,63 @@ test "binary frame header, raw BF16, unified MSG_STEP_BATCH (B=1 & B=2), and tok
     match t_dec.tensors[0u64].data { .Int32 { values } => assert values == [151644i32, 872i32, 198i32, 151645i32], _ => assert false }
 }
 
+test "FLAG_TREE_VERIFY commit path aux + NaN-safe tree lane WireMeta + ragged token/BF16 roundtrip" {
+    // 1) Commit path aux: legacy linear, forced path-mode full-accept, and alt-branch non-contiguous paths
+    let lin_aux = encode_commit_path_aux(4u32, [0u32, 1u32, 2u32])
+    assert (lin_aux & 0x8000_0000u32) == 0u32
+    let (is_p0, pv0, wn0) = decode_commit_path_aux(lin_aux)
+    assert !is_p0 && pv0 == 4u32 && wn0 == [0u32, 1u32, 2u32]
+
+    let full_tree_aux = encode_commit_path_aux(4u32, [0u32, 1u32, 2u32, 3u32], true)
+    assert (full_tree_aux & 0x8000_0000u32) != 0u32
+    let (is_p1, pv1, wn1) = decode_commit_path_aux(full_tree_aux)
+    assert is_p1 && pv1 == 4u32 && wn1 == [0u32, 1u32, 2u32, 3u32]
+
+    let alt_aux = encode_commit_path_aux(7u32, [0u32, 2u32, 5u32, 7u32])
+    assert (alt_aux & 0x8000_0000u32) != 0u32
+    let (is_p2, pv2, wn2) = decode_commit_path_aux(alt_aux)
+    assert is_p2 && pv2 == 7u32 && wn2 == [0u32, 2u32, 5u32, 7u32]
+
+    // 2) NaN-safe f64 WireMeta tree lane packing (including extreme parent_packed bit patterns)
+    let m0 = encode_tree_lane_meta(0u32, 4u32, 0x0000_020Fu32) // [root, p0=0, p1=1 -> Wait: 0x020F has p3=0, p2=2? just bit-exact roundtrip]
+    let m1 = encode_tree_lane_meta(1u32, 3u32, 0u32)
+    let m2 = encode_tree_lane_meta(2u32, 8u32, 0x7654_321Fu32)
+    assert !m0.value.is_nan() && !m1.value.is_nan() && !m2.value.is_nan()
+    let .Some((dl, dp)) = decode_tree_lanes_meta([m0.clone(), WireMeta { key: "r1_gpu_ms", value: 27.1 }, m1.clone()], 2u64) else { assert false; return }
+    assert dl == [4u32, 3u32] && dp == [0x0000_020Fu32, 0u32]
+    let .Some((dl3, dp3)) = decode_tree_lanes_meta([m0.clone(), m1.clone(), m2.clone()], 3u64) else { assert false; return }
+    assert dl3 == [4u32, 3u32, 8u32] && dp3 == [0x0000_020Fu32, 0u32, 0x7654_321Fu32]
+    // Invalid tag or missing lane must fail closed
+    assert decode_tree_lanes_meta([WireMeta { key: "t0", value: 1.5 }], 1u64).is_none()
+    assert decode_tree_lanes_meta([m0.clone()], 2u64).is_none()
+
+    // 3) Flat ragged [1, 7] token frame + [1, 7, 64] raw BF16+taps zero-alloc stack frame roundtrip
+    let tree_items: [BatchItem; 2] = [
+        BatchItem { req_id: 11u32, step_id: 5u32, aux: alt_aux },
+        BatchItem { req_id: 22u32, step_id: 5u32, aux: full_tree_aux },
+    ]
+    let t_meta: [WireMeta; 2] = [m0.clone(), m1.clone()]
+    let tbuf = std.bytes.Bytes.new()
+    pack_tokens_batch_payload_into(tree_items, [10i32, 20i32, 30i32, 40i32, 50i32, 60i32, 70i32], 1u32, 7u32, mut tbuf, .None, t_meta)?
+    let td = unpack_payload(MSG_STEP_BATCH, tbuf.view_of())?
+    assert td.batch_items == [tree_items[0u64], tree_items[1u64]] && td.tensors.len() == 1u64
+    assert td.tensors[0u64].shape == [1u32, 7u32]
+    let .Some((rl, rp)) = decode_tree_lanes_meta(td.meta.view_of(), 2u64) else { assert false; return }
+    assert rl == [4u32, 3u32] && rp == [0x0000_020Fu32, 0u32]
+
+    let h_len: u64 = 7u64 * 64u64 * 2u64; let t_len: u64 = 7u64 * 32u64 * 2u64
+    let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY | FLAG_TREE_VERIFY, req_id: 0u32, step_id: 5u32, aux: 2u32, payload_len: 0u32 }
+    let hdst: [u8; 256] = [0u8; 256]; let mdst: [u8; 64] = [0u8; 64]; let sdst: [u8; 512] = [0u8; 512]
+    let .Some((hl, ml, sl)) = pack_raw_bf16_with_taps_stack(hdr, tree_items, [1u32, 7u32, 64u32], h_len, 32u32, t_len, t_meta, mut hdst, mut mdst, mut sdst)? else { assert false; return }
+    let pl = std.bytes.Bytes.with_capacity(hl - FRAME_HEADER_LEN + h_len + ml + t_len + sl)
+    pl.push_bytes(hdst[FRAME_HEADER_LEN..hl]); pl.resize(pl.len() + h_len, 0x3Cu8)
+    pl.push_bytes(mdst[0u64..ml]); pl.resize(pl.len() + t_len, 0x5Au8); pl.push_bytes(sdst[0u64..sl])
+    let .Some(fv) = try_parse_raw_bf16_view(MSG_STEP_BATCH, pl.view_of()) else { assert false; return }
+    assert fv.batch == 1u32 && fv.seq_len == 7u32 && fv.data_len == h_len && fv.taps_dim == 32u32 && fv.taps_len == t_len
+    let .Some((rl2, rp2)) = decode_tree_lanes_meta(fv.meta.view_of(), 2u64) else { assert false; return }
+    assert rl2 == [4u32, 3u32] && rp2 == [0x0000_020Fu32, 0u32]
+}
+
 priv fn getsockopt_i32(fd: std.os.BorrowedFd, level: i32, name: i32) -> Option<i32> needs { std.os.Libc } {
     let val = std.os.SockValue { bytes: [0u8; 128] }; let slen = std.os.SockLen { len: 4u32 }
     match (try std.os.Libc.getsockopt(fd.raw_fd(), level, name, mut val, mut slen)) {

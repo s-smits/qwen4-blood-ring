@@ -41,6 +41,7 @@ pub struct CoordinatorConfig {
     pub swap_r0_r1: bool, pub use_usb4: bool, pub tcp_qos: str, pub tcp_buf_kb: u32,
     pub load_mtp: bool, pub kv_bits: u32, pub draft_lm_head_bits: u32, pub ane_mode: str, pub ane_decode_mode: str, pub scratch_mb: u64,
     pub drafter_mode: DrafterMode = .Mtp, pub dflash_dir: str = "", pub dflash_block_size: u32 = 8u32, pub dflash_use_msb4: bool = true,
+    pub tree_budget: u32 = 0u32, pub tree_budget_auto: bool = false, pub tree_lag_bias: f32 = 1.5f32,
     pub split_head_target: bool = false, pub split_head_dflash2: bool = false,
     pub split_head_host: str = "", pub split_head_port: u16 = 0u16, pub split_head_offset: u32 = 0u32,
     pub pipeline_slots: u32, pub max_waves: u32 = 0u32, pub micro_batch_max: u32, pub max_concurrency: u32, pub max_ring_inflight: u32, pub max_active_tokens: u64,
@@ -112,6 +113,8 @@ pub fn CoordinatorConfig.validate(cfg: CoordinatorConfig) fails { RuntimeError }
     if (cfg.drafter_mode is .DFlash2) && cfg.dflash_dir.is_empty() { fail RuntimeError.InvalidConfig { msg: "--drafter dflash2 requires non-empty --dflash-dir" } }
     if (cfg.drafter_mode is .DFlash2) && (cfg.dflash_block_size < 2u32 || cfg.dflash_block_size > 8u32) { fail RuntimeError.InvalidConfig { msg: "dflash_block_size must be in 2..=8" } }
     if (cfg.drafter_mode is .DFlash2) && cfg.wire_mode != "raw" { fail RuntimeError.InvalidConfig { msg: "--drafter dflash2 requires --wire-mode raw" } }
+    if cfg.tree_budget != 0u32 && (cfg.tree_budget < 4u32 || cfg.tree_budget > 8u32) { fail RuntimeError.InvalidConfig { msg: "tree_budget must be 0 or in 4..=8" } }
+    if cfg.tree_lag_bias.is_nan() || cfg.tree_lag_bias < 0.0f32 { fail RuntimeError.InvalidConfig { msg: "tree_lag_bias must be >= 0.0" } }
 }
 
 pub fn should_hold_partial_batch(ready: u64, target_b: u64, in_flight: u64, pipeline_slots: u64, held_ns: u64, hold_max_ns: u64 = COORD_BATCH_HOLD_MAX_NS) -> bool {
@@ -489,6 +492,24 @@ priv fn coord_stage_commit_spec(mut stage: CoordStage, mut live_c: [qwen4_model.
             }
             .Ok(())
         },
+    }
+}
+priv fn coord_stage_commit_spec_tree(mut stage: CoordStage, mut live_c: [qwen4_model.SequenceCache], mut mock_c: [CoordMockCache], win_paths: [Vec<u32>]) -> Result<(), RuntimeError> needs { std.Unsafe, qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => { let res = coord_map_model(try m.commit_speculative_tree_batch(mut live_c, win_paths)); stage = .Live(move m); res },
+        .Mock(ms) => {
+            stage = .Mock(move ms)
+            for i in 0u64..mock_c.len() {
+                if mock_c[i].spec_active { mock_c[i].offset = mock_c[i].spec_start_offset + win_paths[i].len().to_u32(); mock_c[i].spec_active = false }
+            }
+            .Ok(())
+        },
+    }
+}
+priv fn coord_stage_compact_coda_taps(mut stage: CoordStage, tap_row_off: u32, win_nodes: [u32]) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => { m.compact_coda_taps_path(tap_row_off, win_nodes); stage = .Live(move m) },
+        .Mock(ms) => { stage = .Mock(move ms) },
     }
 }
 priv fn coord_req_snapshot_prefix_ram(mut stage: CoordStage, mut req: CoordActiveReq) -> CoordPrefixSnap needs { qwen4_metal.MetalSys, std.Unsafe } fails { RuntimeError } {
@@ -943,6 +964,50 @@ priv fn coord_stage_forward_coda(
     }
 }
 
+priv fn coord_stage_forward_coda_tree(
+    mut stage: CoordStage, mut pair_eng: Option<PairEngine>, mut tp_taps_cols: u32,
+    mut split_cli: Option<SplitHeadClient>, use_split_target: bool, split_head_offset: u32,
+    mut live_c: [qwen4_model.SequenceCache], mut mock_c: [CoordMockCache], lanes: [qwen4_model.SpecTreeLane],
+    gen_offsets: [u64], h_in_raw: [u8], in_taps_raw: [u8], in_tap_cols: u32,
+) -> qwen4_model.CodaOutput needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    match move stage {
+        .Live(m) => {
+            tp_taps_cols = 0u32
+            let total_rows = 0u32; for ln in lanes { total_rows += ln.tokens.len().to_u32() }
+            let do_split = use_split_target && total_rows >= 1u32 && total_rows <= 16u32 && split_cli.is_some()
+            let res: Result<qwen4_model.CodaOutput, qwen4_model.ModelError> = if do_split {
+                try {
+                    let out = m.forward_coda_tree(mut live_c, lanes, [], true, false, .Some(h_in_raw), in_taps_raw, in_tap_cols, true, true)?
+                    let (toks, h_ms) = coord_split_head_greedy(mut m, mut pair_eng, mut split_cli, out.head_input_raw_bf16.view_of(), .None, out.logits_rows, true, split_head_offset)?
+                    out.greedy_tokens = move toks; out.head_input_raw_bf16 = []; out.gpu_ms += h_ms; move out
+                }
+            } else {
+                try m.forward_coda_tree(mut live_c, lanes, [], true, false, .Some(h_in_raw), in_taps_raw, in_tap_cols, false, false)
+            }
+            stage = .Live(move m)
+            match move res { .Ok(out) => move out, .Err(me) => fail RuntimeError.Model { err: me } }
+        },
+        .Mock(ms) => {
+            let total_rows = 0u32; for ln in lanes { total_rows += ln.tokens.len().to_u32() }
+            let greedy_toks = Vec.with_capacity<i32>(total_rows.to_u64())
+            for bi in 0u64..lanes.len() {
+                let nb = lanes[bi].tokens.len().to_u32()
+                if bi < mock_c.len() {
+                    mock_c[bi].spec_start_offset = mock_c[bi].offset
+                    mock_c[bi].spec_active = true
+                    mock_c[bi].offset += nb
+                }
+                let bg = if bi < gen_offsets.len() { gen_offsets[bi] } else { 0u64 }
+                for ti in 0u64..lanes[bi].depths.len() {
+                    greedy_toks.push(coord_mock_next_token(ms, bg + lanes[bi].depths[ti].to_u64()))
+                }
+            }
+            let out = qwen4_model.CodaOutput { greedy_tokens: move greedy_toks, logits_bf16: [], raw_hidden_bf16: [], batch: lanes.len().to_u32(), seq_len: total_rows, logits_rows: total_rows, gpu_ms: ms.cfg.simulate_gpu_ms }
+            stage = .Mock(move ms); move out
+        },
+    }
+}
+
 priv fn coord_stage_mtp(mut stage: CoordStage, mut vocab_job: Option<qwen4_ane.AneVocabWaitHandle>, mut live_c: [qwen4_model.SequenceCache], mut mock_c: [CoordMockCache], next_tokens: [i32], raw_hidden: [u16], batch: u32, seq_len: u32, row_offs: [u32], seq_lens: [u32], use_ane_vocab: bool, gen_offsets: [u64], head_lanes: u32 = 0u32, skip_head: bool = false, return_hidden: bool = false, coda_src_offs: Option<[u32]> = .None) -> Result<qwen4_model.MtpOutput, RuntimeError> needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let ragged = !row_offs.is_empty()
     match move stage {
@@ -999,7 +1064,7 @@ priv fn coord_stage_close(move stage: CoordStage, move vocab_job: Option<qwen4_a
 
 @derive(Copy, Eq, Show) priv enum CoordStepKind { Prefill, Decode, Inject }
 priv struct CoordInFlightStep { priv req_id: u64, priv step_id: u32, priv kind: CoordStepKind, priv tokens: Vec<i32>, priv t_send_ns: u64, priv is_final_prefill: bool = false, priv save_prefix: bool = false, priv chunk_start: u64 = 0u64 }
-priv struct CoordInFlightWave { priv is_batch: bool, priv batch_id: u32, priv steps: Vec<CoordInFlightStep>, priv t_send_ns: u64, priv is_verify: bool }
+priv struct CoordInFlightWave { priv is_batch: bool, priv batch_id: u32, priv steps: Vec<CoordInFlightStep>, priv t_send_ns: u64, priv is_verify: bool, priv is_tree: bool = false, priv tree_lanes: Vec<qwen4_model.SpecTreeLane> = [] }
 priv struct CoordRamPrefixEntry { priv req_id: u64, priv prompt_tokens: Vec<i32>, priv snap: CoordPrefixSnap, priv has_mtp: bool, priv mtp_snap_offset: u32, priv mtp_snap_pending_hidden: Vec<u16>, priv dflash2_snap: Option<qwen4_model.DFlash2KvSnapshot> = .None, priv first_greedy_tok: Option<i32>, priv total_tokens: u64 }
 priv struct CoordPendingRamRestore { priv req_id: u64, priv old_rid: u64, priv best_len: u64, priv exact_first_tok: Option<i32>, priv mtp_snap_offset: u32, priv mtp_snap_pending_hidden: Vec<u16>, priv dflash2_snap: Option<qwen4_model.DFlash2KvSnapshot> = .None }
 priv linear struct CoordTapSub { priv sub_id: u64, priv sink: std.sync.Sink<CoordinatorTapEvent>, priv wake: WakeHook }
@@ -1013,14 +1078,14 @@ priv linear struct CoordActiveReq {
     priv plain_text: std.bytes.Bytes, priv cache: Option<qwen4_model.SequenceCache> = .None, priv mock_cache: Option<CoordMockCache> = .None, priv snap: Option<CoordPrefixSnap> = .None,
     priv mtp_hist_offset: u32 = 0u32, priv mtp_snap_offset: u32 = 0u32, priv mtp_pending_hidden: Vec<u16> = [], priv mtp_snap_pending_hidden: Vec<u16> = [],
     priv prefix_saved_in_ram: bool = false, priv shared_prefix_id: u64 = 0u64, priv cached_prefix_tokens: u64 = 0u64, priv lcp_checkpoints: Vec<u64> = [],
-    priv prev_verify_len: u32 = 0u32, priv prev_keep_len: u32 = 0u32, priv r3_commit_aux: u32 = 0u32, priv use_mtp: bool = false,
+    priv prev_verify_len: u32 = 0u32, priv prev_keep_len: u32 = 0u32, priv prev_win_path: Vec<u32> = [], priv prev_was_tree: bool = false, priv r3_commit_aux: u32 = 0u32, priv use_mtp: bool = false,
     priv use_dflash2: bool = false, priv dflash2_kv: Option<qwen4_model.DFlash2KvCache> = .None, priv dflash2_min_valid_pos: u32 = 0u32,
     priv step_id: u32 = 0u32, priv prefill_pos: u64 = 0u64, priv prefill_inflight: u32 = 0u32, priv prefill_done: bool = false,
     priv t_start_ns: u64 = 0u64, priv t_prefill_end_ns: u64 = 0u64, priv t_first_tok_ns: u64 = 0u64, priv t_dec0_ns: u64 = 0u64,
     priv generated: Vec<i32> = [], priv pl_hits: u64 = 0u64,
     priv timing_sum: StepTiming = StepTiming {}, priv timing_cnt: u64 = 0u64,
     priv mtp_draft_ms_total: f64 = 0.0f64, priv total_drafted: u64 = 0u64, priv total_accepted: u64 = 0u64, priv rounds: u64 = 0u64,
-    priv busy: bool = false, priv pending_anchor: Option<i32> = .None, priv pending_drafts: Vec<i32> = [], priv pending_inject: Vec<i32> = [],
+    priv busy: bool = false, priv pending_anchor: Option<i32> = .None, priv pending_drafts: Vec<i32> = [], priv pending_tree_lane: Option<qwen4_model.SpecTreeLane> = .None, priv pending_inject: Vec<i32> = [],
     priv finished: bool = false, priv hit_eos: bool = false, priv hit_stop_seq: bool = false,
     priv loop_breaks: u64 = 0u64, priv last_loop_break_pos: u64 = 0u64, priv thinking_tokens: u64 = 0u64, priv thinking_soft_nudged: bool = false, priv thinking_force_closed: bool = false,
     priv delta_sink: std.sync.Sink<TokenDelta>, priv cancel: CancelFlag, priv wake: WakeHook,
@@ -1305,6 +1370,38 @@ priv fn coord_stage_dflash2_propose(
     }
 }
 
+priv fn coord_stage_dflash2_propose_tree(
+    mut stage: CoordStage, mut pair_eng: Option<PairEngine>, tp_taps_buf: Option<qwen4_metal.GpuBuffer>, tp_taps_cols: u32,
+    mut split_cli: Option<SplitHeadClient>, use_split_df2: bool, split_head_offset: u32,
+    df2: qwen4_model.DFlash2Model, mut kvs: [qwen4_model.DFlash2KvCache],
+    eff_offs: [u32], start_pos: [u32], eff_keeps: [u32], eff_anchors: [i32], eff_bs: u32,
+    total_budget: u32, max_per_lane: u32, lane_weights: [f32], min_auto_budget: u32,
+) -> Result<(Vec<qwen4_model.SpecTreeLane>, f64), qwen4_model.ModelError> needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => {
+            let r: Result<(Vec<qwen4_model.SpecTreeLane>, f64), qwen4_model.ModelError> = match (m.weights.embed_tokens, m.weights.lm_head) {
+                (.Some(emb), .Some(head)) => {
+                    let msb_opt: Option<qwen4_metal.BufferRef> = if !m.disable_head_msb { match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None } } else { .None }
+                    let tref = coord_live_taps_ref(m, tp_taps_buf, tp_taps_cols, df2.weights.config.tap_layer_ids.len().to_u32() * df2.weights.config.hidden_size)
+                    if use_split_df2 && !eff_anchors.is_empty() && (pair_eng.is_some() || split_cli.is_some()) {
+                        try {
+                            let st = df2.commit_and_propose_body(m.ctx, mut m.scratch, emb, mut kvs, tref, eff_offs, start_pos, eff_keeps, eff_anchors, eff_bs)?
+                            let (m_ids, m_vals, head_ms) = coord_split_head_top16(mut m, df2, st, head, msb_opt, df2.use_msb4_head && msb_opt.is_some(), mut pair_eng, mut split_cli, split_head_offset)?
+                            let lanes = df2.run_joint_sequoia_trees_from_top16(m.scratch, st, m_ids.view_of(), m_vals.view_of(), total_budget, max_per_lane, lane_weights, 0.75f32, min_auto_budget)?
+                            (move lanes, st.gpu_ms + head_ms)
+                        }
+                    } else {
+                        try { df2.commit_and_propose_joint_tree(m.ctx, mut m.scratch, emb, head, msb_opt, mut kvs, tref, eff_offs, start_pos, eff_keeps, eff_anchors, eff_bs, total_budget, max_per_lane, lane_weights, 0.75f32, df2.use_msb4_head, min_auto_budget)? }
+                    }
+                },
+                _ => .Err(qwen4_model.ModelError.MissingComponent { what: "StageWeights.embed_tokens or lm_head for DFlash2" }),
+            }
+            stage = .Live(move m); move r
+        },
+        .Mock(ms) => { stage = .Mock(move ms); .Err(qwen4_model.ModelError.InvalidInput { msg: "mock stage" }) },
+    }
+}
+
 priv fn coord_stage_dflash2_restore(mut stage: CoordStage, mut kv: qwen4_model.DFlash2KvCache, sn: qwen4_model.DFlash2KvSnapshot) -> bool needs { std.Unsafe, qwen4_metal.MetalSys } {
     match move stage { .Live(m) => { let ok = (try kv.restore_ram(m.ctx, sn)).is_ok(); stage = .Live(move m); ok }, .Mock(ms) => { stage = .Mock(move ms); false } }
 }
@@ -1479,22 +1576,29 @@ priv fn coord_record_wave_telemetry(mut eng: CoordEngine, rids: [u64], meta: [qw
     }
     eng.vocab_sched.observe(st.net_ms, rq)
 }
-priv fn coord_send_step_or_batch(mut eng: CoordEngine, hdr: qwen4_wire.FrameHeader, items: [qwen4_wire.BatchItem], flat_toks: [i32], next_toks: Option<[i32]>, batch: u32, seq_len: u32) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+priv fn coord_send_step_or_batch(mut eng: CoordEngine, hdr: qwen4_wire.FrameHeader, items: [qwen4_wire.BatchItem], flat_toks: [i32], next_toks: Option<[i32]>, batch: u32, seq_len: u32, meta: [qwen4_wire.WireMeta] = []) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
     if eng.cfg.topology_mode.is_standalone() {
         let h_u16 = coord_embed_rows(eng.info, flat_toks, true, 0u16)?
         let raw_b = std.bytes.Bytes.with_capacity(h_u16.len() * 2u64)
         qwen4_wire.push_bf16_u16_le_bytes(mut raw_b, h_u16.view_of())
         let h_len = raw_b.len()
-        eng.r3_inbox.push(CoordInboundReturn { header: hdr, batch_items: std.slice.to_vec(items), recv_ns: std.sys.Clock.now(), raw_payload: move raw_b, raw_h_off: 0u64, raw_h_len: h_len, raw_batch: batch, raw_seq_len: seq_len })
+        eng.r3_inbox.push(CoordInboundReturn { header: hdr, batch_items: std.slice.to_vec(items), recv_ns: std.sys.Clock.now(), raw_payload: move raw_b, raw_h_off: 0u64, raw_h_len: h_len, raw_batch: batch, raw_seq_len: seq_len, meta: std.slice.to_vec(meta) })
     } else {
-        try { qwen4_wire.pack_tokens_batch_payload_into(items, flat_toks, batch, seq_len, mut eng.scratch_tx_payload, next_toks)? } catch { we => fail RuntimeError.Wire { err: we } }
+        try { qwen4_wire.pack_tokens_batch_payload_into(items, flat_toks, batch, seq_len, mut eng.scratch_tx_payload, next_toks, meta)? } catch { we => fail RuntimeError.Wire { err: we } }
         let skip_rid = if items.len() == 1u64 && items[0u64].step_id == 0u32 { items[0u64].req_id.to_u64() } else { 0u64 }
         let pl_v = eng.scratch_tx_payload.view_of(); coord_send_ring_frame(mut eng, qwen4_wire.FrameHeader { payload_len: pl_v.len().to_u32(), ..hdr }, pl_v, skip_rid)?
     }
 }
 priv fn coord_begin_step_aux(mut r: CoordActiveReq) -> (u32, u32) {
-    let (sid, aux) = (r.step_id, qwen4_wire.encode_commit_aux(r.prev_verify_len, r.prev_keep_len))
-    r.step_id += 1u32; r.busy = true; r.prev_verify_len = 0u32; r.prev_keep_len = 0u32; (sid, aux)
+    let (sid, aux) = (
+        r.step_id,
+        if r.prev_was_tree {
+            qwen4_wire.encode_commit_path_aux(r.prev_verify_len, r.prev_win_path.view_of(), true)
+        } else {
+            qwen4_wire.encode_commit_aux(r.prev_verify_len, r.prev_keep_len)
+        },
+    )
+    r.step_id += 1u32; r.busy = true; r.prev_verify_len = 0u32; r.prev_keep_len = 0u32; r.prev_win_path.clear(); r.prev_was_tree = false; (sid, aux)
 }
 @inline(always) priv fn coord_step_flags(is_verify: bool, save_prefix: bool, fast_verify: bool) -> u8 {
     (if is_verify { qwen4_wire.FLAG_VERIFY } else { 0u8 }) | (if save_prefix { qwen4_wire.FLAG_SAVE_PREFIX } else { 0u8 }) | (if fast_verify { qwen4_wire.FLAG_FAST_VERIFY } else { 0u8 })
@@ -1527,6 +1631,32 @@ priv fn coord_dispatch_batch_step(mut eng: CoordEngine, member_rids: [u64], move
     let send_res = try coord_send_step_or_batch(mut eng, hdr, items_tmp.view_of(), flat_tmp.view_of(), .None, b_cnt.to_u32(), seq_len)
     eng.scratch_batch_items = move items_tmp; eng.scratch_flat_toks = move flat_tmp; send_res?
     CoordInFlightWave { is_batch: b_cnt > 1u64, batch_id: bid, steps: move steps, t_send_ns, is_verify }
+}
+
+priv fn coord_dispatch_tree_batch_step(mut eng: CoordEngine, member_rids: [u64], move member_lanes: Vec<qwen4_model.SpecTreeLane>, fast_verify: bool) -> CoordInFlightWave needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (bid, b_cnt, t_send_ns) = (eng.next_batch_id, member_rids.len(), std.sys.Clock.now()); eng.next_batch_id = eng.next_batch_id.wrapping_add(1u32)
+    if b_cnt == 0u64 || b_cnt > 4u64 || member_lanes.len() != b_cnt { fail RuntimeError.InvalidState { msg: "invalid tree batch member count=$b_cnt" } }
+    eng.scratch_batch_items.clear(); eng.scratch_flat_toks.clear()
+    let (steps, tree_meta) = (Vec.with_capacity<CoordInFlightStep>(b_cnt), Vec.with_capacity<qwen4_wire.WireMeta>(b_cnt))
+    let total_rows = 0u32
+    for i in 0u64..b_cnt {
+        let rid = member_rids[i]
+        let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { fail RuntimeError.InvalidState { msg: "tree batch member req=$rid disappeared" } }
+        let (sid, aux) = coord_begin_step_aux(mut eng.active[ai])
+        eng.active[ai].pending_anchor = .None; eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
+        coord_rotate_active_to_back(mut eng.active, rid)
+        eng.scratch_batch_items.push(qwen4_wire.BatchItem { req_id: rid.to_u32(), step_id: sid, aux })
+        let nb = member_lanes[i].tokens.len().to_u32()
+        total_rows += nb
+        tree_meta.push(qwen4_wire.encode_tree_lane_meta(i.to_u32(), nb, member_lanes[i].parent_packed))
+        for t in member_lanes[i].tokens { eng.scratch_flat_toks.push(t) }
+        steps.push(CoordInFlightStep { req_id: rid, step_id: sid, kind: .Decode, tokens: member_lanes[i].tokens.clone(), t_send_ns })
+    }
+    let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: coord_step_flags(true, false, fast_verify) | qwen4_wire.FLAG_TREE_VERIFY, req_id: 0u32, step_id: bid, aux: b_cnt.to_u32(), payload_len: 0u32 }
+    let (items_tmp, flat_tmp) = (std.mem.replace(mut eng.scratch_batch_items, []), std.mem.replace(mut eng.scratch_flat_toks, []))
+    let send_res = try coord_send_step_or_batch(mut eng, hdr, items_tmp.view_of(), flat_tmp.view_of(), .None, 1u32, total_rows, tree_meta.view_of())
+    eng.scratch_batch_items = move items_tmp; eng.scratch_flat_toks = move flat_tmp; send_res?
+    CoordInFlightWave { is_batch: b_cnt > 1u64, batch_id: bid, steps: move steps, t_send_ns, is_verify: true, is_tree: true, tree_lanes: move member_lanes }
 }
 
 // ---- Speculative MTP Priming, O(1) CPU Lookahead (MTP-only) & ANE Vocab Overlap ----
@@ -1797,7 +1927,7 @@ priv fn coord_try_apply_thinking_intervention(mut eng: CoordEngine, ai: u64, bon
             for nt in plan.nudge { eng.active[ai].generated.push(nt); coord_push_token_text(mut eng, ai, nt) }
             eng.active[ai].last_loop_break_pos = eng.active[ai].generated.len()
             if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .LoopBreak { req_id: eng.active[ai].req_id, reason: move plan.reason, count: eng.active[ai].loop_breaks + (if plan.force_close { 1u64 } else { 0u64 }) }) }
-            eng.active[ai].pending_anchor = .Some(bonus_tok); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_inject = move plan.nudge; return true
+            eng.active[ai].pending_anchor = .Some(bonus_tok); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None; eng.active[ai].pending_inject = move plan.nudge; return true
         }
     }
     false
@@ -1969,6 +2099,12 @@ priv fn coord_dflash2_emit_k(vb: qwen4_sampler.VerifyBudget, k: u32, p: u64, is_
         std.num.clamp(chosen, 1u64, k_u64)
     } else { k_u64 }
 }
+@inline(always) priv fn coord_tree_mode_active(eng: CoordEngine) -> bool {
+    eng.pair_eng.is_none() && (eng.cfg.drafter_mode is .DFlash2) && eng.info.has_dflash2 && (eng.cfg.tree_budget > 0u32 || eng.cfg.tree_budget_auto)
+}
+@inline(always) priv fn coord_req_tree_eligible(r: CoordActiveReq) -> bool {
+    r.use_dflash2 && coord_req_is_pure_greedy(r) && r.force_tokens.is_none() && r.fast_verify && r.remaining_tokens() > 1u32
+}
 priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [CoordDf2Lane], allow_singleton_k: bool = false) needs { std.Unsafe, std.os.Libc, std.sys.Clock, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } {
     if lanes.is_empty() { return }; let .Some(df2) = eng.dflash2 else { return }
     let ((live_active, _), (_, max_inf), eff_mb) = (coord_live_active_counts(eng), coord_pipeline_limits(eng), coord_eff_micro_batch_max(eng))
@@ -1987,7 +2123,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
             let .Some(ai) = coord_find_active_idx(eng.active.view_of(), lane.rid) else { continue }
             if !eng.active[ai].use_dflash2 { continue }
             if pass == 0u32 {
-                eng.active[ai].pending_anchor = .Some(lane.anchor); eng.active[ai].pending_drafts.clear()
+                eng.active[ai].pending_anchor = .Some(lane.anchor); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
                 if eng.active[ai].dflash2_kv.is_none() { eng.active[ai].use_dflash2 = false; continue }
                 if n_lanes > 4u64 { let t = std.sys.Clock.now(); coord_dflash2_commit_only(mut eng, ai, lane.tap_off, lane.keep); eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(t, std.sys.Clock.now()); continue }
                 if k == 0u32 || eng.active[ai].remaining_tokens() <= 1u32 { continue }
@@ -1998,6 +2134,67 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
         if pass == 0u32 { p = kvs.len() }
     }
     let n = kvs.len(); if n == 0u64 { return }
+
+    // Joint Cross-Sequence Sequoia Tree + Straggler Lag Bias path (when --tree-budget > 0 / auto and all p lanes pure greedy)
+    let can_tree = coord_tree_mode_active(eng) && p >= 1u64 && p <= 4u64 && k >= 1u32
+    if can_tree {
+        for i in 0u64..p { if !coord_req_tree_eligible(eng.active[ais[i]]) { can_tree = false; break } }
+    }
+    if can_tree {
+        let (sum_rem, cnt_rem) = (0.0f32, 0u32)
+        for ri in 0u64..eng.active.len() {
+            let ar = eng.active[ri]
+            if !ar.finished && !ar.cancel.is_cancelled() { sum_rem += ar.remaining_tokens().to_f32(); cnt_rem += 1u32 }
+        }
+        let avg_rem = if cnt_rem > 0u32 && sum_rem > 0.0f32 { sum_rem / cnt_rem.to_f32() } else { 1.0f32 }
+        let l_weights: [f32; 4] = [1.0f32; 4]
+        for i in 0u64..p {
+            let rem_i = eng.active[ais[i]].remaining_tokens().to_f32()
+            let rel_lag = if rem_i > avg_rem { (rem_i - avg_rem) / avg_rem } else { 0.0f32 }
+            l_weights[i] = 1.0f32 + eng.cfg.tree_lag_bias * rel_lag
+        }
+        let p_u32 = p.to_u32()
+        let (target_budget, min_auto_budget): (u32, u32) = if eng.cfg.tree_budget_auto {
+            if p == 1u64 {
+                if is_singleton_lane { (8u32, 2u32) } else { (4u32, 2u32) }
+            } else {
+                (8u32, std.num.max(p_u32, 4u32))
+            }
+        } else {
+            let b_cfg = std.num.clamp(eng.cfg.tree_budget, p_u32, 8u32)
+            if p == 1u64 && !is_singleton_lane { (std.num.clamp((b_cfg + 1u32) / 2u32, 2u32, 4u32), 0u32) }
+            else { (b_cfg, 0u32) }
+        }
+        let max_per_lane = std.num.min(8u32, if target_budget >= p_u32 { target_budget - (p_u32 - 1u32) } else { 1u32 })
+        let eff_bs = if p == 1u64 { std.num.clamp(target_budget, 2u32, df2.block_size) }
+            else if p == 2u64 { std.num.clamp(if target_budget <= 6u32 { 4u32 } else { 5u32 }, 2u32, df2.block_size) }
+            else { std.num.clamp(16u32 / p_u32, 2u32, df2.block_size) }
+        let td0 = std.sys.Clock.now()
+        let tres = coord_stage_dflash2_propose_tree(
+            mut eng.stage, mut eng.pair_eng, eng.tp_taps_buf, eng.tp_taps_cols, mut eng.split_head_cli, eng.cfg.split_head_dflash2, eng.cfg.split_head_offset,
+            df2, mut kvs.view_of_mut(), offs[0u64..n], starts[0u64..n], keeps[0u64..n], anchors[0u64..p], eff_bs,
+            target_budget, max_per_lane, l_weights[0u64..p], min_auto_budget,
+        )
+        let (wall_ms, i) = (coord_elapsed_ms(td0, std.sys.Clock.now()), 0u64)
+        let tree_vec: Vec<qwen4_model.SpecTreeLane> = match move tres { .Ok((tv, _)) => move tv, .Err(_) => [] }
+        let ok_tree = tree_vec.len() == p
+        for kv in move kvs {
+            let ai = ais[i]; eng.active[ai].dflash2_kv = .Some(move kv); eng.active[ai].mtp_draft_ms_total += wall_ms
+            if ok_tree {
+                if i < p {
+                    let lane_i = tree_vec[i].clone()
+                    let rem_i = eng.active[ai].remaining_tokens()
+                    if lane_i.tokens.len() > rem_i.to_u64() && rem_i >= 1u32 {
+                        if (try qwen4_model.spec_tree_lane_truncate(lane_i, rem_i)) is .Ok(tl) { lane_i = move tl }
+                    }
+                    eng.active[ai].pending_tree_lane = .Some(move lane_i)
+                }
+            } else { eng.active[ai].use_dflash2 = false }
+            i += 1u64
+        }
+        return
+    }
+
     let td0 = std.sys.Clock.now()
     let res = coord_stage_dflash2_propose(mut eng.stage, mut eng.pair_eng, eng.tp_taps_buf, eng.tp_taps_cols, mut eng.split_head_cli, eng.cfg.split_head_dflash2, eng.cfg.split_head_offset, df2, mut kvs.view_of_mut(), offs[0u64..n], starts[0u64..n], keeps[0u64..n], anchors[0u64..p], k + 1u32, is_singleton_lane && p == 1u64)
     let (wall_ms, i) = (coord_elapsed_ms(td0, std.sys.Clock.now()), 0u64)
@@ -2094,19 +2291,30 @@ priv fn coord_batch_items_match(wave: CoordInFlightWave, ret: CoordInboundReturn
     if wave.steps.len() != ret.batch_items.len() { return false }
     for i in 0u64..wave.steps.len() { let it = ret.batch_items[i]; if it.req_id != wave.steps[i].req_id.to_u32() || it.step_id != wave.steps[i].step_id { return false } }; true
 }
+priv fn coord_wave_total_rows(wave: CoordInFlightWave) -> u64 {
+    if wave.is_tree {
+        let s = 0u64; for st in wave.steps { s += st.tokens.len() }; s
+    } else if wave.steps.is_empty() { 0u64 }
+    else { wave.steps.len() * wave.steps[0u64].tokens.len() }
+}
 /// Common correlation and activation-shape validator applied to ALL returns (singleton prefill,
-/// injection, singleton decode, and batched decode) before checking out or advancing any cache.
+/// injection, singleton decode, batched decode, and ragged tree verify) before checking out or advancing any cache.
 priv fn coord_validate_wave_return(wave: CoordInFlightWave, ret: CoordInboundReturn, stream_width: u64) -> Result<(), RuntimeError> {
     let b = wave.steps.len()
     if b == 0u64 { return .Ok(()) }
     if !coord_batch_items_match(wave, ret) {
         return .Err(RuntimeError.InvalidState { msg: "mismatched batch return IDs for batch ${wave.batch_id}" })
     }
-    let sl = wave.steps[0u64].tokens.len().to_u32()
-    if (ret.raw_batch != 0u32 || ret.raw_seq_len != 0u32) && (ret.raw_batch != b.to_u32() || ret.raw_seq_len != sl) {
-        return .Err(RuntimeError.InvalidState { msg: "mismatched return shape (${ret.raw_batch}x${ret.raw_seq_len} != ${b}x$sl) for batch ${wave.batch_id}" })
+    let (exp_b, exp_sl, rows): (u32, u32, u64) = if wave.is_tree {
+        let tr = coord_wave_total_rows(wave)
+        (1u32, tr.to_u32(), tr)
+    } else {
+        let sl = wave.steps[0u64].tokens.len().to_u32()
+        (b.to_u32(), sl, b * sl.to_u64())
     }
-    let rows = b * sl.to_u64()
+    if (ret.raw_batch != 0u32 || ret.raw_seq_len != 0u32) && (ret.raw_batch != exp_b || ret.raw_seq_len != exp_sl) {
+        return .Err(RuntimeError.InvalidState { msg: "mismatched return shape (${ret.raw_batch}x${ret.raw_seq_len} != ${exp_b}x$exp_sl) for batch ${wave.batch_id}" })
+    }
     let expect_h = rows * stream_width * 2u64
     if ret.raw_h_len != expect_h || ret.raw_h_off + ret.raw_h_len > ret.raw_payload.len() {
         return .Err(RuntimeError.InvalidState { msg: "invalid wave activation length (${ret.raw_h_len} != $expect_h) for batch ${wave.batch_id}" })
@@ -2118,6 +2326,133 @@ priv fn coord_validate_wave_return(wave: CoordInFlightWave, ret: CoordInboundRet
         }
     }
     .Ok(())
+}
+
+/// Tree + ragged speculative decode wave completion (`FLAG_TREE_VERIFY`, `1 <= B <= 4`, `M = sum(N_b)`).
+/// Guarantees 100% exact greedy target fidelity (`verify_tree_greedy`), in-place `coda_taps_buf` compaction,
+/// and `commit_speculative_tree_batch` + `encode_commit_path_aux` propagation to all downstream ranks.
+priv fn coord_handle_completed_tree_wave(
+    mut eng: CoordEngine, w0: CoordInFlightWave, move ret0: CoordInboundReturn,
+) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    let (b0, sw) = (w0.steps.len(), eng.info.stream_width)
+    if b0 == 0u64 || w0.tree_lanes.len() != b0 || !coord_batch_items_match(w0, ret0) {
+        coord_recycle_return(eng, move ret0)
+        if b0 == 0u64 { return }; fail RuntimeError.InvalidState { msg: "mismatched tree wave return for batch ${w0.batch_id}" }
+    }
+    let (recv0, meta0, total_rows0) = (ret0.recv_ns, std.mem.replace(mut ret0.meta, []), coord_wave_total_rows(w0))
+    let row_h_bytes = sw * 2u64
+    if ret0.raw_h_len != total_rows0 * row_h_bytes {
+        coord_recycle_return(eng, move ret0)
+        fail RuntimeError.InvalidState { msg: "invalid tree wave activation length" }
+    }
+    let (rids0, live_lanes, lane_offs, goffs0) = (Vec.with_capacity<u64>(b0), Vec.with_capacity<qwen4_model.SpecTreeLane>(b0), Vec.with_capacity<u64>(b0), Vec.with_capacity<u64>(b0))
+    let (live0, mock0) = (std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, [])); live0.clear(); mock0.clear()
+    let (cur_off, live_rows) = (0u64, 0u64)
+    for bi in 0u64..b0 {
+        let (rid, nb) = (w0.steps[bi].req_id, w0.tree_lanes[bi].tokens.len())
+        if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
+            eng.active[ai].busy = false
+            if !eng.active[ai].cancel.is_cancelled() && !eng.active[ai].finished && coord_checkout_req_cache(mut eng, ai, mut live0, mut mock0) {
+                rids0.push(rid); live_lanes.push(w0.tree_lanes[bi].clone()); lane_offs.push(cur_off); goffs0.push(eng.active[ai].generated.len())
+                eng.active[ai].r3_commit_aux = 0u32; live_rows += nb
+            }
+        }
+        cur_off += nb
+    }
+    if rids0.is_empty() {
+        eng.scratch_caches = move live0; eng.scratch_mock_caches = move mock0; coord_recycle_return(eng, move ret0); return
+    }
+    let t0 = std.sys.Clock.now()
+    let coda_res: Result<qwen4_model.CodaOutput, RuntimeError> = if rids0.len() == b0 {
+        let in_taps_v: [u8] = if ret0.raw_taps_len > 0u64 { ret0.raw_payload.view_of()[ret0.raw_taps_off..(ret0.raw_taps_off + ret0.raw_taps_len)] } else { b"" }
+        try coord_stage_forward_coda_tree(
+            mut eng.stage, mut eng.pair_eng, mut eng.tp_taps_cols, mut eng.split_head_cli, eng.cfg.split_head_target, eng.cfg.split_head_offset,
+            mut live0.view_of_mut(), mut mock0.view_of_mut(), live_lanes.view_of(), goffs0.view_of(),
+            ret0.raw_payload.view_of()[ret0.raw_h_off..(ret0.raw_h_off + ret0.raw_h_len)], in_taps_v, ret0.raw_taps_dim,
+        )
+    } else {
+        let (need_b, scratch_raw) = (live_rows * row_h_bytes, std.mem.replace(mut eng.scratch_rx_raw, []))
+        if scratch_raw.len() < need_b { scratch_raw = Vec.filled<u8>(need_b, 0u8) }
+        let r1 = ret0.raw_payload.view_of()[ret0.raw_h_off..(ret0.raw_h_off + ret0.raw_h_len)]
+        let (taps_cols, tap_rb) = (ret0.raw_taps_dim, ret0.raw_taps_dim.to_u64() * 2u64)
+        let (need_tb, scratch_taps) = (live_rows * tap_rb, std.mem.replace(mut eng.scratch_rx_taps, []))
+        let has_taps = need_tb > 0u64 && ret0.raw_taps_len > 0u64
+        if has_taps && scratch_taps.len() < need_tb { scratch_taps = Vec.filled<u8>(need_tb, 0u8) }
+        let t1_v: [u8] = if has_taps { ret0.raw_payload.view_of()[ret0.raw_taps_off..(ret0.raw_taps_off + ret0.raw_taps_len)] } else { b"" }
+        let dst_row = 0u64
+        for i in 0u64..rids0.len() {
+            let (srow, nb) = (lane_offs[i], live_lanes[i].tokens.len())
+            let _ = std.slice.copy_from(mut scratch_raw[(dst_row * row_h_bytes)..((dst_row + nb) * row_h_bytes)], r1[(srow * row_h_bytes)..((srow + nb) * row_h_bytes)])
+            if has_taps { let _ = std.slice.copy_from(mut scratch_taps[(dst_row * tap_rb)..((dst_row + nb) * tap_rb)], t1_v[(srow * tap_rb)..((srow + nb) * tap_rb)]) }
+            dst_row += nb
+        }
+        let taps_sl: [u8] = if has_taps { scratch_taps.view_of()[0u64..need_tb] } else { b"" }
+        let r = try coord_stage_forward_coda_tree(
+            mut eng.stage, mut eng.pair_eng, mut eng.tp_taps_cols, mut eng.split_head_cli, eng.cfg.split_head_target, eng.cfg.split_head_offset,
+            mut live0.view_of_mut(), mut mock0.view_of_mut(), live_lanes.view_of(), goffs0.view_of(),
+            scratch_raw.view_of()[0u64..need_b], taps_sl, if has_taps { taps_cols } else { 0u32 },
+        )
+        eng.scratch_rx_raw = move scratch_raw; eng.scratch_rx_taps = move scratch_taps; move r
+    }
+    let t1 = std.sys.Clock.now()
+    coord_return_caches(mut eng, rids0.view_of(), mut live0, mut mock0); eng.scratch_caches = move live0; eng.scratch_mock_caches = move mock0
+    coord_recycle_return(eng, move ret0)
+    let out0 = coda_res?
+    let (r0_ms, wall_ms, is_ring) = (if out0.gpu_ms > 0.0f64 { out0.gpu_ms } else { coord_elapsed_ms(t0, t1) }, coord_elapsed_ms(t0, t1), !eng.cfg.topology_mode.is_standalone())
+    let (commit_rids, commit_live, commit_mock, commit_paths) = (Vec.new<u64>(), std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, []), Vec.new<Vec<u32>>()); commit_live.clear(); commit_mock.clear()
+    let (df2_lanes, deferred_txt, timed_rids): (Vec<CoordDf2Lane>, Vec<(u64, u64, u64)>, Vec<u64>) = ([], [], [])
+    let finish_res: Result<(), RuntimeError> = try {
+        let row_cursor = 0u64
+        for bi in 0u64..rids0.len() {
+            let rid = rids0[bi]
+            let nb = live_lanes[bi].tokens.len()
+            let cur_row_off = row_cursor
+            row_cursor += nb
+            let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
+            if eng.active[ai].cancel.is_cancelled() || eng.active[ai].finished { continue }
+            timed_rids.push(rid); eng.active[ai].rounds += 1u64
+            let (defer_txt, g_start) = (is_ring && coord_can_defer_text(eng.active[ai], nb), eng.active[ai].generated.len())
+            let target_preds = Vec.with_capacity<i32>(nb)
+            for ti in 0u64..nb { target_preds.push(coord_sample_row(mut eng, ai, out0, cur_row_off + ti, .None, true)) }
+            let (emitted, win_nodes) = try { qwen4_model.verify_tree_greedy(live_lanes[bi], target_preds.view_of())? } catch { me => fail RuntimeError.Model { err: me } }
+            let keep_now = win_nodes.len().to_u32()
+            let (k_cur, accepted) = (if nb > 1u64 { nb - 1u64 } else { 0u64 }, if keep_now > 1u32 { (keep_now - 1u32).to_u64() } else { 0u64 })
+            let bonus_tok = emitted[emitted.len() - 1u64]
+            eng.active[ai].total_drafted += k_cur; eng.active[ai].total_accepted += accepted
+            eng.verify_budget.observe_verify(rid, k_cur.to_u32(), accepted.to_u32())
+            if std.mem.replace(mut eng.dflash2, .None) is .Some(df2) { df2.observe_verified_tokens(emitted.view_of()); eng.dflash2 = .Some(move df2) }
+            // Compact winning branch taps in-place inside coda_taps_buf before DFlash 2 reads [cur_row_off..cur_row_off+keep_now].
+            coord_stage_compact_coda_taps(mut eng.stage, cur_row_off.to_u32(), win_nodes.view_of())
+            eng.active[ai].prev_verify_len = nb.to_u32()
+            eng.active[ai].prev_keep_len = keep_now
+            eng.active[ai].prev_win_path = win_nodes.clone()
+            eng.active[ai].prev_was_tree = true
+            eng.active[ai].r3_commit_aux = qwen4_wire.encode_commit_path_aux(nb.to_u32(), win_nodes.view_of(), true)
+            let (_, stopped) = coord_emit_tokens(mut eng, ai, emitted.view_of(), defer_txt)
+            if defer_txt && eng.active[ai].generated.len() > g_start { deferred_txt.push((rid, g_start, eng.active[ai].generated.len())) }
+            if coord_checkout_req_cache(mut eng, ai, mut commit_live, mut commit_mock) { commit_rids.push(rid); commit_paths.push(move win_nodes) }
+            if stopped { continue }
+            if eng.active[ai].use_dflash2 {
+                if coord_try_apply_thinking_intervention(mut eng, ai, bonus_tok, [], []) { coord_dflash2_commit_only(mut eng, ai, cur_row_off.to_u32(), keep_now) }
+                else { df2_lanes.push(CoordDf2Lane { rid, anchor: bonus_tok, keep: keep_now, tap_off: cur_row_off.to_u32() }) }
+            } else {
+                eng.active[ai].pending_anchor = .Some(bonus_tok); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
+            }
+        }
+        if !commit_rids.is_empty() {
+            let cres = coord_stage_commit_spec_tree(mut eng.stage, mut commit_live.view_of_mut(), mut commit_mock.view_of_mut(), commit_paths.view_of())
+            coord_return_caches(mut eng, commit_rids.view_of(), mut commit_live, mut commit_mock); cres?
+        }
+    }
+    if !commit_live.is_empty() || !commit_mock.is_empty() { coord_return_caches(mut eng, commit_rids.view_of(), mut commit_live, mut commit_mock) }
+    eng.scratch_caches = move commit_live; eng.scratch_mock_caches = move commit_mock; finish_res?
+    if !df2_lanes.is_empty() {
+        coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes.view_of(), !w0.is_batch && df2_lanes.len() == 1u64)
+    }
+    coord_dispatch_ring_now(mut eng)
+    for (rid, gs, ge) in deferred_txt { coord_flush_deferred_text(mut eng, rid, gs, ge) }
+    let avg_sl = ((live_rows + rids0.len() - 1u64) / rids0.len()).to_u32()
+    coord_record_wave_telemetry(mut eng, timed_rids.view_of(), meta0.view_of(), avg_sl, w0.t_send_ns, recv0, t0, t1, r0_ms, wall_ms, w0.is_batch)
 }
 
 /// Shared per-lane post-coda sampling/verify/drafting collector used by BOTH single-wave and paired decode.
@@ -2168,6 +2503,10 @@ priv fn coord_handle_completed_decode_wave(
     move mate: Option<(CoordInFlightWave, CoordInboundReturn)> = .None,
     pre_sent_desc0: Option<PairWaveDesc> = .None, pre_auxs0: [u32] = [],
 ) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
+    if w0.is_tree && mate.is_none() {
+        coord_handle_completed_tree_wave(mut eng, w0, move ret0)?
+        return
+    }
     let (b0, sw) = (w0.steps.len(), eng.info.stream_width)
     if b0 == 0u64 || !coord_batch_items_match(w0, ret0) {
         coord_recycle_return(eng, move ret0)
@@ -2685,15 +3024,25 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         let est_b_all = coord_target_batch(eng.active.len(), eng.active.len(), p_slots, eff_mb.to_u64()).to_u32()
         let imm_bk = if coord_fixed_b4_mtp(eng, est_b_all) { std.num.min(eff_bk, 1u32) } else if est_b_all >= 2u32 { std.num.min(eff_bk, coord_batch_k_cap(est_b_all)) } else { eff_bk }
         let groups: Vec<CoordBatchGroup> = []
+        let tree_mode = coord_tree_mode_active(eng)
         for i in 0u64..eng.active.len() {
             let r = eng.active[i]; if r.finished || r.cancel.is_cancelled() || !r.pending_inject.is_empty() || (r.uses_spec_verify() && !r.fast_verify) { continue }
             if !r.prefill_done && !(r.prefill_inflight > 0u32 && r.prefill_pos == r.prompt_tokens.len()) { continue }
-            let elen = if r.prefill_done && r.pending_anchor.is_some() {
+            let is_tree_req = r.pending_tree_lane.is_some() || (!r.prefill_done && tree_mode && coord_req_tree_eligible(r))
+            let (elen, g_ver): (u32, bool) = if is_tree_req {
+                (0u32, true)
+            } else if r.prefill_done && r.pending_anchor.is_some() {
                 let dlen = r.pending_drafts.len().to_u32()
-                if r.use_dflash2 && eff_bk > 0u32 && dlen > 0u32 { 1u32 + eff_bk } else { 1u32 + dlen }
-            } else if r.use_dflash2 { 1u32 + (if eff_bk > 0u32 { std.num.min(r.draft_k, eff_bk) } else { r.draft_k }) }
-            else if r.use_mtp && r.remaining_tokens() > 1u32 { 1u32 + std.num.min(r.draft_k, imm_bk) } else { 1u32 }
-            let gi = coord_find_or_add_group(mut groups, elen, r.uses_spec_verify() && elen > 1u32, r.fast_verify)
+                let e = if r.use_dflash2 && eff_bk > 0u32 && dlen > 0u32 { 1u32 + eff_bk } else { 1u32 + dlen }
+                (e, r.uses_spec_verify() && e > 1u32)
+            } else if r.use_dflash2 {
+                let e = 1u32 + (if eff_bk > 0u32 { std.num.min(r.draft_k, eff_bk) } else { r.draft_k })
+                (e, r.uses_spec_verify() && e > 1u32)
+            } else if r.use_mtp && r.remaining_tokens() > 1u32 {
+                let e = 1u32 + std.num.min(r.draft_k, imm_bk)
+                (e, r.uses_spec_verify() && e > 1u32)
+            } else { (1u32, false) }
+            let gi = coord_find_or_add_group(mut groups, elen, g_ver, r.fast_verify)
             groups[gi].total_in_group += 1u64; if r.prefill_done && !r.busy && r.pending_anchor.is_some() { groups[gi].ready_rids.push(r.req_id) }
         }
         let (mb_max, unplaced_rem) = (eff_mb.to_u64(), unplaced_reqs)
@@ -2737,6 +3086,32 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                         }
                         let _ = eng.group_hold_since_ns.remove(gkey); if rem >= 2u64 { rem } else { break }
                     }
+                if groups[gi].seq_len == 0u32 && groups[gi].is_verify {
+                    let (chunk_rids, chunk_lanes) = (Vec.with_capacity<u64>(take), Vec.with_capacity<qwen4_model.SpecTreeLane>(take))
+                    for j in 0u64..take {
+                        let rid = groups[gi].ready_rids[cursor + j]
+                        if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) && eng.active[ai].pending_tree_lane is .Some(tl) {
+                            chunk_rids.push(rid); chunk_lanes.push(tl.clone())
+                        }
+                    }
+                    cursor += take; if chunk_rids.is_empty() { continue }
+                    let cap_m: u32 = if eng.cfg.tree_budget_auto { 8u32 } else if eng.cfg.tree_budget > 0u32 { std.num.min(eng.cfg.tree_budget, 8u32) } else { 8u32 }
+                    let sum_m = 0u32; for ln in chunk_lanes { sum_m += ln.tokens.len().to_u32() }
+                    while sum_m > cap_m {
+                        let (max_i, max_n) = (0u64, 0u64)
+                        for li in 0u64..chunk_lanes.len() { if chunk_lanes[li].tokens.len() > max_n { max_n = chunk_lanes[li].tokens.len(); max_i = li } }
+                        if max_n <= 1u64 { break }
+                        if (try qwen4_model.spec_tree_lane_truncate(chunk_lanes[max_i], (max_n - 1u64).to_u32())) is .Ok(tr) {
+                            chunk_lanes[max_i] = move tr; sum_m -= 1u32
+                        } else { break }
+                    }
+                    let taken_cnt = chunk_rids.len()
+                    match (try coord_dispatch_tree_batch_step(mut eng, chunk_rids.view_of(), move chunk_lanes, groups[gi].fast_verify)) {
+                        .Ok(bstep) => { eng.in_flight.push(move bstep); dispatched = true; unplaced_rem = if unplaced_rem >= taken_cnt { unplaced_rem - taken_cnt } else { 0u64 } },
+                        .Err(err) => { for frid in chunk_rids { coord_fail_req_by_id(mut eng, frid, err.message()) }; break },
+                    }
+                    continue
+                }
                 let grp_dcap = if groups[gi].seq_len > 0u32 { (groups[gi].seq_len - 1u32).to_u64() } else { 0u64 }
                 let chunk_dcap = grp_dcap
                 for j in 0u64..take {
@@ -2774,7 +3149,15 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         let rid = eng.scratch_rids[di]; let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
         let .Some(anc) = eng.active[ai].pending_anchor else { continue }
         let is_inject = !eng.active[ai].pending_inject.is_empty()
-        let tail_toks = if is_inject { eng.active[ai].pending_drafts.clear(); std.mem.replace(mut eng.active[ai].pending_inject, []) } else { std.mem.replace(mut eng.active[ai].pending_drafts, []) }
+        if !is_inject && std.mem.replace(mut eng.active[ai].pending_tree_lane, .None) is .Some(tl) {
+            let fv = eng.active[ai].fast_verify
+            match (try coord_dispatch_tree_batch_step(mut eng, [rid], [move tl], fv)) {
+                .Ok(inf_st) => { eng.in_flight.push(move inf_st); dispatched = true },
+                .Err(err) => { coord_fail_req_by_id(mut eng, rid, err.message()); break },
+            }
+            continue
+        }
+        let tail_toks = if is_inject { eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None; std.mem.replace(mut eng.active[ai].pending_inject, []) } else { std.mem.replace(mut eng.active[ai].pending_drafts, []) }
         eng.active[ai].pending_anchor = .None
         let toks = Vec.with_capacity<i32>(1u64 + tail_toks.len()); toks.push(anc); for t in tail_toks { toks.push(t) }
         let is_ver = !is_inject && eng.active[ai].uses_spec_verify() && toks.len() > 1u64
@@ -2863,7 +3246,7 @@ priv fn coord_tp_pair_ready(mut stage: CoordStage, mut pair_eng: Option<PairEngi
     match move stage { .Live(m) => { let ok = m.tp_ensure_dual_scratch(); stage = .Live(move m); ok }, .Mock(ms) => { stage = .Mock(move ms); false } }
 }
 priv fn coord_wave_reqs_pair_ok(eng: CoordEngine, w: CoordInFlightWave) -> bool {
-    if !w.is_batch || w.steps.is_empty() || !(w.steps[0u64].kind is .Decode) { return false }
+    if !w.is_batch || w.is_tree || w.steps.is_empty() || !(w.steps[0u64].kind is .Decode) { return false }
     let rows = w.steps.len() * w.steps[0u64].tokens.len(); if rows == 0u64 || rows > 8u64 { return false }
     let (check_tp_off, max_tp_off) = (eng.pair_eng.is_some(), 131_072u32 + qwen4_model.KV_GROW_STEP)
     for st in w.steps {
@@ -4094,5 +4477,87 @@ test "Astra #150 P1/P2: singleton prefill/inject return correlation & shape vali
         coord_dflash2_skip_advance(mut kv_b2, mut min_vp, 512u32)
         assert kv_b2.offset == 512u32 && kv_b2.valid_start == 512u32 && min_vp == 512u32
         kv_b2.free()
+    }
+}
+
+test "End-to-end Coordinator FLAG_TREE_VERIFY ragged B=2 M=7 (4,3) branching alt-winner parity vs linear B=2 L=4 + budget cap" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        // Ground-truth deterministic mock target token sequence (`base_tok = 40`, stride 3: 40, 43, 46, 49, ...)
+        let mcfg = MockR0Config { vocab_size: 160u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 }
+        let wcfg = CoordinatorConfig.standalone_r0("", "")
+        wcfg.micro_batch_max = 2u32; wcfg.drafter_mode = .DFlash2; wcfg.dflash_dir = "/tmp/df2"; wcfg.wire_mode = "raw"
+        wcfg.dflash_block_size = 8u32; wcfg.default_draft_k = 7u32; wcfg.batch_draft_k = 3u32; wcfg.tree_budget = 7u32; wcfg.tree_lag_bias = 1.5f32
+        let sc = coord_test_mock_coord(wcfg, mcfg.clone())?; defer sc.shutdown()
+        sc.engine.info.has_dflash2 = true
+        sc.engine.cfg.pipeline_slots = 1u32; sc.engine.live_cfg.pipeline_slots = 1u32; sc.engine.live_cfg.max_ring_inflight = 1u32
+
+        // Expected target predictions from generated.len() = 1 (depth 0 -> idx 1, depth 1 -> idx 2, depth 2 -> idx 3)
+        let ms_ref = CoordMockStage { cfg: mcfg }
+        let t_d0 = coord_mock_next_token(ms_ref, 1u64)
+        let t_d1 = coord_mock_next_token(ms_ref, 2u64)
+        let t_d2 = coord_mock_next_token(ms_ref, 3u64)
+        let wrong_tok = if t_d0 == 99i32 { 98i32 } else { 99i32 }
+
+        // Build two active pure-greedy requests at generated=[anchor], mock_cache.offset=4, with ragged branching trees:
+        // Lane 0 (N=4, Tree4): root=anchor, node1=wrong_tok(par 0), node2=wrong_tok(par 1), node3=t_d0(par 0) -> wins alt [0, 3], emits [t_d0, t_d1]!
+        // Lane 1 (N=3, Tree3): root=anchor, node1=wrong_tok(par 0), node2=t_d0(par 0) -> wins alt [0, 2], emits [t_d0, t_d1]!
+        let ln0 = qwen4_model.spec_tree_lane_from_parents([10i32, wrong_tok, wrong_tok, t_d0], [-1i8, 0i8, 1i8, 0i8])?
+        let ln1 = qwen4_model.spec_tree_lane_from_parents([11i32, wrong_tok, t_d0], [-1i8, 0i8, 0i8])?
+        let ch0 = std.sync.Channel.new<TokenDelta>(64u64); defer ch0.release()
+        let ch1 = std.sync.Channel.new<TokenDelta>(64u64); defer ch1.release()
+        let r0 = coord_test_make_affinity_req(101u64, [1i32, 2i32, 3i32, 4i32], [10i32], 10i32, [])
+        std.mem.replace(mut r0.delta_sink, ch0.sink()).release()
+        r0.prefill_done = true; r0.use_dflash2 = true; r0.fast_verify = true; r0.max_tokens = 32u32
+        r0.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r0.sample }
+        r0.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 })
+        r0.pending_tree_lane = .Some(ln0.clone())
+        let r1 = coord_test_make_affinity_req(102u64, [1i32, 2i32, 3i32, 4i32], [11i32], 11i32, [])
+        std.mem.replace(mut r1.delta_sink, ch1.sink()).release()
+        r1.prefill_done = true; r1.use_dflash2 = true; r1.fast_verify = true; r1.max_tokens = 32u32
+        r1.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r1.sample }
+        r1.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 })
+        r1.pending_tree_lane = .Some(ln1.clone())
+        sc.engine.active.push_linear(move r0); sc.engine.active.push_linear(move r1)
+
+        // Dispatch via coord_dispatch_ready -> MUST group ragged (4, 3) into one B=2 M=7 FLAG_TREE_VERIFY wave!
+        let (disp, _) = coord_dispatch_ready(mut sc.engine, 1u64, 1u64)
+        assert disp && sc.engine.in_flight.len() == 1u64 && sc.engine.r3_inbox.len() == 1u64
+        let w = sc.engine.in_flight[0u64]
+        assert w.is_batch && w.is_tree && w.steps.len() == 2u64 && coord_wave_total_rows(w) == 7u64
+        let ret = sc.engine.r3_inbox[0u64]
+        assert (ret.header.flags & qwen4_wire.FLAG_TREE_VERIFY) != 0u8 && ret.raw_batch == 1u32 && ret.raw_seq_len == 7u32
+        assert coord_validate_wave_return(w, ret, sc.engine.info.stream_width).is_ok()
+        // Reject wrong reshaped return (2x4 instead of 1x7)!
+        let bad_ret = CoordInboundReturn { raw_batch: 2u32, raw_seq_len: 4u32, ..ret.clone() }
+        assert coord_validate_wave_return(w, bad_ret, sc.engine.info.stream_width).is_err()
+
+        // Complete the wave via coord_process_one_return -> exact greedy alt-branch verification!
+        assert coord_process_one_return(mut sc.engine)
+        for rid in [101u64, 102u64] {
+            let .Some(ai) = coord_find_active_idx(sc.engine.active.view_of(), rid) else { assert false; return }
+            let req = sc.engine.active[ai]
+            // Both lanes accepted their alt branch (depth 1 -> t_d0) + bonus token (t_d1) -> exact parity with sequential greedy!
+            assert req.generated.len() == 3u64 && req.generated[1u64] == t_d0 && req.generated[2u64] == t_d1
+            assert req.prev_was_tree && req.prev_keep_len == 2u32
+            let expect_path = if rid == 101u64 { [0u32, 3u32] } else { [0u32, 2u32] }
+            assert req.prev_win_path == expect_path
+            assert match req.mock_cache { .Some(mc) => mc.offset == 6u32 && !mc.spec_active, .None => false }
+            let (_, aux) = coord_begin_step_aux(mut sc.engine.active[ai])
+            let (is_p, pv, wnodes) = qwen4_wire.decode_commit_path_aux(aux)
+            assert is_p && pv == (if rid == 101u64 { 4u32 } else { 3u32 }) && wnodes == expect_path
+            sc.engine.active[ai].busy = false
+        }
+
+        // Also test budget-cap truncation in coord_dispatch_ready when two unpaired lanes sum to 9 > tree_budget(7):
+        let ln_big0 = qwen4_model.spec_tree_lane_from_parents([t_d1, wrong_tok, wrong_tok, t_d2, wrong_tok], [-1i8, 0i8, 1i8, 0i8, 3i8])?
+        let ln_big1 = qwen4_model.spec_tree_lane_from_parents([t_d1, wrong_tok, t_d2, wrong_tok], [-1i8, 0i8, 0i8, 2i8])?
+        if coord_find_active_idx(sc.engine.active.view_of(), 101u64) is .Some(a0) { sc.engine.active[a0].pending_anchor = .Some(t_d1); sc.engine.active[a0].pending_tree_lane = .Some(move ln_big0) }
+        if coord_find_active_idx(sc.engine.active.view_of(), 102u64) is .Some(a1) { sc.engine.active[a1].pending_anchor = .Some(t_d1); sc.engine.active[a1].pending_tree_lane = .Some(move ln_big1) }
+        let (disp2, _) = coord_dispatch_ready(mut sc.engine, 1u64, 1u64)
+        assert disp2 && sc.engine.in_flight.len() == 1u64 && coord_wave_total_rows(sc.engine.in_flight[0u64]) == 7u64
+        // Verify truncated trees still verify cleanly and emit exact t_d2!
+        assert coord_process_one_return(mut sc.engine)
+        if coord_find_active_idx(sc.engine.active.view_of(), 101u64) is .Some(a0) { assert sc.engine.active[a0].generated[3u64] == t_d2 }
+        if coord_find_active_idx(sc.engine.active.view_of(), 102u64) is .Some(a1) { assert sc.engine.active[a1].generated[3u64] == t_d2 }
     }
 }

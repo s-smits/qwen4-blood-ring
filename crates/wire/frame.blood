@@ -14,6 +14,7 @@ pub const FLAG_VERIFY: u8 = 1u8
 pub const FLAG_RESTORE_OK: u8 = 2u8
 pub const FLAG_SAVE_PREFIX: u8 = 4u8
 pub const FLAG_FAST_VERIFY: u8 = 8u8
+pub const FLAG_TREE_VERIFY: u8 = 16u8
 
 pub const FRAME_HEADER_LEN: u64 = 18u64
 pub const MAX_FRAME_BYTES: u64 = 268435456u64
@@ -21,11 +22,93 @@ pub const MAX_FRAME_BYTES: u64 = 268435456u64
 pub const DTYPE_BF16: u8 = 1u8
 pub const DTYPE_INT32: u8 = 3u8
 
+/// Finite IEEE-754 normal f64 tag (`2^52`, 52 exact mantissa bits) for lossless 40-bit tree topology packing.
+pub const TREE_META_F64_TAG: u64 = 0x4330_0000_0000_0000u64
+
 pub fn encode_commit_aux(prev_verify_len: u32, prev_keep_len: u32) -> u32 {
     ((prev_verify_len & 0xFFFFu32) << 16u32) | (prev_keep_len & 0xFFFFu32)
 }
 
 pub fn decode_commit_aux(aux: u32) -> (u32, u32) { ((aux >> 16u32) & 0xFFFFu32, aux & 0xFFFFu32) }
+
+pub fn is_commit_path_contiguous(win_nodes: [u32]) -> bool {
+    for j in 0u64..win_nodes.len() { if win_nodes[j] != j.to_u32() { return false } }
+    true
+}
+
+/// Packs speculative commit metadata into `BatchItem.aux` (0 extra wire bytes).
+/// - Bit 31 = `0`: legacy linear `(prev_verify_len, keep)` format.
+/// - Bit 31 = `1`: tree path commit format (`keep` in `1..=8`, `prev_verify_len` in `1..=15`,
+///   and up to 8 3-bit winning node indices packed into bits `0..23`).
+pub fn encode_commit_path_aux(prev_verify_len: u32, win_nodes: [u32], force_path_mode: bool = false) -> u32 {
+    if prev_verify_len == 0u32 || win_nodes.is_empty() {
+        return encode_commit_aux(prev_verify_len, 0u32)
+    }
+    if !force_path_mode && is_commit_path_contiguous(win_nodes) {
+        return encode_commit_aux(prev_verify_len, win_nodes.len().to_u32())
+    }
+    let keep = if win_nodes.len() > 8u64 { 8u32 } else { win_nodes.len().to_u32() }
+    let pv = if prev_verify_len > 15u32 { 15u32 } else { prev_verify_len }
+    let bits = 0x8000_0000u32 | (((keep - 1u32) & 7u32) << 28u32) | ((pv & 15u32) << 24u32)
+    for j in 0u32..keep {
+        bits = bits | ((win_nodes[j.to_u64()] & 7u32) << (j * 3u32))
+    }
+    bits
+}
+
+/// Decodes `BatchItem.aux` into `(is_path_mode, prev_verify_len, win_nodes)`.
+pub fn decode_commit_path_aux(aux: u32) -> (bool, u32, Vec<u32>) {
+    if (aux & 0x8000_0000u32) == 0u32 {
+        let (pv, pk) = decode_commit_aux(aux)
+        let n = if pv == 0u32 { 0u32 } else { pk }
+        let nodes = Vec.with_capacity<u32>(n.to_u64())
+        for j in 0u32..n { nodes.push(j) }
+        return (false, pv, move nodes)
+    }
+    let keep = ((aux >> 28u32) & 7u32) + 1u32
+    let pv = (aux >> 24u32) & 15u32
+    let nodes = Vec.with_capacity<u32>(keep.to_u64())
+    for j in 0u32..keep { nodes.push((aux >> (j * 3u32)) & 7u32) }
+    (true, pv, move nodes)
+}
+
+/// Encodes one tree lane `(lane_len in 1..=8, parent_packed: u32)` into a NaN-safe `WireMeta` entry (`"t0".."t3"`).
+pub fn encode_tree_lane_meta(lane_idx: u32, lane_len: u32, parent_packed: u32) -> WireMeta {
+    let key: str = match lane_idx {
+        0u32 => "t0", 1u32 => "t1", 2u32 => "t2", 3u32 => "t3", _ => "t$lane_idx",
+    }
+    let bits: u64 = TREE_META_F64_TAG | (lane_len.to_u64() & 0xFu64) | ((parent_packed.to_u64() & 0xFFFF_FFFFu64) << 8u64)
+    WireMeta { key: move key, value: std.f64.from_bits(bits) }
+}
+
+/// Decodes and validates `"t0".."t{b_cnt-1}"` tree lane metadata (`1 <= b_cnt <= 4`, `1 <= lane_len <= 8`, `sum <= 16`).
+pub fn decode_tree_lanes_meta(meta: [WireMeta], b_cnt: u64) -> Option<(Vec<u32>, Vec<u32>)> {
+    if b_cnt == 0u64 || b_cnt > 4u64 { return .None }
+    let found: [bool; 4] = [false; 4]
+    let lens: [u32; 4] = [0u32; 4]
+    let pars: [u32; 4] = [0u32; 4]
+    for m in meta {
+        let idx: u64 = match m.key { "t0" => 0u64, "t1" => 1u64, "t2" => 2u64, "t3" => 3u64, _ => 99u64 }
+        if idx == 99u64 { continue }
+        if idx >= b_cnt { return .None }
+        let bits = std.f64.to_bits(m.value)
+        if (bits & 0xFFFF_FF00_0000_00F0u64) != TREE_META_F64_TAG { return .None }
+        let ll = (bits & 0xFu64).to_u32()
+        let pp = ((bits >> 8u64) & 0xFFFF_FFFFu64).to_u32()
+        if ll == 0u32 || ll > 8u32 { return .None }
+        found[idx] = true; lens[idx] = ll; pars[idx] = pp
+    }
+    let tot = 0u32
+    let out_l = Vec.with_capacity<u32>(b_cnt)
+    let out_p = Vec.with_capacity<u32>(b_cnt)
+    for i in 0u64..b_cnt {
+        if !found[i] { return .None }
+        tot += lens[i]
+        out_l.push(lens[i]); out_p.push(pars[i])
+    }
+    if tot == 0u32 || tot > 16u32 { return .None }
+    .Some((move out_l, move out_p))
+}
 
 @derive(Copy, Eq, Show)
 pub struct FrameHeader {
@@ -200,19 +283,20 @@ pub fn pack_batch_payload(items: [BatchItem], h_bf16: [u16], shape: [u32], meta:
 
 pub fn pack_tokens_batch_payload_into(
     items: [BatchItem], tokens_flat: [i32], batch_size: u32, seq_len: u32,
-    mut out: std.bytes.Bytes, next_tokens: Option<[i32]> = .None,
+    mut out: std.bytes.Bytes, next_tokens: Option<[i32]> = .None, meta: [WireMeta] = [],
 ) fails { WireError } {
     let expected: u64 = batch_size.to_u64() * seq_len.to_u64()
     if tokens_flat.len() != expected { fail .LengthMismatch { expected, actual: tokens_flat.len() } }
     let n_t: u16 = if next_tokens.is_some() { 2u16 } else { 1u16 }
     let extra: u64 = match next_tokens { .Some(nt) => 27u64 + nt.len() * 4u64, .None => 0u64 }
-    let total: u64 = 4u64 + 12u64 * items.len() + 26u64 + expected * 4u64 + extra
+    let total: u64 = 4u64 + 12u64 * items.len() + 26u64 + expected * 4u64 + extra + meta_byte_len(meta)
     if total > MAX_FRAME_BYTES { fail .FrameTooLarge { len: total, max: MAX_FRAME_BYTES } }
     out.clear(); out.reserve(total)
     write_batch_prefix(mut out, items)
-    out.push_u16_be(n_t); out.push_u16_be(0u16)
+    out.push_u16_be(n_t); out.push_u16_be(meta.len().to_u16())
     write_i32_tensor(mut out, "tokens", batch_size, seq_len, tokens_flat)
     if next_tokens is .Some(nt) { write_i32_tensor(mut out, "next_tokens", 1u32, nt.len().to_u32(), nt) }
+    if !meta.is_empty() { write_meta_entries(mut out, meta) }
 }
 
 /// Stack-only (0 heap alloc) header + optional mid-header + meta-suffix packer for raw BF16 `"h"`

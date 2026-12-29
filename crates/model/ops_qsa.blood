@@ -1142,16 +1142,44 @@ priv fn qsa_encode_layer_tree_views(
                 let a_sl = attn.slice(rou * q_rb, lu * q_rb)
                 let l_ro4: [u32; 4] = [0u32; 4]; let l_ll4: [u32; 4] = [li, 0u32, 0u32, 0u32]; let l_tm4: [u64; 4] = [tm4[i], 0u64, 0u64, 0u64]
                 let mark = scratch.offset
-                if vi.offset + li <= cfg.max_sel() && vi.shared_prefix_len == 0u32 {
-                    let sp = qsa_select_direct_splits(li, vi.offset + li, false)
-                    let eff_sp = if vi.kv_mode == KV_MODE_BF16 && sp > 8u32 { 8u32 } else { sp }
-                    let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, eff_sp)?
-                    let bm = qsa_pack_views_meta([vi], li, false, 0u32, QSA_SDPA_MODE_DIRECT)
-                    let p1 = qsa_make_params(cfg, li, vi.offset, cfg.hq, 0u32, vi.kv_capacity, eff_sp, vi.kv_mode, QSA_FLAG_CAUSAL | QSA_FLAG_TREE_RAGGED)
-                    qsa_dispatch_sdpa(mut cmd, ctx, qsa_direct_pso(vi.kv_mode), [vi], q_sl, zr, zr, zr, zr, op, mp, lp,
-                        bm, p1, QSA_DIRECT_SRAM_BYTES, eff_sp.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
-                    qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, eff_sp, vi.kv_mode, cfg)?
-                } else if vi.offset + li > cfg.max_sel() && vi.shared_prefix_len == 0u32 {
+                if vi.offset + li <= cfg.max_sel() {
+                    if vi.shared_prefix_len == 0u32 {
+                        let sp = qsa_select_direct_splits(li, vi.offset + li, false)
+                        let eff_sp = if vi.kv_mode == KV_MODE_BF16 && sp > 8u32 { 8u32 } else { sp }
+                        let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, eff_sp)?
+                        let bm = qsa_pack_views_meta([vi], li, false, 0u32, QSA_SDPA_MODE_DIRECT)
+                        let p1 = qsa_make_params(cfg, li, vi.offset, cfg.hq, 0u32, vi.kv_capacity, eff_sp, vi.kv_mode, QSA_FLAG_CAUSAL | QSA_FLAG_TREE_RAGGED)
+                        qsa_dispatch_sdpa(mut cmd, ctx, qsa_direct_pso(vi.kv_mode), [vi], q_sl, zr, zr, zr, zr, op, mp, lp,
+                            bm, p1, QSA_DIRECT_SRAM_BYTES, eff_sp.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
+                        qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, eff_sp, vi.kv_mode, cfg)?
+                    } else {
+                        // Dense shared-prefix tree verify: prefix tokens (< pfx_len) are ancestors of every node;
+                        // suffix pass masks speculative nodes >= sfx_past via QSA_FLAG_SPLIT_OFFSET | QSA_FLAG_TREE_RAGGED (0-ULP).
+                        let pfx_len = vi.shared_prefix_len
+                        let sfx_past = qsa_view_private_suffix(vi)
+                        let (n_sp_pfx, n_sp_sfx) = qsa_select_cascade_splits(li, pfx_len, if vi.kv_capacity > 0u32 { sfx_past + li } else { 0u32 })
+                        let tot_sp = n_sp_pfx + n_sp_sfx
+                        let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, tot_sp)?
+                        let pso = qsa_direct_pso(vi.kv_mode)
+                        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+                        let c_res = try {
+                            let v_pfx = qsa_view_as_prefix(vi)
+                            let p_pfx = qsa_make_params(cfg, li, pfx_len, cfg.hq, 0u32, v_pfx.kv_capacity, tot_sp, v_pfx.kv_mode, QSA_FLAG_CAUSAL | QSA_FLAG_CASCADE_PREFIX)
+                            let bm0: [u8; 48] = [0u8; 48]
+                            qsa_dispatch_sdpa(mut cmd, ctx, pso, [v_pfx], q_sl, zr, zr, zr, zr, op, mp, lp,
+                                bm0, p_pfx, QSA_DIRECT_SRAM_BYTES, lu, n_sp_pfx.to_u64() * cfg.hkv.to_u64(), 1u64)?
+                            if n_sp_sfx > 0u32 {
+                                let p_sfx = qsa_make_params(cfg, li, sfx_past, cfg.hq, 0u32, vi.kv_capacity, tot_sp, vi.kv_mode,
+                                    QSA_FLAG_CAUSAL | QSA_FLAG_SPLIT_OFFSET | QSA_FLAG_TREE_RAGGED)
+                                let bm_sfx = qsa_pack_views_meta([vi], li, false, n_sp_pfx, QSA_SDPA_MODE_DIRECT)
+                                qsa_dispatch_sdpa(mut cmd, ctx, pso, [vi], q_sl, zr, zr, zr, zr, op, mp, lp,
+                                    bm_sfx, p_sfx, QSA_DIRECT_SRAM_BYTES, n_sp_sfx.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
+                            }
+                        }
+                        cmd.end_concurrent_group(); c_res?
+                        qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, tot_sp, vi.kv_mode, cfg)?
+                    }
+                } else {
                     // Sparse tree verify: pool existing prefix blocks only (never unverified tree nodes!), score & radix, then masked SDPA.
                     let nb = vi.pooled_blocks
                     if nb == 0u32 { fail ModelError.InvalidConfig { msg: "sparse QSA tree verify requires pooled_blocks > 0" } }
@@ -1159,14 +1187,32 @@ priv fn qsa_encode_layer_tree_views(
                     let bm_sc = qsa_pack_batch_meta(1u32, li, [vi.offset, 0u32, 0u32, 0u32], [nb, 0u32, 0u32, 0u32])
                     let (toks, rlens) = qsa_encode_score_and_radix(mut cmd, ctx, mut scratch, [vi], iq, li, nb, [nb, 0u32, 0u32, 0u32], bm_sc, cfg)?
                     let n_sp = qsa_select_sparse_splits(li)
-                    let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, n_sp)?
-                    let bm_p1 = qsa_pack_views_meta([vi], li, false, 0u32, QSA_SDPA_MODE_SPARSE_P1)
-                    let p1 = qsa_make_params(cfg, li, vi.offset, cfg.hq, nb, vi.kv_capacity, n_sp, vi.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | QSA_FLAG_TREE_RAGGED)
-                    qsa_dispatch_sdpa(mut cmd, ctx, "qwen4_qsa_sdpa_general", [vi], q_sl, toks, rlens, zr, zr, op, mp, lp,
-                        bm_p1, p1, 15232u64, n_sp.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
-                    qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, n_sp, vi.kv_mode, cfg)?
-                } else {
-                    fail ModelError.InvalidInput { msg: "QSA tree verify does not support shared_prefix_len > 0 yet" }
+                    if vi.shared_prefix_len == 0u32 {
+                        let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, n_sp)?
+                        let bm_p1 = qsa_pack_views_meta([vi], li, false, 0u32, QSA_SDPA_MODE_SPARSE_P1)
+                        let p1 = qsa_make_params(cfg, li, vi.offset, cfg.hq, nb, vi.kv_capacity, n_sp, vi.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | QSA_FLAG_TREE_RAGGED)
+                        qsa_dispatch_sdpa(mut cmd, ctx, "qwen4_qsa_sdpa_general", [vi], q_sl, toks, rlens, zr, zr, op, mp, lp,
+                            bm_p1, p1, 15232u64, n_sp.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
+                        qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, n_sp, vi.kv_mode, cfg)?
+                    } else {
+                        let pfx_len = vi.shared_prefix_len
+                        let v_pfx = qsa_view_as_prefix(vi)
+                        let n_pfx = n_sp; let n_sfx = if n_sp > 2u32 { n_sp / 2u32 } else { n_sp }; let tot_sp = n_pfx + n_sfx
+                        let (op, mp, lp) = qsa_alloc_split_parts(mut scratch, lu, cfg, tot_sp)?
+                        let bm_p = qsa_pack_batch_meta(1u32, li, [pfx_len; 4], [v_pfx.kv_capacity; 4], 0u32, QSA_SDPA_MODE_SPARSE_P1)
+                        let p_pfx = qsa_make_params(cfg, li, pfx_len, cfg.hq, 0u32, v_pfx.kv_capacity, tot_sp, v_pfx.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | QSA_FLAG_SPARSE_PFX_ONLY)
+                        try { cmd.begin_concurrent_group()? } catch { err => fail ModelError.Metal { err } }
+                        let sp_res = try {
+                            qsa_dispatch_sdpa(mut cmd, ctx, "qwen4_qsa_sdpa_general", [v_pfx], q_sl, toks, rlens, zr, zr, op, mp, lp,
+                                bm_p, p_pfx, 15232u64, n_pfx.to_u64(), lu * cfg.hkv.to_u64(), 1u64)?
+                            let bm_s = qsa_pack_views_meta([vi], li, false, n_pfx, QSA_SDPA_MODE_SPARSE_P1)
+                            let p_sfx = qsa_make_params(cfg, li, pfx_len, cfg.hq, 0u32, vi.kv_capacity, tot_sp, vi.kv_mode, QSA_FLAG_SPARSE | QSA_FLAG_CAUSAL | QSA_FLAG_SPARSE_SFX_ONLY | QSA_FLAG_TREE_RAGGED)
+                            qsa_dispatch_sdpa(mut cmd, ctx, "qwen4_qsa_sdpa_general", [vi], q_sl, toks, rlens, zr, zr, op, mp, lp,
+                                bm_s, p_sfx, 15232u64, n_sfx.to_u64(), lu * cfg.hkv.to_u64(), 1u64, l_ro4, l_ll4, l_tm4)?
+                        }
+                        cmd.end_concurrent_group(); sp_res?
+                        qsa_encode_sdpa_p2_gated(mut cmd, ctx, op, mp, lp, qp_sl, a_sl, li, li, tot_sp, vi.kv_mode, cfg)?
+                    }
                 }
                 scratch.offset = mark
             }
@@ -1862,5 +1908,23 @@ test "live metal GPU: Shared-Prefix Cascade QSA exact parity across all 5 KV mod
         let cs1 = env.ctx.begin_batch()?; encode_qsa_layer_seqs(mut cs1, env.ctx, mut env.scratch, env.w, mut shs, 0u64, env.x.slice(0u64, 4u64 * 512u64), env.pos.slice(0u64, 16u64), y_cas.slice(0u64, 4u64 * 512u64), 2u32, env.cfg, .None)?; let _ = cs1.commit_and_wait()?
         let cs2 = env.ctx.begin_batch()?; encode_qsa_layer_seqs(mut cs2, env.ctx, mut env.scratch, env.w, mut uns, 0u64, env.x.slice(0u64, 4u64 * 512u64), env.pos.slice(0u64, 16u64), y_ref.slice(0u64, 4u64 * 512u64), 2u32, env.cfg, .None)?; let _ = cs2.commit_and_wait()?
         assert qt_cosine(y_cas, y_ref, 4u64 * 256u64)? >= 0.99999f64 && qt_max_abs(y_cas, y_ref, 4u64 * 256u64)? < 1e-3f32
+
+        // Shared-Prefix FLAG_TREE_VERIFY ragged B=2 M=7 (4,3) branching tree 0-ULP parity (Astra §5.1.3, --replenish safe!)
+        let (tr_sh, tr_un) = qt_shared_pair(mut env, KV_MODE_Q8, 128u32, [0u32, 17u32])?
+        defer { for c in move tr_sh { c.free() }; for c in move tr_un { c.free() } }
+        let ln0 = spec_tree_lane_from_parents([1i32, 2i32, 3i32, 4i32], [-1i8, 0i8, 1i8, 0i8])?
+        let ln1 = spec_tree_lane_from_parents([5i32, 6i32, 7i32], [-1i8, 0i8, 0i8])?
+        qt_fill_x(env.x, 7u64, 6100u32)
+        let tpos = Vec.with_capacity<i32>(7u64)
+        for d in ln0.depths { tpos.push((tr_sh[0u64].offset + d.to_u32()).to_i32()) }
+        for d in ln1.depths { tpos.push((tr_sh[1u64].offset + d.to_u32()).to_i32()) }
+        env.pos.write_i32_slice(0u64, tpos.view_of())?
+        let ctr_sh = env.ctx.begin_batch()?
+        encode_qsa_layer_tree_caches(mut ctr_sh, env.ctx, mut env.scratch, env.w, mut tr_sh.view_of_mut(), env.x.slice(0u64, 7u64 * 512u64), env.pos.slice(0u64, 28u64), y_cas.slice(0u64, 7u64 * 512u64), [0u32, 4u32], [4u32, 3u32], [ln0.tree_mask_packed, ln1.tree_mask_packed], env.cfg)?
+        let _ = ctr_sh.commit_and_wait()?
+        let ctr_un = env.ctx.begin_batch()?
+        encode_qsa_layer_tree_caches(mut ctr_un, env.ctx, mut env.scratch, env.w, mut tr_un.view_of_mut(), env.x.slice(0u64, 7u64 * 512u64), env.pos.slice(0u64, 28u64), y_ref.slice(0u64, 7u64 * 512u64), [0u32, 4u32], [4u32, 3u32], [ln0.tree_mask_packed, ln1.tree_mask_packed], env.cfg)?
+        let _ = ctr_un.commit_and_wait()?
+        assert qt_cosine(y_cas, y_ref, 7u64 * 256u64)? >= 0.99999f64 && qt_max_abs(y_cas, y_ref, 7u64 * 256u64)? < 1e-3f32
     }
 }
