@@ -164,13 +164,11 @@ pub struct GdnState {
     pub conv_state: qwen4_metal.GpuBuffer,
     pub ssm_state: qwen4_metal.GpuBuffer,
     pub snap_conv: Option<qwen4_metal.GpuBuffer>,
-    pub snap_ssm: Option<qwen4_metal.GpuBuffer>,
     pub last_proj: Option<qwen4_metal.GpuBuffer>,
     pub last_proj_alt: Option<qwen4_metal.GpuBuffer> = .None,
     pub conv_keep: u32, pub conv_dim: u32, pub hv: u32, pub dv: u32, pub dk: u32,
     pub proj_stride: u32, pub max_verify_steps: u32, pub pending_replay_keep: u32,
     pub ssm_mode: u32 = 0u32,
-    pub in_place_spec: bool = false,
     priv awaiting_candidate: bool = false,
 }
 
@@ -185,10 +183,9 @@ pub fn GdnState.new_with_ssm_mode(
     )?
     GdnState {
         conv_state: move conv_state, ssm_state: move ssm_state,
-        snap_conv: .None, snap_ssm: .None, last_proj: .None, last_proj_alt: .None,
+        snap_conv: .None, last_proj: .None, last_proj_alt: .None,
         conv_keep, conv_dim, hv, dv, dk, proj_stride: conv_dim + hv * dv + 2u32 * hv,
         max_verify_steps: MAX_SPEC_VERIFY_STEPS, pending_replay_keep: 0u32, ssm_mode,
-        in_place_spec: false,
     }
 }
 
@@ -204,10 +201,8 @@ pub fn GdnState.set_ssm_mode(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, m
     if gdn.ssm_mode == mode { return }
     let next_ssm = alloc_zero_buf(ctx, gdn_ssm_mode_bytes(gdn.hv, gdn.dv, gdn.dk, mode))?
     qwen4_metal.free_buffer(std.mem.replace(mut gdn.ssm_state, move next_ssm))
-    replace_opt_buf(mut gdn.snap_ssm, .None)
     gdn.ssm_mode = mode
     gdn.pending_replay_keep = 0u32
-    gdn.in_place_spec = false
 }
 
 pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalContext) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
@@ -215,7 +210,7 @@ pub fn GdnState.ensure_conv_target(mut gdn: GdnState, ctx: qwen4_metal.MetalCont
 }
 
 pub fn GdnState.prepare_decode(mut gdn: GdnState, ctx: qwen4_metal.MetalContext) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    if (gdn.snap_ssm.is_some() || gdn.last_proj_alt.is_some()) && gdn.pending_replay_keep == 0u32 && !gdn.awaiting_candidate {
+    if gdn.last_proj_alt.is_some() && gdn.pending_replay_keep == 0u32 && !gdn.awaiting_candidate {
         gdn.release_verify_storage()
     }
     gdn.ensure_conv_target(ctx)?
@@ -244,30 +239,12 @@ pub fn GdnState.ensure_inplace_spec_buffers(mut gdn: GdnState, ctx: qwen4_metal.
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
 {
     gdn.ensure_conv_target(ctx)?
-    if gdn.pending_replay_keep == 0u32 || gdn.in_place_spec { replace_opt_buf(mut gdn.snap_ssm, .None) }
     let row_bytes = gdn_compact_proj_row_bytes(gdn)
     let req_steps = if verify_steps == 0u32 { gdn.max_verify_steps } else { verify_steps }
     let need_steps = if req_steps > gdn.pending_replay_keep { req_steps } else { gdn.pending_replay_keep }
     let need_bytes = (if need_steps > 0u32 { need_steps } else { 1u32 }).to_u64() * row_bytes
     gdn_ensure_proj_buf(ctx, mut gdn.last_proj, need_bytes, gdn.pending_replay_keep.to_u64() * row_bytes)?
     gdn_ensure_proj_buf(ctx, mut gdn.last_proj_alt, need_bytes, 0u64)?
-    gdn.in_place_spec = true
-}
-
-/// Lazily allocates legacy speculative rollback buffers (`snap_conv`, `snap_ssm`, `last_proj`).
-/// Sizes `last_proj` to `max(1, pending_replay_keep, verify_steps - 1)` when `verify_steps > 0`
-/// (preserving pending replay rows on growth), avoiding 8-step over-allocation on 8 GB hosts.
-pub fn GdnState.ensure_rollback_buffers(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, verify_steps: u32 = 0u32)
-    needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
-{
-    gdn.ensure_conv_target(ctx)?
-    ensure_opt_buf(ctx, mut gdn.snap_ssm, gdn.ssm_state.len, false)?
-    let row_bytes = gdn_compact_proj_row_bytes(gdn)
-    let req_steps = if verify_steps == 0u32 { gdn.max_verify_steps }
-        else if verify_steps > 1u32 { verify_steps - 1u32 } else { 1u32 }
-    let need_steps = if req_steps > gdn.pending_replay_keep { req_steps } else { gdn.pending_replay_keep }
-    let need_bytes = (if need_steps > 0u32 { need_steps } else { 1u32 }).to_u64() * row_bytes
-    gdn_ensure_proj_buf(ctx, mut gdn.last_proj, need_bytes, gdn.pending_replay_keep.to_u64() * row_bytes)?
 }
 
 pub fn GdnState.exchange_conv(mut gdn: GdnState) {
@@ -276,66 +253,41 @@ pub fn GdnState.exchange_conv(mut gdn: GdnState) {
 
 pub fn GdnState.exchange_candidate(mut gdn: GdnState) {
     gdn.awaiting_candidate = false
-    if gdn.in_place_spec {
-        if gdn.pending_replay_keep > 0u32 { gdn.exchange_conv() }
-        if std.mem.replace(mut gdn.last_proj_alt, .None) is .Some(next_lp) {
-            gdn.last_proj_alt = std.mem.replace(mut gdn.last_proj, .Some(move next_lp))
-        }
-        gdn.pending_replay_keep = 0u32
-        return
+    if gdn.pending_replay_keep > 0u32 { gdn.exchange_conv() }
+    if std.mem.replace(mut gdn.last_proj_alt, .None) is .Some(next_lp) {
+        gdn.last_proj_alt = std.mem.replace(mut gdn.last_proj, .Some(move next_lp))
     }
-    gdn.exchange_conv()
-    if std.mem.replace(mut gdn.snap_ssm, .None) is .Some(next) { gdn.snap_ssm = .Some(std.mem.replace(mut gdn.ssm_state, move next)) }
-}
-
-pub fn GdnState.snapshot_for_spec(mut gdn: GdnState, ctx: qwen4_metal.MetalContext, verify_steps: u32 = 0u32) needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError } {
-    gdn.in_place_spec = false
-    replace_opt_buf(mut gdn.last_proj_alt, .None)
-    gdn.ensure_rollback_buffers(ctx, verify_steps)?; gdn.pending_replay_keep = 0u32
-    if gdn.snap_conv is .Some(sc) { qwen4_metal.copy_shared_bytes(gdn.conv_state, 0u64, sc, 0u64, gdn.conv_state.len) }
-    if gdn.snap_ssm is .Some(ss) { qwen4_metal.copy_shared_bytes(gdn.ssm_state, 0u64, ss, 0u64, gdn.ssm_state.len) }
+    gdn.pending_replay_keep = 0u32
 }
 
 pub fn GdnState.commit_spec(mut gdn: GdnState, keep: u32, block_size: u32) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
-    if gdn.in_place_spec {
-        if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
-        gdn.pending_replay_keep = keep
-        return
-    }
-    if keep == block_size { gdn.pending_replay_keep = 0u32; return }
-    if keep == 0u32 {
-        if gdn.snap_conv.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.snap_conv not initialized" } }
-        if gdn.snap_ssm.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.snap_ssm not initialized" } }
-        gdn.exchange_candidate(); gdn.pending_replay_keep = 0u32; return
-    }
-    if gdn.snap_conv.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.snap_conv not initialized" } }
-    if gdn.snap_ssm.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.snap_ssm not initialized" } }
-    if gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
+    if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
     gdn.pending_replay_keep = keep
 }
 
 pub fn GdnState.reset(mut gdn: GdnState) needs { qwen4_metal.MetalSys, std.Unsafe } {
-    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32; gdn.in_place_spec = false
+    gdn.conv_state.zero_cpu(); gdn.ssm_state.zero_cpu(); gdn.pending_replay_keep = 0u32; gdn.awaiting_candidate = false
 }
 
 priv fn GdnState.release_verify_storage(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
-    replace_opt_buf(mut gdn.snap_ssm, .None); replace_opt_buf(mut gdn.last_proj, .None)
-    replace_opt_buf(mut gdn.last_proj_alt, .None); gdn.in_place_spec = false
+    replace_opt_buf(mut gdn.last_proj, .None)
+    replace_opt_buf(mut gdn.last_proj_alt, .None)
 }
 
 pub fn GdnState.release_rollback_buffers(mut gdn: GdnState) needs { qwen4_metal.MetalSys } {
-    replace_opt_buf(mut gdn.snap_conv, .None); gdn.release_verify_storage(); gdn.pending_replay_keep = 0u32
+    if gdn.pending_replay_keep > 0u32 || gdn.awaiting_candidate { return }
+    replace_opt_buf(mut gdn.snap_conv, .None); gdn.release_verify_storage()
 }
 
 pub fn GdnState.total_bytes(gdn: GdnState) -> u64 {
-    gdn.conv_state.len + gdn.ssm_state.len + opt_buf_len(gdn.snap_conv) + opt_buf_len(gdn.snap_ssm)
+    gdn.conv_state.len + gdn.ssm_state.len + opt_buf_len(gdn.snap_conv)
         + opt_buf_len(gdn.last_proj) + opt_buf_len(gdn.last_proj_alt)
 }
 
 pub fn GdnState.free(move gdn: GdnState) needs { qwen4_metal.MetalSys } {
     qwen4_metal.free_buffer(move gdn.conv_state); qwen4_metal.free_buffer(move gdn.ssm_state)
-    free_opt_buf(move gdn.snap_conv); free_opt_buf(move gdn.snap_ssm)
+    free_opt_buf(move gdn.snap_conv)
     free_opt_buf(move gdn.last_proj); free_opt_buf(move gdn.last_proj_alt)
 }
 
@@ -509,12 +461,6 @@ pub struct QsaMetaSnapshot {
     pub tail_pos: Vec<i32>,
     pub kv_mode: u32 = 0u32,
     pub hkv: u32 = 0u32,
-    pub k_w_bytes: Vec<u8> = [],
-    pub k_s_bytes: Vec<u8> = [],
-    pub k_b_bytes: Vec<u8> = [],
-    pub v_w_bytes: Vec<u8> = [],
-    pub v_s_bytes: Vec<u8> = [],
-    pub v_b_bytes: Vec<u8> = [],
     pub pooled_k_bytes: Vec<u8> = [],
 }
 
@@ -879,53 +825,6 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
     trim_n
 }
 
-priv fn RingTailQsaCache.read_slab_joined(
-    cache: RingTailQsaCache, pfx_opt: Option<qwen4_metal.GpuBuffer>, pfx_cap: u32,
-    sfx_opt: Option<qwen4_metal.GpuBuffer>, row_bytes: u64,
-) -> Vec<u8> needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
-    if cache.offset == 0u32 || row_bytes == 0u64 { return [] }
-    let pfx_len = if cache.has_shared_prefix() { cache.shared_prefix_len } else { 0u32 }
-    let sfx_len = cache.private_suffix_len()
-    let has_pfx = pfx_len > 0u32 && pfx_opt.is_some()
-    let has_sfx = sfx_len > 0u32 && sfx_opt.is_some()
-    if !has_pfx && !has_sfx { return [] }
-    let per_head = cache.offset.to_u64() * row_bytes
-    let pfx_bytes = pfx_len.to_u64() * row_bytes
-    let sfx_bytes = sfx_len.to_u64() * row_bytes
-    let pfx_stride = pfx_cap.to_u64() * row_bytes
-    let sfx_stride = cache.kv_capacity.to_u64() * row_bytes
-    let out = Vec.filled<u8>(cache.hkv.to_u64() * per_head, 0u8)
-    for h in 0u64..cache.hkv.to_u64() {
-        let base = h * per_head
-        if pfx_bytes > 0u64 {
-            if pfx_opt is .Some(pb) { read_buf_u8_into(pb, h * pfx_stride, mut out[base..(base + pfx_bytes)])? }
-        }
-        if sfx_bytes > 0u64 {
-            if sfx_opt is .Some(sb) { read_buf_u8_into(sb, h * sfx_stride, mut out[(base + pfx_bytes)..(base + per_head)])? }
-        }
-    }
-    out
-}
-
-priv fn RingTailQsaCache.read_slab(cache: RingTailQsaCache, opt: Option<qwen4_metal.GpuBuffer>, row_bytes: u64) -> Vec<u8>
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    cache.read_slab_joined(.None, 0u32, opt, row_bytes)?
-}
-
-priv fn RingTailQsaCache.write_slab(cache: RingTailQsaCache, opt: Option<qwen4_metal.GpuBuffer>, live: u32, row_bytes: u64, src: [u8])
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    if live == 0u32 || row_bytes == 0u64 || src.is_empty() { return }
-    let .Some(buf) = opt else { fail .InvalidSnapshot { msg: "target KV slab not allocated during prefix restore" } }
-    let per_head = live.to_u64() * row_bytes
-    if src.len() != cache.hkv.to_u64() * per_head { fail .InvalidSnapshot { msg: "KV slab prefix byte length mismatch" } }
-    let cap_stride = cache.kv_capacity.to_u64() * row_bytes
-    for h in 0u64..cache.hkv.to_u64() {
-        write_buf_u8(buf, h * cap_stride, src[h * per_head..(h + 1u64) * per_head])?
-    }
-}
-
 pub fn RingTailQsaCache.snapshot_ring_tail_only(cache: RingTailQsaCache) -> RingTailIndexSnapshot
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
@@ -962,48 +861,7 @@ pub fn RingTailQsaCache.snapshot_ring_tail_only(cache: RingTailQsaCache) -> Ring
     }
 }
 
-pub fn RingTailQsaCache.snapshot_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    let rt = cache.snapshot_ring_tail_only()?
-    let sb_rb = cache.sb_row_bytes()
-    let q = cache.is_quantized()
-    let has_b = cache.has_bias()
-    let pooled_k_bytes = if rt.pooled_blocks > 0u32 {
-        read_buf_u8(cache.pooled_index_keys, 0u64, rt.pooled_blocks.to_u64() * cache.idx_head_dim.to_u64() * 2u64)?
-    } else { [] }
-    let (k_w_bytes, k_s_bytes, k_b_bytes, v_w_bytes, v_s_bytes, v_b_bytes) = if cache.has_shared_prefix() {
-        let .Some(s) = cache.shared_prefix else { fail .InvalidSnapshot { msg: "missing shared_prefix slab" } }
-        (
-            cache.read_slab_joined(.Some(s.k_w), s.kv_capacity, cache.k_w, cache.k_row_bytes())?,
-            if q { cache.read_slab_joined(s.k_s, s.kv_capacity, cache.k_s, sb_rb)? } else { [] },
-            if has_b { cache.read_slab_joined(s.k_b, s.kv_capacity, cache.k_b, sb_rb)? } else { [] },
-            cache.read_slab_joined(.Some(s.v_w), s.kv_capacity, cache.v_w, cache.v_row_bytes())?,
-            if q { cache.read_slab_joined(s.v_s, s.kv_capacity, cache.v_s, sb_rb)? } else { [] },
-            if has_b { cache.read_slab_joined(s.v_b, s.kv_capacity, cache.v_b, sb_rb)? } else { [] },
-        )
-    } else {
-        (
-            cache.read_slab(cache.k_w, cache.k_row_bytes())?,
-            if q { cache.read_slab(cache.k_s, sb_rb)? } else { [] },
-            if has_b { cache.read_slab(cache.k_b, sb_rb)? } else { [] },
-            cache.read_slab(cache.v_w, cache.v_row_bytes())?,
-            if q { cache.read_slab(cache.v_s, sb_rb)? } else { [] },
-            if has_b { cache.read_slab(cache.v_b, sb_rb)? } else { [] },
-        )
-    }
-    QsaMetaSnapshot {
-        offset: cache.offset, index_offset: rt.index_offset, pooled_blocks: rt.pooled_blocks,
-        raw_base_offset: rt.raw_base_offset, compress_ratio: cache.compress_ratio,
-        tail_len: rt.tail_len, tail_k_bf16: move rt.tail_k_bf16, tail_pos: move rt.tail_pos,
-        kv_mode: cache.kv_mode, hkv: cache.hkv,
-        k_w_bytes: move k_w_bytes, k_s_bytes: move k_s_bytes, k_b_bytes: move k_b_bytes,
-        v_w_bytes: move v_w_bytes, v_s_bytes: move v_s_bytes, v_b_bytes: move v_b_bytes,
-        pooled_k_bytes: move pooled_k_bytes,
-    }
-}
-
-priv fn RingTailQsaCache.snapshot_index_only_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
+pub fn RingTailQsaCache.snapshot_index_only_meta(cache: RingTailQsaCache) -> QsaMetaSnapshot
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
     let rt = cache.snapshot_ring_tail_only()?
@@ -1073,48 +931,7 @@ pub fn RingTailQsaCache.restore_meta(mut cache: RingTailQsaCache, snap: QsaMetaS
     if snap.offset < cache.shared_prefix_len { cache.shared_prefix_len = snap.offset }
 }
 
-pub fn RingTailQsaCache.restore_from_prefix(mut cache: RingTailQsaCache, ctx: qwen4_metal.MetalContext, snap: QsaMetaSnapshot)
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    if snap.offset == 0u32 && snap.index_offset == 0u32 {
-        cache.reset()
-        cache.detach_shared_prefix()
-        return
-    }
-    if snap.k_w_bytes.is_empty() {
-        cache.restore_meta(snap)?
-        return
-    }
-    if snap.kv_mode != cache.kv_mode || snap.hkv != cache.hkv {
-        fail .InvalidSnapshot { msg: "snapshot KV geometry mismatch (mode=${snap.kv_mode}/${cache.kv_mode}, hkv=${snap.hkv}/${cache.hkv})" }
-    }
-    let tail_start = validate_ring_tail_snapshot(cache, snap)?
-    cache.reset()
-    cache.detach_shared_prefix()
-    cache.ensure_kv_capacity(ctx, snap.offset)?
-    if snap.pooled_blocks > 0u32 { cache.ensure_pooled_capacity(ctx, snap.pooled_blocks)? }
-    let need_raw = if cache.is_ring_tail { snap.tail_len } else { snap.index_offset }
-    if need_raw > cache.raw_capacity { cache.ensure_raw_capacity(ctx, need_raw)? }
-
-    let sb_rb = cache.sb_row_bytes()
-    cache.write_slab(cache.k_w, snap.offset, cache.k_row_bytes(), snap.k_w_bytes.view_of())?
-    cache.write_slab(cache.v_w, snap.offset, cache.v_row_bytes(), snap.v_w_bytes.view_of())?
-    if cache.is_quantized() {
-        cache.write_slab(cache.k_s, snap.offset, sb_rb, snap.k_s_bytes.view_of())?
-        if cache.has_bias() { cache.write_slab(cache.k_b, snap.offset, sb_rb, snap.k_b_bytes.view_of())? }
-        cache.write_slab(cache.v_s, snap.offset, sb_rb, snap.v_s_bytes.view_of())?
-        if cache.has_bias() { cache.write_slab(cache.v_b, snap.offset, sb_rb, snap.v_b_bytes.view_of())? }
-    }
-    if snap.pooled_blocks > 0u32 {
-        if snap.pooled_k_bytes.len() != snap.pooled_blocks.to_u64() * cache.idx_head_dim.to_u64() * 2u64 {
-            fail .InvalidSnapshot { msg: "pooled_index_keys byte length mismatch" }
-        }
-        write_buf_u8(cache.pooled_index_keys, 0u64, snap.pooled_k_bytes.view_of())?
-    }
-    write_ring_tail_snapshot(mut cache, snap, tail_start)?
-}
-
-/// Restores prefix zero-copy from `slab` when geometry & `kv_mode` match, otherwise falls back to full copy from `snap`.
+/// Restores prefix zero-copy from `slab` when geometry & `kv_mode` match, failing closed on mismatch.
 pub fn RingTailQsaCache.restore_from_prefix_shared(
     mut cache: RingTailQsaCache, ctx: qwen4_metal.MetalContext, snap: QsaMetaSnapshot, slab: QsaPrefixSlab,
 ) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
@@ -1126,11 +943,7 @@ pub fn RingTailQsaCache.restore_from_prefix_shared(
     let matches = slab.kv_mode == cache.kv_mode && slab.hkv == cache.hkv && slab.head_dim == cache.head_dim
         && slab.prefix_len == snap.offset && slab.kv_capacity >= slab.prefix_len
     if !matches {
-        if snap.k_w_bytes.is_empty() {
-            fail .InvalidSnapshot { msg: "QsaPrefixSlab mismatch and snapshot has no KV bytes for copy fallback" }
-        }
-        cache.restore_from_prefix(ctx, snap)?
-        return
+        fail .InvalidSnapshot { msg: "QsaPrefixSlab geometry/mode mismatch (slab mode=${slab.kv_mode}/len=${slab.prefix_len} vs cache mode=${cache.kv_mode}/snap=${snap.offset})" }
     }
     let tail_start = validate_ring_tail_snapshot(cache, snap)?
     cache.attach_shared_prefix(slab)?
@@ -1306,14 +1119,6 @@ pub struct GdnHostSnapshot { pub conv_bytes: Vec<u8>, pub ssm_bytes: Vec<u8> }
 @derive(Eq)
 pub struct PleHostSnapshot { pub conv_bytes: Vec<u8>, pub tok_hist: [i64; 2], pub has_conv_state: bool }
 
-pub struct SequencePrefixSnapshot {
-    pub offset: u32,
-    pub gdn_snaps: Vec<GdnHostSnapshot>,
-    pub qsa_snaps: Vec<QsaMetaSnapshot>,
-    pub ple: Option<PleHostSnapshot>,
-    pub mtp_meta: Option<QsaMetaSnapshot>,
-}
-
 /// Ref-counted zero-copy shared prefix bundle across all QSA layers (+ optional MTP) and GDN/PLE states.
 pub struct SequenceSharedPrefix {
     pub offset: u32,
@@ -1484,7 +1289,7 @@ pub fn SequenceCache.from_stage_weights(
 
 pub fn SequenceCache.layer_count(seq: SequenceCache) -> u64 { seq.layer_ids.len() }
 
-pub fn SequenceCache.begin_spec_tx(mut seq: SequenceCache, ctx: qwen4_metal.MetalContext, block_size: u32, candidate: bool = false)
+pub fn SequenceCache.begin_spec_tx(mut seq: SequenceCache, ctx: qwen4_metal.MetalContext, block_size: u32, _candidate: bool = true)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { CacheError }
 {
     if seq.spec_tx.is_some() { fail .SpecTxAlreadyActive }
@@ -1492,16 +1297,8 @@ pub fn SequenceCache.begin_spec_tx(mut seq: SequenceCache, ctx: qwen4_metal.Meta
         fail .InvalidKeepCount { keep: block_size, block_size: MAX_SPEC_VERIFY_STEPS }
     }
     for g in mut seq.gdn_states {
-        g.awaiting_candidate = candidate
-        if candidate {
-            if g.in_place_spec || g.pending_replay_keep == 0u32 {
-                g.ensure_inplace_spec_buffers(ctx, block_size)?
-            } else {
-                g.ensure_rollback_buffers(ctx, block_size)?
-            }
-        } else {
-            g.snapshot_for_spec(ctx, block_size)?
-        }
+        g.awaiting_candidate = true
+        g.ensure_inplace_spec_buffers(ctx, block_size)?
     }
     let qsa_starts = Vec.with_capacity<u32>(seq.qsa_caches.len())
     for q in seq.qsa_caches { qsa_starts.push(q.offset) }
@@ -1555,6 +1352,9 @@ pub fn SequenceCache.has_pending_gdn_replay(seq: SequenceCache) -> bool {
 priv fn snapshot_gdn_ple(seq: SequenceCache) -> (Vec<GdnHostSnapshot>, Option<PleHostSnapshot>)
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
+    if seq.spec_tx.is_some() {
+        fail .InvalidSnapshot { msg: "cannot snapshot SequenceCache while speculative transaction is active" }
+    }
     if seq.has_pending_gdn_replay() {
         fail .InvalidSnapshot { msg: "cannot snapshot SequenceCache with unflushed pending_replay_keep" }
     }
@@ -1599,33 +1399,6 @@ priv fn restore_gdn_ple(mut seq: SequenceCache, gdn_snaps: [GdnHostSnapshot], pl
     })?
 }
 
-pub fn SequenceCache.snapshot_prefix(seq: SequenceCache) -> SequencePrefixSnapshot
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    let (gdn_snaps, ple_snap) = snapshot_gdn_ple(seq)?
-    let qsa_snaps = Vec.with_capacity<QsaMetaSnapshot>(seq.qsa_caches.len())
-    for q in seq.qsa_caches { qsa_snaps.push(q.snapshot_meta()?) }
-    let mtp_snap: Option<QsaMetaSnapshot> = match seq.mtp_qsa_cache { .Some(m) => .Some(m.snapshot_meta()?), .None => .None }
-    SequencePrefixSnapshot {
-        offset: seq.offset, gdn_snaps: move gdn_snaps, qsa_snaps: move qsa_snaps, ple: move ple_snap, mtp_meta: move mtp_snap,
-    }
-}
-
-pub fn SequenceCache.restore_from_prefix(mut seq: SequenceCache, ctx: qwen4_metal.MetalContext, snap: SequencePrefixSnapshot)
-    needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
-{
-    if snap.gdn_snaps.len() != seq.gdn_states.len() || snap.qsa_snaps.len() != seq.qsa_caches.len() {
-        fail .InvalidSnapshot { msg: "prefix snapshot layer counts mismatch sequence cache" }
-    }
-    restore_gdn_ple(mut seq, snap.gdn_snaps.view_of(), snap.ple)?
-    for qi in 0u64..seq.qsa_caches.len() { seq.qsa_caches[qi].restore_from_prefix(ctx, snap.qsa_snaps[qi])? }
-    with_opt_qsa(mut seq.mtp_qsa_cache, { mut m =>
-        match snap.mtp_meta { .Some(mm) => try m.restore_from_prefix(ctx, mm), .None => .Ok(()) }
-    })?
-    seq.offset = snap.offset
-    seq.spec_tx = .None
-}
-
 /// Freezes the current prefix of `seq` into a ref-counted `SequenceSharedPrefix` for zero-copy sharing across sequences.
 pub fn SequenceCache.freeze_shared_prefix(seq: SequenceCache, ctx: qwen4_metal.MetalContext) -> SequenceSharedPrefix
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
@@ -1667,14 +1440,21 @@ pub fn SequenceCache.attach_shared_prefix_kv(mut seq: SequenceCache, ctx: qwen4_
         let qm = pfx.qsa_meta[qi]
         match pfx.qsa_slabs[qi] {
             .Some(sh) => seq.qsa_caches[qi].restore_from_prefix_shared(ctx, qm, sh)?,
-            .None => seq.qsa_caches[qi].restore_from_prefix(ctx, qm)?,
+            .None => {
+                if qm.offset != 0u32 || qm.index_offset != 0u32 {
+                    fail .InvalidSnapshot { msg: "missing QsaPrefixSlab for non-empty prefix offset=${qm.offset}" }
+                }
+                seq.qsa_caches[qi].reset(); seq.qsa_caches[qi].detach_shared_prefix()
+            },
         }
     }
     with_opt_qsa(mut seq.mtp_qsa_cache, { mut m =>
         match pfx.mtp_meta {
             .Some(mm) => match pfx.mtp_slab {
                 .Some(sh) => try m.restore_from_prefix_shared(ctx, mm, sh),
-                .None => try m.restore_from_prefix(ctx, mm),
+                .None => if mm.offset != 0u32 || mm.index_offset != 0u32 {
+                    .Err(CacheError.InvalidSnapshot { msg: "missing MTP QsaPrefixSlab for non-empty prefix offset=${mm.offset}" })
+                } else { m.reset(); m.detach_shared_prefix(); .Ok(()) },
             },
             .None => .Ok(()),
         }
@@ -1691,6 +1471,7 @@ pub fn SequenceCache.shared_prefix_bytes(seq: SequenceCache) -> u64 {
 }
 
 pub fn SequenceCache.release_rollback_buffers(mut seq: SequenceCache) needs { qwen4_metal.MetalSys } {
+    if seq.spec_tx.is_some() { return }
     for g in mut seq.gdn_states { g.release_rollback_buffers() }
     if std.mem.replace(mut seq.ple, .None) is .Some(p) { p.release_rollback_buffers(); seq.ple = .Some(move p) }
 }
@@ -1838,7 +1619,7 @@ test "RingTailQsaCache all 4 KV modes linear growth, per-head copy, wrap, trim, 
         assert rc.trim(2u32)? == 2u32 && rc.offset == 101u32 && rc.index_offset == 101u32 && rc.pooled_blocks == 25u32
         rc.offset = 103u32
         rc.index_offset = 103u32
-        let snap = rc.snapshot_meta()?
+        let snap = rc.snapshot_index_only_meta()?
         assert snap.offset == 103u32 && snap.pooled_blocks == 25u32 && snap.tail_len == 3u32
 
         for d in 0u64..128u64 { row_t[d] = 0x7777u16 }
@@ -1889,7 +1670,13 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         defer pfx.free()
 
         seq.begin_spec_tx(ctx, 4u32)?
-        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].snap_ssm.is_some() && seq.gdn_states[0].last_proj.is_some()
+        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].last_proj.is_some() && seq.gdn_states[0].last_proj_alt.is_some()
+        // Astra #2 #4: snapshotting mid-spec-tx MUST fail closed (never expose un-replayed GDN state).
+        assert (try seq.freeze_shared_prefix(ctx)) is .Err(CacheError.InvalidSnapshot { .. })
+        // release_rollback_buffers MUST NOT drop buffers while awaiting_candidate is set.
+        seq.release_rollback_buffers()
+        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].last_proj.is_some()
+        seq.gdn_states[0].exchange_candidate()
         seq.qsa_caches[0].advance(4u32, 3u32)
         with_opt_ple(mut seq.ple, { mut p =>
             try {
@@ -1904,8 +1691,11 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
 
         seq.commit_spec_tx(2u32)?
         assert seq.offset == 12u32 && seq.has_pending_gdn_replay()
+        // Astra #2 #4: release_rollback_buffers & prepare_decode & freeze_shared_prefix preserve pending replay!
+        seq.release_rollback_buffers()
         seq.gdn_states[0].prepare_decode(ctx)?
-        assert seq.gdn_states[0].snap_ssm.is_some() && seq.gdn_states[0].pending_replay_keep == 2u32
+        assert seq.gdn_states[0].last_proj.is_some() && seq.gdn_states[0].pending_replay_keep == 2u32
+        assert (try seq.freeze_shared_prefix(ctx)) is .Err(CacheError.InvalidSnapshot { .. })
         assert seq.qsa_caches[0].offset == 12u32 && seq.qsa_caches[0].index_offset == 12u32 && seq.qsa_caches[0].pooled_blocks == 3u32
         if seq.ple is .Some(p) {
             assert p.tok_hist == [33i64, 44i64]
@@ -1915,6 +1705,7 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         } else { assert false }
 
         seq.begin_spec_tx(ctx, 3u32)?
+        seq.gdn_states[0].exchange_candidate()
         seq.qsa_caches[0].advance(3u32, 3u32)
         seq.abort_spec_tx()?
         assert seq.offset == 12u32 && !seq.has_pending_gdn_replay()
@@ -1947,8 +1738,8 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
 
         let decode_bytes = seq.gdn_states[0].total_bytes()
         seq.gdn_states[0].prepare_decode(ctx)?
-        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].snap_ssm.is_none()
-        assert seq.gdn_states[0].last_proj.is_none()
+        assert seq.gdn_states[0].snap_conv.is_some()
+        assert seq.gdn_states[0].last_proj.is_none() && seq.gdn_states[0].last_proj_alt.is_none()
         assert seq.gdn_states[0].total_bytes() < decode_bytes
         seq.begin_spec_tx(ctx, 2u32)?
         seq.abort_spec_tx()?
@@ -1957,13 +1748,11 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         let gdn_bytes_with_rollback = seq.gdn_states[0].total_bytes()
         seq.reset()
         assert seq.offset == 0u32 && seq.spec_tx.is_none()
-        assert seq.gdn_states[0].snap_conv.is_none() && seq.gdn_states[0].snap_ssm.is_none()
-        assert seq.gdn_states[0].last_proj.is_none()
+        assert seq.gdn_states[0].snap_conv.is_none() && seq.gdn_states[0].last_proj.is_none() && seq.gdn_states[0].last_proj_alt.is_none()
         assert seq.gdn_states[0].total_bytes() < gdn_bytes_with_rollback && seq.total_bytes() < bytes_with_rollback
         if seq.ple is .Some(p_rst) { assert p_rst.snap_conv.is_none() && p_rst.spec_conv_inputs.is_none() } else { assert false }
         seq.begin_spec_tx(ctx, 2u32, true)?
-        assert seq.gdn_states[0].in_place_spec && seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].snap_ssm.is_none()
-        assert seq.gdn_states[0].last_proj.is_some() && seq.gdn_states[0].last_proj_alt.is_some()
+        assert seq.gdn_states[0].snap_conv.is_some() && seq.gdn_states[0].last_proj.is_some() && seq.gdn_states[0].last_proj_alt.is_some()
         seq.gdn_states[0].exchange_candidate()
         seq.commit_spec_tx(1u32)?
         assert seq.gdn_states[0].pending_replay_keep == 1u32
@@ -1972,11 +1761,10 @@ test "SequenceCache GDN + QSA + PLE + MTP speculative begin/commit/abort and pre
         let lp_row_bytes = (seq.gdn_states[0].conv_dim.to_u64() + 2u64 * seq.gdn_states[0].hv.to_u64()) * 2u64
         if seq.gdn_states[0].last_proj is .Some(lp_2) { assert lp_2.len == 2u64 * lp_row_bytes } else { assert false }
         seq.set_gdn_ssm_mode(ctx, GDN_SSM_MODE_FP16)?
-        assert seq.gdn_states[0].ssm_mode == GDN_SSM_MODE_FP16 && seq.gdn_states[0].ssm_state.len == fp32_ssm_len / 2u64 && seq.gdn_states[0].snap_ssm.is_none()
-        seq.gdn_states[0].ensure_rollback_buffers(ctx, 4u32)?
-        if seq.gdn_states[0].snap_ssm is .Some(ss_f16) { assert ss_f16.len == seq.gdn_states[0].ssm_state.len } else { assert false }
-        if seq.gdn_states[0].last_proj is .Some(lp_4) { assert lp_4.len == 3u64 * lp_row_bytes } else { assert false }
-        seq.gdn_states[0].ensure_rollback_buffers(ctx)?
+        assert seq.gdn_states[0].ssm_mode == GDN_SSM_MODE_FP16 && seq.gdn_states[0].ssm_state.len == fp32_ssm_len / 2u64
+        seq.gdn_states[0].ensure_inplace_spec_buffers(ctx, 4u32)?
+        if seq.gdn_states[0].last_proj is .Some(lp_4) { assert lp_4.len == 4u64 * lp_row_bytes } else { assert false }
+        seq.gdn_states[0].ensure_inplace_spec_buffers(ctx)?
         if seq.gdn_states[0].last_proj is .Some(lp_cmp) {
             assert lp_cmp.len == seq.gdn_states[0].max_verify_steps.to_u64() * lp_row_bytes
         } else { assert false }
@@ -2044,7 +1832,9 @@ test "RingTailQsaCache Quest-RoPE page_bounds lazy alloc, growth, trim, snapshot
         assert trimmed2 == 8u32 && c.pooled_blocks == 4096u32 && c.page_bounds_blocks == 4096u32
 
         // Snapshot at 4096 blocks + 0 tail, advance to 4100, then cross-page trim to 4090 -> clamps to 4080.
-        let snap = c.snapshot_meta()?
+        let snap = c.snapshot_index_only_meta()?
+        let slab = c.freeze_shared_prefix(ctx)?
+        defer slab.free()
         c.advance(16u32, 4100u32)
         c.set_page_bounds_blocks(4100u32)
         let _ = c.trim(40u32)?
@@ -2056,10 +1846,10 @@ test "RingTailQsaCache Quest-RoPE page_bounds lazy alloc, growth, trim, snapshot
         c.restore_meta(snap)?
         assert c.pooled_blocks == 4096u32 && c.page_bounds_blocks == 4096u32
 
-        // Full prefix restore / reset clears page_bounds_blocks to 0 for clean rebuild.
+        // Shared prefix restore / reset clears page_bounds_blocks to 0 for clean rebuild.
         let c2 = RingTailQsaCache.new(ctx, KV_MODE_Q84, 2u32, 256u32, 128u32, 4u32, true)?
         defer c2.free()
-        c2.restore_from_prefix(ctx, snap)?
+        c2.restore_from_prefix_shared(ctx, snap, slab)?
         assert c2.pooled_blocks == 4096u32 && c2.page_bounds.is_some() && c2.page_bounds_blocks == 0u32
         c.reset()
         assert c.page_bounds_blocks == 0u32
@@ -2093,24 +1883,27 @@ test "RingTailQsaCache OXIL TQ4 (kv_bits=44) 544 B/tok zero-bias slabs, -34.6% v
         assert tq_kv_bytes == 2048u64 * 544u64
         assert q84_kv_bytes == 2048u64 * 832u64
 
-        // Verify sentinel preservation across growth and prefix snapshot/restore with empty bias vectors.
+        // Verify sentinel preservation across shared prefix freeze/restore with empty bias slabs.
         let sentinel: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
         if tq.k_w is .Some(kw) { qwen4_metal.write_u8_slice(kw, 0u64, sentinel)? }
         if tq.k_s is .Some(ks) { qwen4_metal.write_u8_slice(ks, 0u64, sentinel)? }
         tq.advance(8u32, 2u32)
-        let snap = tq.snapshot_meta()?
-        assert snap.kv_mode == KV_MODE_TQ4 && snap.k_b_bytes.is_empty() && snap.v_b_bytes.is_empty()
-        assert snap.k_w_bytes.len() == 2u64 * 8u64 * 128u64 && snap.k_s_bytes.len() == 2u64 * 8u64 * 8u64
+        let snap = tq.snapshot_index_only_meta()?
+        let slab = tq.freeze_shared_prefix(ctx)?
+        defer slab.free()
+        assert snap.kv_mode == KV_MODE_TQ4 && slab.k_b.is_none() && slab.v_b.is_none()
 
         let restored = RingTailQsaCache.new(ctx, KV_MODE_TQ4, 2u32, 256u32, 128u32, 4u32, true)?
         defer restored.free()
-        restored.restore_from_prefix(ctx, snap)?
+        restored.restore_from_prefix_shared(ctx, snap, slab)?
         assert restored.offset == 8u32 && restored.k_b.is_none() && restored.v_b.is_none()
         let got: [u8; 4] = [0u8; 4]
-        if restored.k_w is .Some(kw2) { qwen4_metal.read_u8_slice(kw2, 0u64, mut got)? }
-        assert got == sentinel
-        if restored.k_s is .Some(ks2) { qwen4_metal.read_u8_slice(ks2, 0u64, mut got)? }
-        assert got == sentinel
+        if restored.shared_prefix is .Some(sh) {
+            qwen4_metal.read_u8_slice(sh.k_w, 0u64, mut got)?
+            assert got == sentinel
+            if sh.k_s is .Some(ks2) { qwen4_metal.read_u8_slice(ks2, 0u64, mut got)? } else { assert false }
+            assert got == sentinel
+        } else { assert false }
     }
 }
 
@@ -2144,7 +1937,7 @@ test "QsaPrefixSlab & SequenceSharedPrefix zero-copy all 5 KV modes, trim/rollba
             // Attach zero-copy to two children; verify identical Metal buffer handles and tiny private suffix alloc.
             let c0 = RingTailQsaCache.new(ctx, mode, 2u32, 256u32, 128u32, 4u32, true)?
             c0.reserve_kv_capacity(ctx, 4096u32)?
-            c0.restore_from_prefix_shared(ctx, src.snapshot_meta()?, slab)?
+            c0.restore_from_prefix_shared(ctx, src.snapshot_index_only_meta()?, slab)?
             let c1 = RingTailQsaCache.with_shared_prefix(ctx, slab, 128u32, 4u32, true)?
             assert c0.has_shared_prefix() && c0.shared_prefix_len == 128u32 && c0.offset == 128u32 && c0.private_suffix_len() == 0u32
             assert c0.k_w.is_none() && c0.kv_capacity == 0u32
@@ -2160,12 +1953,14 @@ test "QsaPrefixSlab & SequenceSharedPrefix zero-copy all 5 KV modes, trim/rollba
             c0.advance(16u32, 36u32)
             assert c0.offset == 144u32 && c0.private_suffix_len() == 16u32
 
-            // snapshot_meta stitches [0..128) from shared slab + [0..16) from private suffix seamlessly.
-            let snap_joined = c0.snapshot_meta()?
-            assert snap_joined.offset == 144u32 && snap_joined.k_w_bytes.len() == 2u64 * 144u64 * k_rb
-            assert snap_joined.k_w_bytes[0u64..4u64] == p_mark0
-            assert snap_joined.k_w_bytes[(128u64 * k_rb)..(128u64 * k_rb + 4u64)] == sfx_mark
-            assert snap_joined.k_w_bytes[(144u64 + 127u64) * k_rb..((144u64 + 127u64) * k_rb + 4u64)] == p_mark1
+            // freeze_shared_prefix stitches [0..128) from shared slab + [0..16) from private suffix seamlessly.
+            let slab_joined = c0.freeze_shared_prefix(ctx)?
+            defer slab_joined.free()
+            assert slab_joined.prefix_len == 144u32
+            let got_j: [u8; 4] = [0u8; 4]
+            qwen4_metal.read_u8_slice(slab_joined.k_w, 0u64, mut got_j)?; assert got_j == p_mark0
+            qwen4_metal.read_u8_slice(slab_joined.k_w, 128u64 * k_rb, mut got_j)?; assert got_j == sfx_mark
+            qwen4_metal.read_u8_slice(slab_joined.k_w, (144u64 + 127u64) * k_rb, mut got_j)?; assert got_j == p_mark1
 
             // Trim within private suffix (144 -> 132), at boundary (132 -> 128), and BELOW shared_prefix_len (128 -> 120).
             assert c0.trim(12u32)? == 12u32 && c0.offset == 132u32 && c0.shared_prefix_len == 128u32 && c0.private_suffix_len() == 4u32
@@ -2178,14 +1973,14 @@ test "QsaPrefixSlab & SequenceSharedPrefix zero-copy all 5 KV modes, trim/rollba
             c1.advance(4u32, 33u32)
             assert c1.has_shared_prefix() && c1.offset == 132u32 && c1.private_suffix_len() == 4u32
 
-            // restore_from_prefix_shared falls back safely to full copy when kv_mode mismatches!
+            // restore_from_prefix_shared fails closed when kv_mode mismatches!
             let alt_mode = if mode == KV_MODE_BF16 { KV_MODE_Q8 } else { KV_MODE_BF16 }
             let src_alt = RingTailQsaCache.new(ctx, alt_mode, 2u32, 256u32, 128u32, 4u32, true)?
             src_alt.prepare_append(ctx, 16u32)?; src_alt.advance(16u32, 4u32)
-            let snap_alt = src_alt.snapshot_meta()?
+            let snap_alt = src_alt.snapshot_index_only_meta()?
             let dst_alt = RingTailQsaCache.new(ctx, alt_mode, 2u32, 256u32, 128u32, 4u32, true)?
-            dst_alt.restore_from_prefix_shared(ctx, snap_alt, slab)?
-            assert !dst_alt.has_shared_prefix() && dst_alt.offset == 16u32
+            assert (try dst_alt.restore_from_prefix_shared(ctx, snap_alt, slab)) is .Err(CacheError.InvalidSnapshot { .. })
+            assert !dst_alt.has_shared_prefix() && dst_alt.offset == 0u32
             src_alt.free(); dst_alt.free()
 
             // Free slab FIRST, then c0 & c1 (out of order) — zero UAF!

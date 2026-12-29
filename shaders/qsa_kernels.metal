@@ -815,14 +815,25 @@ static inline void qsa_load_tile8x32(
     size_t h_tok, size_t sb_base, uint t_base, uint t_cnt, uint dk, uint lane, bool raw_bf16, threadgroup half (*dst)[STR]
 ) {
     const uint u = lane >> 2u, c4 = lane & 3u, c8 = c4 << 3u;
-    if (u >= t_cnt) { *reinterpret_cast<threadgroup uint4*>(&dst[u][c8]) = uint4(0u); return; }
+    if (u >= t_cnt) {
+        *reinterpret_cast<threadgroup half4*>(&dst[u][c8]) = half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(&dst[u][c8 + 4u]) = half4(0.0h);
+        return;
+    }
     const uint st = use_idx ? src_t[t_base + u] : (t_base + u); const size_t tok = h_tok + size_t(st);
     const uint eff_bits = (BITS != 0u) ? BITS : ((kv_mode == Q4_KV_MODE_BF16) ? 16u : ((kv_mode == QSA_KV_MODE_Q8 || (!is_v && kv_mode == Q4_KV_MODE_Q84)) ? 8u : 4u));
     const bool is_tq4 = (BITS != 0u) ? TQ4_C : (kv_mode == QSA_KV_MODE_TQ4);
     if (eff_bits == 16u) {
         const device bfloat* bp = (is_v ? kv.v_bf : kv.k_bf) + tok * Q4_QSA_D + dk + c8;
-        if (raw_bf16) { *reinterpret_cast<threadgroup uint4*>(&dst[u][c8]) = *reinterpret_cast<const device uint4*>(bp); }
-        else { float4 f0, f1; q4_ld_bf16x8(bp, f0, f1); *reinterpret_cast<threadgroup half4*>(&dst[u][c8]) = half4(f0); *reinterpret_cast<threadgroup half4*>(&dst[u][c8 + 4u]) = half4(f1); }
+        if (raw_bf16) {
+            const uint4 raw = *reinterpret_cast<const device uint4*>(bp);
+            *reinterpret_cast<threadgroup uint2*>(&dst[u][c8]) = raw.xy;
+            *reinterpret_cast<threadgroup uint2*>(&dst[u][c8 + 4u]) = raw.zw;
+        } else {
+            float4 f0, f1; q4_ld_bf16x8(bp, f0, f1);
+            *reinterpret_cast<threadgroup half4*>(&dst[u][c8]) = q4_clamp_h4(f0);
+            *reinterpret_cast<threadgroup half4*>(&dst[u][c8 + 4u]) = q4_clamp_h4(f1);
+        }
         return;
     }
     const size_t sbi = sb_base + size_t(st) * 4ul + (dk >> 6u); const device uint* wp = is_v ? kv.vw : kv.kw;
@@ -897,7 +908,7 @@ static inline void qsa_sdpa_core(
     const device bfloat* qp = a.Q + (size_t(q_row_off + l_base) * hq + h_kv * GQA + sg) * D;
     if (HALF_MMA) {
         if (is_tq4) qsa_tq4_rot_q<false>(qp, q_sh[sg], sc_q, lane);
-        else { float4 f0, f1; q4_ld_bf16x8(qp + lane * 8u, f0, f1); *reinterpret_cast<threadgroup half4*>(&q_sh[sg][lane * 8u]) = half4(f0 * sc_q); *reinterpret_cast<threadgroup half4*>(&q_sh[sg][lane * 8u + 4u]) = half4(f1 * sc_q); }
+        else { float4 f0, f1; q4_ld_bf16x8(qp + lane * 8u, f0, f1); *reinterpret_cast<threadgroup half4*>(&q_sh[sg][lane * 8u]) = q4_clamp_h4(f0 * sc_q); *reinterpret_cast<threadgroup half4*>(&q_sh[sg][lane * 8u + 4u]) = q4_clamp_h4(f1 * sc_q); }
     } else if (TQ4_C) { qsa_tq4_rot_q<true>(qp, q_sh[sg], 1.0f, lane); }
     else { *reinterpret_cast<threadgroup uint4*>(&q_sh[sg][lane * 8u]) = *reinterpret_cast<const device uint4*>(qp + lane * 8u); }
 

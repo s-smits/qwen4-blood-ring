@@ -82,15 +82,15 @@ static inline void ox_dot8_4way(
     }
 }
 
-// Dequantize 16 Q4 nibbles to FP16 on the 2x-rate FP16 pipe (unscaled, zero *64 overflow hazard).
+// Dequantize 16 Q4 nibbles in clamped FP32 FMA (1:1 FP32:FP16 ALU on Apple7, avoids FP16 subnormal loss).
 static inline void ox_dequant16_to_smem(uint2 pw, float2 sb, threadgroup half4* dst) {
-    const half sc = half(sb.x), bi = half(sb.y);
+    const float sc = sb.x, bi = sb.y;
     half4 q0, q1, q2, q3;
     q4_q4_unpack16_swar(pw, q0, q1, q2, q3);
-    dst[0] = fma(q0, sc, bi);
-    dst[1] = fma(q1, sc, bi);
-    dst[2] = fma(q2, sc, bi);
-    dst[3] = fma(q3, sc, bi);
+    dst[0] = q4_clamp_h4(fma(float4(q0), sc, bi));
+    dst[1] = q4_clamp_h4(fma(float4(q1), sc, bi));
+    dst[2] = q4_clamp_h4(fma(float4(q2), sc, bi));
+    dst[3] = q4_clamp_h4(fma(float4(q3), sc, bi));
 }
 
 template <uint NM, uint BK, uint BK_PAD>
