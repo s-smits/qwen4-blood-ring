@@ -475,6 +475,7 @@ priv fn run_head_slices_probe(mut model: qwen4_model.StageModel, opts: BenchStag
     needs { std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
 {
     let k_dim = model.weights.config.hidden_size
+    let base_chunks = model.ctx.weight_chunks.len()
     let extra_sf: Option<qwen4_safetensors.SafetensorsFile> = .None
     let extra_msb: Option<qwen4_metal.GpuBuffer> = .None
     let base_hw: qwen4_model.QLinearWeights = match model.weights.lm_head {
@@ -516,6 +517,7 @@ priv fn run_head_slices_probe(mut model: qwen4_model.StageModel, opts: BenchStag
     }
     defer {
         if move extra_msb is .Some(b) { b.free() }
+        qwen4_model.release_weight_chunks_from(mut model.ctx, base_chunks)
         if move extra_sf is .Some(sf) { qwen4_safetensors.close_safetensors(move sf) }
     }
     let msb_ref_opt: Option<qwen4_metal.BufferRef> = match model.head_msb {
@@ -625,13 +627,34 @@ priv fn run_partial_fc_probe(mut model: qwen4_model.StageModel, opts: BenchStage
     let .Some(ti_s) = sf.tensors.get_view("fc.scales") else { fail CliError.IoFailed { path: move st_path, detail: "missing fc.scales" } }
     let .Some(ti_b) = sf.tensors.get_view("fc.biases") else { fail CliError.IoFailed { path: move st_path, detail: "missing fc.biases" } }
 
-    let n = ti_w.shape[0u64].to_u32()
+    if ti_w.ndim != 2u8 || ti_s.ndim != 2u8 || ti_b.ndim != 2u8 || !(ti_w.dtype is .U32) || !(ti_s.dtype is .BF16) || !(ti_b.dtype is .BF16) {
+        fail CliError.InvalidValue { flag: "--dflash-dir", detail: "fc tensors must be 2D U32/BF16 in $st_path" }
+    }
+    let n_u64 = ti_w.shape[0u64]
     let w_cols = ti_w.shape[1u64]
     let g_cols = ti_s.shape[1u64]
     let full_k = 10_240u64
+    let tap_k = 2048u64
+    if n_u64 == 0u64 || w_cols == 0u64 || g_cols == 0u64
+        || ti_s.shape[0u64] != n_u64 || ti_b.shape[0u64] != n_u64 || ti_b.shape[1u64] != g_cols
+        || (full_k % g_cols) != 0u64 || ((w_cols * 32u64) % full_k) != 0u64
+    {
+        fail CliError.InvalidValue { flag: "--dflash-dir", detail: "invalid fc tensor shape (n=$n_u64 w_cols=$w_cols g_cols=$g_cols)" }
+    }
+    let n = n_u64.to_u32()
     let bits = ((w_cols * 32u64) / full_k).to_u32()
     let gs = (full_k / g_cols).to_u32()
-    let tap_k = 2048u64
+    if (bits != 4u32 && bits != 6u32 && bits != 8u32) || gs == 0u32 || (tap_k % gs.to_u64()) != 0u64 {
+        fail CliError.InvalidValue { flag: "--dflash-dir", detail: "unsupported fc quantization (bits=$bits gs=$gs)" }
+    }
+    let src_w_rb = w_cols * 4u64
+    let src_s_rb = g_cols * 2u64
+    if ti_w.data_offset + n_u64 * src_w_rb > sf.mmap_len
+        || ti_s.data_offset + n_u64 * src_s_rb > sf.mmap_len
+        || ti_b.data_offset + n_u64 * src_s_rb > sf.mmap_len
+    {
+        fail CliError.IoFailed { path: move st_path, detail: "fc tensor data exceeds safetensors mmap length" }
+    }
     out_line("--- Distributed Partial DFlash 2 `fc` Silicon Probe ($df_dir) ---")
     out_line("  fc tensor   : n=$n full_k=$full_k (5 taps x $tap_k) bits=$bits gs=$gs")
 
@@ -643,8 +666,6 @@ priv fn run_partial_fc_probe(mut model: qwen4_model.StageModel, opts: BenchStage
     defer y_buf.free()
 
     let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
-    let src_w_rb = w_cols * 4u64
-    let src_s_rb = g_cols * 2u64
     for taps in [1u64, 3u64, 5u64] {
         let sub_k = taps * tap_k
         let sub_wc = (sub_k * bits.to_u64()) / 32u64
@@ -708,7 +729,7 @@ priv fn run_split_rtt_probe(mut model: qwen4_model.StageModel, opts: BenchStageO
     let stop = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move stop)
     let srv_opt = try {
-        qwen4_runtime.SplitHeadServerHandle.start("127.0.0.1", 0u16, stage_dir, shaders_dir, k_dim, 0u32, true, stop.share())?
+        qwen4_runtime.SplitHeadServerHandle.start("127.0.0.1", 0u16, stage_dir, shaders_dir, k_dim, 0u32, false, stop.share())?
     } catch { e => fail CliError.RuntimeFailed { detail: "SplitHeadServerHandle.start failed: ${e.message()}" } }
     let .Some(srv) = move srv_opt else { fail CliError.RuntimeFailed { detail: "SplitHeadServerHandle.start returned None" } }
     let port = srv.bound_port
@@ -745,11 +766,13 @@ priv fn run_split_rtt_probe(mut model: qwen4_model.StageModel, opts: BenchStageO
             ],
         )?
     } catch { e => fail CliError.RuntimeFailed { detail: "load head shaders failed: $e" } }
+    let base_chunks = model.ctx.weight_chunks.len()
     let (sf_u, hw_u) = try { qwen4_model.load_upper_lm_head(mut model.ctx, uh_path, k_dim)? }
         catch { e => fail CliError.RuntimeFailed { detail: "load_upper_lm_head failed: $e" } }
-    defer qwen4_safetensors.close_safetensors(move sf_u)
-    let msb_u = pack_msb4_for_head(model.ctx, hw_u)?
-    defer msb_u.free()
+    defer {
+        qwen4_model.release_weight_chunks_from(mut model.ctx, base_chunks)
+        qwen4_safetensors.close_safetensors(move sf_u)
+    }
 
     let x_u16 = synth_det_bf16(8u64 * k_dim.to_u64(), 314159u64, 0.25f32)
     let x_raw = Vec.with_capacity<u8>(x_u16.len() * 2u64)

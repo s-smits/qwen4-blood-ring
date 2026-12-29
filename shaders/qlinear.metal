@@ -1657,10 +1657,10 @@ kernel void ql_qmm_fused4(
         const uint ovf_mask = (BITS == 8u && BM == 8u && BN == 32u)
             ? ql_qmm_skinny8_q8_core<64u>(
                 x, w_sel, s_sel, b_sel, p.M, p.K, proj_N, p.w_stride, p.g_stride,
-                y_row, local_col, tgid.x, simd_gid, simd_lid, smem)
+                y_row, local_col, local_col / BN, simd_gid, simd_lid, smem)
             : ql_qmm_compute_tile_half<BITS, 64u, BM, BN, true, false>(
                 x, w_sel, s_sel, b_sel, p.M, p.K, proj_N, p.w_stride, p.g_stride,
-                y_row, local_col, tgid.x, simd_gid, simd_lid, smem);
+                y_row, local_col, local_col / BN, simd_gid, simd_lid, smem);
         if (ovf_mask != 0u) {
             const device uint32_t* fw; const device bfloat *fs, *fb;
             uint fcol, fN;

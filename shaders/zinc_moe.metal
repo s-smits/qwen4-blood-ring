@@ -63,7 +63,7 @@ static inline void zn_emit_local(device uint* ids, device float* scores, uint ts
     scores[ts] = own ? score : 0.0f;
 }
 
-static inline half4 zn_clamp_h4(float4 v) { return clamp(half4(v), half(-65504.0h), half(65504.0h)); }
+static inline half4 zn_clamp_h4(float4 v) { return q4_clamp_h4(v); }
 static inline half4 zn_dq4_reg(uint w, float sc, float bi) {
     return zn_clamp_h4(fma(q4_q8_unpack_swar(w), sc, bi));
 }

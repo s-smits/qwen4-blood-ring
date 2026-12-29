@@ -42,7 +42,7 @@ pub struct CoordinatorConfig {
     pub load_mtp: bool, pub kv_bits: u32, pub draft_lm_head_bits: u32, pub ane_mode: str, pub ane_decode_mode: str, pub scratch_mb: u64,
     pub drafter_mode: DrafterMode = .Mtp, pub dflash_dir: str = "", pub dflash_block_size: u32 = 8u32, pub dflash_use_msb4: bool = true,
     pub split_head_target: bool = false, pub split_head_dflash2: bool = false,
-    pub split_head_host: str = "", pub split_head_port: u16 = 0u16, pub split_head_offset: u32 = SPLIT_HEAD_DEFAULT_OFFSET,
+    pub split_head_host: str = "", pub split_head_port: u16 = 0u16, pub split_head_offset: u32 = 0u32,
     pub pipeline_slots: u32, pub max_waves: u32 = 0u32, pub micro_batch_max: u32, pub max_concurrency: u32, pub max_ring_inflight: u32, pub max_active_tokens: u64,
     pub prefill_chunk: u32, pub default_draft_k: u32, pub adaptive_k0_at: u32, pub batch_draft_k: u32, pub mtp_prime_tail_tokens: u32, pub fast_verify: bool,
     pub wire_mode: str, pub max_cached_prefixes: u64, pub max_cached_prefix_tokens: u64,
@@ -71,7 +71,7 @@ pub fn CoordinatorConfig.from_profile(cfg: qwen4_config.ClusterProfile, mode: Ri
         load_mtp: cfg.pipeline.drafter != "dflash2", kv_bits: cfg.kv_bits_for_rank(0u32), draft_lm_head_bits: cfg.model.draft_lm_head_bits,
         drafter_mode: if cfg.pipeline.drafter == "dflash2" { .DFlash2 } else { .Mtp },
         dflash_dir: cfg.pipeline.dflash_dir.clone(), dflash_block_size: cfg.pipeline.dflash_block_size, dflash_use_msb4: cfg.pipeline.dflash_head != "q6",
-        split_head_target: sh_target, split_head_dflash2: sh_df2, split_head_host: move sh_host, split_head_port: sh_port, split_head_offset: SPLIT_HEAD_DEFAULT_OFFSET,
+        split_head_target: sh_target, split_head_dflash2: sh_df2, split_head_host: move sh_host, split_head_port: sh_port, split_head_offset: 0u32,
         ane_mode: cfg.ane.prefill_mode.clone(), ane_decode_mode: cfg.ane.decode_mode.clone(), scratch_mb: 0u64,
         pipeline_slots: std.num.clamp(cfg.pipeline.pipeline_slots, 1u32, 8u32), micro_batch_max: std.num.clamp(cfg.pipeline.micro_batch_max, 1u32, 8u32),
         max_concurrency: std.num.clamp(cfg.pipeline.max_concurrency, 1u32, 32u32), max_ring_inflight: std.num.clamp(cfg.pipeline.max_ring_inflight, 1u32, 32u32),
@@ -548,17 +548,24 @@ priv fn coord_live_taps_ref(m: qwen4_model.StageModel, tp_taps_buf: Option<qwen4
 /// Shared Split `lm_head` transport send/recv+merge (`PairEngine` or `SplitHeadClient`) unified on `merge_split_head_topk`.
 priv fn coord_split_head_send(
     mut pair_eng: Option<PairEngine>, mut split_cli: Option<SplitHeadClient>,
-    op: u8, flags: u8, rows: u32, head_raw: [u8], in_place: bool, split_offset: u32,
+    op: u8, flags: u8, rows: u32, head_raw: [u8], in_place: bool, split_offset: u32, full_vocab: u32,
 ) -> (bool, u32) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_metal.MetalSys } {
     match move pair_eng {
         .Some(pe) => {
-            let ok = pe.peer_split_head && (if in_place { (try pe.split_head_send_in_place(op, flags, rows)).is_ok() } else { (try pe.split_head_send(op, flags, rows, head_raw)).is_ok() })
-            pair_eng = .Some(move pe); (ok, split_offset)
+            let eff_off = if split_offset > 0u32 { split_offset } else { SPLIT_HEAD_DEFAULT_OFFSET }
+            let ok = pe.peer_split_head && eff_off < full_vocab && (if in_place { (try pe.split_head_send_in_place(op, flags, rows)).is_ok() } else { (try pe.split_head_send(op, flags, rows, head_raw)).is_ok() })
+            pair_eng = .Some(move pe); (ok, eff_off)
         },
         .None => {
             pair_eng = .None
             match move split_cli {
-                .Some(cli) => { let off = cli.vocab_offset; let ok = cli.send_request(op, flags, rows, head_raw); split_cli = .Some(move cli); (ok, off) },
+                .Some(cli) => {
+                    let hs_ok = cli.handshake()
+                    let off = cli.vocab_offset
+                    let geom_ok = hs_ok && off > 0u32 && off < full_vocab && off.to_u64() + cli.remote_rows.to_u64() == full_vocab.to_u64()
+                    let ok = geom_ok && cli.send_request(op, flags, rows, head_raw)
+                    split_cli = .Some(move cli); (ok, off)
+                },
                 .None => { split_cli = .None; (false, 0u32) },
             }
         },
@@ -588,8 +595,9 @@ priv fn coord_split_head_greedy(
     head_raw: [u8], x_gpu_ref: Option<qwen4_metal.BufferRef>, rows: u32, use_split: bool, split_offset: u32,
 ) -> (Vec<i32>, f64) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { qwen4_model.ModelError } {
     let (head_ms, in_place) = (0.0f64, x_gpu_ref.is_some())
-    if use_split && rows >= 1u32 && rows <= 16u32 {
-        let (sent, eff_off) = coord_split_head_send(mut pair_eng, mut split_cli, qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, 0u8, rows, head_raw, in_place, split_offset)
+    let full_vocab = match m.weights.lm_head { .Some(hw) => hw.n, .None => 0u32 }
+    if use_split && rows >= 1u32 && rows <= 16u32 && full_vocab > 0u32 {
+        let (sent, eff_off) = coord_split_head_send(mut pair_eng, mut split_cli, qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, 0u8, rows, head_raw, in_place, split_offset, full_vocab)
         if sent {
             let (l_ids, l_vals, l_ms) = match (try m.eval_local_head_greedy(head_raw, rows, eff_off, x_gpu_ref)) {
                 .Ok(v) => move v, .Err(err) => { coord_split_head_fail_pair(mut pair_eng); fail err },
@@ -611,7 +619,7 @@ priv fn coord_split_head_top16(
     mut pair_eng: Option<PairEngine>, mut split_cli: Option<SplitHeadClient>, split_offset: u32,
 ) -> (Vec<i32>, Vec<f32>, f64) needs { std.Unsafe, std.os.Libc, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys } fails { qwen4_model.ModelError } {
     let (flags, total_ms) = (if use_msb { qwen4_wire.PAIR_FLAG_MSB4 } else { 0u8 }, 0.0f64)
-    let (sent, eff_off) = coord_split_head_send(mut pair_eng, mut split_cli, qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16, flags, st.m_prop, st.h_prop_raw.view_of(), false, split_offset)
+    let (sent, eff_off) = coord_split_head_send(mut pair_eng, mut split_cli, qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16, flags, st.m_prop, st.h_prop_raw.view_of(), false, split_offset, head.n)
     if sent {
         let (l_ids, l_vals, h_ms) = match (try df2.run_local_half_top16(m.ctx, mut m.scratch, st, head, msb_opt, eff_off, use_msb)) {
             .Ok(v) => move v, .Err(err) => { coord_split_head_fail_pair(mut pair_eng); fail err },
@@ -1282,7 +1290,7 @@ priv fn coord_stage_dflash2_propose(
                         try {
                             let st = df2.commit_and_propose_body(m.ctx, mut m.scratch, emb, mut kvs, tref, eff_offs, start_pos, eff_keeps, eff_anchors, eff_bs)?
                             let (m_ids, m_vals, head_ms) = coord_split_head_top16(mut m, df2, st, head, msb_opt, df2.use_msb4_head && msb_opt.is_some(), mut pair_eng, mut split_cli, split_head_offset)?
-                            let (drafts, probs, w_ms) = df2.run_selector_walk_with_probs(m.ctx, m.scratch, st, m_ids.view_of(), m_vals.view_of())?
+                            let (drafts, probs, w_ms) = df2.run_selector_walk_with_probs(m.ctx, m.scratch, st, m_ids.view_of(), m_vals.view_of(), want_probs)?
                             (move drafts, move probs, st.gpu_ms + head_ms + w_ms)
                         }
                     } else {
@@ -3011,7 +3019,11 @@ priv fn coord_handle_batch_prefill(mut eng: CoordEngine, w0: CoordInFlightWave, 
 priv fn coord_finish_batch_prefill_wave(mut eng: CoordEngine, move w0: CoordInFlightWave, move ret0: CoordInboundReturn) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     eng.last_activity_ns = std.sys.Clock.now(); eng.ring_stalled = false; eng.last_return_prefill = true
     let rids_done = Vec.with_capacity<u64>(w0.steps.len()); for st in w0.steps { rids_done.push(st.req_id) }
-    match (try coord_handle_batch_prefill(mut eng, w0, move ret0)) {
+    let res: Result<(), RuntimeError> = match coord_validate_wave_return(w0, ret0, eng.info.stream_width) {
+        .Ok(()) => try coord_handle_batch_prefill(mut eng, w0, move ret0),
+        .Err(ve) => { coord_recycle_return(eng, move ret0); .Err(ve) },
+    }
+    match res {
         .Ok(()) => for rid in rids_done { coord_finalize_if_done(mut eng, rid) },
         .Err(err) => for rid in rids_done { coord_fail_req_by_id(mut eng, rid, err.message()) },
     }

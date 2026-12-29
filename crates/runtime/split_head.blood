@@ -324,7 +324,7 @@ pub fn SplitHeadClient.recv_picks_into(
                 got = qwen4_wire.PAIR_HDR_LEN
             }
             let rh = qwen4_wire.unpack_pair_header(rx.view_of()[0u64..qwen4_wire.PAIR_HDR_LEN])?
-            if rh.op != cli.last_op || rh.flags != cli.last_flags || rh.rows != cli.last_rows || rh.seq_tag != cli.last_seq {
+            if rh.op != cli.last_op || rh.flags != cli.last_flags || rh.rows != cli.last_rows || rh.seq_tag != cli.last_seq || rh.layer != cli.vocab_offset || rh.slot != 0u8 {
                 fail qwen4_wire.WireError.InvalidShape { reason: "split_head reply header mismatch" }
             }
             if rh.payload_bytes != expect_b { fail qwen4_wire.WireError.LengthMismatch { expected: expect_b, actual: rh.payload_bytes } }
@@ -341,7 +341,11 @@ pub fn SplitHeadClient.recv_picks_into(
     }
     let upk = try qwen4_wire.unpack_split_head_picks(rx.view_of()[qwen4_wire.PAIR_HDR_LEN..total_b], count, mut out_ids, mut out_scores)
     cli.rx_buf = move rx
-    if upk.is_err() { sh_drop_conn(mut cli); return false }
+    if upk.is_err() || cli.remote_rows == 0u32 { sh_drop_conn(mut cli); return false }
+    for idx in 0u64..count {
+        let id = out_ids[idx]
+        if id < 0i32 || id.to_u32() >= cli.remote_rows { sh_drop_conn(mut cli); return false }
+    }
     cli.calls += 1u64
     true
 }
@@ -376,11 +380,16 @@ priv fn sh_server_drop(move st: SplitHeadServerStart)
     Shared.release_atomic(move stop)
 }
 
+priv linear struct SplitHeadServerResult {
+    runner: qwen4_model.SplitHeadRunner,
+    gpu_faulted: bool,
+}
+
 priv fn sh_serve_conn(
     fd: std.os.BorrowedFd, mut runner: qwen4_model.SplitHeadRunner,
     stop: view Shared<Atomic<bool>>, spin_us: u64, timeout_ms: u64,
     mut rx_buf: Vec<u8>, mut tx_buf: Vec<u8>,
-) needs { std.os.Libc, qwen4_wire.WireSys, qwen4_metal.MetalSys } {
+) -> bool needs { std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_metal.MetalSys } {
     let hdr_len = qwen4_wire.PAIR_HDR_LEN
     let max_frame = hdr_len + 16u64 * runner.head_w.k.to_u64() * 2u64
     if rx_buf.len() < max_frame { rx_buf = Vec.filled<u8>(max_frame, 0u8) }
@@ -389,7 +398,7 @@ priv fn sh_serve_conn(
     let last_active_ns = 0u64
 
     loop {
-        if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { return }
+        if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { return false }
         let now_ns = std.perf.now_ns()
         let is_hot = last_active_ns > 0u64 && now_ns >= last_active_ns && (now_ns - last_active_ns) < SPLIT_HEAD_HOT_WINDOW_NS
         let got = 0u64
@@ -397,52 +406,52 @@ priv fn sh_serve_conn(
             // Hot-ring adaptive spin skips `poll(2)` syscall between waves while staying bounded.
             match (try qwen4_wire.recv_some_spin(fd, mut rx_buf[0u64..max_frame], hot_spin)) {
                 .Ok(n) => got = n,
-                .Err(_) => return,
+                .Err(_) => return false,
             }
             if got == 0u64 {
                 let rdy = rt_poll_readable(fd.raw_fd(), 50i32)
                 if rdy == 0i32 { continue }
-                if rdy < 0i32 { return }
+                if rdy < 0i32 { return false }
                 match (try qwen4_wire.recv_some_spin(fd, mut rx_buf[0u64..max_frame], 0u64)) {
                     .Ok(n) => got = n,
-                    .Err(_) => return,
+                    .Err(_) => return false,
                 }
                 if got == 0u64 { continue }
             }
         } else {
             let rdy = rt_poll_readable(fd.raw_fd(), 50i32)
             if rdy == 0i32 { continue }
-            if rdy < 0i32 { return }
+            if rdy < 0i32 { return false }
             match (try qwen4_wire.recv_some_spin(fd, mut rx_buf[0u64..max_frame], 0u64)) {
                 .Ok(n) => got = n,
-                .Err(_) => return,
+                .Err(_) => return false,
             }
             if got == 0u64 { continue }
         }
 
         if got < hdr_len {
-            if (try qwen4_wire.recv_exact_timeout(fd, mut rx_buf[got..hdr_len], spin_us, spin_us, eff_to)).is_err() { return }
+            if (try qwen4_wire.recv_exact_timeout(fd, mut rx_buf[got..hdr_len], spin_us, spin_us, eff_to)).is_err() { return false }
             got = hdr_len
         }
-        let .Ok(hdr) = (try qwen4_wire.unpack_pair_header(rx_buf.view_of()[0u64..hdr_len])) else { return }
-        if hdr.op == qwen4_wire.PAIR_OP_SHUTDOWN { return }
+        let .Ok(hdr) = (try qwen4_wire.unpack_pair_header(rx_buf.view_of()[0u64..hdr_len])) else { return false }
+        if hdr.op == qwen4_wire.PAIR_OP_SHUTDOWN { return false }
         if hdr.op == qwen4_wire.PAIR_OP_PING {
-            if got > hdr_len { return }
+            if got > hdr_len { return false }
             let pong = qwen4_wire.PairHeader {
                 op: qwen4_wire.PAIR_OP_PING, flags: if runner.head_msb.is_some() { qwen4_wire.PAIR_FLAG_MSB4 } else { 0u8 },
                 slot: 0u8, rows: runner.head_w.n, layer: runner.vocab_offset, seq_tag: hdr.seq_tag, payload_bytes: 0u64,
             }
-            if (try qwen4_wire.pair_send_bytes(fd, pong, b"")).is_err() { return }
+            if (try qwen4_wire.pair_send_bytes(fd, pong, b"")).is_err() { return false }
             last_active_ns = std.perf.now_ns()
             continue
         }
-        if hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY && hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16 { return }
+        if hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY && hdr.op != qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16 { return false }
         let expect_in_b = hdr.rows.to_u64() * runner.head_w.k.to_u64() * 2u64
-        if hdr.rows == 0u32 || hdr.rows > 16u32 || hdr.payload_bytes != expect_in_b { return }
+        if hdr.rows == 0u32 || hdr.rows > 16u32 || hdr.payload_bytes != expect_in_b { return false }
         let frame_total = hdr_len + expect_in_b
-        if got > frame_total { return }
+        if got > frame_total { return false }
         if got < frame_total {
-            if (try qwen4_wire.recv_exact_timeout(fd, mut rx_buf[got..frame_total], spin_us, spin_us, eff_to)).is_err() { return }
+            if (try qwen4_wire.recv_exact_timeout(fd, mut rx_buf[got..frame_total], spin_us, spin_us, eff_to)).is_err() { return false }
         }
         let use_msb4 = (hdr.flags & qwen4_wire.PAIR_FLAG_MSB4) != 0u8
         let eval_res: Result<(Vec<i32>, Vec<f32>, f64), qwen4_model.ModelError> = if hdr.op == qwen4_wire.PAIR_OP_SPLIT_HEAD_TOP16 {
@@ -450,34 +459,46 @@ priv fn sh_serve_conn(
         } else {
             try runner.eval_greedy(rx_buf.view_of()[hdr_len..frame_total], hdr.rows, use_msb4)
         }
-        let .Ok((ids, scores, _)) = move eval_res else { return }
+        let (ids, scores) = match move eval_res {
+            .Ok((i, s, _)) => (move i, move s),
+            .Err(me) => {
+                if rt_is_gpu_wait_timeout(me) {
+                    std.sys.Stdio.eprintln("[split_head] FATAL: GPU wait timed out; quarantining runner and halting server: ${std.text.show(me)}")
+                    Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+                    return true
+                }
+                return false
+            },
+        }
         let out_b = ids.len() * 8u64
         if tx_buf.len() < out_b { tx_buf = Vec.filled<u8>(out_b, 0u8) }
-        if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut tx_buf[0u64..out_b])).is_err() { return }
+        if (try qwen4_wire.pack_split_head_picks(ids.view_of(), scores.view_of(), mut tx_buf[0u64..out_b])).is_err() { return false }
         let rhdr = qwen4_wire.PairHeader { payload_bytes: out_b, ..hdr }
-        if (try qwen4_wire.pair_send_bytes(fd, rhdr, tx_buf.view_of()[0u64..out_b])).is_err() { return }
+        if (try qwen4_wire.pair_send_bytes(fd, rhdr, tx_buf.view_of()[0u64..out_b])).is_err() { return false }
         last_active_ns = std.perf.now_ns()
     }
 }
 
-priv fn sh_server_loop(move st: SplitHeadServerStart) -> qwen4_model.SplitHeadRunner
+priv fn sh_server_loop(move st: SplitHeadServerStart) -> SplitHeadServerResult
     needs { std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, qwen4_metal.MetalSys, SysmonSys }
 {
     let _ = pin_thread_for_role(.NetHot)
     let SplitHeadServerStart { listener, runner, stop, spin_us, timeout_ms } = move st
     let rx_buf = Vec.filled<u8>(65_600u64, 0u8)
     let tx_buf = Vec.filled<u8>(4096u64, 0u8)
+    let gpu_faulted = false
     loop {
         if (Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) { break }
         let rdy = rt_poll_readable(listener.borrow().raw_fd(), 50i32)
         if rdy <= 0i32 { continue }
         let .Ok(cfd) = (try qwen4_wire.accept_tcp(listener, qwen4_wire.USB4_TCP_BUF_KB, "vo")) else { continue }
-        sh_serve_conn(cfd.borrow(), mut runner, stop, spin_us, timeout_ms, mut rx_buf, mut tx_buf)
+        let faulted = sh_serve_conn(cfd.borrow(), mut runner, stop, spin_us, timeout_ms, mut rx_buf, mut tx_buf)
         rt_close_fd_quiet(move cfd)
+        if faulted { gpu_faulted = true; break }
     }
     rt_close_fd_quiet(move listener)
     Shared.release_atomic(move stop)
-    move runner
+    SplitHeadServerResult { runner: move runner, gpu_faulted }
 }
 
 pub linear struct SplitHeadServerHandle {
@@ -485,7 +506,7 @@ pub linear struct SplitHeadServerHandle {
     pub vocab_offset: u32,
     pub remote_rows: u32,
     priv stop: Shared<Atomic<bool>>,
-    priv thread: std.sys.Thread<qwen4_model.SplitHeadRunner>,
+    priv thread: std.sys.Thread<SplitHeadServerResult>,
 }
 
 pub fn SplitHeadServerHandle.start(
@@ -549,8 +570,8 @@ pub fn SplitHeadServerHandle.shutdown(move h: SplitHeadServerHandle)
 {
     let SplitHeadServerHandle { stop, thread, .. } = move h
     Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
-    let runner = std.sys.Thread.join(move thread)
-    runner.close()
+    let SplitHeadServerResult { runner, gpu_faulted } = std.sys.Thread.join(move thread)
+    if gpu_faulted { runner.close_quarantined() } else { runner.close() }
     Shared.release_atomic(move stop)
 }
 

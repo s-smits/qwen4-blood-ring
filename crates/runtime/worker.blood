@@ -248,7 +248,11 @@ priv fn wk_tx_lane_loop(move start: TxLaneStart) needs { std.os.Libc, qwen4_wire
                 .None => {
                     if is_partial { break }
                     let .Some(f) = rt_connect_until_stop(label, host, port, buf_kb, qos, stop) else { break }
-                    let _ = try std.os.set_nonblocking(f)
+                    if (try std.os.set_nonblocking(f)).is_err() {
+                        std.sys.Stdio.eprintln("[$label] set_nonblocking failed on connected socket; retrying...")
+                        rt_close_fd_quiet(move f)
+                        if rt_stop_requested(stop) { break }; rt_sleep_ns(WORKER_RECONNECT_SLEEP_NS); continue
+                    }
                     move f
                 },
             }
@@ -944,19 +948,35 @@ priv fn wk_tp_record_ple_tokens(mut caches: [qwen4_model.SequenceCache], toks: [
         }
     }
 }
-priv fn wk_tp_prepare_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move item: WorkItem, ple_byte_off: u64 = 0u64) -> Option<TpPreparedWave> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
+priv fn wk_tp_prepare_wave(mut w: PipelineWorker, mut pe: PairEngine, slot: u8, move item: WorkItem, ple_byte_off: u64 = 0u64) -> Option<TpPreparedWave> needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
     let .Some(p) = wk_prepare_work_step(mut w, move item) else { return .None }
     let WkStepPrep { recv_ns, header: hdr, is_verify, save_prefix, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
     let (b_cnt, has_raw_h) = (rids.len(), raw_h_len > 0u64); let rows_u64 = b_cnt * seq_len.to_u64()
     let (auxs, pos_ids) = (Vec.with_capacity<u32>(b_cnt), Vec.with_capacity<i32>(rows_u64))
     for bi in 0u64..b_cnt { auxs.push(batch_items[bi].aux); let bo = caches[bi].offset; for t in 0u32..seq_len { pos_ids.push((bo + t).to_i32()) } }
-    let (h_idx, untiled_embed, ple_tokens): (u16, bool, Vec<i32>) = (PairEngine.h_buf_idx(slot, rows_u64), false, [])
+    let (h_idx, untiled_embed, ple_tokens, embed_tmo): (u16, bool, Vec<i32>, bool) = (PairEngine.h_buf_idx(slot, rows_u64), false, [], false)
     let load_ok = if tokens is .Some(tv) {
         if w.model.weights.manifest.has_ple { ple_tokens = tv.clone() }; untiled_embed = true
         if rows_u64 <= PAIR_DECODE_MAX_ROWS && w.model.weights.embed_tokens is .Some(emb_w) {
             match (try qwen4_model.gather_embed_rows(emb_w, tv.view_of(), false)) { .Ok(u16s) => (try pe.arena.wire_bufs[h_idx.to_u64()].write_u16_slice(0u64, u16s.view_of())).is_ok(), .Err(_) => false }
-        } else { match (try w.model.tp_submit_embed_prelude(slot, tv.view_of(), pe.h_buf_ref(slot, rows_u64), false)) { .Ok(eh) => (try eh.wait()).is_ok(), .Err(_) => false } }
+        } else {
+            match (try w.model.tp_submit_embed_prelude(slot, tv.view_of(), pe.h_buf_ref(slot, rows_u64), false)) {
+                .Ok(eh) => match (try eh.wait()) {
+                    .Ok(_) => true,
+                    .Err(me) => { if me is .CommandTimeout { .. } { embed_tmo = true }; false },
+                },
+                .Err(me) => { if wk_is_gpu_wait_timeout(me) { embed_tmo = true }; false },
+            }
+        }
     } else if has_raw_h { w.stats.raw_fast_rx_hits += 1u64; (try pe.arena.wire_bufs[h_idx.to_u64()].write_u8_slice(0u64, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)])).is_ok() } else { false }
+    if embed_tmo {
+        pe.gpu_faulted = true; w.gpu_faulted = true; w.stats.errors += 1u64
+        Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
+        for qc in move caches { w.quarantined_caches.push(move qc) }
+        if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
+        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: TP embed prelude GPU wait timed out; quarantining caches, PLE slot & egress slot")
+        return .None
+    }
     let (ple_ref, ple_wait): (Option<qwen4_metal.BufferRef>, Option<(qwen4_metal.ObjcHandle, u64)>) = match wk_ple_async_binding(w, ple_slot, rows_u64) {
         .Some((bref, ev, sig)) => (.Some(bref), .Some((ev, sig))),
         .None => if pre_ple is .Some(pv) && !pv.is_empty() {
@@ -1026,7 +1046,7 @@ priv fn wk_tp_run_dynamic_leader(mut w: PipelineWorker, mut pe: PairEngine, move
                         .Ok(cand) => {
                             if cand.header.msg_type == qwen4_wire.MSG_PING { wk_handle_control_item(mut w, move cand); continue }
                             if wk_tp_item_is_pairable(cand) && wk_rids_disjoint_item(rids0_snap.view_of(), cand) && wk_item_offsets_within(w, cand, max_off) {
-                                if wk_tp_prepare_wave(mut w, pe, 1u8, move cand, ple_off1) is .Some(pw1) {
+                                if wk_tp_prepare_wave(mut w, mut pe, 1u8, move cand, ple_off1) is .Some(pw1) {
                                     tw1 = std.perf.now_ns(); let new_c1 = std.mem.replace(mut pw1.caches, []); let old_c1 = std.mem.replace(mut c1, move new_c1); for old in move old_c1 { old.free_all() }
                                     let (d1, sl1, ver1, pt1) = (pw1.desc, pw1.desc.seq_len, pw1.desc.is_verify, pw1.ple_tokens.clone())
                                     let r_start = try { pe.send_wave_start(1u8, d1, pw1.rids.view_of(), pw1.auxs.view_of(), pw1.pos_ids.view_of(), false, pw1.tomb_mask, pw1.untiled_embed)?; pe_slot_loop_admit_slot1(mut lp, mut w.model, mut c1.view_of_mut(), d1)?; wk_tp_record_ple_tokens(mut c1.view_of_mut(), pt1.view_of(), sl1, ver1) }
@@ -1085,7 +1105,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
             if item0.header.msg_type != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item0); continue }
             let .Some(pe) = std.mem.replace(mut w.pair_eng, .None) else { break }
             let dec0 = wk_tp_item_is_pairable(item0)
-            let .Some(pw0) = wk_tp_prepare_wave(mut w, pe, 0u8, move item0, 0u64) else { wk_return_pair_eng(mut w, move pe); continue }
+            let .Some(pw0) = wk_tp_prepare_wave(mut w, mut pe, 0u8, move item0, 0u64) else { wk_return_pair_eng(mut w, move pe); continue }
             let tw0 = std.perf.now_ns()
             if (try pe.send_wave_start(0u8, pw0.desc, pw0.rids.view_of(), pw0.auxs.view_of(), pw0.pos_ids.view_of(), pw0.save_prefix, pw0.tomb_mask, pw0.untiled_embed)) is .Err(err) {
                 let cs = std.mem.replace(mut pw0.caches, []); wk_tp_fail_wave(mut w, move pw0, move cs, "TP send_wave_start(0) failed: ${err.message()}"); wk_return_pair_eng(mut w, move pe); continue
