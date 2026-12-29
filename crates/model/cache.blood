@@ -853,6 +853,7 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
 pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off: u32, win_nodes: [u32])
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
+    if cache.offset <= start_off { return }
     let k = win_nodes.len().to_u32()
     let target = start_off + k
     let is_contiguous = true
@@ -875,6 +876,26 @@ pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off
     let sb_rb = cache.sb_row_bytes()
     let idx_rb = cache.idx_head_dim.to_u64() * 2u64
     let raw_cap = cache.raw_capacity.to_u64()
+    let appended = cache.offset - start_off
+    let written = appended.to_u64()
+    if raw_cap == 0u64 {
+        fail .InvalidKeepCount { keep: k, block_size: appended }
+    }
+    for j in 0u64..win_nodes.len() {
+        let src_rel = win_nodes[j].to_u64()
+        if src_rel < j || src_rel >= written {
+            fail .InvalidKeepCount { keep: win_nodes[j], block_size: appended }
+        }
+        if src_rel == j { continue }
+        if start_priv + src_rel >= cap || start_priv + j >= cap {
+            fail .InvalidKeepCount { keep: win_nodes[j], block_size: appended }
+        }
+        let s_raw = raw_slot(cache, start_off.to_u64() + src_rel)
+        let d_raw = raw_slot(cache, start_off.to_u64() + j)
+        if s_raw >= raw_cap || d_raw >= raw_cap {
+            fail .InvalidKeepCount { keep: win_nodes[j], block_size: appended }
+        }
+    }
     for j in 0u64..win_nodes.len() {
         let src_rel = win_nodes[j].to_u64()
         if src_rel == j { continue }
@@ -892,8 +913,8 @@ pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off
                 }
             }
         }
-        let s_raw = if raw_cap > 0u64 { (start_off.to_u64() + src_rel) % raw_cap } else { start_off.to_u64() + src_rel }
-        let d_raw = if raw_cap > 0u64 { (start_off.to_u64() + j) % raw_cap } else { start_off.to_u64() + j }
+        let s_raw = raw_slot(cache, start_off.to_u64() + src_rel)
+        let d_raw = raw_slot(cache, start_off.to_u64() + j)
         qwen4_metal.copy_shared_bytes(cache.raw_tail_k, s_raw * idx_rb, cache.raw_tail_k, d_raw * idx_rb, idx_rb)
         qwen4_metal.copy_shared_bytes(cache.raw_tail_pos, s_raw * 4u64, cache.raw_tail_pos, d_raw * 4u64, 4u64)
     }
@@ -1485,7 +1506,9 @@ pub fn SequenceCache.commit_spec_tx_path(mut seq: SequenceCache, win_nodes: [u32
     }
     with_opt_ple(mut seq.ple, { mut p => try p.commit_spec_path(win_nodes, block_size) })?
     if tx.mtp_start_offset is .Some(ms) {
-        with_opt_qsa(mut seq.mtp_qsa_cache, { mut mc => try mc.compact_spec_path(ms, win_nodes) })?
+        with_opt_qsa(mut seq.mtp_qsa_cache, { mut mc =>
+            try { if mc.offset > ms { mc.compact_spec_path(ms, win_nodes)? } }
+        })?
     }
     seq.offset = tx.start_offset + keep
 }
@@ -2188,5 +2211,64 @@ test "QsaPrefixSlab & SequenceSharedPrefix zero-copy all 5 KV modes, trim/rollba
 
         // After all sequences + prefix bundle are freed, Metal allocated bytes return to baseline (zero leak)!
         assert ctx.current_allocated_size() <= base_alloc
+    }
+}
+
+test "SequenceCache.commit_spec_tx_path preserves unappended mtp_qsa_cache and validates bounds on non-contiguous tree wins" {
+    provide { std.Unsafe, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+
+        let (manifest, config) = test_seq_manifest_and_config()
+        let seq = SequenceCache.new(ctx, manifest, config, KV_MODE_Q8)?
+        defer seq.free_all()
+
+        // Case 1: unallocated mtp_qsa_cache (offset=0, kv_capacity=0) while QSA receives 4 tree slots and alt branch [0, 3] wins.
+        seq.qsa_caches[0].prepare_append(ctx, 8u32)?
+        seq.qsa_caches[0].advance(4u32, 1u32)
+        seq.offset = 4u32
+        seq.begin_spec_tx(ctx, 4u32)?
+        seq.qsa_caches[0].prepare_append(ctx, 4u32)?
+        let k_rb = seq.qsa_caches[0].k_row_bytes()
+        let cap = seq.qsa_caches[0].kv_capacity.to_u64()
+        let mark_node3: [u8; 4] = [0x42u8, 0x73u8, 0x99u8, 0xA5u8]
+        if seq.qsa_caches[0].k_w is .Some(kw) {
+            qwen4_metal.write_u8_slice(kw, (4u64 + 3u64) * k_rb, mark_node3)?
+        }
+        seq.qsa_caches[0].advance(4u32, 1u32)
+        seq.commit_spec_tx_path([0u32, 3u32])?
+        assert seq.offset == 6u32 && seq.qsa_caches[0].offset == 6u32
+        if seq.mtp_qsa_cache is .Some(mc0) { assert mc0.offset == 0u32 && mc0.kv_capacity == 0u32 } else { assert false }
+        let compacted: [u8; 4] = [0u8; 4]
+        if seq.qsa_caches[0].k_w is .Some(kw2) {
+            qwen4_metal.read_u8_slice(kw2, (4u64 + 1u64) * k_rb, mut compacted)?
+        }
+        assert compacted == mark_node3 && cap >= 8u64
+
+        // Case 2: mtp_qsa_cache populated right at capacity boundary ms=254 (kv_capacity=256) with sentinel KV bytes;
+        // non-contiguous alt-branch win [0, 3] (254+3=257 >= 256) must keep mc.offset==254 and KV bytes intact.
+        let mtp_mark: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        with_opt_qsa(mut seq.mtp_qsa_cache, { mut m => try { m.prepare_append(ctx, 254u32)?; m.advance(254u32, 63u32) } })?
+        if seq.mtp_qsa_cache is .Some(mc_w) {
+            if mc_w.k_w is .Some(mkw) { qwen4_metal.write_u8_slice(mkw, 253u64 * mc_w.k_row_bytes(), mtp_mark)? }
+        } else { assert false }
+        seq.begin_spec_tx(ctx, 4u32)?
+        seq.qsa_caches[0].prepare_append(ctx, 4u32)?
+        seq.qsa_caches[0].advance(4u32, 1u32)
+        seq.commit_spec_tx_path([0u32, 3u32])?
+        assert seq.offset == 8u32 && seq.qsa_caches[0].offset == 8u32
+        if seq.mtp_qsa_cache is .Some(mc1) {
+            assert mc1.offset == 254u32 && mc1.index_offset == 254u32 && mc1.kv_capacity == 256u32
+            let got_mtp: [u8; 4] = [0u8; 4]
+            if mc1.k_w is .Some(mkw2) { qwen4_metal.read_u8_slice(mkw2, 253u64 * mc1.k_row_bytes(), mut got_mtp)? }
+            assert got_mtp == mtp_mark
+        } else { assert false }
+
+        // Case 3: direct defense-in-depth on RingTailQsaCache.compact_spec_path: no-op when unappended, fail-closed CacheError on out-of-range node.
+        seq.qsa_caches[0].compact_spec_path(8u32, [0u32, 3u32])?
+        assert seq.qsa_caches[0].offset == 8u32
+        seq.qsa_caches[0].prepare_append(ctx, 4u32)?
+        seq.qsa_caches[0].advance(4u32, 2u32)
+        assert (try seq.qsa_caches[0].compact_spec_path(8u32, [0u32, 5u32])) is .Err(CacheError.InvalidKeepCount { .. })
     }
 }
