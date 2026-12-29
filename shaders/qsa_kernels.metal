@@ -174,18 +174,15 @@ static inline void qsa_kv_quant_g64(float x0, float x1, device uint* dst_w, devi
     }
     constexpr uint N_BINS = (1u << BITS) - 1u;
     const float lo = simd_min(min(x0, x1)), hi = simd_max(max(x0, x1));
-    float sc = max(precise::divide(hi - lo, float(N_BINS)), 1e-7f);
-    const bool side = metal::abs(lo) > metal::abs(hi); sc = side ? sc : -sc;
-    const float edge = side ? lo : hi, qz = metal::round(precise::divide(edge, sc));
-    const bool az = (qz == 0.0f); sc = az ? sc : precise::divide(edge, qz);
-    const float bi = az ? 0.0f : edge;
+    const bfloat sc_bf = bfloat(max(precise::divide(hi - lo, float(N_BINS)), 1e-7f)), bi_bf = bfloat(lo);
+    const float sc = q4_bf16_to_f32(as_type<ushort>(sc_bf)), bi = q4_bf16_to_f32(as_type<ushort>(bi_bf));
     const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bi, sc)), 0.0f, float(N_BINS)));
     const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bi, sc)), 0.0f, float(N_BINS)));
     if (BITS == 8u) {
         const uint pair = q0 | (q1 << 8u), hi_p = simd_shuffle_down(pair, 1u);
         if ((lane & 1u) == 0u) dst_w[tok_slot * 64ul + size_t(g) * 16ul + (lane >> 1u)] = pair | (hi_p << 16u);
     } else { qsa_store_q4_packed(dst_w, tok_slot, g, lane, q0, q1); }
-    if (lane == 0u) { dst_s[tok_slot * 4ul + g] = bfloat(sc); dst_b[tok_slot * 4ul + g] = bfloat(bi); }
+    if (lane == 0u) { dst_s[tok_slot * 4ul + g] = sc_bf; dst_b[tok_slot * 4ul + g] = bi_bf; }
 }
 
 static inline void qsa_kv_quant_u2(uint kv_mode, bool is_v, uint2 u2, device uint* dw, device bfloat* ds, device bfloat* db, size_t slot, uint lid, uint sg, uint lane) {
