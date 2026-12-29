@@ -2,19 +2,17 @@ namespace qwen4_cli
 
 // Shared raw-socket HTTP/1.1 + SSE client helpers for `bench-ring --url` and `watch`.
 
-priv fn slice_owned_str(s: str, a: u64, b: u64) -> str { s[a..b].clone() }
-
 pub fn parse_http_url(url: str) -> (str, u16, str) fails { CliError } {
     let s = url.trim()
     let rest = if s.starts_with("http://") { s[7u64..s.len()].clone() }
         else if s.starts_with("https://") { fail CliError.InvalidValue { flag: "--url", detail: "plain http:// expected for local cluster coordinator" } }
         else { s }
-    let slash_idx = (try rest.find("/")).ok() ?? rest.len()
-    let authority = rest[0u64..slash_idx].clone()
-    let base_path = if slash_idx < rest.len() { let p = rest[slash_idx..rest.len()].clone(); if p == "/" { "" } else { p } } else { "" }
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let authority = rest[0u64..slash].clone()
+    let base_path = if slash < rest.len() { let p = rest[slash..rest.len()].clone(); if p == "/" { "" } else { p } } else { "" }
     if authority.is_empty() { fail CliError.InvalidValue { flag: "--url", detail: "empty host in URL '$url'" } }
     match (try authority.find(":")).ok() {
-        .Some(ci) => (authority[0u64..ci].clone(), parse_u16_flag("--url", authority[(ci + 1u64)..authority.len()].clone())?, move base_path),
+        .Some(ci) => (authority[0u64..ci].clone(), parse_u64_max("--url", authority[(ci + 1u64)..authority.len()].clone(), 65535u64)?.to_u16(), move base_path),
         .None => (move authority, 8126u16, move base_path),
     }
 }
@@ -35,7 +33,7 @@ priv fn http_get_body(host: str, port: u16, path: str) -> (u16, str) needs { std
     let fd = try { qwen4_wire.connect_tcp(host, port, 256u32, "be", 5_000u64)? } catch { e => fail CliError.RuntimeFailed { detail: "connect $host:$port failed: $e" } }
     defer { let _ = try std.os.close(move fd) }
     try { std.os.write_all(fd, "GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n")? } catch { std.os.Errno { code } => fail CliError.RuntimeFailed { detail: "HTTP GET write failed (errno=$code)" } }
-    let raw = std.bytes.Bytes.with_capacity(4096u64); let chunk: [u8; 4096] = [0u8; 4096]; let rfd = fd.borrow().raw_fd()
+    let (raw, chunk, rfd) = (std.bytes.Bytes.with_capacity(4096u64), [0u8; 4096], fd.borrow().raw_fd())
     loop { let n = recv_some_fd(rfd, mut chunk); if n <= 0i64 { break }; raw.push_bytes(chunk[0u64..n.to_u64()]) }
     let full = raw.into_str_lossy()
     match (try full.find("\r\n\r\n")).ok() {
@@ -44,11 +42,8 @@ priv fn http_get_body(host: str, port: u16, path: str) -> (u16, str) needs { std
     }
 }
 
-/// Streams HTTP/1.1 SSE `data:` payloads from an already-connected socket, returning HTTP status.
-/// Stops early when `on_payload(payload_bytes, recv_now_ns)` returns `false`.
 priv fn http_stream_sse_fd(fd: std.os.Fd, on_payload: ([u8], u64) -> bool) -> u16 needs { qwen4_wire.WireSys } {
-    let (rfd, chunk): (i32, [u8; 16384]) = (fd.borrow().raw_fd(), [0u8; 16384])
-    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let ((rfd, chunk), line_buf) = ((fd.borrow().raw_fd(), [0u8; 16384]), std.bytes.Bytes.with_capacity(4096u64))
     let (headers_done, seen_first_line, status, keep_reading) = (false, false, 0u16, true)
     while keep_reading {
         let n = recv_some_fd(rfd, mut chunk); if n <= 0i64 { break }
@@ -57,8 +52,7 @@ priv fn http_stream_sse_fd(fd: std.os.Fd, on_payload: ([u8], u64) -> bool) -> u1
             let nl = pos; while nl < nu && chunk[nl] != 10u8 { nl += 1u64 }
             if nl >= nu { if nl > pos { line_buf.push_bytes(chunk[pos..nl]) }; break }
             let raw_line = if line_buf.is_empty() { chunk[pos..nl] } else { if nl > pos { line_buf.push_bytes(chunk[pos..nl]) }; line_buf.view_of() }
-            pos = nl + 1u64
-            let line = std.bytes.trim_ascii(raw_line)
+            pos = nl + 1u64; let line = std.bytes.trim_ascii(raw_line)
             if !headers_done {
                 if !seen_first_line { status = parse_http_status_line(std.text.from_utf8_lossy(line)); seen_first_line = true }
                 else if line.is_empty() { headers_done = true }
@@ -71,37 +65,20 @@ priv fn http_stream_sse_fd(fd: std.os.Fd, on_payload: ([u8], u64) -> bool) -> u1
     status
 }
 
-/// Loads non-empty prompt lines from `path` for closed-wave and `--replenish` HTTP benchmarks.
 pub fn http_load_prompt_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
     let out: Vec<str> = []
-    for ln in st_read_text(path)?.split("\n") {
-        let trimmed = ln.trim()
-        if !trimmed.is_empty() { out.push(move trimmed) }
-    }
-    if out.is_empty() {
-        fail CliError.InvalidValue { flag: "--prompts-file", detail: "no non-empty prompts found in '$path'" }
-    }
+    for ln in st_read_text(path)?.split("\n") { let t = ln.trim(); if !t.is_empty() { out.push(move t) } }
+    if out.is_empty() { fail CliError.InvalidValue { flag: "--prompts-file", detail: "no non-empty prompts found in '$path'" } }
     move out
 }
 
-/// Builds a compact single-line preview of a prompt for straggler diagnostics.
 pub fn http_prompt_preview(prompt: str, max_bytes: u64 = 56u64) -> str {
     let raw: [u8] = prompt
-    let b = std.bytes.Bytes.with_capacity(max_bytes + 4u64)
-    let prev_sp = false
-    for i in 0u64..raw.len() {
-        let c = raw[i]
+    let (b, prev_sp) = (std.bytes.Bytes.with_capacity(max_bytes + 4u64), false)
+    for c in raw {
         let clean = if c == 10u8 || c == 13u8 || c == 9u8 { 32u8 } else if c == '"' { 39u8 } else { c }
-        if clean == 32u8 {
-            if b.is_empty() || prev_sp { continue }
-            prev_sp = true
-        } else {
-            prev_sp = false
-        }
-        if b.len() >= max_bytes {
-            b.push_str("...")
-            break
-        }
+        if clean == 32u8 { if b.is_empty() || prev_sp { continue }; prev_sp = true } else { prev_sp = false }
+        if b.len() >= max_bytes { b.push_str("..."); break }
         b.push_byte(clean)
     }
     b.into_str_lossy().trim()

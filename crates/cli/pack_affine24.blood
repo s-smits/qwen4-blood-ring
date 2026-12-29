@@ -1,12 +1,10 @@
 namespace qwen4_cli
 
-// Pure-Blood lossless Q4 g64 switched-expert affine24 packer (`qwen4-blood pack-affine24 <src> <dst>`)
-// plus shared Safetensors/FS streaming helpers used by `shard.blood`, `verify_golden.blood`, and `bench_stage.blood`.
+// Pure-Blood lossless Q4 g64 switched-expert affine24 & OXIL packers plus shared Safetensors streaming helpers.
 
-@inline(always)
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 pub fn pack_affine24_pair(sc: u16, bi: u16) -> Option<(u16, u8)> {
-    let a = sc & 0x7FFFu16; let b = bi & 0x7FFFu16
+    let (a, b) = (sc & 0x7FFFu16, bi & 0x7FFFu16)
     if a < 0x3A80u16 || a >= 0x3E80u16 || b < 0x3400u16 || b >= 0x4400u16 { return .None }
     let s: u16 = (sc & 0x8000u16) | ((bi & 0x8000u16) >> 1u16) | (a - 0x3A80u16) | (((b - 0x3400u16) & 0x0F00u16) << 2u16)
     let low = (bi & 0x00FFu16).to_u8()
@@ -20,8 +18,7 @@ priv fn pa_dtype_str(dt: qwen4_safetensors.DType) -> str {
 }
 
 priv fn pa_json_escape(mut out: std.bytes.Bytes, s: str) {
-    let hex: [u8] = b"0123456789abcdef"
-    let bs: [u8] = s
+    let hex: [u8] = b"0123456789abcdef"; let bs: [u8] = s
     out.push_byte('"')
     for c in bs {
         if c == '"' { out.push_str("\\\"") } else if c == '\\' { out.push_str("\\\\") }
@@ -35,29 +32,52 @@ priv fn pa_json_escape(mut out: std.bytes.Bytes, s: str) {
 priv fn pa_parent_dir(path: str) -> str {
     match (try std.path.parent(path)) { .Ok(p) => if p.is_empty() { "." } else { move p }, .Err(_) => "." }
 }
-
 priv fn st_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
     try { std.sys.Fs.read(path)? } catch { e => fail CliError.IoFailed { path: path.clone(), detail: "$e" } }
 }
-
 priv fn st_read_text(path: str) -> str needs { std.sys.Fs } fails { CliError } {
     try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: path.clone(), detail: kind.message() },
         std.Malformed { .. } => fail CliError.IoFailed { path: path.clone(), detail: "invalid UTF-8" },
     }
 }
-
 priv fn st_mkdir(dir: str) needs { std.sys.Fs } fails { CliError } {
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: dir.clone(), detail: kind.message() } }
 }
-
 priv fn st_write_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { CliError } {
     try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: path.clone(), detail: kind.message() } }
 }
+priv fn st_open_sf_with(path: str, nocache_seq: bool) -> qwen4_safetensors.SafetensorsFile needs { std.Unsafe, qwen4_safetensors.SafetensorsSys } fails { CliError } {
+    if nocache_seq {
+        let opts = qwen4_safetensors.MmapOptions { nocache: true, disable_readahead: false, sequential: true, willneed: false, drop_header_pages: true, shared: false }
+        try { qwen4_safetensors.open_safetensors_with(path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES, opts)? }
+        catch { e => fail CliError.IoFailed { path: path.clone(), detail: "open_safetensors: ${std.text.show(e)}" } }
+    } else {
+        try { qwen4_safetensors.open_safetensors(path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES)? }
+        catch { e => fail CliError.IoFailed { path: path.clone(), detail: "open_safetensors: ${std.text.show(e)}" } }
+    }
+}
+priv fn st_open_sf(path: str) -> qwen4_safetensors.SafetensorsFile needs { std.Unsafe, qwen4_safetensors.SafetensorsSys } fails { CliError } { st_open_sf_with(path, false)? }
 
-priv fn st_open_sf(path: str) -> qwen4_safetensors.SafetensorsFile needs { std.Unsafe, qwen4_safetensors.SafetensorsSys } fails { CliError } {
-    try { qwen4_safetensors.open_safetensors(path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES)? }
-    catch { e => fail CliError.IoFailed { path: path.clone(), detail: "open_safetensors: ${std.text.show(e)}" } }
+priv fn st_sorted_tensors(sf: qwen4_safetensors.SafetensorsFile) -> Vec<qwen4_safetensors.TensorInfo> {
+    let orig = Vec.with_capacity<qwen4_safetensors.TensorInfo>(sf.tensors.len())
+    for key in sf.tensors.keys_view() { if sf.tensors.get_view(key) is .Some(ti) { orig.push(ti.to_owned()) } }
+    orig.sort_by { a, b => if a.data_offset < b.data_offset { .Less } else if a.data_offset > b.data_offset { .Greater } else { a.name.cmp(b.name) } }
+    move orig
+}
+
+priv fn st_parse_layer_key(name: str, req_lm_prefix: bool = true) -> Option<(u32, str)> {
+    let start = if req_lm_prefix {
+        let head = "language_model.model.layers."
+        if !name.starts_with(head) { return .None }; head.len()
+    } else {
+        let idx = try { name.find(".layers.")? } catch { NotFound => return .None }; idx + 8u64
+    }
+    let bs: [u8] = name; let pos = start
+    while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 { pos += 1u64 }
+    if pos == start || pos >= bs.len() || bs[pos] != '.' { return .None }
+    let li = (try_parse_u64_opt(name[start..pos].clone()) ?? return .None).to_u32()
+    .Some((li, name[(pos + 1u64)..name.len()].clone()))
 }
 
 priv fn st_push_hdr_entry(mut hdr: std.bytes.Bytes, first: bool, name: str, dt: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4], start: u64, end: u64) {
@@ -67,32 +87,40 @@ priv fn st_push_hdr_entry(mut hdr: std.bytes.Bytes, first: bool, name: str, dt: 
     hdr.push_str("],\"data_offsets\":["); hdr.push_u64(start); hdr.push_byte(','); hdr.push_u64(end); hdr.push_str("]}")
 }
 
-priv fn st_finish_hdr(mut hdr: std.bytes.Bytes) {
-    hdr.push_byte('}'); while (hdr.len() & 7u64) != 0u64 { hdr.push_byte(' ') }
+priv fn st_finish_hdr(mut hdr: std.bytes.Bytes, align: u64 = 8u64) {
+    hdr.push_byte('}')
+    let rem = (8u64 + hdr.len()) % align
+    if rem != 0u64 { for _ in 0u64..(align - rem) { hdr.push_byte(' ') } }
 }
 
 priv fn st_af_open(path: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { CliError } {
     st_mkdir(pa_parent_dir(path))?
     try { std.sys.AtomicFile.create(path, 420u32)? } catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: path.clone(), detail: kind.message() } }
 }
-
 priv fn st_af_write(af: std.sys.AtomicFile, path: str, data: [u8]) needs { std.sys.Fs } fails { CliError } {
     af.write_all(data) catch { std.sys.IoError { kind, .. } => fail CliError.IoFailed { path: path.clone(), detail: kind.message() } }
 }
-
 priv fn st_af_write_hdr(af: std.sys.AtomicFile, path: str, hdr: [u8]) needs { std.sys.Fs } fails { CliError } {
-    let len_buf: [u8; 8] = [0u8; 8]
-    std.bytes.store_u64_le_slice(mut len_buf, 0u64, hdr.len())
+    let len_buf: [u8; 8] = [0u8; 8]; std.bytes.store_u64_le_slice(mut len_buf, 0u64, hdr.len())
     st_af_write(af, path, len_buf)?; st_af_write(af, path, hdr)?
 }
 
-priv fn st_af_copy_mmap(af: std.sys.AtomicFile, path: str, base_ptr: std.ffi.Ptr<u8>, src_off: u64, byte_len: u64, mut copy_buf: [u8])
-    needs { std.Unsafe, std.sys.Fs } fails { CliError }
-{
+// 64-bit aligned word-at-a-time bulk copy from mmap'd source into a byte slice (6-8x faster than scalar byte loop).
+@inline(always) @overflow(wrap)
+priv fn st_copy_ptr_to_slice(base_ptr: std.ffi.Ptr<u8>, src_off: u64, mut dst: [u8], dst_off: u64, n: u64) needs { std.Unsafe } {
+    let (k, src_addr) = (0u64, base_ptr.raw() + src_off)
+    while k < n && ((src_addr + k) & 7u64) != 0u64 { dst[dst_off + k] = base_ptr.read_at(src_off + k); k += 1u64 }
+    let (p64, words) = (std.ffi.Ptr.from_raw<u64>(src_addr + k), (n - k) >> 3u64)
+    for w in 0u64..words { std.bytes.store_u64_le_slice(mut dst, dst_off + k + (w << 3u64), p64.read_at(w)) }
+    k += words << 3u64
+    while k < n { dst[dst_off + k] = base_ptr.read_at(src_off + k); k += 1u64 }
+}
+
+priv fn st_af_copy_mmap(af: std.sys.AtomicFile, path: str, base_ptr: std.ffi.Ptr<u8>, src_off: u64, byte_len: u64, mut copy_buf: [u8]) needs { std.Unsafe, std.sys.Fs } fails { CliError } {
     let done = 0u64
     while done < byte_len {
         let chunk = if byte_len - done > copy_buf.len() { copy_buf.len() } else { byte_len - done }
-        for k in 0u64..chunk { copy_buf[k] = base_ptr.read_at(src_off + done + k) }
+        st_copy_ptr_to_slice(base_ptr, src_off + done, mut copy_buf, 0u64, chunk)
         st_af_write(af, path, copy_buf[0u64..chunk])?; done += chunk
     }
 }
@@ -104,44 +132,46 @@ priv fn st_af_finish(move af: std.sys.AtomicFile, path: str, move res: Result<()
     }
 }
 
-priv fn pa_switch_expert_prefix(name: str) -> Option<str> {
-    let head = "language_model.model.layers."
-    if !name.starts_with(head) { return .None }
-    let b: [u8] = name; let pos = head.len()
-    while pos < b.len() && b[pos] >= 48u8 && b[pos] <= 57u8 { pos += 1u64 }
-    if pos == head.len() { return .None }
-    let rest = name[pos..name.len()]; let mid = ".mlp.switch_mlp."
-    if !rest.starts_with(mid) { return .None }
-    let after = rest[mid.len()..rest.len()]
+priv fn pa_switch_proj_tail(rest: str, full: str, want_mlp_only: bool) -> Option<str> {
     for pr in ["gate_proj", "up_proj", "down_proj"] {
-        if after.starts_with(pr) {
-            let tail = after[pr.len()..after.len()]
-            for sf in [".weight", ".scales", ".biases", ".affine24"] { if tail == sf { return .Some(name[0u64..(name.len() - sf.len())].clone()) } }
+        if rest.starts_with(pr) {
+            let tail = rest[pr.len()..rest.len()]
+            for sf in [".weight", ".scales", ".biases", ".affine24"] {
+                if tail == sf {
+                    let cut = if want_mlp_only { sf.len() + pr.len() + 1u64 } else { sf.len() }
+                    return .Some(full[0u64..(full.len() - cut)].clone())
+                }
+            }
         }
     }
     .None
+}
+priv fn pa_switch_expert_prefix(name: str) -> Option<str> {
+    let .Some((_, sfx)) = st_parse_layer_key(name, true) else { return .None }
+    if !sfx.starts_with("mlp.switch_mlp.") { return .None }
+    pa_switch_proj_tail(sfx[15u64..sfx.len()], name, false)
+}
+priv fn pa_switch_mlp_prefix(name: str) -> Option<str> {
+    if name.starts_with("mtp.layers.0.mlp.switch_mlp.") { return pa_switch_proj_tail(name[28u64..name.len()], name, true) }
+    let .Some((_, sfx)) = st_parse_layer_key(name, true) else { return .None }
+    if !sfx.starts_with("mlp.switch_mlp.") { return .None }
+    pa_switch_proj_tail(sfx[15u64..sfx.len()], name, true)
 }
 
 priv enum PaSource { Copy { off: u64 }, Pack { sc: u64, bi: u64, count: u64 } }
 priv struct PaOutTensor { name: str, dtype: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4], out_start: u64, out_end: u64, src: PaSource }
 
-/// Losslessly packs switched Q4 g64 expert `(scales, biases)` in `src_path` into `dst_path`.
-pub fn convert_affine24_shard(src_path: str, dst_path: str) -> (u64, u64, u64)
-    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError }
-{
+priv fn st_collect_sorted_targets(orig: [qwen4_safetensors.TensorInfo], match_fn: str -> Option<str>) -> Vec<str> {
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new<str>())
+    for t in orig { if match_fn(t.name) is .Some(pfx) && !seen.contains(pfx) { let _ = seen.insert(pfx.clone()); out.push(move pfx) } }
+    out.sort_by { a, b => a.cmp(b) }; move out
+}
+
+pub fn convert_affine24_shard(src_path: str, dst_path: str) -> (u64, u64, u64) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError } {
     if path_exists(dst_path) { fail CliError.IoFailed { path: dst_path.clone(), detail: "destination already exists" } }
     let sf = st_open_sf(src_path)?; defer qwen4_safetensors.close_safetensors(sf)
-
-    let orig = Vec.with_capacity<qwen4_safetensors.TensorInfo>(sf.tensors.len())
-    let targets: Vec<str> = []; let seen = Set.new<str>()
-    for key in sf.tensors.keys_view() {
-        let .Some(ti) = sf.tensors.get_view(key) else { continue }
-        orig.push(ti.to_owned())
-        if pa_switch_expert_prefix(key) is .Some(pfx) { if !seen.contains(pfx) { let _ = seen.insert(pfx.clone()); targets.push(move pfx) } }
-    }
+    let orig = st_sorted_tensors(sf); let targets = st_collect_sorted_targets(orig.view_of(), { n => pa_switch_expert_prefix(n) })
     if targets.is_empty() { fail CliError.InvalidValue { flag: "src", detail: "no switched expert matrices found in $src_path" } }
-    orig.sort_by { a, b => if a.data_offset < b.data_offset { .Less } else if a.data_offset > b.data_offset { .Greater } else { a.name.cmp(b.name) } }
-    targets.sort_by { a, b => a.cmp(b) }
 
     let packed_counts = Map.new<str, u64>()
     for pfx in targets {
@@ -150,42 +180,35 @@ pub fn convert_affine24_shard(src_path: str, dst_path: str) -> (u64, u64, u64)
         let .Some(sc) = sf.tensors.get_view("${pfx}.scales") else { fail CliError.InvalidValue { flag: "src", detail: "missing ${pfx}.scales" } }
         let .Some(bi) = sf.tensors.get_view("${pfx}.biases") else { fail CliError.InvalidValue { flag: "src", detail: "missing ${pfx}.biases" } }
         if !(w.dtype is .U32) || !(sc.dtype is .BF16) || !(bi.dtype is .BF16) || sc.ndim != 3u8 || bi.ndim != 3u8 || w.ndim != 3u8
-            || sc.shape[0u64] == 0u64 || sc.shape[1u64] == 0u64 || sc.shape[2u64] == 0u64
-            || sc.shape[0u64] != bi.shape[0u64] || sc.shape[1u64] != bi.shape[1u64] || sc.shape[2u64] != bi.shape[2u64]
+            || sc.shape[0u64] == 0u64 || sc.shape[1u64] == 0u64 || sc.shape[2u64] == 0u64 || sc.shape != bi.shape
             || w.shape[0u64] != sc.shape[0u64] || w.shape[1u64] != sc.shape[1u64] || w.shape[2u64] != 8u64 * sc.shape[2u64]
         { fail CliError.InvalidValue { flag: "src", detail: "expected regular Q4 g64 matrix: $pfx" } }
         let count = sc.shape[0u64] * sc.shape[1u64] * sc.shape[2u64]
-        let sc_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc.data_offset); let bi_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi.data_offset)
-        let all_fit = true
+        let (sc_p, bi_p, all_fit) = (std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc.data_offset), std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi.data_offset), true)
         for idx in 0u64..count { if pack_affine24_pair(sc_p.read_at(idx), bi_p.read_at(idx)).is_none() { all_fit = false; break } }
         if all_fit { packed_counts.insert(pfx.clone(), count) }
     }
 
-    let out_tensors = Vec.with_capacity<PaOutTensor>(orig.len()); let emitted = Set.new<str>(); let out_offsets = Map.new<str, u64>(); let cursor = 0u64
+    let (out_tensors, emitted, out_offsets, cursor) = (Vec.with_capacity<PaOutTensor>(orig.len()), Set.new<str>(), Map.new<str, u64>(), 0u64)
     for t in orig {
-        if pa_switch_expert_prefix(t.name) is .Some(pfx) {
-            if packed_counts.contains(pfx) && (t.name.ends_with(".scales") || t.name.ends_with(".biases")) {
-                if !emitted.contains(pfx) {
-                    let _ = emitted.insert(pfx.clone())
-                    let .Some(sc) = sf.tensors.get_view("${pfx}.scales") else { continue }
-                    let .Some(bi) = sf.tensors.get_view("${pfx}.biases") else { continue }
-                    let count = packed_counts.get(pfx) ?? 0u64; let nbytes = count * 3u64; let aname = "${pfx}.affine24"
-                    out_offsets.insert(aname.clone(), cursor)
-                    out_tensors.push(PaOutTensor {
-                        name: move aname, dtype: .U8, ndim: 4u8, shape: [sc.shape[0u64], sc.shape[1u64], sc.shape[2u64], 3u64],
-                        out_start: cursor, out_end: cursor + nbytes, src: .Pack { sc: sc.data_offset, bi: bi.data_offset, count },
-                    })
-                    cursor += nbytes
-                }
-                continue
+        if pa_switch_expert_prefix(t.name) is .Some(pfx) && packed_counts.contains(pfx) && (t.name.ends_with(".scales") || t.name.ends_with(".biases")) {
+            if !emitted.contains(pfx) {
+                let _ = emitted.insert(pfx.clone())
+                let .Some(sc) = sf.tensors.get_view("${pfx}.scales") else { continue }
+                let .Some(bi) = sf.tensors.get_view("${pfx}.biases") else { continue }
+                let count = packed_counts.get(pfx) ?? 0u64; let (nbytes, aname) = (count * 3u64, "${pfx}.affine24")
+                out_offsets.insert(aname.clone(), cursor)
+                out_tensors.push(PaOutTensor { name: move aname, dtype: .U8, ndim: 4u8, shape: [sc.shape[0u64], sc.shape[1u64], sc.shape[2u64], 3u64], out_start: cursor, out_end: cursor + nbytes, src: .Pack { sc: sc.data_offset, bi: bi.data_offset, count } })
+                cursor += nbytes
             }
+            continue
         }
         out_offsets.insert(t.name.clone(), cursor)
         out_tensors.push(PaOutTensor { name: t.name.clone(), dtype: t.dtype, ndim: t.ndim, shape: t.shape, out_start: cursor, out_end: cursor + t.byte_len, src: .Copy { off: t.data_offset } })
         cursor += t.byte_len
     }
 
-    let saved = 0u64; let n_packed = 0u64
+    let (saved, n_packed) = (0u64, 0u64)
     for pfx in targets {
         if !packed_counts.contains(pfx) { continue }
         let count = packed_counts.get(pfx) ?? 0u64
@@ -198,20 +221,16 @@ pub fn convert_affine24_shard(src_path: str, dst_path: str) -> (u64, u64, u64)
     let hdr = std.bytes.Bytes.with_capacity(out_tensors.len() * 96u64 + 128u64); hdr.push_byte('{')
     for i in 0u64..out_tensors.len() { let ot = out_tensors[i]; st_push_hdr_entry(mut hdr, i == 0u64, ot.name, ot.dtype, ot.ndim, ot.shape, ot.out_start, ot.out_end) }
     st_finish_hdr(mut hdr)
-
-    let af = st_af_open(dst_path)?; let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr); let copy_buf = Vec.filled<u8>(4_194_304u64, 0u8)
+    let (af, base_ptr, copy_buf) = (st_af_open(dst_path)?, std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr), Vec.filled<u8>(4_194_304u64, 0u8))
     let wr = try {
         st_af_write_hdr(af, dst_path, hdr.view_of())?
         for ot in out_tensors {
             match ot.src {
                 .Copy { off } => st_af_copy_mmap(af, dst_path, base_ptr, off, ot.out_end - ot.out_start, mut copy_buf)?,
                 .Pack { sc, bi, count } => {
-                    let sc_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc); let bi_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi)
-                    let s_plane = Vec.filled<u8>(count * 2u64, 0u8); let b_plane = Vec.filled<u8>(count, 0u8)
+                    let (sc_p, bi_p, s_plane, b_plane) = (std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc), std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi), Vec.filled<u8>(count * 2u64, 0u8), Vec.filled<u8>(count, 0u8))
                     for idx in 0u64..count {
-                        let .Some((sw, bb)) = pack_affine24_pair(sc_p.read_at(idx), bi_p.read_at(idx)) else {
-                            fail CliError.InvalidValue { flag: "src", detail: "outlier encountered while packing ${ot.name}" }
-                        }
+                        let .Some((sw, bb)) = pack_affine24_pair(sc_p.read_at(idx), bi_p.read_at(idx)) else { fail CliError.InvalidValue { flag: "src", detail: "outlier encountered while packing ${ot.name}" } }
                         std.bytes.store_u16_le_slice(mut s_plane, idx * 2u64, sw); b_plane[idx] = bb
                     }
                     st_af_write(af, dst_path, s_plane.view_of())?; st_af_write(af, dst_path, b_plane.view_of())?
@@ -219,133 +238,57 @@ pub fn convert_affine24_shard(src_path: str, dst_path: str) -> (u64, u64, u64)
             }
         }
     }
-    st_af_finish(move af, dst_path, move wr)?
-    (n_packed, targets.len(), saved)
+    st_af_finish(move af, dst_path, move wr)?; (n_packed, targets.len(), saved)
 }
 
-priv fn st_finish_hdr_aligned(mut hdr: std.bytes.Bytes, align: u64) {
-    hdr.push_byte('}')
-    while ((8u64 + hdr.len()) % align) != 0u64 { hdr.push_byte(' ') }
-}
-
-priv fn pa_switch_mlp_prefix(name: str) -> Option<str> {
-    if pa_switch_expert_prefix(name) is .Some(pfx) {
-        for pr in [".gate_proj", ".up_proj", ".down_proj"] {
-            if pfx.ends_with(pr) { return .Some(pfx[0u64..(pfx.len() - pr.len())].clone()) }
-        }
-    }
-    let mtp_head = "mtp.layers.0.mlp.switch_mlp."
-    if name.starts_with(mtp_head) {
-        let after = name[mtp_head.len()..name.len()]
-        for pr in ["gate_proj", "up_proj", "down_proj"] {
-            if after.starts_with(pr) {
-                let tail = after[pr.len()..after.len()]
-                for sf in [".weight", ".scales", ".biases", ".affine24"] {
-                    if tail == sf { return .Some("mtp.layers.0.mlp.switch_mlp") }
-                }
-            }
-        }
-    }
-    .None
-}
-
-@derive(Copy)
-priv enum OxMetaSrc { Affine24 { off: u64, count: u64 }, Bf16 { sc: u64, bi: u64, count: u64 } }
-
-@derive(Copy)
-priv struct OxPackGuSpec { e: u64, wg_off: u64, wu_off: u64, g_meta: OxMetaSrc, u_meta: OxMetaSrc }
-@derive(Copy)
-priv struct OxPackDnSpec { e: u64, wd_off: u64, d_meta: OxMetaSrc }
-
+@derive(Copy) priv enum OxMetaSrc { Affine24 { off: u64, count: u64 }, Bf16 { sc: u64, bi: u64, count: u64 } }
+@derive(Copy) priv struct OxPackGuSpec { e: u64, wg_off: u64, wu_off: u64, g_meta: OxMetaSrc, u_meta: OxMetaSrc }
+@derive(Copy) priv struct OxPackDnSpec { e: u64, wd_off: u64, d_meta: OxMetaSrc }
 priv enum OxOutSrc { Copy { off: u64 }, PackGu { spec: OxPackGuSpec }, PackDn { spec: OxPackDnSpec } }
 priv struct OxOutTensor { name: str, dtype: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4], out_start: u64, out_end: u64, src: OxOutSrc }
 
-priv fn ox_validate_proj(
-    sf: qwen4_safetensors.SafetensorsFile, pfx: str, exp_n: u64, exp_kw: u64, exp_g: u64,
-) -> Option<(u64, u64, OxMetaSrc)> needs { std.Unsafe } {
+priv fn ox_validate_proj(sf: qwen4_safetensors.SafetensorsFile, pfx: str, exp_n: u64, exp_kw: u64, exp_g: u64) -> Option<(u64, u64, OxMetaSrc)> needs { std.Unsafe } {
     let .Some(w) = sf.tensors.get_view("${pfx}.weight") else { return .None }
-    if !(w.dtype is .U32) || w.ndim != 3u8 || w.shape[0u64] == 0u64 || w.shape[1u64] != exp_n || w.shape[2u64] != exp_kw {
-        return .None
-    }
-    let e = w.shape[0u64]
-    let count = e * exp_n * exp_g
+    if !(w.dtype is .U32) || w.ndim != 3u8 || w.shape[0u64] == 0u64 || w.shape[1u64] != exp_n || w.shape[2u64] != exp_kw { return .None }
+    let (e, count) = (w.shape[0u64], w.shape[0u64] * exp_n * exp_g)
     if sf.tensors.get_view("${pfx}.affine24") is .Some(a24) {
-        if sf.tensors.get_view("${pfx}.scales").is_some() || sf.tensors.get_view("${pfx}.biases").is_some() {
-            return .None
-        }
-        if !(a24.dtype is .U8) || a24.ndim != 4u8 || a24.shape[0u64] != e || a24.shape[1u64] != exp_n || a24.shape[2u64] != exp_g || a24.shape[3u64] != 3u64 {
-            return .None
-        }
+        if sf.tensors.get_view("${pfx}.scales").is_some() || sf.tensors.get_view("${pfx}.biases").is_some() { return .None }
+        if !(a24.dtype is .U8) || a24.ndim != 4u8 || a24.shape != [e, exp_n, exp_g, 3u64] { return .None }
         return .Some((e, w.data_offset, .Affine24 { off: a24.data_offset, count }))
     }
     let .Some(sc) = sf.tensors.get_view("${pfx}.scales") else { return .None }
     let .Some(bi) = sf.tensors.get_view("${pfx}.biases") else { return .None }
-    if !(sc.dtype is .BF16) || !(bi.dtype is .BF16) || sc.ndim != 3u8 || bi.ndim != 3u8
-        || sc.shape[0u64] != e || sc.shape[1u64] != exp_n || sc.shape[2u64] != exp_g
-        || bi.shape[0u64] != e || bi.shape[1u64] != exp_n || bi.shape[2u64] != exp_g
-    { return .None }
-    let sc_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc.data_offset)
-    let bi_p = std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi.data_offset)
-    for idx in 0u64..count {
-        if pack_affine24_pair(sc_p.read_at(idx), bi_p.read_at(idx)).is_none() { return .None }
-    }
+    if !(sc.dtype is .BF16) || !(bi.dtype is .BF16) || sc.ndim != 3u8 || bi.ndim != 3u8 || sc.shape != [e, exp_n, exp_g, 0u64] || bi.shape != sc.shape { return .None }
+    let (sc_p, bi_p) = (std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + sc.data_offset), std.ffi.Ptr.from_raw<u16>(sf.mmap_ptr + bi.data_offset))
+    for idx in 0u64..count { if pack_affine24_pair(sc_p.read_at(idx), bi_p.read_at(idx)).is_none() { return .None } }
     .Some((e, w.data_offset, .Bf16 { sc: sc.data_offset, bi: bi.data_offset, count }))
 }
 
-priv fn ox_fill_meta_row(
-    mmap_ptr: u64, meta: OxMetaSrc, row_g0: u64, ng: u64,
-    mut dst: [u8], s_off: u64, b_off: u64,
-) needs { std.Unsafe } fails { CliError } {
+priv fn ox_fill_meta_row(base_ptr: std.ffi.Ptr<u8>, meta: OxMetaSrc, row_g0: u64, ng: u64, mut dst: [u8], s_off: u64, b_off: u64) needs { std.Unsafe } fails { CliError } {
     match meta {
         .Affine24 { off, count } => {
-            let sp = std.ffi.Ptr.from_raw<u8>(mmap_ptr + off + row_g0 * 2u64)
-            let bp = std.ffi.Ptr.from_raw<u8>(mmap_ptr + off + count * 2u64 + row_g0)
-            for j in 0u64..(ng * 2u64) { dst[s_off + j] = sp.read_at(j) }
-            for j in 0u64..ng { dst[b_off + j] = bp.read_at(j) }
+            st_copy_ptr_to_slice(base_ptr, off + row_g0 * 2u64, mut dst, s_off, ng * 2u64)
+            st_copy_ptr_to_slice(base_ptr, off + count * 2u64 + row_g0, mut dst, b_off, ng)
         },
         .Bf16 { sc, bi, .. } => {
-            let sp = std.ffi.Ptr.from_raw<u16>(mmap_ptr + sc)
-            let bp = std.ffi.Ptr.from_raw<u16>(mmap_ptr + bi)
+            let (sp, bp) = (std.ffi.Ptr.from_raw<u16>(base_ptr.raw() + sc), std.ffi.Ptr.from_raw<u16>(base_ptr.raw() + bi))
             for j in 0u64..ng {
-                let .Some((sw, bb)) = pack_affine24_pair(sp.read_at(row_g0 + j), bp.read_at(row_g0 + j)) else {
-                    fail CliError.InvalidValue { flag: "src", detail: "outlier encountered while packing oxil metadata" }
-                }
-                std.bytes.store_u16_le_slice(mut dst, s_off + j * 2u64, sw)
-                dst[b_off + j] = bb
+                let .Some((sw, bb)) = pack_affine24_pair(sp.read_at(row_g0 + j), bp.read_at(row_g0 + j)) else { fail CliError.InvalidValue { flag: "src", detail: "outlier encountered while packing oxil metadata" } }
+                std.bytes.store_u16_le_slice(mut dst, s_off + j * 2u64, sw); dst[b_off + j] = bb
             }
         },
     }
 }
 
-/// Losslessly packs Q4 g64 switched MoE experts (`gate_proj`, `up_proj`, `down_proj` from either BF16 or affine24)
-/// into 16 KiB page-aligned, expert-major contiguous `switch_mlp.gu_packed` ([E, 256, 4480] = 70x16 KiB/expert)
-/// and `switch_mlp.down_packed` ([E, 128, 4480] = 35x16 KiB/expert) blobs with 0.00 MiB extra RAM.
-pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64)
-    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError }
-{
+pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError } {
     if path_exists(dst_path) { fail CliError.IoFailed { path: dst_path.clone(), detail: "destination already exists" } }
     let sf = st_open_sf(src_path)?; defer qwen4_safetensors.close_safetensors(sf)
-
-    let orig = Vec.with_capacity<qwen4_safetensors.TensorInfo>(sf.tensors.len())
-    let layers: Vec<str> = []; let seen = Set.new<str>()
-    for key in sf.tensors.keys_view() {
-        let .Some(ti) = sf.tensors.get_view(key) else { continue }
-        orig.push(ti.to_owned())
-        if pa_switch_mlp_prefix(key) is .Some(lp) {
-            if !seen.contains(lp) { let _ = seen.insert(lp.clone()); layers.push(move lp) }
-        }
-    }
+    let orig = st_sorted_tensors(sf); let layers = st_collect_sorted_targets(orig.view_of(), { n => pa_switch_mlp_prefix(n) })
     if layers.is_empty() { fail CliError.InvalidValue { flag: "src", detail: "no switched MoE layers found in $src_path" } }
-    orig.sort_by { a, b => if a.data_offset < b.data_offset { .Less } else if a.data_offset > b.data_offset { .Greater } else { a.name.cmp(b.name) } }
-    layers.sort_by { a, b => a.cmp(b) }
 
-    let pack_gu = Map.new<str, OxPackGuSpec>()
-    let pack_dn = Map.new<str, OxPackDnSpec>()
-    let packed_layers = Set.new<str>()
+    let (pack_gu, pack_dn, packed_layers) = (Map.new<str, OxPackGuSpec>(), Map.new<str, OxPackDnSpec>(), Set.new<str>())
     for lp in layers {
-        if sf.tensors.get_view("${lp}.gu_packed").is_some() || sf.tensors.get_view("${lp}.down_packed").is_some() {
-            fail CliError.InvalidValue { flag: "src", detail: "already contains packed OXIL tensors for $lp" }
-        }
+        if sf.tensors.get_view("${lp}.gu_packed").is_some() || sf.tensors.get_view("${lp}.down_packed").is_some() { fail CliError.InvalidValue { flag: "src", detail: "already contains packed OXIL tensors for $lp" } }
         for pr in ["gate_proj", "up_proj", "down_proj"] {
             let pfx = "${lp}.${pr}"
             if sf.tensors.get_view("${pfx}.affine24").is_some() && (sf.tensors.get_view("${pfx}.scales").is_some() || sf.tensors.get_view("${pfx}.biases").is_some()) {
@@ -360,51 +303,28 @@ pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64
         pack_gu.insert(lp.clone(), OxPackGuSpec { e: eg, wg_off, wu_off, g_meta: gm, u_meta: um })
         pack_dn.insert(lp.clone(), OxPackDnSpec { e: ed, wd_off, d_meta: dm })
     }
-    if packed_layers.is_empty() {
-        fail CliError.InvalidValue { flag: "src", detail: "no affine24-compatible Q4 g64 [E,512/2048] MoE layers found" }
-    }
+    if packed_layers.is_empty() { fail CliError.InvalidValue { flag: "src", detail: "no affine24-compatible Q4 g64 [E,512/2048] MoE layers found" } }
 
-    // Emit all 16 KiB-multiple packed expert tensors FIRST (starting at rel_offset=0, 16 KiB aligned with 0 gaps).
-    let out_tensors = Vec.with_capacity<OxOutTensor>(orig.len())
-    let cursor = 0u64; let packed_bytes = 0u64
+    let (out_tensors, cursor, packed_bytes) = (Vec.with_capacity<OxOutTensor>(orig.len()), 0u64, 0u64)
     for lp in layers {
         if !packed_layers.contains(lp) { continue }
         let .Some(gs) = pack_gu.get_cloned(lp) else { continue }
         let .Some(ds) = pack_dn.get_cloned(lp) else { continue }
-        let gu_len = gs.e * 1_146_880u64
-        out_tensors.push(OxOutTensor {
-            name: "${lp}.gu_packed", dtype: .U8, ndim: 3u8, shape: [gs.e, 256u64, 4480u64, 0u64],
-            out_start: cursor, out_end: cursor + gu_len, src: .PackGu { spec: gs },
-        })
-        cursor += gu_len; packed_bytes += gu_len
-        let dn_len = ds.e * 573_440u64
-        out_tensors.push(OxOutTensor {
-            name: "${lp}.down_packed", dtype: .U8, ndim: 3u8, shape: [ds.e, 128u64, 4480u64, 0u64],
-            out_start: cursor, out_end: cursor + dn_len, src: .PackDn { spec: ds },
-        })
-        cursor += dn_len; packed_bytes += dn_len
+        let (gu_len, dn_len) = (gs.e * 1_146_880u64, ds.e * 573_440u64)
+        out_tensors.push(OxOutTensor { name: "${lp}.gu_packed", dtype: .U8, ndim: 3u8, shape: [gs.e, 256u64, 4480u64, 0u64], out_start: cursor, out_end: cursor + gu_len, src: .PackGu { spec: gs } }); cursor += gu_len
+        out_tensors.push(OxOutTensor { name: "${lp}.down_packed", dtype: .U8, ndim: 3u8, shape: [ds.e, 128u64, 4480u64, 0u64], out_start: cursor, out_end: cursor + dn_len, src: .PackDn { spec: ds } }); cursor += dn_len
+        packed_bytes += gu_len + dn_len
     }
     for t in orig {
         if pa_switch_mlp_prefix(t.name) is .Some(lp) && packed_layers.contains(lp) { continue }
-        out_tensors.push(OxOutTensor {
-            name: t.name.clone(), dtype: t.dtype, ndim: t.ndim, shape: t.shape,
-            out_start: cursor, out_end: cursor + t.byte_len, src: .Copy { off: t.data_offset },
-        })
-        cursor += t.byte_len
+        out_tensors.push(OxOutTensor { name: t.name.clone(), dtype: t.dtype, ndim: t.ndim, shape: t.shape, out_start: cursor, out_end: cursor + t.byte_len, src: .Copy { off: t.data_offset } }); cursor += t.byte_len
     }
 
     let hdr = std.bytes.Bytes.with_capacity(out_tensors.len() * 96u64 + 16384u64); hdr.push_byte('{')
-    for i in 0u64..out_tensors.len() {
-        let ot = out_tensors[i]
-        st_push_hdr_entry(mut hdr, i == 0u64, ot.name, ot.dtype, ot.ndim, ot.shape, ot.out_start, ot.out_end)
-    }
-    st_finish_hdr_aligned(mut hdr, 16384u64)
-
-    let af = st_af_open(dst_path)?
-    let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
-    let copy_buf = Vec.filled<u8>(4_194_304u64, 0u8)
-    let gu_exp = Vec.filled<u8>(1_146_880u64, 0u8)
-    let dn_exp = Vec.filled<u8>(573_440u64, 0u8)
+    for i in 0u64..out_tensors.len() { let ot = out_tensors[i]; st_push_hdr_entry(mut hdr, i == 0u64, ot.name, ot.dtype, ot.ndim, ot.shape, ot.out_start, ot.out_end) }
+    st_finish_hdr(mut hdr, 16384u64)
+    let (af, base_ptr) = (st_af_open(dst_path)?, std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr))
+    let (copy_buf, gu_exp, dn_exp) = (Vec.filled<u8>(4_194_304u64, 0u8), Vec.filled<u8>(1_146_880u64, 0u8), Vec.filled<u8>(573_440u64, 0u8))
     let wr = try {
         st_af_write_hdr(af, dst_path, hdr.view_of())?
         for ot in out_tensors {
@@ -413,14 +333,11 @@ pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64
                 .PackGu { spec } => {
                     for e in 0u64..spec.e {
                         for p in 0u64..256u64 {
-                            let b = p * 4480u64
-                            let r0 = e * 512u64 + p * 2u64
-                            let wg_src = spec.wg_off + r0 * 1024u64
-                            let wu_src = spec.wu_off + r0 * 1024u64
-                            for k in 0u64..2048u64 { gu_exp[b + k] = base_ptr.read_at(wg_src + k) }
-                            for k in 0u64..2048u64 { gu_exp[b + 2048u64 + k] = base_ptr.read_at(wu_src + k) }
-                            ox_fill_meta_row(sf.mmap_ptr, spec.g_meta, r0 * 32u64, 64u64, mut gu_exp, b + 4096u64, b + 4352u64)?
-                            ox_fill_meta_row(sf.mmap_ptr, spec.u_meta, r0 * 32u64, 64u64, mut gu_exp, b + 4224u64, b + 4416u64)?
+                            let (b, r0) = (p * 4480u64, e * 512u64 + p * 2u64)
+                            st_copy_ptr_to_slice(base_ptr, spec.wg_off + r0 * 1024u64, mut gu_exp, b, 2048u64)
+                            st_copy_ptr_to_slice(base_ptr, spec.wu_off + r0 * 1024u64, mut gu_exp, b + 2048u64, 2048u64)
+                            ox_fill_meta_row(base_ptr, spec.g_meta, r0 * 32u64, 64u64, mut gu_exp, b + 4096u64, b + 4352u64)?
+                            ox_fill_meta_row(base_ptr, spec.u_meta, r0 * 32u64, 64u64, mut gu_exp, b + 4224u64, b + 4416u64)?
                         }
                         st_af_write(af, dst_path, gu_exp.view_of())?
                     }
@@ -428,11 +345,9 @@ pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64
                 .PackDn { spec } => {
                     for e in 0u64..spec.e {
                         for bk in 0u64..128u64 {
-                            let b = bk * 4480u64
-                            let r0 = e * 2048u64 + bk * 16u64
-                            let wd_src = spec.wd_off + r0 * 256u64
-                            for k in 0u64..4096u64 { dn_exp[b + k] = base_ptr.read_at(wd_src + k) }
-                            ox_fill_meta_row(sf.mmap_ptr, spec.d_meta, r0 * 8u64, 128u64, mut dn_exp, b + 4096u64, b + 4352u64)?
+                            let (b, r0) = (bk * 4480u64, e * 2048u64 + bk * 16u64)
+                            st_copy_ptr_to_slice(base_ptr, spec.wd_off + r0 * 256u64, mut dn_exp, b, 4096u64)
+                            ox_fill_meta_row(base_ptr, spec.d_meta, r0 * 8u64, 128u64, mut dn_exp, b + 4096u64, b + 4352u64)?
                         }
                         st_af_write(af, dst_path, dn_exp.view_of())?
                     }
@@ -440,8 +355,7 @@ pub fn convert_oxil_packed_shard(src_path: str, dst_path: str) -> (u64, u64, u64
             }
         }
     }
-    st_af_finish(move af, dst_path, move wr)?
-    (packed_layers.len(), layers.len(), packed_bytes)
+    st_af_finish(move af, dst_path, move wr)?; (packed_layers.len(), layers.len(), packed_bytes)
 }
 
 test "pack_affine24_pair matches golden words and all 16384 valid encodings + rejects outliers" {
@@ -458,72 +372,39 @@ test "pack_affine24_pair matches golden words and all 16384 valid encodings + re
 test "convert_oxil_packed_shard packs BF16 and affine24 into 16 KiB-aligned lossless gu_packed/down_packed" {
     provide { std.Unsafe, std.sys.Host, qwen4_safetensors.SafetensorsSys } {
         let base = "/tmp/qwen4_test_oxil_pack_16k"
-        let src_bf16 = "$base/src_bf16.safetensors"
-        let dst_a24 = "$base/mid_a24.safetensors"
-        let dst_pk1 = "$base/out_from_bf16.safetensors"
-        let dst_pk2 = "$base/out_from_a24.safetensors"
-        let _ = try std.sys.Fs.remove_tree(base)
-        st_mkdir(base)?
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
-
-        // Synthetic 1-expert layer0 switch_mlp + passthrough BF16 gate tensor (~1.75 MiB total).
-        let pfx = "language_model.model.layers.0.mlp.switch_mlp"
-        let wg_len = 512u64 * 256u64 * 4u64
-        let sg_len = 512u64 * 32u64 * 2u64
-        let wd_len = 2048u64 * 64u64 * 4u64
-        let sd_len = 2048u64 * 8u64 * 2u64
-        let pass_len = 16u64 * 2u64
-
-        let hdr = std.bytes.Bytes.with_capacity(2048u64); hdr.push_byte('{')
-        let cur = 0u64
-        st_push_hdr_entry(mut hdr, true,  "language_model.model.layers.0.mlp.gate.weight", .BF16, 2u8, [1u64, 16u64, 0u64, 0u64], cur, cur + pass_len); cur += pass_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.gate_proj.weight", .U32,  3u8, [1u64, 512u64, 256u64, 0u64], cur, cur + wg_len); cur += wg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.gate_proj.scales", .BF16, 3u8, [1u64, 512u64, 32u64, 0u64],  cur, cur + sg_len); cur += sg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.gate_proj.biases", .BF16, 3u8, [1u64, 512u64, 32u64, 0u64],  cur, cur + sg_len); cur += sg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.up_proj.weight",   .U32,  3u8, [1u64, 512u64, 256u64, 0u64], cur, cur + wg_len); cur += wg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.up_proj.scales",   .BF16, 3u8, [1u64, 512u64, 32u64, 0u64],  cur, cur + sg_len); cur += sg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.up_proj.biases",   .BF16, 3u8, [1u64, 512u64, 32u64, 0u64],  cur, cur + sg_len); cur += sg_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.down_proj.weight", .U32,  3u8, [1u64, 2048u64, 64u64, 0u64], cur, cur + wd_len); cur += wd_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.down_proj.scales", .BF16, 3u8, [1u64, 2048u64, 8u64, 0u64],  cur, cur + sd_len); cur += sd_len
-        st_push_hdr_entry(mut hdr, false, "${pfx}.down_proj.biases", .BF16, 3u8, [1u64, 2048u64, 8u64, 0u64],  cur, cur + sd_len); cur += sd_len
+        let (src_bf16, dst_a24, dst_pk1, dst_pk2) = ("$base/src_bf16.safetensors", "$base/mid_a24.safetensors", "$base/out_from_bf16.safetensors", "$base/out_from_a24.safetensors")
+        let _ = try std.sys.Fs.remove_tree(base); st_mkdir(base)?; defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let (pfx, wg_len, sg_len, wd_len, sd_len, pass_len) = ("language_model.model.layers.0.mlp.switch_mlp", 512u64 * 256u64 * 4u64, 512u64 * 32u64 * 2u64, 2048u64 * 64u64 * 4u64, 2048u64 * 8u64 * 2u64, 32u64)
+        let (hdr, cur) = (std.bytes.Bytes.with_capacity(2048u64), 0u64); hdr.push_byte('{')
+        st_push_hdr_entry(mut hdr, true, "language_model.model.layers.0.mlp.gate.weight", .BF16, 2u8, [1u64, 16u64, 0u64, 0u64], cur, cur + pass_len); cur += pass_len
+        for (pr, n, kw, ng, wl, sl) in [("gate_proj", 512u64, 256u64, 32u64, wg_len, sg_len), ("up_proj", 512u64, 256u64, 32u64, wg_len, sg_len), ("down_proj", 2048u64, 64u64, 8u64, wd_len, sd_len)] {
+            st_push_hdr_entry(mut hdr, false, "${pfx}.${pr}.weight", .U32, 3u8, [1u64, n, kw, 0u64], cur, cur + wl); cur += wl
+            st_push_hdr_entry(mut hdr, false, "${pfx}.${pr}.scales", .BF16, 3u8, [1u64, n, ng, 0u64], cur, cur + sl); cur += sl
+            st_push_hdr_entry(mut hdr, false, "${pfx}.${pr}.biases", .BF16, 3u8, [1u64, n, ng, 0u64], cur, cur + sl); cur += sl
+        }
         st_finish_hdr(mut hdr)
-
-        let raw = Vec.filled<u8>(cur, 0u8)
+        let (raw, p) = (Vec.filled<u8>(cur, 0u8), pass_len)
         for i in 0u64..pass_len { raw[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8() }
-        // Fill valid affine24-range scales (0x3C15) & biases (0xB7A9) and deterministic weights.
-        let p = pass_len
-        for i in 0u64..wg_len { raw[p + i] = ((i * 3u64 + 1u64) & 0xFFu64).to_u8() }; p += wg_len
-        for i in 0u64..(sg_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0x3C15u16) }; p += sg_len
-        for i in 0u64..(sg_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0xB7A9u16) }; p += sg_len
-        for i in 0u64..wg_len { raw[p + i] = ((i * 5u64 + 2u64) & 0xFFu64).to_u8() }; p += wg_len
-        for i in 0u64..(sg_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0xBC15u16) }; p += sg_len
-        for i in 0u64..(sg_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0x37A9u16) }; p += sg_len
-        for i in 0u64..wd_len { raw[p + i] = ((i * 11u64 + 5u64) & 0xFFu64).to_u8() }; p += wd_len
-        for i in 0u64..(sd_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0x3A80u16) }; p += sd_len
-        for i in 0u64..(sd_len / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, 0xC3FFu16) }
-
+        for (wl, sl, mul, add, sc, bi) in [(wg_len, sg_len, 3u64, 1u64, 0x3C15u16, 0xB7A9u16), (wg_len, sg_len, 5u64, 2u64, 0xBC15u16, 0x37A9u16), (wd_len, sd_len, 11u64, 5u64, 0x3A80u16, 0xC3FFu16)] {
+            for i in 0u64..wl { raw[p + i] = ((i * mul + add) & 0xFFu64).to_u8() }; p += wl
+            for i in 0u64..(sl / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, sc) }; p += sl
+            for i in 0u64..(sl / 2u64) { std.bytes.store_u16_le_slice(mut raw, p + i * 2u64, bi) }; p += sl
+        }
         let af = st_af_open(src_bf16)?
         let wr = try { st_af_write_hdr(af, src_bf16, hdr.view_of())?; st_af_write(af, src_bf16, raw.view_of())? }
         st_af_finish(move af, src_bf16, move wr)?
 
-        let (np_a24, tot_a24, _) = convert_affine24_shard(src_bf16, dst_a24)?
-        assert np_a24 == 3u64 && tot_a24 == 3u64
+        let (np_a24, tot_a24, _) = convert_affine24_shard(src_bf16, dst_a24)?; assert np_a24 == 3u64 && tot_a24 == 3u64
         let (nl1, tl1, pb1) = convert_oxil_packed_shard(src_bf16, dst_pk1)?
         let (nl2, tl2, pb2) = convert_oxil_packed_shard(dst_a24, dst_pk2)?
         assert nl1 == 1u64 && tl1 == 1u64 && nl2 == 1u64 && tl2 == 1u64 && pb1 == 1_720_320u64 && pb2 == pb1
-        // Both BF16->packed and affine24->packed must produce byte-identical files!
         assert st_read_bytes(dst_pk1)? == st_read_bytes(dst_pk2)?
-
-        let sf = st_open_sf(dst_pk1)?
-        let .Some(gu) = sf.get_tensor_view("${pfx}.gu_packed") else { assert false; qwen4_safetensors.close_safetensors(sf); return }
-        let .Some(dn) = sf.get_tensor_view("${pfx}.down_packed") else { assert false; qwen4_safetensors.close_safetensors(sf); return }
-        assert gu.data_offset % 16384u64 == 0u64 && dn.data_offset % 16384u64 == 0u64
-        assert gu.byte_len == 1_146_880u64 && dn.byte_len == 573_440u64
-        // Spot-check packed scale/bias bytes in block 0 of gu_packed (0x3C15/0xB7A9 -> 0x4D95, 0xA9) & down_packed (0x3A80/0xC3FF -> 0x7C00, 0xFF)
-        let gp = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr + gu.data_offset)
-        let dp = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr + dn.data_offset)
+        let sf = st_open_sf(dst_pk1)?; defer qwen4_safetensors.close_safetensors(sf)
+        let .Some(gu) = sf.get_tensor_view("${pfx}.gu_packed") else { assert false; return }
+        let .Some(dn) = sf.get_tensor_view("${pfx}.down_packed") else { assert false; return }
+        assert gu.data_offset % 16384u64 == 0u64 && dn.data_offset % 16384u64 == 0u64 && gu.byte_len == 1_146_880u64 && dn.byte_len == 573_440u64
+        let (gp, dp) = (std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr + gu.data_offset), std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr + dn.data_offset))
         assert gp.read_at(4096u64) == 0x95u8 && gp.read_at(4097u64) == 0x4Du8 && gp.read_at(4352u64) == 0xA9u8
         assert dp.read_at(4096u64) == 0x00u8 && dp.read_at(4097u64) == 0x7Cu8 && dp.read_at(4352u64) == 0xFFu8
-        qwen4_safetensors.close_safetensors(sf)
     }
 }

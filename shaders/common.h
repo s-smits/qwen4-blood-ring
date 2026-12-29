@@ -106,6 +106,10 @@ static inline float4 q4_round_bf16x4(float4 v) {
     return q4_u16x4_to_f4(as_type<ushort4>(bfloat4(v)));
 }
 
+static inline float q4_sum4(float4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
 static inline half4 q4_clamp_h4(float4 v) {
     return half4(clamp(v, -65504.0f, 65504.0f));
 }
@@ -353,17 +357,30 @@ static inline void q4_exact_topk8(
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
     float ld[2][4];
+    bool fin[2][4];
+    bool lane_any_fin = false;
     #pragma unroll
     for (uint s = 0u; s < 2u; ++s) {
-        const float4 v = q4_ld_bf16x4(row_logits + (s * 32u + lane) * 4u);
+        const ushort4 raw = *reinterpret_cast<const device ushort4*>(row_logits + (s * 32u + lane) * 4u);
+        const float4 v = q4_u16x4_to_f4(raw);
         ld[s][0] = v.x; ld[s][1] = v.y; ld[s][2] = v.z; ld[s][3] = v.w;
+        fin[s][0] = (raw.x & 0x7F80u) != 0x7F80u;
+        fin[s][1] = (raw.y & 0x7F80u) != 0x7F80u;
+        fin[s][2] = (raw.z & 0x7F80u) != 0x7F80u;
+        fin[s][3] = (raw.w & 0x7F80u) != 0x7F80u;
+        lane_any_fin = lane_any_fin || fin[s][0] || fin[s][1] || fin[s][2] || fin[s][3];
+    }
+    if (!simd_any(lane_any_fin)) {
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) { sel_p[j] = 0.0f; sel_i[j] = Q4_MOE_EXPERTS; }
+        return;
     }
     float lane_max = -INFINITY;
     #pragma unroll
     for (uint s = 0u; s < 2u; ++s) {
         float m = -numeric_limits<float>::max();
         #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) m = (m < ld[s][i]) ? ld[s][i] : m;
+        for (uint i = 0u; i < 4u; ++i) if (fin[s][i] && m < ld[s][i]) m = ld[s][i];
         m = simd_max(m);
         lane_max = (lane == s) ? m : lane_max;
     }
@@ -375,14 +392,15 @@ static inline void q4_exact_topk8(
         float n = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
-            const float e = fast::exp(ld[s][i] - maxval);
+            const float e = fin[s][i] ? fast::exp(ld[s][i] - maxval) : 0.0f;
             ld[s][i] = e;
             n += e;
         }
         n = simd_sum(n);
         lane_sum = (lane == s) ? n : lane_sum;
     }
-    const float normalizer = precise::divide(1.0f, simd_sum(lane_sum));
+    const float sum_all = simd_sum(lane_sum);
+    const float normalizer = (sum_all > 0.0f) ? precise::divide(1.0f, sum_all) : 0.0f;
 
     uint key[8];
     #pragma unroll
@@ -390,8 +408,9 @@ static inline void q4_exact_topk8(
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
             const uint expert = (s * 32u + lane) * 4u + i;
-            const float val = float(bfloat(ld[s][i] * normalizer));
-            key[s * 4u + i] = isnan(val) ? 0u : ((((as_type<uint>(val) >> 16u) + 1u) << 16u) | expert);
+            const float val = fin[s][i] ? float(bfloat(ld[s][i] * normalizer)) : 0.0f;
+            const uint bits = as_type<uint>(val);
+            key[s * 4u + i] = (!fin[s][i] || ((bits & 0x7fffffffu) > 0x7f800000u)) ? 0u : ((((bits >> 16u) + 1u) << 16u) | expert);
         }
 
     #pragma unroll
@@ -402,17 +421,10 @@ static inline void q4_exact_topk8(
         const uint sel = simd_max(best);
         #pragma unroll
         for (uint k = 0u; k < 8u; ++k) key[k] = (key[k] == sel) ? 0u : key[k];
-        sel_p[j] = (sel == 0u) ? -INFINITY : as_type<float>(((sel >> 16u) - 1u) << 16u);
+        sel_p[j] = (sel == 0u) ? 0.0f : as_type<float>(((sel >> 16u) - 1u) << 16u);
         sel_i[j] = (sel == 0u) ? Q4_MOE_EXPERTS : (sel & 0xffffu);
     }
 }
-
-struct alignas(16) HcParams {
-    uint32_t rows, hidden_size, hc_count, hc_lowrank, bits_down, gs_down, bits_up, gs_up;
-    float    eps;
-    uint32_t has_inject, has_write, flags;
-};
-static_assert(sizeof(HcParams) == 48u, "HcParams must be 48 bytes");
 
 struct alignas(16) GdnVerifyParams {
     uint32_t batch, steps, hk, hv, dk, dv, conv_dim, proj_stride;
@@ -434,8 +446,85 @@ struct alignas(16) QsaParams {
 static_assert(sizeof(QsaParams) == 80u, "QsaParams must be 80 bytes");
 
 // ============================================================================
-// 5. Shared Q8 Multi-Row Decode Primitives (QLinear + Zinc Shared Expert)
+// 5. Shared Centered-Q8 MMA, OXIL 8-Expert Reduce & Q8 Multi-Row Primitives
 // ============================================================================
+
+static inline void q4_mma_h2(half2 w, const threadgroup half* xp, uint ld, thread simdgroup_float8x8& acc) {
+    simdgroup_half8x8 wf, xf;
+    wf.thread_elements()[0] = w.x; wf.thread_elements()[1] = w.y;
+    simdgroup_load(xf, xp, ld, ulong2(0, 0), true);
+    simdgroup_multiply_accumulate(acc, wf, xf, acc);
+}
+
+static inline void q4_mma_h2_tm2(
+    half2 w, const threadgroup half* xp, uint ld, thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1
+) {
+    simdgroup_half8x8 wf, x0, x1;
+    wf.thread_elements()[0] = w.x; wf.thread_elements()[1] = w.y;
+    simdgroup_load(x0, xp,            ld, ulong2(0, 0), true);
+    simdgroup_load(x1, xp + 8u * ld,  ld, ulong2(0, 0), true);
+    simdgroup_multiply_accumulate(a0, wf, x0, a0);
+    simdgroup_multiply_accumulate(a1, wf, x1, a1);
+}
+
+static inline void q4_mma_q8c_u4_c1(
+    uint4 pw, const threadgroup half* Xs, uint ld, uint xoff, thread simdgroup_float8x8& acc
+) {
+    half4 h0 = q4_q8_unpack4_centered_h4(pw.x), h1 = q4_q8_unpack4_centered_h4(pw.y);
+    q4_mma_h2(h0.xy, Xs + xoff + 0u,  ld, acc); q4_mma_h2(h0.zw, Xs + xoff + 8u,  ld, acc);
+    q4_mma_h2(h1.xy, Xs + xoff + 16u, ld, acc); q4_mma_h2(h1.zw, Xs + xoff + 24u, ld, acc);
+    h0 = q4_q8_unpack4_centered_h4(pw.z); h1 = q4_q8_unpack4_centered_h4(pw.w);
+    q4_mma_h2(h0.xy, Xs + xoff + 32u, ld, acc); q4_mma_h2(h0.zw, Xs + xoff + 40u, ld, acc);
+    q4_mma_h2(h1.xy, Xs + xoff + 48u, ld, acc); q4_mma_h2(h1.zw, Xs + xoff + 56u, ld, acc);
+}
+
+static inline void q4_mma_q8c_u4_c2(
+    uint4 pw, const threadgroup half* Xs, uint ld, uint xoff,
+    thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1
+) {
+    half4 h0 = q4_q8_unpack4_centered_h4(pw.x), h1 = q4_q8_unpack4_centered_h4(pw.y);
+    q4_mma_h2_tm2(h0.xy, Xs + xoff + 0u,  ld, a0, a1); q4_mma_h2_tm2(h0.zw, Xs + xoff + 8u,  ld, a0, a1);
+    q4_mma_h2_tm2(h1.xy, Xs + xoff + 16u, ld, a0, a1); q4_mma_h2_tm2(h1.zw, Xs + xoff + 24u, ld, a0, a1);
+    h0 = q4_q8_unpack4_centered_h4(pw.z); h1 = q4_q8_unpack4_centered_h4(pw.w);
+    q4_mma_h2_tm2(h0.xy, Xs + xoff + 32u, ld, a0, a1); q4_mma_h2_tm2(h0.zw, Xs + xoff + 40u, ld, a0, a1);
+    q4_mma_h2_tm2(h1.xy, Xs + xoff + 48u, ld, a0, a1); q4_mma_h2_tm2(h1.zw, Xs + xoff + 56u, ld, a0, a1);
+}
+
+// 0-ULP 8-expert pair-streaming weighted reduction + optional ANE S32 / shared-expert add.
+// Shared between qwen4_oxil_reduce_bf16, qwen4_hc_oxil_norm, and qwen4_hc_write.
+static inline void q4_oxil_br8(
+    const device bfloat* dp_row, const device float* sc, const device bfloat* shared_y_base,
+    const device float* shgate, uint row, ulong k8, uint ox_flags, thread float4& lo, thread float4& hi
+) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    float4 a0, b0, a1, b1;
+    q4_load_part(dp_row + 0ul * Q4_HIDDEN_SIZE + k8, sc[0], a0, b0);
+    q4_load_part(dp_row + 1ul * Q4_HIDDEN_SIZE + k8, sc[1], a1, b1);
+    lo = a0 * sc[0] + a1 * sc[1]; hi = b0 * sc[0] + b1 * sc[1];
+    #pragma unroll
+    for (uint e = 2u; e < 8u; e += 2u) {
+        q4_load_part(dp_row + ulong(e)      * Q4_HIDDEN_SIZE + k8, sc[e],      a0, b0);
+        q4_load_part(dp_row + ulong(e + 1u) * Q4_HIDDEN_SIZE + k8, sc[e + 1u], a1, b1);
+        lo += (a0 * sc[e] + a1 * sc[e + 1u]);
+        hi += (b0 * sc[e] + b1 * sc[e + 1u]);
+    }
+    if ((ox_flags & Q4_OX_FLAG_ANE_S32_OUT) != 0u) {
+        const device half* ane_s32 = reinterpret_cast<const device half*>(shared_y_base);
+        lo = q4_round_bf16x4(lo) + q4_round_bf16x4(float4(
+            float(ane_s32[(k8 + 0ul) * 32ul + row]), float(ane_s32[(k8 + 1ul) * 32ul + row]),
+            float(ane_s32[(k8 + 2ul) * 32ul + row]), float(ane_s32[(k8 + 3ul) * 32ul + row])));
+        hi = q4_round_bf16x4(hi) + q4_round_bf16x4(float4(
+            float(ane_s32[(k8 + 4ul) * 32ul + row]), float(ane_s32[(k8 + 5ul) * 32ul + row]),
+            float(ane_s32[(k8 + 6ul) * 32ul + row]), float(ane_s32[(k8 + 7ul) * 32ul + row])));
+    } else if ((ox_flags & Q4_OX_FLAG_ADD_SHARED) != 0u) {
+        float4 sy0, sy1;
+        q4_ld_bf16x8(shared_y_base + ulong(row) * Q4_HIDDEN_SIZE + k8, sy0, sy1);
+        if ((ox_flags & Q4_OX_FLAG_SHARED_PREGATED) != 0u) { lo += sy0; hi += sy1; }
+        else { const float g = shgate[row]; lo = fma(g, sy0, lo); hi = fma(g, sy1, hi); }
+    }
+    lo = q4_round_bf16x4(lo); hi = q4_round_bf16x4(hi);
+}
 
 // Q8 decode reuses weights across requests without changing the eight-value lane
 // traversal or FP32 sum order of an isolated request. Keeps BF16 activations packed

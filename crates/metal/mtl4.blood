@@ -1,14 +1,6 @@
 namespace qwen4_metal
 
-// Native Metal 4.0 (macOS 26+) direct Blood `@objc` backend (zero `std.Unsafe` required by callers):
-// - `MTL4CommandQueue` + rotating `(MTL4CommandAllocator, MTL4CommandBuffer, MTL4ArgumentTable, 256 KiB uniform ring)` slots
-//   (`8` slots on 8 GB hosts to cap post-prefill allocator memory; `64` slots on >= 16 GB hosts for ANE depth-2 chains)
-//   with on-demand per-slot overflow uniform slabs (0 B overhead in the common case, released upon slot completion/reset).
-// - Per-slot 64-bit openness bitmask (`open_slots_mask`) preventing wraparound clobber of held-open batches,
-//   plus timeout quarantine (`slot_ev == u64.MAX`) preventing slot reuse while timed-out GPU work may still run.
-// - Unified `MTL4ComputeCommandEncoder` (inline `copyFromBuffer`/`fillBuffer` with zero compute<->blit breaks)
-// - Auto-tracked `MTLResidencySet` + open-addressed `(MTLBuffer -> gpuAddress)` cache
-// - `MTLSharedEvent` yield-poll wait (<= 20 ms) eliminating macOS Mach wakeup jitter and P-state drop.
+// Native Metal 4.0 (macOS 26+) direct Blood `@objc` backend (zero `std.Unsafe` required by callers).
 
 priv const M4_SLOTS_8GB: u64 = 8u64
 priv const M4_SLOTS_16GB: u64 = 64u64
@@ -19,9 +11,7 @@ priv const M4_RES_INIT_CAP: u64 = 4096u64
 priv const M4_POLL_LIMIT_NS: u64 = 20_000_000u64
 priv const M4_DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000u64
 priv const M4_SLOT_QUARANTINED: u64 = std.u64.MAX
-
 priv const M4_HDR_WORDS: u64 = 21u64
-priv const M4_HDR_UNPIN_GEN_IDX: u64 = 14u64
 priv const M4_SLOT_WORDS: u64 = 8u64
 priv const M4_TKT_WORDS: u64 = 5u64
 priv const M4_FB_HDR_WORDS: u64 = 4u64
@@ -35,13 +25,12 @@ priv const OBJC_BLOCK_IS_GLOBAL: u64 = 0x1000_0000u64
     tkt_ring: u64, uni_cap: u64, last_done_ns: u64, slot_count: u64,
     res_unpin_gen: u64, open_slots_mask: u64, dev: ObjcHandle, ovf_buf_count: u64, wait_timeout_ms: u64, fb_pool: u64, res_defer_depth: u64,
 }
-@derive(Copy) priv struct Mtl4Slot {
-    alloc: ObjcHandle, cb: ObjcHandle, arg_table: ObjcHandle,
-    uni_buf: ObjcHandle, uni_ptr: u64, uni_gpu: u64, slot_ev: u64, ovf_head: u64,
-}
+@derive(Copy) priv struct Mtl4Slot { alloc: ObjcHandle, cb: ObjcHandle, arg_table: ObjcHandle, uni_buf: ObjcHandle, uni_ptr: u64, uni_gpu: u64, slot_ev: u64, ovf_head: u64 }
 @derive(Copy) priv struct Mtl4ResEntry { key: u64, gpu_addr: u64, ref_cnt: u64 }
 @derive(Copy) priv struct Mtl4Ticket { ev: ObjcHandle, ev_val: u64, start_ns: u64, state: u64, slot: u64 }
 
+@inline(always) priv fn m4_rd1(addr: u64) -> u64 needs { MetalSys } { let w: [u64; 1] = [0u64; 1]; let _ = MetalSys.read_u64_addr(mut w, addr, 8u64); w[0] }
+@inline(always) priv fn m4_wr1(addr: u64, v: u64) needs { MetalSys } { let w: [u64; 1] = [v]; let _ = MetalSys.write_u64_addr(addr, w, 8u64) }
 @inline(always) priv fn m4_read_hdr(state: u64) -> Mtl4Hdr needs { MetalSys } {
     let w: [u64; 21] = [0u64; 21]; let _ = MetalSys.read_u64_addr(mut w, state, M4_HDR_WORDS * 8u64)
     Mtl4Hdr {
@@ -63,10 +52,7 @@ priv const OBJC_BLOCK_IS_GLOBAL: u64 = 0x1000_0000u64
 @inline(always) priv fn m4_slot_addr(state: u64, s: u64) -> u64 { state + (M4_HDR_WORDS + s * M4_SLOT_WORDS) * 8u64 }
 @inline(always) priv fn m4_read_slot(state: u64, s: u64) -> Mtl4Slot needs { MetalSys } {
     let w: [u64; 8] = [0u64; 8]; let _ = MetalSys.read_u64_addr(mut w, m4_slot_addr(state, s), M4_SLOT_WORDS * 8u64)
-    Mtl4Slot {
-        alloc: ObjcHandle { raw: w[0] }, cb: ObjcHandle { raw: w[1] }, arg_table: ObjcHandle { raw: w[2] },
-        uni_buf: ObjcHandle { raw: w[3] }, uni_ptr: w[4], uni_gpu: w[5], slot_ev: w[6], ovf_head: w[7],
-    }
+    Mtl4Slot { alloc: ObjcHandle { raw: w[0] }, cb: ObjcHandle { raw: w[1] }, arg_table: ObjcHandle { raw: w[2] }, uni_buf: ObjcHandle { raw: w[3] }, uni_ptr: w[4], uni_gpu: w[5], slot_ev: w[6], ovf_head: w[7] }
 }
 @inline(always) priv fn m4_write_slot(state: u64, s: u64, sl: Mtl4Slot) needs { MetalSys } {
     let w: [u64; 8] = [sl.alloc.raw_bits(), sl.cb.raw_bits(), sl.arg_table.raw_bits(), sl.uni_buf.raw_bits(), sl.uni_ptr, sl.uni_gpu, sl.slot_ev, sl.ovf_head]
@@ -86,43 +72,17 @@ priv const OBJC_BLOCK_IS_GLOBAL: u64 = 0x1000_0000u64
 @inline(always) priv fn m4_write_tkt(addr: u64, t: Mtl4Ticket) needs { MetalSys } {
     let w: [u64; 5] = [t.ev.raw_bits(), t.ev_val, t.start_ns, t.state, t.slot]; let _ = MetalSys.write_u64_addr(addr, w, M4_TKT_WORDS * 8u64)
 }
+@inline(always) @overflow(wrap) priv fn m4_hash_key(key: u64, mask: u64) -> u64 { ((key >> 4u64) * 11400714819323198485u64) & mask }
 
-@inline(always) @overflow(wrap)
-priv fn m4_hash_key(key: u64, mask: u64) -> u64 { ((key >> 4u64) * 11400714819323198485u64) & mask }
-
-pub fn mtl4_device_supported(dev: ObjcHandle) -> bool needs { MetalSys } {
-    !dev.is_null() && MetalSys.supports_family(dev, MTL_GPU_FAMILY_METAL_4) != 0u8
-}
-pub fn mtl4_queue(state: u64) -> ObjcHandle needs { MetalSys } {
-    if state == 0u64 { ObjcHandle.zero() } else { m4_read_hdr(state).q4 }
-}
-pub fn mtl4_residency_set(state: u64) -> ObjcHandle needs { MetalSys } {
-    if state == 0u64 { ObjcHandle.zero() } else { m4_read_hdr(state).res_set }
-}
-pub fn mtl4_slot_count(state: u64) -> u64 needs { MetalSys } {
-    if state == 0u64 { 0u64 } else { m4_read_hdr(state).slot_count }
-}
-pub fn mtl4_internal_residency_count(state: u64) -> u64 needs { MetalSys } {
-    if state == 0u64 { 0u64 } else { let h = m4_read_hdr(state); h.slot_count + h.ovf_buf_count }
-}
-@inline(always)
-pub fn mtl4_unpin_gen(state: u64) -> u64 needs { MetalSys } {
-    if state == 0u64 { return 0u64 }
-    let w: [u64; 1] = [0u64; 1]
-    let _ = MetalSys.read_u64_addr(mut w, state + M4_HDR_UNPIN_GEN_IDX * 8u64, 8u64)
-    w[0]
-}
-pub fn mtl4_set_wait_timeout_ms(state: u64, timeout_ms: u64) needs { MetalSys } {
-    if state == 0u64 { return }
-    let h = m4_read_hdr(state)
-    h.wait_timeout_ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
-    m4_write_hdr(state, h)
-}
+pub fn mtl4_device_supported(dev: ObjcHandle) -> bool needs { MetalSys } { !dev.is_null() && MetalSys.supports_family(dev, MTL_GPU_FAMILY_METAL_4) != 0u8 }
+pub fn mtl4_queue(state: u64) -> ObjcHandle needs { MetalSys } { if state == 0u64 { ObjcHandle.zero() } else { ObjcHandle { raw: m4_rd1(state) } } }
+pub fn mtl4_residency_set(state: u64) -> ObjcHandle needs { MetalSys } { if state == 0u64 { ObjcHandle.zero() } else { ObjcHandle { raw: m4_rd1(state + 8u64) } } }
+pub fn mtl4_slot_count(state: u64) -> u64 needs { MetalSys } { if state == 0u64 { 0u64 } else { m4_rd1(state + 104u64) } }
+pub fn mtl4_internal_residency_count(state: u64) -> u64 needs { MetalSys } { if state == 0u64 { 0u64 } else { m4_rd1(state + 104u64) + m4_rd1(state + 136u64) } }
+@inline(always) pub fn mtl4_unpin_gen(state: u64) -> u64 needs { MetalSys } { if state == 0u64 { 0u64 } else { m4_rd1(state + 112u64) } }
+pub fn mtl4_set_wait_timeout_ms(state: u64, timeout_ms: u64) needs { MetalSys } { if state != 0u64 { m4_wr1(state + 144u64, if timeout_ms == 0u64 { 1u64 } else { timeout_ms }) } }
 pub fn mtl4_slot_is_quarantined(state: u64, slot: u64) -> bool needs { MetalSys } {
-    if state == 0u64 { return false }
-    let h = m4_read_hdr(state)
-    if slot >= h.slot_count { return false }
-    m4_read_slot(state, slot).slot_ev == M4_SLOT_QUARANTINED
+    state != 0u64 && slot < m4_rd1(state + 104u64) && m4_rd1(m4_slot_addr(state, slot) + 48u64) == M4_SLOT_QUARANTINED
 }
 
 priv fn m4_res_grow(mut h: Mtl4Hdr) -> Mtl4Hdr needs { MetalSys } {
@@ -144,89 +104,56 @@ priv fn m4_res_grow(mut h: Mtl4Hdr) -> Mtl4Hdr needs { MetalSys } {
     h.res_tab = new_tab; h.res_cap = new_cap; h
 }
 
-pub fn mtl4_ensure_resident(state: u64, buf: ObjcHandle) -> u64 needs { MetalSys } {
+priv fn m4_res_track(state: u64, buf: ObjcHandle, retain_mode: bool) -> u64 needs { MetalSys } {
     if state == 0u64 || buf.is_null() { return 0u64 }
-    let h = m4_read_hdr(state)
-    let key = buf.raw_bits()
-    let mask = h.res_cap - 1u64
-    let s = m4_hash_key(key, mask)
+    let rt: [u64; 2] = [0u64; 2]; let _ = MetalSys.read_u64_addr(mut rt, state + 48u64, 16u64)
+    let (res_tab, res_cap) = (rt[0], rt[1])
+    if res_tab == 0u64 || res_cap == 0u64 { return 0u64 }
+    let (key, mask) = (buf.raw_bits(), res_cap - 1u64); let s = m4_hash_key(key, mask)
     loop {
-        let e = m4_read_res(h.res_tab, s)
-        if e.key == key { return e.gpu_addr }
+        let e = m4_read_res(res_tab, s)
+        if e.key == key {
+            if retain_mode { m4_write_res(res_tab, s, Mtl4ResEntry { key: e.key, gpu_addr: e.gpu_addr, ref_cnt: e.ref_cnt + 1u64 }) }
+            return e.gpu_addr
+        }
         if e.key == 0u64 { break }
         s = (s + 1u64) & mask
     }
+    let h = m4_read_hdr(state)
     if (h.res_cnt + 1u64) * 2u64 >= h.res_cap {
         h = m4_res_grow(mut h)
         if h.res_cnt + 1u64 >= h.res_cap {
+            if retain_mode { return 0u64 }
             let gpu_addr = MetalSys.buffer_gpu_address(buf)
-            MetalSys.residency_add_alloc(h.res_set, buf)
-            h.res_dirty = 1u64; m4_write_hdr(state, h)
-            return gpu_addr
+            MetalSys.residency_add_alloc(h.res_set, buf); h.res_dirty = 1u64; m4_write_hdr(state, h); return gpu_addr
         }
         mask = h.res_cap - 1u64; s = m4_hash_key(key, mask)
         while m4_read_res(h.res_tab, s).key != 0u64 { s = (s + 1u64) & mask }
     }
     let gpu_addr = MetalSys.buffer_gpu_address(buf)
-    m4_write_res(h.res_tab, s, Mtl4ResEntry { key, gpu_addr, ref_cnt: 1u64 })
-    h.res_cnt += 1u64
-    MetalSys.residency_add_alloc(h.res_set, buf)
-    h.res_dirty = 1u64
-    m4_write_hdr(state, h)
-    gpu_addr
+    m4_write_res(h.res_tab, s, Mtl4ResEntry { key, gpu_addr, ref_cnt: if retain_mode { 2u64 } else { 1u64 } })
+    h.res_cnt += 1u64; MetalSys.residency_add_alloc(h.res_set, buf); h.res_dirty = 1u64; m4_write_hdr(state, h); gpu_addr
 }
 
-pub fn mtl4_retain(state: u64, buf: ObjcHandle) needs { MetalSys } {
+pub fn mtl4_ensure_resident(state: u64, buf: ObjcHandle) -> u64 needs { MetalSys } { m4_res_track(state, buf, false) }
+pub fn mtl4_retain(state: u64, buf: ObjcHandle) needs { MetalSys } { let _ = m4_res_track(state, buf, true) }
+
+priv fn m4_untrack_impl(state: u64, buf: ObjcHandle, bump_unpin_gen: bool, flush_if_ready: bool) needs { MetalSys } {
     if state == 0u64 || buf.is_null() { return }
     let h = m4_read_hdr(state)
     if h.res_tab == 0u64 || h.res_cap == 0u64 { return }
-    let key = buf.raw_bits()
-    let mask = h.res_cap - 1u64
-    let s = m4_hash_key(key, mask)
+    let (mask, key) = (h.res_cap - 1u64, buf.raw_bits()); let (s, found) = (m4_hash_key(key, mask), false)
     loop {
         let e = m4_read_res(h.res_tab, s)
         if e.key == key {
-            m4_write_res(h.res_tab, s, Mtl4ResEntry { key: e.key, gpu_addr: e.gpu_addr, ref_cnt: e.ref_cnt + 1u64 })
-            return
-        }
-        if e.key == 0u64 { break }
-        s = (s + 1u64) & mask
-    }
-    if (h.res_cnt + 1u64) * 2u64 >= h.res_cap {
-        h = m4_res_grow(mut h)
-        if h.res_cnt + 1u64 >= h.res_cap { return }
-        mask = h.res_cap - 1u64; s = m4_hash_key(key, mask)
-        while m4_read_res(h.res_tab, s).key != 0u64 { s = (s + 1u64) & mask }
-    }
-    let gpu_addr = MetalSys.buffer_gpu_address(buf)
-    // Original owner + this retained clone = 2 live handles referencing the same MTLBuffer.
-    m4_write_res(h.res_tab, s, Mtl4ResEntry { key, gpu_addr, ref_cnt: 2u64 })
-    h.res_cnt += 1u64
-    MetalSys.residency_add_alloc(h.res_set, buf)
-    h.res_dirty = 1u64
-    m4_write_hdr(state, h)
-}
-
-pub fn mtl4_untrack_deferred(state: u64, buf: ObjcHandle, bump_unpin_gen: bool = true) needs { MetalSys } {
-    if state == 0u64 || buf.is_null() { return }
-    let h = m4_read_hdr(state)
-    if h.res_tab == 0u64 || h.res_cap == 0u64 { return }
-    let mask = h.res_cap - 1u64; let key = buf.raw_bits()
-    let s = m4_hash_key(key, mask); let found = false
-    loop {
-        let e = m4_read_res(h.res_tab, s)
-        if e.key == key {
-            if e.ref_cnt > 1u64 {
-                m4_write_res(h.res_tab, s, Mtl4ResEntry { key: e.key, gpu_addr: e.gpu_addr, ref_cnt: e.ref_cnt - 1u64 })
-                return
-            }
+            if e.ref_cnt > 1u64 { m4_write_res(h.res_tab, s, Mtl4ResEntry { key: e.key, gpu_addr: e.gpu_addr, ref_cnt: e.ref_cnt - 1u64 }); return }
             found = true; break
         }
         if e.key == 0u64 { break }
         s = (s + 1u64) & mask
     }
     if !found { return }
-    let empty = s; let next = (s + 1u64) & mask
+    let (empty, next) = (s, (s + 1u64) & mask)
     loop {
         let ne = m4_read_res(h.res_tab, next)
         if ne.key == 0u64 { break }
@@ -235,216 +162,149 @@ pub fn mtl4_untrack_deferred(state: u64, buf: ObjcHandle, bump_unpin_gen: bool =
         next = (next + 1u64) & mask
     }
     m4_write_res(h.res_tab, empty, Mtl4ResEntry { key: 0u64, gpu_addr: 0u64, ref_cnt: 0u64 })
-    h.res_cnt -= 1u64
-    MetalSys.residency_remove_alloc(h.res_set, buf)
-    h.res_dirty = 1u64
-    // Only explicit residency eviction (`unpin_handles` / `unpin_residency`) of still-live buffers
-    // can stale a cached `BufferRef.gpu_addr`; buffer destruction (`free_buffer`) must not poison
-    // the fast path for every subsequent bind in the process.
+    h.res_cnt -= 1u64; MetalSys.residency_remove_alloc(h.res_set, buf)
     if bump_unpin_gen { h.res_unpin_gen += 1u64 }
+    if flush_if_ready && h.res_defer_depth == 0u64 { MetalSys.commit(h.res_set); h.res_dirty = 0u64 } else { h.res_dirty = 1u64 }
     m4_write_hdr(state, h)
 }
 
-pub fn mtl4_untrack(state: u64, buf: ObjcHandle) needs { MetalSys } {
-    mtl4_untrack_deferred(state, buf, false)
-    if state != 0u64 && m4_read_hdr(state).res_defer_depth == 0u64 { mtl4_flush_residency(state) }
-}
+pub fn mtl4_untrack_deferred(state: u64, buf: ObjcHandle, bump_unpin_gen: bool = true) needs { MetalSys } { m4_untrack_impl(state, buf, bump_unpin_gen, false) }
+pub fn mtl4_untrack(state: u64, buf: ObjcHandle) needs { MetalSys } { m4_untrack_impl(state, buf, false, true) }
 
-pub fn mtl4_begin_residency_batch(state: u64) needs { MetalSys } {
-    if state == 0u64 { return }
-    let h = m4_read_hdr(state)
-    h.res_defer_depth += 1u64
-    m4_write_hdr(state, h)
-}
-
+pub fn mtl4_begin_residency_batch(state: u64) needs { MetalSys } { if state != 0u64 { m4_wr1(state + 160u64, m4_rd1(state + 160u64) + 1u64) } }
 pub fn mtl4_end_residency_batch(state: u64) needs { MetalSys } {
     if state == 0u64 { return }
-    let h = m4_read_hdr(state)
-    if h.res_defer_depth > 0u64 { h.res_defer_depth -= 1u64; m4_write_hdr(state, h) }
-    if h.res_defer_depth == 0u64 { mtl4_flush_residency(state) }
+    let d = m4_rd1(state + 160u64)
+    if d > 0u64 { let nd = d - 1u64; m4_wr1(state + 160u64, nd); if nd == 0u64 { mtl4_flush_residency(state) } }
+    else { mtl4_flush_residency(state) }
 }
-
 pub fn mtl4_flush_residency(state: u64) needs { MetalSys } {
-    if state == 0u64 { return }
-    let h = m4_read_hdr(state)
-    if h.res_dirty != 0u64 { MetalSys.commit(h.res_set); h.res_dirty = 0u64; m4_write_hdr(state, h) }
+    if state != 0u64 && m4_rd1(state + 72u64) != 0u64 { MetalSys.commit(ObjcHandle { raw: m4_rd1(state + 8u64) }); m4_wr1(state + 72u64, 0u64) }
 }
 
 priv fn mtl4_wait_event_ms(ev: ObjcHandle, target: u64, timeout_ms: u64) -> bool needs { MetalSys } {
     if ev.is_null() || target == 0u64 || MetalSys.event_signaled_value(ev) >= target { return true }
     let eff_ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
     let timeout_ns = if eff_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { eff_ms * 1_000_000u64 }
-    let poll_ns = if timeout_ns < M4_POLL_LIMIT_NS { timeout_ns } else { M4_POLL_LIMIT_NS }
-    let start = std.perf.now_ns()
-    let deadline = start + poll_ns
-    let spins = 0u32
+    let (start, spins) = (std.perf.now_ns(), 0u32)
+    let deadline = start + if timeout_ns < M4_POLL_LIMIT_NS { timeout_ns } else { M4_POLL_LIMIT_NS }
     while MetalSys.event_signaled_value(ev) < target {
         spins += 1u32
         if (spins & 63u32) == 0u32 && std.perf.now_ns() >= deadline {
             let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000u64
             if elapsed_ms >= eff_ms { return MetalSys.event_signaled_value(ev) >= target }
-            let rem_ms = eff_ms - elapsed_ms
-            return MetalSys.event_wait_until(ev, target, rem_ms) != 0u8 || MetalSys.event_signaled_value(ev) >= target
+            return MetalSys.event_wait_until(ev, target, eff_ms - elapsed_ms) != 0u8 || MetalSys.event_signaled_value(ev) >= target
         }
         let _ = MetalSys.sched_yield()
     }
     true
 }
+pub fn mtl4_wait_event(ev: ObjcHandle, target: u64) -> bool needs { MetalSys } { mtl4_wait_event_ms(ev, target, M4_DEFAULT_WAIT_TIMEOUT_MS) }
 
-pub fn mtl4_wait_event(ev: ObjcHandle, target: u64) -> bool needs { MetalSys } {
-    mtl4_wait_event_ms(ev, target, M4_DEFAULT_WAIT_TIMEOUT_MS)
+priv fn m4_clear_slot_overflow(state: u64, slot: u64, mut sl: Mtl4Slot) -> Mtl4Slot needs { MetalSys } {
+    if sl.ovf_head != 0u64 { sl = m4_free_slot_overflow(state, mut sl); m4_write_slot(state, slot, sl); mtl4_flush_residency(state) }; sl
 }
-
+@inline(always) priv fn m4_ticket_timeout(tk: Mtl4Ticket) -> u64 needs { MetalSys } {
+    if tk.state != 0u64 { m4_rd1(tk.state + 144u64) } else { M4_DEFAULT_WAIT_TIMEOUT_MS }
+}
 priv fn m4_free_slot_overflow(state: u64, mut sl: Mtl4Slot) -> Mtl4Slot needs { MetalSys } {
-    let cur = sl.ovf_head
+    let (cur, freed) = (sl.ovf_head, 0u64)
     if cur == 0u64 { return sl }
-    let freed = 0u64
     while cur != 0u64 {
-        let w: [u64; 2] = [0u64; 2]
-        let _ = MetalSys.read_u64_addr(mut w, cur, 16u64)
+        let w: [u64; 2] = [0u64; 2]; let _ = MetalSys.read_u64_addr(mut w, cur, 16u64)
         let buf = ObjcHandle { raw: w[0] }
-        let next = w[1]
-        mtl4_untrack_deferred(state, buf, false)
-        release_nonnull(buf)
-        MetalSys.c_free(cur)
-        freed += 1u64
-        cur = next
+        mtl4_untrack_deferred(state, buf, false); release_nonnull(buf); MetalSys.c_free(cur)
+        freed += 1u64; cur = w[1]
     }
     sl.ovf_head = 0u64
-    let h = m4_read_hdr(state)
-    h.ovf_buf_count = if h.ovf_buf_count >= freed { h.ovf_buf_count - freed } else { 0u64 }
-    m4_write_hdr(state, h)
-    sl
+    let cnt = m4_rd1(state + 136u64)
+    m4_wr1(state + 136u64, if cnt >= freed { cnt - freed } else { 0u64 }); sl
 }
 
-/// Allocates an on-demand overflow uniform slab for `slot` (0 B overhead in the common <= 256 KiB case).
-/// The slab stays retained & resident until `slot`'s command buffer completes or is discarded.
-pub fn mtl4_slot_alloc_uniform_slab(state: u64, slot: u64, min_bytes: u64) -> (u64, u64, u64)
-    needs { MetalSys } fails { MetalError }
-{
+pub fn mtl4_slot_alloc_uniform_slab(state: u64, slot: u64, min_bytes: u64) -> (u64, u64, u64) needs { MetalSys } fails { MetalError } {
     if state == 0u64 { fail MetalError.InvalidArgument { detail: "null Metal 4 state" } }
     let h = m4_read_hdr(state)
     if slot >= h.slot_count { fail MetalError.OutOfBounds { offset: slot, len: 1u64, capacity: h.slot_count } }
     let slab_cap = if min_bytes > h.uni_cap { min_bytes } else { h.uni_cap }
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-    let .Some(ub) = MetalSys.new_buffer(h.dev, slab_cap, STORAGE_SHARED | HAZARD_TRACKING_UNTRACKED) else {
-        fail MetalError.BufferAllocFailed { bytes: slab_cap }
-    }
-    let .Some(up) = MetalSys.buffer_contents(ub) else {
-        MetalSys.release(ub)
-        fail MetalError.BufferAllocFailed { bytes: slab_cap }
-    }
+    let .Some(ub) = MetalSys.new_buffer(h.dev, slab_cap, STORAGE_SHARED | HAZARD_TRACKING_UNTRACKED) else { fail MetalError.BufferAllocFailed { bytes: slab_cap } }
+    errdefer MetalSys.release(ub)
+    let .Some(up) = MetalSys.buffer_contents(ub) else { fail MetalError.BufferAllocFailed { bytes: slab_cap } }
     let node = MetalSys.calloc(2u64, 8u64)
-    if node == 0u64 {
-        MetalSys.release(ub)
-        fail MetalError.BufferAllocFailed { bytes: 16u64 }
-    }
+    if node == 0u64 { fail MetalError.BufferAllocFailed { bytes: 16u64 } }
     let ug = mtl4_ensure_resident(state, ub)
-    let h2 = m4_read_hdr(state); h2.ovf_buf_count += 1u64; m4_write_hdr(state, h2)
-    let sl = m4_read_slot(state, slot)
-    let nw: [u64; 2] = [ub.raw_bits(), sl.ovf_head]
-    let _ = MetalSys.write_u64_addr(node, nw, 16u64)
-    sl.ovf_head = node
-    m4_write_slot(state, slot, sl)
+    m4_wr1(state + 136u64, m4_rd1(state + 136u64) + 1u64)
+    let sl = m4_read_slot(state, slot); let nw: [u64; 2] = [ub.raw_bits(), sl.ovf_head]
+    let _ = MetalSys.write_u64_addr(node, nw, 16u64); sl.ovf_head = node; m4_write_slot(state, slot, sl)
     (up.raw(), ug, slab_cap)
 }
 
-/// Objective-C Global Block callback invoked by Metal 4 `MTL4CommitOptions.addFeedbackHandler:`.
-/// Layout at `block_addr` (`10` u64 words): `[0]=isa, [1]=BLOCK_IS_GLOBAL, [2]=invoke, [3]=desc,
-/// [4]=inflight_ptr, [5]=gpu_start_bits, [6]=gpu_end_bits, [7]=err_flag, [8]=gen, [9]=done_gen`.
 @c_fn("qwen4_metal_commit_feedback_cb")
 priv fn commit_feedback_cb(block_addr: u64, fb_raw: u64) {
     provide { std.Unsafe, MetalSys } {
         let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
-        let p = std.ffi.MutPtr.from_raw<u64>(block_addr)
+        let (p, fb) = (std.ffi.MutPtr.from_raw<u64>(block_addr), ObjcHandle { raw: fb_raw })
         let inflight_ptr = p.read_at(4u64)
-        let fb = ObjcHandle { raw: fb_raw }
         let g0 = if fb.is_null() { 0.0f64 } else { MetalSys.mtl4_feedback_gpu_start(fb) }
         let g1 = if fb.is_null() { 0.0f64 } else { MetalSys.mtl4_feedback_gpu_end(fb) }
-        let has_err = if fb.is_null() {
-            0u64
-        } else {
-            match MetalSys.mtl4_feedback_error(fb) {
-                .Some(e) => if e.is_null() { 0u64 } else { 1u64 },
-                .None => 0u64,
-            }
-        }
-        p.write_at(5u64, std.f64.to_bits(g0))
-        p.write_at(6u64, std.f64.to_bits(g1))
-        p.write_at(7u64, has_err)
-        let gen = p.read_at(8u64)
-        let done_ptr = block_addr + 72u64
+        let has_err = if !fb.is_null() && MetalSys.mtl4_feedback_error(fb) is .Some(e) && !e.is_null() { 1u64 } else { 0u64 }
+        p.write_at(5u64, std.f64.to_bits(g0)); p.write_at(6u64, std.f64.to_bits(g1)); p.write_at(7u64, has_err)
+        let (gen, done_ptr) = (p.read_at(8u64), block_addr + 72u64)
         let old_done = MetalSys.os_atomic_add64_barrier(0i64, done_ptr)
         let _ = MetalSys.os_atomic_add64_barrier(gen.to_i64().wrapping_sub(old_done), done_ptr)
         let _ = MetalSys.os_atomic_add64_barrier(-1i64, inflight_ptr)
     }
 }
 
-@inline(always) priv fn m4_fb_entry_addr(fb_pool: u64, tk_idx: u64) -> u64 {
-    fb_pool + (M4_FB_HDR_WORDS + tk_idx * M4_FB_ENTRY_WORDS) * 8u64
-}
+@inline(always) priv fn m4_fb_entry_addr(fb_pool: u64, tk_idx: u64) -> u64 { fb_pool + (M4_FB_HDR_WORDS + tk_idx * M4_FB_ENTRY_WORDS) * 8u64 }
 
 priv fn m4_init_fb_pool() -> u64 needs { MetalSys } {
     let .Some(cls) = MetalSys.objc_get_class(c"MTL4CommitOptions") else { return 0u64 }
     let fb_pool = MetalSys.calloc(M4_FB_HDR_WORDS + M4_TICKETS * M4_FB_ENTRY_WORDS, 8u64)
     if fb_pool == 0u64 { return 0u64 }
-    let hdr_w: [u64; 4] = [0u64, M4_FB_ENTRY_WORDS * 8u64, 0u64, cls.raw]
-    let _ = MetalSys.write_u64_addr(fb_pool, hdr_w, 32u64)
-    let isa = MetalSys.objc_global_block_isa().raw()
-    let invoke = MetalSys.commit_feedback_cb_addr().raw()
-    let inflight_ptr = fb_pool + 16u64
+    let hdr_w: [u64; 4] = [0u64, M4_FB_ENTRY_WORDS * 8u64, 0u64, cls.raw]; let _ = MetalSys.write_u64_addr(fb_pool, hdr_w, 32u64)
+    let (isa, invoke, inflight_ptr) = (MetalSys.objc_global_block_isa().raw(), MetalSys.commit_feedback_cb_addr().raw(), fb_pool + 16u64)
     for i in 0u64..M4_TICKETS {
-        let entry = m4_fb_entry_addr(fb_pool, i)
         let ew: [u64; 10] = [isa, OBJC_BLOCK_IS_GLOBAL, invoke, fb_pool, inflight_ptr, 0u64, 0u64, 0u64, 0u64, 0u64]
-        let _ = MetalSys.write_u64_addr(entry, ew, M4_FB_ENTRY_WORDS * 8u64)
+        let _ = MetalSys.write_u64_addr(m4_fb_entry_addr(fb_pool, i), ew, M4_FB_ENTRY_WORDS * 8u64)
     }
     fb_pool
 }
 
 priv fn m4_destroy_fb_pool(fb_pool: u64) needs { MetalSys } {
     if fb_pool == 0u64 { return }
-    let inflight_ptr = fb_pool + 16u64
     let deadline = std.perf.now_ns() + 2_000_000_000u64
-    while MetalSys.os_atomic_add64_barrier(0i64, inflight_ptr) > 0i64 {
+    while MetalSys.os_atomic_add64_barrier(0i64, fb_pool + 16u64) > 0i64 {
         if std.perf.now_ns() >= deadline { return }
         let _ = MetalSys.sched_yield()
     }
     MetalSys.c_free(fb_pool)
 }
 
+priv fn m4_fail_init(q4: ObjcHandle, rset: ObjcHandle, ev: ObjcHandle, state: u64, res_tab: u64, tkt_ring: u64) -> u64 needs { MetalSys } {
+    if state != 0u64 { MetalSys.c_free(state) }; if res_tab != 0u64 { MetalSys.c_free(res_tab) }; if tkt_ring != 0u64 { MetalSys.c_free(tkt_ring) }
+    release_nonnull(ev); if !rset.is_null() { MetalSys.residency_end(rset); if !q4.is_null() { MetalSys.queue_remove_residency_set(q4, rset) }; MetalSys.release(rset) }; release_nonnull(q4); 0u64
+}
+
 pub fn mtl4_init(dev: ObjcHandle) -> u64 needs { MetalSys } {
     if !mtl4_device_supported(dev) { return 0u64 }
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let .Some(q4) = MetalSys.new_mtl4_queue(dev) else { return 0u64 }
-    let .Some(rsd) = MetalSys.new_objc(MetalSys.residency_set_desc_cls()) else { MetalSys.release(q4); return 0u64 }
-    MetalSys.set_initial_capacity(rsd, 1024u64)
-    let rerr: Option<ObjcHandle> = .None
-    let rset_opt = MetalSys.new_residency_set(dev, rsd, mut rerr)
-    MetalSys.release(rsd)
-    let .Some(rset) = rset_opt else { MetalSys.release(q4); return 0u64 }
+    let .Some(rsd) = MetalSys.new_objc(MetalSys.residency_set_desc_cls()) else { return m4_fail_init(q4, ObjcHandle.zero(), ObjcHandle.zero(), 0u64, 0u64, 0u64) }
+    MetalSys.set_initial_capacity(rsd, 1024u64); let rerr: Option<ObjcHandle> = .None; let rset_opt = MetalSys.new_residency_set(dev, rsd, mut rerr); MetalSys.release(rsd)
+    let .Some(rset) = rset_opt else { return m4_fail_init(q4, ObjcHandle.zero(), ObjcHandle.zero(), 0u64, 0u64, 0u64) }
     MetalSys.residency_request(rset); MetalSys.queue_add_residency_set(q4, rset)
-    let .Some(ev) = MetalSys.new_shared_event(dev) else {
-        MetalSys.residency_end(rset); MetalSys.queue_remove_residency_set(q4, rset); MetalSys.release(rset); MetalSys.release(q4); return 0u64
-    }
+    let .Some(ev) = MetalSys.new_shared_event(dev) else { return m4_fail_init(q4, rset, ObjcHandle.zero(), 0u64, 0u64, 0u64) }
     let slot_count = if MetalSys.recommended_max_working_set_size(dev) < M4_EIGHT_GIB { M4_SLOTS_8GB } else { M4_SLOTS_16GB }
-    let state_bytes = (M4_HDR_WORDS + slot_count * M4_SLOT_WORDS) * 8u64
-    let state = MetalSys.calloc(1u64, state_bytes)
-    let res_tab = MetalSys.calloc(M4_RES_INIT_CAP, 24u64)
-    let tkt_ring = MetalSys.calloc(M4_TICKETS, M4_TKT_WORDS * 8u64)
-    if state == 0u64 || res_tab == 0u64 || tkt_ring == 0u64 {
-        if state != 0u64 { MetalSys.c_free(state) }; if res_tab != 0u64 { MetalSys.c_free(res_tab) }; if tkt_ring != 0u64 { MetalSys.c_free(tkt_ring) }
-        MetalSys.release(ev); MetalSys.residency_end(rset); MetalSys.queue_remove_residency_set(q4, rset); MetalSys.release(rset); MetalSys.release(q4); return 0u64
-    }
-    let fb_pool = m4_init_fb_pool()
+    let (state, res_tab, tkt_ring) = (MetalSys.calloc(1u64, (M4_HDR_WORDS + slot_count * M4_SLOT_WORDS) * 8u64), MetalSys.calloc(M4_RES_INIT_CAP, 24u64), MetalSys.calloc(M4_TICKETS, M4_TKT_WORDS * 8u64))
+    if state == 0u64 || res_tab == 0u64 || tkt_ring == 0u64 { return m4_fail_init(q4, rset, ev, state, res_tab, tkt_ring) }
     m4_write_hdr(state, Mtl4Hdr {
-        q4, res_set: rset, ev, ev_val: 0u64, slot_cur: 0u64, tkt_cur: 0u64,
-        res_tab, res_cap: M4_RES_INIT_CAP, res_cnt: 0u64, res_dirty: 0u64, tkt_ring, uni_cap: M4_UNI_CAP,
-        last_done_ns: 0u64, slot_count, res_unpin_gen: 0u64, open_slots_mask: 0u64,
-        dev, ovf_buf_count: 0u64, wait_timeout_ms: M4_DEFAULT_WAIT_TIMEOUT_MS, fb_pool, res_defer_depth: 0u64,
+        q4, res_set: rset, ev, ev_val: 0u64, slot_cur: 0u64, tkt_cur: 0u64, res_tab, res_cap: M4_RES_INIT_CAP, res_cnt: 0u64, res_dirty: 0u64,
+        tkt_ring, uni_cap: M4_UNI_CAP, last_done_ns: 0u64, slot_count, res_unpin_gen: 0u64, open_slots_mask: 0u64, dev, ovf_buf_count: 0u64,
+        wait_timeout_ms: M4_DEFAULT_WAIT_TIMEOUT_MS, fb_pool: m4_init_fb_pool(), res_defer_depth: 0u64,
     })
     let .Some(atd) = MetalSys.new_objc(MetalSys.mtl4_arg_table_desc_cls()) else { mtl4_destroy(state); return 0u64 }
-    defer MetalSys.release(atd)
-    MetalSys.mtl4_set_max_buf_binds(atd, 31u64)
+    defer MetalSys.release(atd); MetalSys.mtl4_set_max_buf_binds(atd, 31u64)
     for s in 0u64..slot_count {
         let .Some(al) = MetalSys.new_cmd_allocator(dev) else { mtl4_destroy(state); return 0u64 }
         let .Some(cb) = MetalSys.new_mtl4_cmd_buf(dev) else { MetalSys.release(al); mtl4_destroy(state); return 0u64 }
@@ -452,96 +312,61 @@ pub fn mtl4_init(dev: ObjcHandle) -> u64 needs { MetalSys } {
         let .Some(at) = MetalSys.new_mtl4_arg_table(dev, atd, mut aerr) else { MetalSys.release(cb); MetalSys.release(al); mtl4_destroy(state); return 0u64 }
         let .Some(ub) = MetalSys.new_buffer(dev, M4_UNI_CAP, STORAGE_SHARED | HAZARD_TRACKING_UNTRACKED) else { MetalSys.release(at); MetalSys.release(cb); MetalSys.release(al); mtl4_destroy(state); return 0u64 }
         let .Some(up) = MetalSys.buffer_contents(ub) else { MetalSys.release(ub); MetalSys.release(at); MetalSys.release(cb); MetalSys.release(al); mtl4_destroy(state); return 0u64 }
-        let ug = mtl4_ensure_resident(state, ub)
-        m4_write_slot(state, s, Mtl4Slot { alloc: al, cb, arg_table: at, uni_buf: ub, uni_ptr: up.raw(), uni_gpu: ug, slot_ev: 0u64, ovf_head: 0u64 })
+        m4_write_slot(state, s, Mtl4Slot { alloc: al, cb, arg_table: at, uni_buf: ub, uni_ptr: up.raw(), uni_gpu: mtl4_ensure_resident(state, ub), slot_ev: 0u64, ovf_head: 0u64 })
     }
-    mtl4_flush_residency(state)
-    state
+    mtl4_flush_residency(state); state
 }
 
 pub fn mtl4_destroy(state: u64) needs { MetalSys } {
     if state == 0u64 { return }
     let h = m4_read_hdr(state)
-    let gpu_idle = true
-    if !h.ev.is_null() && h.ev_val > 0u64 && MetalSys.event_signaled_value(h.ev) < h.ev_val {
-        if MetalSys.event_wait_until(h.ev, h.ev_val, 5_000u64) == 0u8
-            && MetalSys.event_wait_until(h.ev, h.ev_val, 55_000u64) == 0u8
-            && MetalSys.event_signaled_value(h.ev) < h.ev_val
-        {
-            gpu_idle = false
-        }
-    }
-    if !gpu_idle {
-        // GPU is still active after 60 s: quarantine GPU-referenced allocators, buffers,
-        // residency set, queue, and state rather than risking driver use-after-free.
-        if h.res_tab != 0u64 { MetalSys.c_free(h.res_tab) }
-        return
-    }
+    if !h.ev.is_null() && h.ev_val > 0u64 && MetalSys.event_signaled_value(h.ev) < h.ev_val
+        && MetalSys.event_wait_until(h.ev, h.ev_val, 5_000u64) == 0u8
+        && MetalSys.event_wait_until(h.ev, h.ev_val, 55_000u64) == 0u8
+        && MetalSys.event_signaled_value(h.ev) < h.ev_val
+    { if h.res_tab != 0u64 { m4_wr1(state + 48u64, 0u64); m4_wr1(state + 56u64, 0u64); MetalSys.c_free(h.res_tab) }; return }
     for s in 0u64..h.slot_count {
-        let sl = m4_read_slot(state, s)
-        sl = m4_free_slot_overflow(state, mut sl)
+        let sl = m4_free_slot_overflow(state, mut m4_read_slot(state, s))
         release_nonnull(sl.uni_buf); release_nonnull(sl.arg_table); release_nonnull(sl.cb); release_nonnull(sl.alloc)
     }
     if !h.res_set.is_null() {
         if !h.q4.is_null() { MetalSys.queue_remove_residency_set(h.q4, h.res_set) }
         MetalSys.residency_end(h.res_set); MetalSys.residency_remove_all(h.res_set); MetalSys.commit(h.res_set); MetalSys.release(h.res_set)
     }
-    release_nonnull(h.ev); release_nonnull(h.q4)
-    m4_destroy_fb_pool(h.fb_pool)
+    release_nonnull(h.ev); release_nonnull(h.q4); m4_destroy_fb_pool(h.fb_pool)
     if h.res_tab != 0u64 { MetalSys.c_free(h.res_tab) }
     if h.tkt_ring != 0u64 { MetalSys.c_free(h.tkt_ring) }
     MetalSys.c_free(state)
 }
 
-pub fn mtl4_begin_slot(state: u64) -> (u64, ObjcHandle, ObjcHandle, ObjcHandle, u64, u64, u64)
-    needs { MetalSys } fails { MetalError }
-{
+pub fn mtl4_begin_slot(state: u64) -> (u64, ObjcHandle, ObjcHandle, ObjcHandle, u64, u64, u64, u64) needs { MetalSys } fails { MetalError } {
     let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
     let h = m4_read_hdr(state)
-    let prev_open = h.open_slots_mask
-    let mask = h.slot_count - 1u64
-    let found = false
-    let slot = 0u64
-    let sl = m4_read_slot(state, 0u64)
-    let saw_quarantined = false
+    let (prev_open, mask, found, slot, saw_q) = (h.open_slots_mask, h.slot_count - 1u64, false, 0u64, false)
     for off in 0u64..h.slot_count {
         let cand = (h.slot_cur + off) & mask
         if (prev_open & (1u64 << cand)) != 0u64 { continue }
-        let csl = m4_read_slot(state, cand)
-        if csl.slot_ev == M4_SLOT_QUARANTINED { saw_quarantined = true; continue }
-        slot = cand; sl = csl; found = true; break
+        if m4_rd1(m4_slot_addr(state, cand) + 48u64) == M4_SLOT_QUARANTINED { saw_q = true; continue }
+        slot = cand; found = true; break
     }
     if !found {
-        if saw_quarantined {
-            fail MetalError.CommandTimeout { detail: "all Metal 4 command slots are open or quarantined after GPU timeout" }
-        }
+        if saw_q { fail MetalError.CommandTimeout { detail: "all Metal 4 command slots are open or quarantined after GPU timeout" } }
         fail MetalError.CommandBufferFailed
     }
+    let sl = m4_read_slot(state, slot)
     if sl.slot_ev > 0u64 && !mtl4_wait_event_ms(h.ev, sl.slot_ev, h.wait_timeout_ms) {
-        sl.slot_ev = M4_SLOT_QUARANTINED
-        m4_write_slot(state, slot, sl)
+        sl.slot_ev = M4_SLOT_QUARANTINED; m4_write_slot(state, slot, sl)
         fail MetalError.CommandTimeout { detail: "Metal 4 slot allocator wait timed out (slot quarantined)" }
     }
-    if sl.ovf_head != 0u64 {
-        sl = m4_free_slot_overflow(state, mut sl)
-        m4_write_slot(state, slot, sl)
-        mtl4_flush_residency(state)
-        h = m4_read_hdr(state)
-    }
-    MetalSys.mtl4_alloc_reset(sl.alloc)
-    MetalSys.mtl4_cb_begin(sl.cb, sl.alloc)
+    if sl.ovf_head != 0u64 { sl = m4_clear_slot_overflow(state, slot, mut sl); h = m4_read_hdr(state) }
+    MetalSys.mtl4_alloc_reset(sl.alloc); MetalSys.mtl4_cb_begin(sl.cb, sl.alloc)
     let .Some(enc) = MetalSys.compute_enc(sl.cb) else { MetalSys.mtl4_cb_end(sl.cb); fail MetalError.EncoderCreateFailed { kind: "mtl4_compute" } }
-    h.slot_cur = (slot + 1u64) & mask
-    h.open_slots_mask = prev_open | (1u64 << slot)
-    m4_write_hdr(state, h)
-    let _ = MetalSys.retain(enc)
-    MetalSys.mtl4_enc_set_arg_table(enc, sl.arg_table)
-    // Emit a queue barrier when a prior CB is still in flight OR another slot is currently open
-    // (e.g. `stage_split_cmd_batch` opens the successor CB before committing the predecessor).
+    h.slot_cur = (slot + 1u64) & mask; h.open_slots_mask = prev_open | (1u64 << slot); m4_write_hdr(state, h)
+    let _ = MetalSys.retain(enc); MetalSys.mtl4_enc_set_arg_table(enc, sl.arg_table)
     if prev_open != 0u64 || (h.ev_val > 0u64 && MetalSys.event_signaled_value(h.ev) < h.ev_val) {
         MetalSys.mtl4_barrier_queue(enc, MTL_STAGE_ALL_COMPUTE, MTL_STAGE_ALL_COMPUTE, MTL4_VISIBILITY_DEVICE)
     }
-    (slot, sl.cb, enc, sl.arg_table, sl.uni_ptr, sl.uni_gpu, h.uni_cap)
+    (slot, sl.cb, enc, sl.arg_table, sl.uni_ptr, sl.uni_gpu, h.uni_cap, h.res_unpin_gen)
 }
 
 pub fn mtl4_commit_slot(
@@ -550,33 +375,23 @@ pub fn mtl4_commit_slot(
 ) -> ObjcHandle needs { MetalSys } {
     if !enc.is_null() { MetalSys.end_enc(enc); MetalSys.release(enc) }
     MetalSys.mtl4_cb_end(cb)
-    mtl4_flush_residency(state)
     let h = m4_read_hdr(state)
+    if h.res_dirty != 0u64 { MetalSys.commit(h.res_set); h.res_dirty = 0u64 }
     if !pre_wait_ev.is_null() && pre_wait_val > 0u64 { MetalSys.mtl4_queue_wait(h.q4, pre_wait_ev, pre_wait_val) }
-    h.ev_val += 1u64
-    let val = h.ev_val
-    let tk_idx = h.tkt_cur & (M4_TICKETS - 1u64)
-    let arr: [ObjcHandle; 1] = [cb]
-    let used_fb = false
+    h.ev_val += 1u64; let (val, tk_idx) = (h.ev_val, h.tkt_cur & (M4_TICKETS - 1u64))
+    let (arr, used_fb): ([ObjcHandle; 1], bool) = ([cb], false)
     if h.fb_pool != 0u64 {
         let entry = m4_fb_entry_addr(h.fb_pool, tk_idx)
-        let gen_w: [u64; 1] = [0u64; 1]
-        let _ = MetalSys.read_u64_addr(mut gen_w, entry + 64u64, 8u64)
         let done_gen = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
-        let fbh: [u64; 1] = [0u64; 1]
-        let _ = MetalSys.read_u64_addr(mut fbh, h.fb_pool + 24u64, 8u64)
-        let opts_cls_raw = fbh[0]
-        if gen_w[0] == done_gen && opts_cls_raw != 0u64 {
+        let opts_cls_raw = m4_rd1(h.fb_pool + 24u64)
+        if m4_rd1(entry + 64u64) == done_gen && opts_cls_raw != 0u64 {
             MetalSys.os_memory_barrier()
             let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
             if MetalSys.new_objc(ObjcClass { raw: opts_cls_raw }) is .Some(opts) {
-                let upd: [u64; 4] = [0u64, 0u64, 0u64, val]
-                let _ = MetalSys.write_u64_addr(entry + 40u64, upd, 32u64)
+                let upd: [u64; 4] = [0u64, 0u64, 0u64, val]; let _ = MetalSys.write_u64_addr(entry + 40u64, upd, 32u64)
                 let _ = MetalSys.os_atomic_add64_barrier(1i64, h.fb_pool + 16u64)
-                MetalSys.mtl4_commit_opts_add_feedback(opts, entry)
-                MetalSys.mtl4_queue_commit_opts(h.q4, arr, 1u64, opts)
-                MetalSys.release(opts)
-                used_fb = true
+                MetalSys.mtl4_commit_opts_add_feedback(opts, entry); MetalSys.mtl4_queue_commit_opts(h.q4, arr, 1u64, opts)
+                MetalSys.release(opts); used_fb = true
             }
         }
     }
@@ -584,7 +399,7 @@ pub fn mtl4_commit_slot(
     if !post_sig_ev.is_null() && post_sig_val > 0u64 { MetalSys.mtl4_queue_signal(h.q4, post_sig_ev, post_sig_val) }
     if slot < h.slot_count { h.open_slots_mask = h.open_slots_mask & ((1u64 << slot) ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
     MetalSys.mtl4_queue_signal(h.q4, h.ev, val)
-    let sl = m4_read_slot(state, slot); sl.slot_ev = val; m4_write_slot(state, slot, sl)
+    m4_wr1(m4_slot_addr(state, slot) + 48u64, val)
     h.tkt_cur += 1u64; m4_write_hdr(state, h)
     let tk_addr = h.tkt_ring + tk_idx * (M4_TKT_WORDS * 8u64)
     m4_write_tkt(tk_addr, Mtl4Ticket { ev: h.ev, ev_val: val, start_ns: std.perf.now_ns(), state, slot })
@@ -594,82 +409,44 @@ pub fn mtl4_commit_slot(
 pub fn mtl4_discard_slot(cb: ObjcHandle, enc: ObjcHandle, state: u64 = 0u64, slot: u64 = std.u64.MAX) needs { MetalSys } {
     if !enc.is_null() { MetalSys.end_enc(enc); MetalSys.release(enc) }
     if !cb.is_null() { MetalSys.mtl4_cb_end(cb) }
-    if state != 0u64 {
-        let h = m4_read_hdr(state)
-        if slot < h.slot_count {
-            h.open_slots_mask = h.open_slots_mask & ((1u64 << slot) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-            m4_write_hdr(state, h)
-            let sl = m4_read_slot(state, slot)
-            if sl.ovf_head != 0u64 {
-                sl = m4_free_slot_overflow(state, mut sl)
-                m4_write_slot(state, slot, sl)
-                mtl4_flush_residency(state)
-            }
-        }
+    if state != 0u64 && slot < m4_rd1(state + 104u64) {
+        m4_wr1(state + 120u64, m4_rd1(state + 120u64) & ((1u64 << slot) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+        if m4_rd1(state + 136u64) != 0u64 { let _ = m4_clear_slot_overflow(state, slot, mut m4_read_slot(state, slot)) }
     }
 }
 
 pub fn mtl4_ticket_is_finished(h: ObjcHandle) -> bool needs { MetalSys } {
-    let tk = m4_read_tkt(h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64)
-    MetalSys.event_signaled_value(tk.ev) >= tk.ev_val
+    let tk = m4_read_tkt(h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64); MetalSys.event_signaled_value(tk.ev) >= tk.ev_val
 }
-
 priv fn m4_quarantine_ticket_slot(tk: Mtl4Ticket) needs { MetalSys } {
-    if tk.state == 0u64 { return }
-    let hdr = m4_read_hdr(tk.state)
-    if tk.slot < hdr.slot_count {
-        let sl = m4_read_slot(tk.state, tk.slot)
-        sl.slot_ev = M4_SLOT_QUARANTINED
-        m4_write_slot(tk.state, tk.slot, sl)
+    if tk.state != 0u64 && tk.slot < m4_rd1(tk.state + 104u64) { m4_wr1(m4_slot_addr(tk.state, tk.slot) + 48u64, M4_SLOT_QUARANTINED) }
+}
+priv fn m4_release_completed_ticket_overflow(tk: Mtl4Ticket) needs { MetalSys } {
+    if tk.state == 0u64 || m4_rd1(tk.state + 136u64) == 0u64 { return }
+    if tk.slot < m4_rd1(tk.state + 104u64) && (m4_rd1(tk.state + 120u64) & (1u64 << tk.slot)) == 0u64 {
+        let sl = m4_read_slot(tk.state, tk.slot); if sl.slot_ev == tk.ev_val { let _ = m4_clear_slot_overflow(tk.state, tk.slot, mut sl) }
     }
 }
 
-priv fn m4_release_completed_ticket_overflow(tk: Mtl4Ticket) needs { MetalSys } {
-    if tk.state == 0u64 { return }
-    let hdr = m4_read_hdr(tk.state)
-    if tk.slot < hdr.slot_count && (hdr.open_slots_mask & (1u64 << tk.slot)) == 0u64 {
-        let sl = m4_read_slot(tk.state, tk.slot)
-        if sl.slot_ev == tk.ev_val && sl.ovf_head != 0u64 {
-            sl = m4_free_slot_overflow(tk.state, mut sl)
-            m4_write_slot(tk.state, tk.slot, sl)
-            mtl4_flush_residency(tk.state)
-        }
-    }
+priv fn m4_fb_entry_for_ticket(tk_addr: u64, tk: Mtl4Ticket) -> Option<u64> needs { MetalSys } {
+    if tk.state == 0u64 { return .None }
+    let (fb_pool, tkt_ring) = (m4_rd1(tk.state + 152u64), m4_rd1(tk.state + 80u64))
+    if fb_pool == 0u64 || tk_addr < tkt_ring { return .None }
+    let tk_idx = (tk_addr - tkt_ring) / (M4_TKT_WORDS * 8u64)
+    if tk_idx >= M4_TICKETS { .None } else { .Some(m4_fb_entry_addr(fb_pool, tk_idx)) }
 }
 
 priv fn m4_try_read_ticket_feedback(tk_addr: u64, tk: Mtl4Ticket) -> Option<(f64, f64, bool)> needs { MetalSys } {
-    if tk.state == 0u64 { return .None }
-    let hdr = m4_read_hdr(tk.state)
-    if hdr.fb_pool == 0u64 || tk_addr < hdr.tkt_ring { return .None }
-    let tk_idx = (tk_addr - hdr.tkt_ring) / (M4_TKT_WORDS * 8u64)
-    if tk_idx >= M4_TICKETS { return .None }
-    let entry = m4_fb_entry_addr(hdr.fb_pool, tk_idx)
-    // Acquire-load done_gen BEFORE touching payload words [5..7], then verify gen/done_gen still match.
-    let done1 = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
-    if done1 != tk.ev_val { return .None }
-    let payload: [u64; 4] = [0u64; 4]
-    let _ = MetalSys.read_u64_addr(mut payload, entry + 40u64, 32u64)
-    let done2 = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
-    if payload[3] != tk.ev_val || done2 != tk.ev_val { return .None }
+    let .Some(entry) = m4_fb_entry_for_ticket(tk_addr, tk) else { return .None }
+    if MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64() != tk.ev_val { return .None }
+    let payload: [u64; 4] = [0u64; 4]; let _ = MetalSys.read_u64_addr(mut payload, entry + 40u64, 32u64)
+    if payload[3] != tk.ev_val || MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64() != tk.ev_val { return .None }
     .Some((std.f64.from_bits(payload[0]), std.f64.from_bits(payload[1]), payload[2] != 0u64))
 }
 
-priv fn m4_ticket_feedback_registered(tk_addr: u64, tk: Mtl4Ticket, hdr: Mtl4Hdr) -> bool needs { MetalSys } {
-    if hdr.fb_pool == 0u64 || tk.ev_val == 0u64 || tk_addr < hdr.tkt_ring { return false }
-    let tk_idx = (tk_addr - hdr.tkt_ring) / (M4_TKT_WORDS * 8u64)
-    if tk_idx >= M4_TICKETS { return false }
-    let entry = m4_fb_entry_addr(hdr.fb_pool, tk_idx)
-    let gen_w: [u64; 1] = [0u64; 1]
-    let _ = MetalSys.read_u64_addr(mut gen_w, entry + 64u64, 8u64)
-    gen_w[0] == tk.ev_val
-}
-
-/// Returns exact hardware `(gpu_start_s, gpu_end_s, has_error)` from `MTL4CommitFeedback`
-/// for a completed ticket (spinning up to `wait_ms` for Metal's completion callback if needed).
 pub fn mtl4_ticket_feedback(h: ObjcHandle, wait_ms: u64 = 50u64) -> Option<(f64, f64, bool)> needs { MetalSys } {
     if h.is_null() { return .None }
-    let tk_addr = h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64
-    let tk = m4_read_tkt(tk_addr)
+    let tk_addr = h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64; let tk = m4_read_tkt(tk_addr)
     let deadline = std.perf.now_ns() + wait_ms * 1_000_000u64
     loop {
         if m4_try_read_ticket_feedback(tk_addr, tk) is .Some(fb) { return .Some(fb) }
@@ -678,93 +455,58 @@ pub fn mtl4_ticket_feedback(h: ObjcHandle, wait_ms: u64 = 50u64) -> Option<(f64,
     }
 }
 
-/// Computes the safe monotonic `hdr.last_done_ns` update for a completed ticket.
-/// When a ticket was already finished before `mtl4_ticket_wait` entered (e.g. an `early_cb`
-/// awaited at late Bank-0/1 arrival time `t1`), advance only by exact hardware duration `fb_ms`
-/// (clamped `<= t1`), or keep `eff_start` if a successor CB is already queued without feedback yet,
-/// so `hdr.last_done_ns` never clobbers the active `tail_cb` / successor window.
 priv fn mtl4_next_last_done_ns(eff_start: u64, t1: u64, already_done: bool, has_successor: bool, fb_ms: Option<f64>) -> u64 {
     if !already_done { return t1 }
-    match fb_ms {
-        .Some(ms) => {
-            if ms > 0.0f64 && ms < 3_600_000.0f64 {
-                let dur_ns = (ms * 1_000_000.0f64).to_u64()
-                if t1 > eff_start && (t1 - eff_start) > dur_ns { eff_start + dur_ns } else { t1 }
-            } else if has_successor { eff_start } else { t1 }
-        },
-        .None => if has_successor { eff_start } else { t1 },
+    if fb_ms is .Some(ms) && ms > 0.0f64 && ms < 3_600_000.0f64 {
+        let dur_ns = (ms * 1_000_000.0f64).to_u64()
+        return if t1 > eff_start && (t1 - eff_start) > dur_ns { eff_start + dur_ns } else { t1 }
     }
+    if has_successor { eff_start } else { t1 }
 }
 
 pub fn mtl4_ticket_wait(h: ObjcHandle) -> f64 needs { MetalSys } fails { MetalError } {
-    let tk_addr = h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64
-    let tk = m4_read_tkt(tk_addr)
+    let tk_addr = h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64; let tk = m4_read_tkt(tk_addr)
     let already_done = !tk.ev.is_null() && tk.ev_val > 0u64 && MetalSys.event_signaled_value(tk.ev) >= tk.ev_val
-    let timeout_ms = if tk.state != 0u64 { m4_read_hdr(tk.state).wait_timeout_ms } else { M4_DEFAULT_WAIT_TIMEOUT_MS }
-    if !already_done && !mtl4_wait_event_ms(tk.ev, tk.ev_val, timeout_ms) {
-        m4_quarantine_ticket_slot(tk)
-        fail MetalError.CommandTimeout { detail: "Metal 4 shared event timed out (slot quarantined)" }
+    if !already_done && !mtl4_wait_event_ms(tk.ev, tk.ev_val, m4_ticket_timeout(tk)) {
+        m4_quarantine_ticket_slot(tk); fail MetalError.CommandTimeout { detail: "Metal 4 shared event timed out (slot quarantined)" }
     }
     m4_release_completed_ticket_overflow(tk)
-    let t1 = std.perf.now_ns()
-    let fb_opt = m4_try_read_ticket_feedback(tk_addr, tk)
-    if already_done && fb_opt.is_none() && tk.state != 0u64 {
-        let hdr_chk = m4_read_hdr(tk.state)
-        if tk.ev_val > 0u64 && tk.ev_val < hdr_chk.ev_val && m4_ticket_feedback_registered(tk_addr, tk, hdr_chk) {
+    let (t1, fb_opt) = (std.perf.now_ns(), m4_try_read_ticket_feedback(tk_addr, tk))
+    if already_done && fb_opt.is_none() && tk.state != 0u64 && tk.ev_val > 0u64 && tk.ev_val < m4_rd1(tk.state + 24u64) {
+        if m4_fb_entry_for_ticket(tk_addr, tk) is .Some(entry) && m4_rd1(entry + 64u64) == tk.ev_val {
             let dl = t1 + 100_000u64
             while std.perf.now_ns() < dl {
-                fb_opt = m4_try_read_ticket_feedback(tk_addr, tk)
-                if fb_opt.is_some() { break }
-                let _ = MetalSys.sched_yield()
+                fb_opt = m4_try_read_ticket_feedback(tk_addr, tk); if fb_opt.is_some() { break }; let _ = MetalSys.sched_yield()
             }
         }
     }
     if fb_opt is .Some((_, _, has_err)) && has_err {
         fail MetalError.CommandExecutionFailed { status: MTL_CMD_STATUS_ERROR, detail: "Metal 4 commit feedback reported GPU error" }
     }
-    let fb_ms: Option<f64> = match fb_opt {
-        .Some((g0, g1, _)) => if g1 > g0 { .Some((g1 - g0) * 1000.0f64) } else { .None },
-        .None => .None,
-    }
+    let fb_ms: Option<f64> = match fb_opt { .Some((g0, g1, _)) => if g1 > g0 { .Some((g1 - g0) * 1000.0f64) } else { .None }, .None => .None }
     let eff_start = tk.start_ns
     if tk.state != 0u64 {
-        let hdr = m4_read_hdr(tk.state)
-        if hdr.last_done_ns > eff_start { eff_start = hdr.last_done_ns }
-        let has_successor = tk.ev_val > 0u64 && tk.ev_val < hdr.ev_val
-        let next_done = mtl4_next_last_done_ns(eff_start, t1, already_done, has_successor, fb_ms)
-        if next_done > hdr.last_done_ns { hdr.last_done_ns = next_done; m4_write_hdr(tk.state, hdr) }
+        let last_done = m4_rd1(tk.state + 96u64)
+        if last_done > eff_start { eff_start = last_done }
+        let next_done = mtl4_next_last_done_ns(eff_start, t1, already_done, tk.ev_val > 0u64 && tk.ev_val < m4_rd1(tk.state + 24u64), fb_ms)
+        if next_done > last_done { m4_wr1(tk.state + 96u64, next_done) }
     }
-    match fb_ms {
-        .Some(ms) => ms,
-        .None => if t1 > eff_start { (t1 - eff_start).to_f64() / 1_000_000.0f64 } else { 0.0f64 },
-    }
+    match fb_ms { .Some(ms) => ms, .None => if t1 > eff_start { (t1 - eff_start).to_f64() / 1_000_000.0f64 } else { 0.0f64 } }
 }
 
 test "mtl4_next_last_done_ns preserves tail_cb window under Bank-0/1 split CB overlap" {
-    // 1) Bank-0/1 overlap: early_cb (start=0, hw=2.4ms) already finished before wait at T_arrive=16.8ms,
-    //    while tail_cb (ev_val=11, start=0.2ms) runs until 29.6ms. Must advance last_done_ns to 2.4ms, NOT 16.8ms!
     let t0 = 1_000_000_000u64
     let early_done = mtl4_next_last_done_ns(t0, t0 + 16_800_000u64, true, true, .Some(2.4f64))
     assert early_done == t0 + 2_400_000u64
-    // Subsequent tail_cb finishes at 29.6ms (genuinely waited, feedback not landed yet):
     let tail_eff_start = if early_done > t0 + 200_000u64 { early_done } else { t0 + 200_000u64 }
-    let tail_t1 = t0 + 29_600_000u64
-    let tail_ms = (tail_t1 - tail_eff_start).to_f64() / 1_000_000.0f64
-    assert tail_ms > 27.19f64 && tail_ms < 27.21f64
-    assert mtl4_next_last_done_ns(tail_eff_start, tail_t1, false, true, .None) == tail_t1
-    // 2) Already-done early_cb with successor queued and no feedback available: never clobbers with late t1!
+    let tail_t1 = t0 + 29_600_000u64; let tail_ms = (tail_t1 - tail_eff_start).to_f64() / 1_000_000.0f64
+    assert tail_ms > 27.19f64 && tail_ms < 27.21f64 && mtl4_next_last_done_ns(tail_eff_start, tail_t1, false, true, .None) == tail_t1
     assert mtl4_next_last_done_ns(t0, t0 + 16_800_000u64, true, true, .None) == t0
-    // 3) Already-done final CB with no successor (idle queue): advances cleanly to t1 (or clamped est).
     assert mtl4_next_last_done_ns(t0, t0 + 5_000_000u64, true, false, .None) == t0 + 5_000_000u64
     assert mtl4_next_last_done_ns(t0, t0 + 5_000_000u64, true, false, .Some(8.0f64)) == t0 + 5_000_000u64
 }
 
 pub fn mtl4_ticket_abort(h: ObjcHandle) needs { MetalSys } {
     let tk = m4_read_tkt(h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64)
-    let timeout_ms = if tk.state != 0u64 { m4_read_hdr(tk.state).wait_timeout_ms } else { M4_DEFAULT_WAIT_TIMEOUT_MS }
-    if !mtl4_wait_event_ms(tk.ev, tk.ev_val, timeout_ms) {
-        m4_quarantine_ticket_slot(tk)
-    } else {
-        m4_release_completed_ticket_overflow(tk)
-    }
+    if !mtl4_wait_event_ms(tk.ev, tk.ev_val, m4_ticket_timeout(tk)) { m4_quarantine_ticket_slot(tk) } else { m4_release_completed_ticket_overflow(tk) }
 }

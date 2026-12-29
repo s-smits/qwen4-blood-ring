@@ -40,15 +40,9 @@ pub struct MmapOptions {
     pub shared: bool = false
 }
 
-/// Default mmap options for 8 GiB hosts: direct read-only `MAP_SHARED` vnode mapping
-/// without `F_NOCACHE` (avoids COW shadow VM object and XNU immediate weight eviction on pressure)
-/// and without kernel readahead bloat, while skipping `MTLResidencySet` hard-wiring.
 pub fn MmapOptions.default_8gb() -> MmapOptions {
     MmapOptions { nocache: false, disable_readahead: true, sequential: false, shared: true, ..MmapOptions {} }
 }
-
-/// Default mmap options for 16 GiB+ hosts: allows macOS Unified Buffer Cache retention
-/// and direct read-only `MAP_SHARED` vnode mapping (eliminates ~2-3s `MTLResidencySet` COW shadow wiring).
 pub fn MmapOptions.default_16gb() -> MmapOptions { MmapOptions { nocache: false, shared: true, ..MmapOptions {} } }
 
 @inline
@@ -68,41 +62,27 @@ priv fn madvise_span(base_ptr: u64, mmap_len: u64, start: u64, end: u64, advice:
     SafetensorsSys.madvise(base_ptr + start, std.ffi.CSize.from_u64(end - start), advice) == 0i32
 }
 
-priv fn apply_darwin_fd_hints(fd: i32, opts: MmapOptions) needs { std.Unsafe, SafetensorsSys } {
-    if !std.os.macos() { return }
-    if opts.nocache { let _ = SafetensorsSys.fcntl(fd, F_NOCACHE, 1i32) }
-    if opts.disable_readahead { let _ = SafetensorsSys.fcntl(fd, F_RDAHEAD, 0i32) }
-}
-
 pub fn mmap_file_ro_with(path: str, opts: MmapOptions) -> RawMmap needs { std.Unsafe, SafetensorsSys } fails { SafetensorsError } {
     let fd: i32 = provide { std.mem.Arena } {
-        let cs = try { std.ffi.CStr.from_str(path)? } catch {
-            std.Malformed { .. } => fail .OpenFailed { path: path.clone(), errno: 22i32 },
-        }
-        try { SafetensorsSys.open(cs, O_RDONLY, 0u32)? } catch {
-            std.os.Errno { code } => fail .OpenFailed { path: path.clone(), errno: code },
-        }
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail .OpenFailed { path: path.clone(), errno: 22i32 } }
+        try { SafetensorsSys.open(cs, O_RDONLY, 0u32)? } catch { std.os.Errno { code } => fail .OpenFailed { path: path.clone(), errno: code } }
     }
     defer close_fd_raw(fd)
 
     let st = std.sys.stat_of(0u16, 0i64)
-    try { let _ = SafetensorsSys.fstat(fd, mut st)? } catch {
-        std.os.Errno { code } => fail .StatFailed { path: path.clone(), errno: code },
-    }
+    try { let _ = SafetensorsSys.fstat(fd, mut st)? } catch { std.os.Errno { code } => fail .StatFailed { path: path.clone(), errno: code } }
     if (std.sys.stat_mode(st) & S_IFMT) != S_IFREG { fail .NotRegularFile { path: path.clone() } }
     let raw_size = std.sys.stat_size(st)
     if raw_size <= 0i64 { fail .EmptyFile { path: path.clone() } }
     let file_len = raw_size.to_u64()
     let mmap_len = page_ceil(file_len)?
-    apply_darwin_fd_hints(fd, opts)
-
-    let map_flags = if opts.shared { MAP_SHARED } else { MAP_PRIVATE }
-    let ptr = SafetensorsSys.mmap(0u64, std.ffi.CSize.from_u64(mmap_len), PROT_READ, map_flags, fd, std.ffi.COff.from_i64(0i64))
-    if ptr == MAP_FAILED || ptr == 0u64 { fail .MmapFailed { path: path.clone() } }
-    if mmap_len > std.u64.MAX - ptr {
-        munmap_file(ptr, mmap_len)
-        fail .MmapFailed { path: path.clone() }
+    if std.os.macos() {
+        if opts.nocache { let _ = SafetensorsSys.fcntl(fd, F_NOCACHE, 1i32) }
+        if opts.disable_readahead { let _ = SafetensorsSys.fcntl(fd, F_RDAHEAD, 0i32) }
     }
+    let ptr = SafetensorsSys.mmap(0u64, std.ffi.CSize.from_u64(mmap_len), PROT_READ, if opts.shared { MAP_SHARED } else { MAP_PRIVATE }, fd, std.ffi.COff.from_i64(0i64))
+    if ptr == MAP_FAILED || ptr == 0u64 { fail .MmapFailed { path: path.clone() } }
+    if mmap_len > std.u64.MAX - ptr { munmap_file(ptr, mmap_len); fail .MmapFailed { path: path.clone() } }
     if opts.sequential { let _ = madvise_span(ptr, mmap_len, 0u64, mmap_len, MADV_SEQUENTIAL) }
     if opts.willneed { let _ = madvise_span(ptr, mmap_len, 0u64, mmap_len, MADV_WILLNEED) }
     RawMmap { ptr, mmap_len, file_len }
@@ -119,18 +99,15 @@ pub fn munmap_file(ptr: u64, mmap_len: u64) needs { std.Unsafe, SafetensorsSys }
 /// Copies `len` bytes from mapped memory using naturally-aligned 8-byte word loads across the interior.
 @overflow(wrap)
 pub fn read_bytes_copy_raw(ptr: u64, file_len: u64, offset: u64, len: u64) -> Vec<u8> needs { std.Unsafe } fails { SafetensorsError } {
-    if offset > file_len || len > file_len - offset || (len > 0u64 && ptr == 0u64) {
-        fail .ReadOutOfBounds { offset, len, file_len }
-    }
+    if offset > file_len || len > file_len - offset || (len > 0u64 && ptr == 0u64) { fail .ReadOutOfBounds { offset, len, file_len } }
     if len == 0u64 { return [] }
     let out = std.bytes.Bytes.with_capacity(len)
-    let addr = ptr + offset
-    let done: u64 = 0u64
-    let misalign = addr & 7u64
-    if misalign != 0u64 {
-        let lead = if 8u64 - misalign < len { 8u64 - misalign } else { len }
-        let p_lead = std.ffi.Ptr.from_raw<u8>(addr)
-        for i in 0u64..lead { out.push_byte(p_lead.read_at(i)) }
+    let (addr, done) = (ptr + offset, 0u64)
+    let mis = addr & 7u64
+    if mis != 0u64 {
+        let lead = if 8u64 - mis < len { 8u64 - mis } else { len }
+        let p = std.ffi.Ptr.from_raw<u8>(addr)
+        for i in 0u64..lead { out.push_byte(p.read_at(i)) }
         done = lead
     }
     let words = (len - done) >> 3u64
@@ -140,8 +117,8 @@ pub fn read_bytes_copy_raw(ptr: u64, file_len: u64, offset: u64, len: u64) -> Ve
         done += words << 3u64
     }
     if done < len {
-        let p_tail = std.ffi.Ptr.from_raw<u8>(addr + done)
-        for i in 0u64..(len - done) { out.push_byte(p_tail.read_at(i)) }
+        let p = std.ffi.Ptr.from_raw<u8>(addr + done)
+        for i in 0u64..(len - done) { out.push_byte(p.read_at(i)) }
     }
     std.bytes.Bytes.into_vec(move out)
 }

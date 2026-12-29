@@ -1,24 +1,15 @@
 namespace qwen4_cli
 
-// Streaming pure-Blood Q8_g64 -> Q6_g64 dense projection requantizer
-// (`qwen4-blood pack-q6-dense <src.safetensors> <dst.safetensors> [--subset gdn-in|gdn|gdn-qsa|gdn-out|qsa|gdn-in-qsa]`).
-//
-// Properties:
-//   - Exact MLX affine min-max over group 64 with BF16-rounded (scale, bias) lattice + IEEE RNE codes.
-//   - Bit-exact MLX Q6_g64 little-endian 3-word-per-16 packing (inverse of `q4_q6_unpack16_h4`).
-//   - Low peak heap (~11 MiB footprint) + F_NOCACHE sequential mmap (+0.0 MiB swap delta on 8 GB hosts).
-//   - 16 KiB-aligned safetensors `data_base` (`(8 + hdr_len) % 16384 == 0`), contiguous payload,
-//     all non-selected tensors (including Shared Expert Q8_g128 for fused `join_shared`) preserved byte-for-byte.
+// Streaming pure-Blood Q8_g64 -> Q6_g64 dense projection requantizer (`qwen4-blood pack-q6-dense`).
 
-@derive(Eq, Show)
-pub struct PackQ6DenseOpts {
-    pub src: str = "",
-    pub dst: str = "",
-    pub subset: str = "gdn-in",
+@derive(Eq, Show) pub struct PackQ6DenseOpts { pub src: str = "", pub dst: str = "", pub subset: str = "gdn-in" }
+
+priv fn pq6_valid_subset(subset: str) -> bool {
+    subset == "gdn-qsa" || subset == "gdn" || subset == "qsa" || subset == "gdn-in" || subset == "gdn-out" || subset == "gdn-in-qsa"
 }
 
 pub fn parse_pack_q6_dense_args(args: [str]) -> PackQ6DenseOpts fails { CliError } {
-    let opts = PackQ6DenseOpts {}; let pos = 0u64; let i = 0u64
+    let (opts, pos, i) = (PackQ6DenseOpts {}, 0u64, 0u64)
     while i < args.len() {
         let fl = args[i]
         if fl == "-h" || fl == "--help" { fail CliError.HelpRequested { topic: "pack-q6-dense" } }
@@ -29,82 +20,36 @@ pub fn parse_pack_q6_dense_args(args: [str]) -> PackQ6DenseOpts fails { CliError
         else { fail CliError.InvalidValue { flag: "args", detail: "expected <src> <dst> [--subset gdn-in|gdn|gdn-qsa|gdn-out|qsa|gdn-in-qsa]" } }
         i += 1u64
     }
-    if opts.src.is_empty() || opts.dst.is_empty() {
-        fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood pack-q6-dense <src> <dst> [--subset gdn-in|gdn|gdn-qsa]" }
-    }
-    if !pq6_valid_subset(opts.subset) {
-        fail CliError.InvalidValue { flag: "--subset", detail: "unsupported subset '${opts.subset}' (expected gdn-in, gdn, gdn-qsa, gdn-out, qsa, gdn-in-qsa; shared_expert stays Q8 g128 for fused join_shared)" }
-    }
+    if opts.src.is_empty() || opts.dst.is_empty() { fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood pack-q6-dense <src> <dst> [--subset gdn-in|gdn|gdn-qsa]" } }
+    if !pq6_valid_subset(opts.subset) { fail CliError.InvalidValue { flag: "--subset", detail: "unsupported subset '${opts.subset}' (expected gdn-in, gdn, gdn-qsa, gdn-out, qsa, gdn-in-qsa)" } }
     move opts
 }
 
-priv fn pq6_valid_subset(subset: str) -> bool {
-    subset == "gdn-qsa" || subset == "gdn" || subset == "qsa"
-        || subset == "gdn-in" || subset == "gdn-out" || subset == "gdn-in-qsa"
-}
-
-/// Returns the projection prefix if `name` is a `.weight`/`.scales`/`.biases` tensor in the selected dense subset.
-/// Sensitive tiny projections (`in_proj_a/b`, `index_qk_proj`, `router`, `hc_inject`, `shared_expert`, `ple`, `mtp`, norms) stay untouched.
 pub fn pq6_match_prefix(name: str, subset: str) -> Option<str> {
-    let head = "language_model.model.layers."
-    if !name.starts_with(head) { return .None }
-    let bs: [u8] = name; let pos = head.len()
-    while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 { pos += 1u64 }
-    if pos == head.len() || pos >= bs.len() || bs[pos] != '.' { return .None }
-    let rest = name[(pos + 1u64)..name.len()]
-    let tail_len = if rest.ends_with(".weight") { 7u64 }
-        else if rest.ends_with(".scales") { 7u64 }
-        else if rest.ends_with(".biases") { 7u64 }
-        else { return .None }
-    let proj = rest[0u64..(rest.len() - tail_len)]
+    let .Some((_, rest)) = st_parse_layer_key(name, true) else { return .None }
+    if !(rest.ends_with(".weight") || rest.ends_with(".scales") || rest.ends_with(".biases")) { return .None }
+    let proj = rest[0u64..(rest.len() - 7u64)]
     let is_gdn_in = proj == "linear_attn.in_proj_qkv" || proj == "linear_attn.in_proj_z"
     let is_gdn_out = proj == "linear_attn.out_proj"
     let is_qsa = proj == "self_attn.q_proj" || proj == "self_attn.k_proj" || proj == "self_attn.v_proj" || proj == "self_attn.o_proj"
     let hit = match subset {
-        "gdn-qsa" => is_gdn_in || is_gdn_out || is_qsa,
-        "gdn" => is_gdn_in || is_gdn_out,
-        "qsa" => is_qsa,
-        "gdn-in" => is_gdn_in,
-        "gdn-out" => is_gdn_out,
-        "gdn-in-qsa" => is_gdn_in || is_qsa,
-        _ => false,
+        "gdn-qsa" => is_gdn_in || is_gdn_out || is_qsa, "gdn" => is_gdn_in || is_gdn_out, "qsa" => is_qsa,
+        "gdn-in" => is_gdn_in, "gdn-out" => is_gdn_out, "gdn-in-qsa" => is_gdn_in || is_qsa, _ => false,
     }
-    if hit { .Some(name[0u64..(name.len() - tail_len)].clone()) } else { .None }
+    if hit { .Some(name[0u64..(name.len() - 7u64)].clone()) } else { .None }
 }
 
-/// Packs 16 unsigned 6-bit codes (`q[0..16]` in `0..=63`) into 3 little-endian `u32` words
-/// (bit-exact inverse of `q4_q6_unpack16_h4` in `shaders/common.h`).
-@inline(always)
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 pub fn pack_q6_16(q: [u32; 16]) -> (u32, u32, u32) {
-    let w0 = (q[0u64] & 63u32)
-        | ((q[1u64] & 63u32) << 6u32)
-        | ((q[2u64] & 63u32) << 12u32)
-        | ((q[3u64] & 63u32) << 18u32)
-        | ((q[4u64] & 63u32) << 24u32)
-        | ((q[5u64] & 3u32) << 30u32)
-    let w1 = ((q[5u64] >> 2u32) & 15u32)
-        | ((q[6u64] & 63u32) << 4u32)
-        | ((q[7u64] & 63u32) << 10u32)
-        | ((q[8u64] & 63u32) << 16u32)
-        | ((q[9u64] & 63u32) << 22u32)
-        | ((q[10u64] & 15u32) << 28u32)
-    let w2 = ((q[10u64] >> 4u32) & 3u32)
-        | ((q[11u64] & 63u32) << 2u32)
-        | ((q[12u64] & 63u32) << 8u32)
-        | ((q[13u64] & 63u32) << 14u32)
-        | ((q[14u64] & 63u32) << 20u32)
-        | ((q[15u64] & 63u32) << 26u32)
+    let w0 = (q[0u64] & 63u32) | ((q[1u64] & 63u32) << 6u32) | ((q[2u64] & 63u32) << 12u32) | ((q[3u64] & 63u32) << 18u32) | ((q[4u64] & 63u32) << 24u32) | ((q[5u64] & 3u32) << 30u32)
+    let w1 = ((q[5u64] >> 2u32) & 15u32) | ((q[6u64] & 63u32) << 4u32) | ((q[7u64] & 63u32) << 10u32) | ((q[8u64] & 63u32) << 16u32) | ((q[9u64] & 63u32) << 22u32) | ((q[10u64] & 15u32) << 28u32)
+    let w2 = ((q[10u64] >> 4u32) & 3u32) | ((q[11u64] & 63u32) << 2u32) | ((q[12u64] & 63u32) << 8u32) | ((q[13u64] & 63u32) << 14u32) | ((q[14u64] & 63u32) << 20u32) | ((q[15u64] & 63u32) << 26u32)
     (w0, w1, w2)
 }
 
-/// Unpacks 3 little-endian `u32` words into 16 unsigned 6-bit codes (exact mirror of `q4_q6_unpack16_h4`).
-@inline(always)
-@overflow(wrap)
-pub fn unpack_q6_16(w0: u32, w1: u32, w2: u32) -> [u32; 16] {
-    let s0 = w0 & 0xFFFFu32; let s1 = w0 >> 16u32
-    let s2 = w1 & 0xFFFFu32; let s3 = w1 >> 16u32
-    let s4 = w2 & 0xFFFFu32; let s5 = w2 >> 16u32
+@inline(always) @overflow(wrap)
+priv fn unpack_q6_16(w0: u32, w1: u32, w2: u32) -> [u32; 16] {
+    let (s0, s1, s2, s3, s4, s5) = (w0 & 0xFFFFu32, w0 >> 16u32, w1 & 0xFFFFu32, w1 >> 16u32, w2 & 0xFFFFu32, w2 >> 16u32)
     [
         s0 & 63u32, (s0 >> 6u32) & 63u32, ((s0 >> 12u32) | (s1 << 4u32)) & 63u32, (s1 >> 2u32) & 63u32,
         (s1 >> 8u32) & 63u32, ((s1 >> 14u32) | (s2 << 2u32)) & 63u32, (s2 >> 4u32) & 63u32, (s2 >> 10u32) & 63u32,
@@ -113,133 +58,54 @@ pub fn unpack_q6_16(w0: u32, w1: u32, w2: u32) -> [u32; 16] {
     ]
 }
 
-/// IEEE-754 round-to-nearest-even for `t` clamped to `[0.0, 63.0]`.
-@inline(always)
-priv fn rne_u32_0_63(t: f32) -> u32 {
-    if t <= 0.0f32 { return 0u32 }
-    if t >= 63.0f32 { return 63u32 }
-    let fl = std.f32.floor(t)
-    let u = fl.to_u32()
-    let frac = t - fl
-    if frac > 0.5f32 { u + 1u32 }
-    else if frac < 0.5f32 { u }
-    else if (u & 1u32) != 0u32 { u + 1u32 } else { u }
+@inline(always) @overflow(wrap) priv fn rne_u32_0_63(t: f32) -> u32 {
+    if t <= 0.0f32 { return 0u32 }; if t >= 63.0f32 { return 63u32 }
+    let fl = std.f32.floor(t); let (u, frac) = (fl.to_u32(), t - fl)
+    if frac > 0.5f32 { u + 1u32 } else if frac < 0.5f32 { u } else if (u & 1u32) != 0u32 { u + 1u32 } else { u }
 }
 
-/// Requantizes one group of 64 FP32 weights into exact affine Q6_g64:
-/// returns `(scale_bf16, bias_bf16)` and writes 12 packed `u32` words (48 bytes) into `dst_w[dst_off..]`.
 @overflow(wrap)
 pub fn quantize_group64_q6(vals: [f32; 64], mut dst_w: [u8], dst_off: u64) -> (u16, u16) {
-    let w_min = vals[0u64]
-    let w_max = vals[0u64]
-    for i in 1u64..64u64 {
-        let v = vals[i]
-        if v < w_min { w_min = v }
-        if v > w_max { w_max = v }
-    }
-    let span = w_max - w_min
-    let raw_sc = if span == 0.0f32 { 1.0f32 } else { span / 63.0f32 }
-    let s_bf16 = qwen4_wire.f32_to_bf16_rne(raw_sc)
+    let (w_min, w_max) = (vals[0u64], vals[0u64])
+    for i in 1u64..64u64 { let v = vals[i]; if v < w_min { w_min = v }; if v > w_max { w_max = v } }
+    let s_bf16 = qwen4_wire.f32_to_bf16_rne(if w_max == w_min { 1.0f32 } else { (w_max - w_min) / 63.0f32 })
     let b_bf16 = qwen4_wire.f32_to_bf16_rne(w_min)
-    let s_ex = qwen4_wire.bf16_to_f32(s_bf16)
-    let b_ex = qwen4_wire.bf16_to_f32(b_bf16)
+    let (s_ex, b_ex) = (qwen4_wire.bf16_to_f32(s_bf16), qwen4_wire.bf16_to_f32(b_bf16))
     let inv_s = if s_ex == 0.0f32 { 0.0f32 } else { 1.0f32 / s_ex }
-
     for blk in 0u64..4u64 {
-        let base = blk * 16u64
-        let q: [u32; 16] = [0u32; 16]
-        if inv_s != 0.0f32 {
-            for j in 0u64..16u64 {
-                q[j] = rne_u32_0_63((vals[base + j] - b_ex) * inv_s)
-            }
-        }
-        let (w0, w1, w2) = pack_q6_16(q)
-        let o = dst_off + blk * 12u64
-        std.bytes.store_u32_le_slice(mut dst_w, o, w0)
-        std.bytes.store_u32_le_slice(mut dst_w, o + 4u64, w1)
-        std.bytes.store_u32_le_slice(mut dst_w, o + 8u64, w2)
+        let (base, q) = (blk * 16u64, [0u32; 16])
+        if inv_s != 0.0f32 { for j in 0u64..16u64 { q[j] = rne_u32_0_63((vals[base + j] - b_ex) * inv_s) } }
+        let ((w0, w1, w2), o) = (pack_q6_16(q), dst_off + blk * 12u64)
+        std.bytes.store_u32_le_slice(mut dst_w, o, w0); std.bytes.store_u32_le_slice(mut dst_w, o + 4u64, w1); std.bytes.store_u32_le_slice(mut dst_w, o + 8u64, w2)
     }
     (s_bf16, b_bf16)
 }
 
-priv struct Pq6Target {
-    prefix: str,
-    n: u64,
-    k: u64,
-    src_gs: u64,
-    w_off: u64,
-    s_off: u64,
-    b_off: u64,
-}
+priv struct Pq6Target { prefix: str, n: u64, k: u64, src_gs: u64, w_off: u64, s_off: u64, b_off: u64 }
+priv enum Pq6Source { Copy { off: u64 }, Q6Weight { tidx: u64 }, Q6Scales { tidx: u64 }, Q6Biases { tidx: u64 } }
+priv struct Pq6OutTensor { name: str, dtype: qwen4_safetensors.DType, ndim: u8, shape: [u64; 4], out_start: u64, out_end: u64, src: Pq6Source }
 
-priv enum Pq6Source {
-    Copy { off: u64 },
-    Q6Weight { tidx: u64 },
-    Q6Scales { tidx: u64 },
-    Q6Biases { tidx: u64 },
-}
-
-priv struct Pq6OutTensor {
-    name: str,
-    dtype: qwen4_safetensors.DType,
-    ndim: u8,
-    shape: [u64; 4],
-    out_start: u64,
-    out_end: u64,
-    src: Pq6Source,
-}
-
-priv fn pq6_finish_hdr_16k(mut hdr: std.bytes.Bytes) {
-    hdr.push_byte('}')
-    let rem = (8u64 + hdr.len()) & 16383u64
-    let pad = if rem == 0u64 { 0u64 } else { 16384u64 - rem }
-    for _ in 0u64..pad { hdr.push_byte(' ') }
-}
-
-/// Streams `target.weight` row-by-row directly to `af` (`<= 1 MiB` row buffer) while collecting
-/// `scales_out` and `biases_out` (`<= 512 KiB` each for the largest 8192x2048 matrix).
 priv fn pq6_stream_requant_matrix(
     af: std.sys.AtomicFile, dst_path: str, mmap_ptr: u64, t: Pq6Target,
     mut row_buf: [u8], mut scales_out: Vec<u8>, mut biases_out: Vec<u8>,
 ) needs { std.Unsafe, std.sys.Fs } fails { CliError } {
-    let n = t.n; let k = t.k
-    let src_w_cols = k / 4u64
-    let src_g_cols = k / t.src_gs
-    let dst_g_cols = k / 64u64
-    let dst_row_bytes = dst_g_cols * 48u64
-    if dst_row_bytes > row_buf.len() {
-        fail CliError.InvalidValue { flag: "src", detail: "requantized row (${dst_row_bytes} B) exceeds stream buffer (${row_buf.len()} B) for ${t.prefix}" }
-    }
-    let gs_div = t.src_gs / 64u64
-
+    let (src_w_cols, src_g_cols, dst_g_cols) = (t.k / 4u64, t.k / t.src_gs, t.k / 64u64)
+    let (dst_row_bytes, gs_div) = (dst_g_cols * 48u64, t.src_gs / 64u64)
+    if dst_row_bytes > row_buf.len() { fail CliError.InvalidValue { flag: "src", detail: "requantized row (${dst_row_bytes} B) exceeds stream buffer (${row_buf.len()} B) for ${t.prefix}" } }
     scales_out.clear(); biases_out.clear()
-    let sb_bytes = n * dst_g_cols * 2u64
-    scales_out.reserve(sb_bytes); biases_out.reserve(sb_bytes)
-
-    let w_base = std.ffi.Ptr.from_raw<u32>(mmap_ptr + t.w_off)
-    let s_base = std.ffi.Ptr.from_raw<u16>(mmap_ptr + t.s_off)
-    let b_base = std.ffi.Ptr.from_raw<u16>(mmap_ptr + t.b_off)
-
-    let fill = 0u64
-    let vals: [f32; 64] = [0.0f32; 64]
-    for r in 0u64..n {
-        if fill + dst_row_bytes > row_buf.len() {
-            if fill > 0u64 { st_af_write(af, dst_path, row_buf[0u64..fill])?; fill = 0u64 }
-        }
-        let rw = r * src_w_cols
-        let rg = r * src_g_cols
+    let sb_bytes = t.n * dst_g_cols * 2u64; scales_out.reserve(sb_bytes); biases_out.reserve(sb_bytes)
+    let (w_base, s_base, b_base) = (std.ffi.Ptr.from_raw<u32>(mmap_ptr + t.w_off), std.ffi.Ptr.from_raw<u16>(mmap_ptr + t.s_off), std.ffi.Ptr.from_raw<u16>(mmap_ptr + t.b_off))
+    let (fill, vals) = (0u64, [0.0f32; 64])
+    for r in 0u64..t.n {
+        if fill + dst_row_bytes > row_buf.len() && fill > 0u64 { st_af_write(af, dst_path, row_buf[0u64..fill])?; fill = 0u64 }
+        let (rw, rg) = (r * src_w_cols, r * src_g_cols)
         for dg in 0u64..dst_g_cols {
             let sg = dg / gs_div
-            let src_sc = qwen4_wire.bf16_to_f32(s_base.read_at(rg + sg))
-            let src_bi = qwen4_wire.bf16_to_f32(b_base.read_at(rg + sg))
-            let w0_idx = rw + dg * 16u64
+            let (src_sc, src_bi, w0_idx) = (qwen4_wire.bf16_to_f32(s_base.read_at(rg + sg)), qwen4_wire.bf16_to_f32(b_base.read_at(rg + sg)), rw + dg * 16u64)
             for wi in 0u64..16u64 {
-                let word = w_base.read_at(w0_idx + wi)
-                let base = wi * 4u64
-                vals[base + 0u64] = (word & 0xFFu32).to_f32() * src_sc + src_bi
-                vals[base + 1u64] = ((word >> 8u32) & 0xFFu32).to_f32() * src_sc + src_bi
-                vals[base + 2u64] = ((word >> 16u32) & 0xFFu32).to_f32() * src_sc + src_bi
-                vals[base + 3u64] = ((word >> 24u32) & 0xFFu32).to_f32() * src_sc + src_bi
+                let (word, base) = (w_base.read_at(w0_idx + wi), wi * 4u64)
+                vals[base] = (word & 0xFFu32).to_f32() * src_sc + src_bi; vals[base + 1u64] = ((word >> 8u32) & 0xFFu32).to_f32() * src_sc + src_bi
+                vals[base + 2u64] = ((word >> 16u32) & 0xFFu32).to_f32() * src_sc + src_bi; vals[base + 3u64] = ((word >> 24u32) & 0xFFu32).to_f32() * src_sc + src_bi
             }
             let (s_u16, b_u16) = quantize_group64_q6(vals, mut row_buf, fill + dg * 48u64)
             scales_out.push((s_u16 & 0xFFu16).to_u8()); scales_out.push((s_u16 >> 8u16).to_u8())
@@ -250,45 +116,28 @@ priv fn pq6_stream_requant_matrix(
     if fill > 0u64 { st_af_write(af, dst_path, row_buf[0u64..fill])? }
 }
 
-/// Stream-requantizes selected Q8_{g64,g128} dense projections in `src_path` to Q6_g64 in `dst_path`.
-/// Returns `(num_converted_matrices, orig_bytes, new_bytes)`.
-pub fn convert_q6_dense_shard(src_path: str, dst_path: str, subset: str) -> (u64, u64, u64)
-    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError }
-{
+pub fn convert_q6_dense_shard(src_path: str, dst_path: str, subset: str) -> (u64, u64, u64) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError } {
     if !pq6_valid_subset(subset) { fail CliError.InvalidValue { flag: "--subset", detail: "unknown subset '$subset'" } }
     if path_exists(dst_path) { fail CliError.IoFailed { path: dst_path.clone(), detail: "destination already exists" } }
-    // Open with F_NOCACHE + MADV_SEQUENTIAL so streaming a 5.85 GiB shard on 8 GB hosts keeps 0.00M swap.
-    let mmap_opts = qwen4_safetensors.MmapOptions {
-        nocache: true, disable_readahead: false, sequential: true, willneed: false, drop_header_pages: true, shared: false,
+    let (parent_dir, sf) = ((try std.path.parent(src_path)).ok() ?? ".", st_open_sf_with(src_path, true)?); defer qwen4_safetensors.close_safetensors(sf)
+    let cfg_p = std.path.join(parent_dir, "config.json")
+    let (mc_h, mc_val, mc_q) = if path_exists(cfg_p) {
+        if (try qwen4_safetensors.parse_model_config(st_read_text(cfg_p)?)) is .Ok(mc) { (mc.hidden_size.to_u64(), mc.linear_num_value_heads.to_u64() * mc.linear_value_head_dim.to_u64(), mc.num_attention_heads.to_u64() * mc.head_dim.to_u64()) } else { (0u64, 0u64, 0u64) }
+    } else { (0u64, 0u64, 0u64) }
+    let orig = st_sorted_tensors(sf)
+    let (pfx_list, pfx_seen, hidden_opt): (Vec<str>, Set<str>, Option<u64>) = ([], Set.new<str>(), if mc_h > 0u64 { .Some(mc_h) } else { .None })
+    for t in orig {
+        let cand_h: Option<u64> = if t.name.ends_with(".input_layernorm.weight") && t.ndim == 1u8 && t.shape[0u64] > 0u64 { .Some(t.shape[0u64]) }
+            else if t.name.ends_with(".attn_hyper_connection.hc_norm.weight") && t.ndim == 1u8 && t.shape[0u64] >= 4u64 && (t.shape[0u64] & 3u64) == 0u64 { .Some(t.shape[0u64] / 4u64) }
+            else if (t.name.ends_with(".linear_attn.out_proj.weight") || t.name.ends_with(".self_attn.o_proj.weight")) && t.ndim == 2u8 && t.shape[0u64] > 0u64 { .Some(t.shape[0u64]) }
+            else { .None }
+        if cand_h is .Some(ch) { if hidden_opt is .Some(prev_h) && prev_h != ch { fail CliError.InvalidValue { flag: "src", detail: "inconsistent hidden_size ($prev_h vs $ch) on ${t.name}" } }; hidden_opt = .Some(ch) }
+        if pq6_match_prefix(t.name, subset) is .Some(pfx) && !pfx_seen.contains(pfx) { let _ = pfx_seen.insert(pfx.clone()); pfx_list.push(move pfx) }
     }
-    let sf = try { qwen4_safetensors.open_safetensors_with(src_path, qwen4_safetensors.DEFAULT_MAX_CHUNK_BYTES, mmap_opts)? }
-        catch { e => fail CliError.IoFailed { path: src_path.clone(), detail: "open_safetensors: ${std.text.show(e)}" } }
-    defer qwen4_safetensors.close_safetensors(sf)
-
-    let orig = Vec.with_capacity<qwen4_safetensors.TensorInfo>(sf.tensors.len())
-    let pfx_list: Vec<str> = []; let pfx_seen = Set.new<str>()
-    let hidden_opt: Option<u64> = .None
-    for key in sf.tensors.keys_view() {
-        let .Some(ti) = sf.tensors.get_view(key) else { continue }
-        orig.push(ti.to_owned())
-        if key.ends_with(".input_layernorm.weight") && ti.ndim == 1u8 && ti.shape[0u64] > 0u64 {
-            if hidden_opt is .Some(prev_h) && prev_h != ti.shape[0u64] {
-                fail CliError.InvalidValue { flag: "src", detail: "inconsistent input_layernorm hidden_size ($prev_h vs ${ti.shape[0u64]}) on $key" }
-            }
-            hidden_opt = .Some(ti.shape[0u64])
-        }
-        if pq6_match_prefix(key, subset) is .Some(pfx) {
-            if !pfx_seen.contains(pfx) { let _ = pfx_seen.insert(pfx.clone()); pfx_list.push(move pfx) }
-        }
-    }
-    if pfx_list.is_empty() {
-        fail CliError.InvalidValue { flag: "src", detail: "no matching dense projections for subset '$subset' in $src_path" }
-    }
-    orig.sort_by { a, b => if a.data_offset < b.data_offset { .Less } else if a.data_offset > b.data_offset { .Greater } else { a.name.cmp(b.name) } }
+    if pfx_list.is_empty() { fail CliError.InvalidValue { flag: "src", detail: "no matching dense projections for subset '$subset' in $src_path" } }
     pfx_list.sort_by { a, b => a.cmp(b) }
 
-    let targets: Vec<Pq6Target> = Vec.with_capacity<Pq6Target>(pfx_list.len())
-    let target_idx = Map.new<str, u64>()
+    let (targets, target_idx) = (Vec.with_capacity<Pq6Target>(pfx_list.len()), Map.new<str, u64>())
     for pfx in pfx_list {
         let .Some(w) = sf.tensors.get_view("${pfx}.weight") else { fail CliError.InvalidValue { flag: "src", detail: "missing ${pfx}.weight" } }
         let .Some(s) = sf.tensors.get_view("${pfx}.scales") else { fail CliError.InvalidValue { flag: "src", detail: "missing ${pfx}.scales" } }
@@ -296,238 +145,140 @@ pub fn convert_q6_dense_shard(src_path: str, dst_path: str, subset: str) -> (u64
         if !(w.dtype is .U32) || !(s.dtype is .BF16) || !(b.dtype is .BF16) || w.ndim != 2u8 || s.ndim != 2u8 || b.ndim != 2u8 {
             fail CliError.InvalidValue { flag: "src", detail: "expected 2D U32/BF16 affine weight for $pfx" }
         }
-        let n = w.shape[0u64]; let w_cols = w.shape[1u64]; let g_cols = s.shape[1u64]
-        if n == 0u64 || w_cols == 0u64 || g_cols == 0u64 || s.shape[0u64] != n || b.shape[0u64] != n || b.shape[1u64] != g_cols {
-            fail CliError.InvalidValue { flag: "src", detail: "shape mismatch on $pfx" }
-        }
-        // Verify source is Q8 with gs in {64, 128} (w_cols = K / 4, so K = w_cols * 4).
+        let (n, w_cols, g_cols) = (w.shape[0u64], w.shape[1u64], s.shape[1u64])
+        if n == 0u64 || w_cols == 0u64 || g_cols == 0u64 || s.shape[0u64] != n || b.shape != s.shape { fail CliError.InvalidValue { flag: "src", detail: "shape mismatch on $pfx" } }
         let k = w_cols * 4u64
-        if k % 64u64 != 0u64 || k % g_cols != 0u64 {
-            fail CliError.InvalidValue { flag: "src", detail: "expected Q8 g64/g128 on $pfx (w_cols=$w_cols, g_cols=$g_cols)" }
-        }
+        if k % 64u64 != 0u64 || k % g_cols != 0u64 { fail CliError.InvalidValue { flag: "src", detail: "expected Q8 g64/g128 on $pfx (w_cols=$w_cols, g_cols=$g_cols)" } }
         let src_gs = k / g_cols
-        if src_gs != 64u64 && src_gs != 128u64 {
-            fail CliError.InvalidValue { flag: "src", detail: "expected Q8 gs=64 or 128 on $pfx (got gs=$src_gs)" }
-        }
-        if hidden_opt is .Some(hidden_size) {
-            let needs_hidden_k = pfx.ends_with(".in_proj_qkv") || pfx.ends_with(".in_proj_z")
-                || pfx.ends_with(".k_proj") || pfx.ends_with(".v_proj")
-                || pfx.ends_with(".gate_proj") || pfx.ends_with(".up_proj")
-            if needs_hidden_k && k != hidden_size {
-                fail CliError.InvalidValue { flag: "src", detail: "expected k=$hidden_size on $pfx (got k=$k)" }
-            }
-        }
-        let idx = targets.len()
-        target_idx.insert(pfx.clone(), idx)
+        if src_gs != 64u64 && src_gs != 128u64 { fail CliError.InvalidValue { flag: "src", detail: "expected Q8 gs=64 or 128 on $pfx (got gs=$src_gs)" } }
+        let exp_k: Option<u64> = if pfx.ends_with(".out_proj") {
+            let bp = pfx[0u64..(pfx.len() - 8u64)]
+            if mc_val > 0u64 { .Some(mc_val) } else if sf.tensors.get_view("${bp}A_log") is .Some(a) && sf.tensors.get_view("${bp}norm.weight") is .Some(nm) { .Some(a.shape[0u64] * nm.shape[0u64]) } else { .None }
+        } else if pfx.ends_with(".o_proj") {
+            let bp = pfx[0u64..(pfx.len() - 6u64)]
+            if mc_q > 0u64 { .Some(mc_q) } else if sf.tensors.get_view("${bp}q_proj.weight") is .Some(qp) && qp.shape[0u64] >= 2u64 { .Some(qp.shape[0u64] / 2u64) } else { .None }
+        } else { hidden_opt }
+        if (pfx.ends_with(".out_proj") || pfx.ends_with(".o_proj")) && exp_k.is_none() { fail CliError.InvalidValue { flag: "src", detail: "cannot verify Q8 input width K for $pfx (missing config.json and companion layer tensors)" } }
+        if exp_k is .Some(ek) && k != ek { fail CliError.InvalidValue { flag: "src", detail: "expected Q8 (k=$ek) on $pfx (got w_cols=$w_cols, inferred k=$k — refusing non-Q8 repack)" } }
+        target_idx.insert(pfx.clone(), targets.len())
         targets.push(Pq6Target { prefix: pfx.clone(), n, k, src_gs, w_off: w.data_offset, s_off: s.data_offset, b_off: b.data_offset })
     }
 
-    // Emit each requantized projection consecutively as (weight, scales, biases) so scales/biases
-    // are cached only for one matrix at a time (<= 1 MiB) and written immediately after weight!
-    let out_tensors = Vec.with_capacity<Pq6OutTensor>(orig.len())
-    let emitted = Set.new<str>()
-    let cursor = 0u64
+    let (out_tensors, emitted, cursor) = (Vec.with_capacity<Pq6OutTensor>(orig.len()), Set.new<str>(), 0u64)
     for t in orig {
-        if pq6_match_prefix(t.name, subset) is .Some(pfx) {
-            if target_idx.get_cloned(pfx) is .Some(tidx) {
-                if !emitted.contains(pfx) {
-                    let _ = emitted.insert(pfx.clone())
-                    let tg = targets[tidx]
-                    let w_cols_q6 = (tg.k * 6u64) / 32u64
-                    let g_cols_q6 = tg.k / 64u64
-                    let w_bytes = tg.n * w_cols_q6 * 4u64
-                    let sb_bytes = tg.n * g_cols_q6 * 2u64
-                    out_tensors.push(Pq6OutTensor {
-                        name: "${pfx}.weight", dtype: .U32, ndim: 2u8, shape: [tg.n, w_cols_q6, 0u64, 0u64],
-                        out_start: cursor, out_end: cursor + w_bytes, src: .Q6Weight { tidx },
-                    }); cursor += w_bytes
-                    out_tensors.push(Pq6OutTensor {
-                        name: "${pfx}.scales", dtype: .BF16, ndim: 2u8, shape: [tg.n, g_cols_q6, 0u64, 0u64],
-                        out_start: cursor, out_end: cursor + sb_bytes, src: .Q6Scales { tidx },
-                    }); cursor += sb_bytes
-                    out_tensors.push(Pq6OutTensor {
-                        name: "${pfx}.biases", dtype: .BF16, ndim: 2u8, shape: [tg.n, g_cols_q6, 0u64, 0u64],
-                        out_start: cursor, out_end: cursor + sb_bytes, src: .Q6Biases { tidx },
-                    }); cursor += sb_bytes
-                }
-                continue
+        if pq6_match_prefix(t.name, subset) is .Some(pfx) && target_idx.get_cloned(pfx) is .Some(tidx) {
+            if !emitted.contains(pfx) {
+                let _ = emitted.insert(pfx.clone())
+                let tg = targets[tidx]; let (wc, gc) = ((tg.k * 6u64) / 32u64, tg.k / 64u64)
+                let (wb, sb) = (tg.n * wc * 4u64, tg.n * gc * 2u64)
+                out_tensors.push(Pq6OutTensor { name: "${pfx}.weight", dtype: .U32, ndim: 2u8, shape: [tg.n, wc, 0u64, 0u64], out_start: cursor, out_end: cursor + wb, src: .Q6Weight { tidx } }); cursor += wb
+                out_tensors.push(Pq6OutTensor { name: "${pfx}.scales", dtype: .BF16, ndim: 2u8, shape: [tg.n, gc, 0u64, 0u64], out_start: cursor, out_end: cursor + sb, src: .Q6Scales { tidx } }); cursor += sb
+                out_tensors.push(Pq6OutTensor { name: "${pfx}.biases", dtype: .BF16, ndim: 2u8, shape: [tg.n, gc, 0u64, 0u64], out_start: cursor, out_end: cursor + sb, src: .Q6Biases { tidx } }); cursor += sb
             }
+            continue
         }
-        out_tensors.push(Pq6OutTensor {
-            name: t.name.clone(), dtype: t.dtype, ndim: t.ndim, shape: t.shape,
-            out_start: cursor, out_end: cursor + t.byte_len, src: .Copy { off: t.data_offset },
-        })
-        cursor += t.byte_len
+        out_tensors.push(Pq6OutTensor { name: t.name.clone(), dtype: t.dtype, ndim: t.ndim, shape: t.shape, out_start: cursor, out_end: cursor + t.byte_len, src: .Copy { off: t.data_offset } }); cursor += t.byte_len
     }
 
     let hdr = std.bytes.Bytes.with_capacity(out_tensors.len() * 96u64 + 16384u64); hdr.push_byte('{')
-    for i in 0u64..out_tensors.len() {
-        let ot = out_tensors[i]
-        st_push_hdr_entry(mut hdr, i == 0u64, ot.name, ot.dtype, ot.ndim, ot.shape, ot.out_start, ot.out_end)
-    }
-    pq6_finish_hdr_16k(mut hdr)
-
-    let af = st_af_open(dst_path)?
-    let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
-    let copy_buf = Vec.filled<u8>(4_194_304u64, 0u8)
-    let row_buf = Vec.filled<u8>(1_048_576u64, 0u8)
-    let cached_scales: Vec<u8> = []
-    let cached_biases: Vec<u8> = []
-    let cached_tidx: u64 = std.u64.MAX
-
+    for i in 0u64..out_tensors.len() { let ot = out_tensors[i]; st_push_hdr_entry(mut hdr, i == 0u64, ot.name, ot.dtype, ot.ndim, ot.shape, ot.out_start, ot.out_end) }
+    st_finish_hdr(mut hdr, 16384u64)
+    let (af, base_ptr, copy_buf, row_buf) = (st_af_open(dst_path)?, std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr), Vec.filled<u8>(4_194_304u64, 0u8), Vec.filled<u8>(1_048_576u64, 0u8))
+    let (cached_scales, cached_biases, cached_tidx): (Vec<u8>, Vec<u8>, u64) = ([], [], std.u64.MAX)
     let wr = try {
         st_af_write_hdr(af, dst_path, hdr.view_of())?
         for ot in out_tensors {
             match ot.src {
                 .Copy { off } => st_af_copy_mmap(af, dst_path, base_ptr, off, ot.out_end - ot.out_start, mut copy_buf)?,
-                .Q6Weight { tidx } => {
-                    pq6_stream_requant_matrix(af, dst_path, sf.mmap_ptr, targets[tidx], mut row_buf, mut cached_scales, mut cached_biases)?
-                    cached_tidx = tidx
-                },
-                .Q6Scales { tidx } => {
-                    if cached_tidx != tidx { fail CliError.RuntimeFailed { detail: "internal cache order mismatch on ${ot.name}" } }
-                    st_af_write(af, dst_path, cached_scales.view_of())?
-                },
-                .Q6Biases { tidx } => {
-                    if cached_tidx != tidx { fail CliError.RuntimeFailed { detail: "internal cache order mismatch on ${ot.name}" } }
-                    st_af_write(af, dst_path, cached_biases.view_of())?
-                    cached_scales.clear(); cached_biases.clear(); cached_tidx = std.u64.MAX
-                },
+                .Q6Weight { tidx } => { pq6_stream_requant_matrix(af, dst_path, sf.mmap_ptr, targets[tidx], mut row_buf, mut cached_scales, mut cached_biases)?; cached_tidx = tidx },
+                .Q6Scales { tidx } => { if cached_tidx != tidx { fail CliError.RuntimeFailed { detail: "internal cache order mismatch on ${ot.name}" } }; st_af_write(af, dst_path, cached_scales.view_of())? },
+                .Q6Biases { tidx } => { if cached_tidx != tidx { fail CliError.RuntimeFailed { detail: "internal cache order mismatch on ${ot.name}" } }; st_af_write(af, dst_path, cached_biases.view_of())?; cached_scales.clear(); cached_biases.clear(); cached_tidx = std.u64.MAX },
             }
         }
     }
-    st_af_finish(move af, dst_path, move wr)?
-    (targets.len(), sf.file_len, 8u64 + hdr.len() + cursor)
+    st_af_finish(move af, dst_path, move wr)?; (targets.len(), sf.file_len, 8u64 + hdr.len() + cursor)
 }
 
-pub fn run_pack_q6_dense_cmd(opts: PackQ6DenseOpts) -> u8
-    needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError }
-{
+pub fn run_pack_q6_dense_cmd(opts: PackQ6DenseOpts) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, qwen4_safetensors.SafetensorsSys } fails { CliError } {
     let (done, old_b, new_b) = convert_q6_dense_shard(opts.src, opts.dst, opts.subset)?
-    let saved_mb = (old_b.to_f64() - new_b.to_f64()) / 1_000_000.0
-    let saved_mib = (old_b.to_f64() - new_b.to_f64()) / 1_048_576.0
-    out_line("pack-q6-dense [${opts.subset}]: converted $done projections | ${old_b} -> ${new_b} B (saved ${fmt_f64(saved_mb, 2u32)} MB / ${fmt_f64(saved_mib, 2u32)} MiB) -> ${opts.dst}")
+    let diff = old_b.to_f64() - new_b.to_f64()
+    out_line("pack-q6-dense [${opts.subset}]: converted $done projections | ${old_b} -> ${new_b} B (saved ${fmt_f64(diff / 1_000_000.0, 2u32)} MB / ${fmt_f64(diff / 1_048_576.0, 2u32)} MiB) -> ${opts.dst}")
     0u8
 }
 
-// ============================================================================
-// Unit & GPU Round-Trip Tests
-// ============================================================================
-
 test "pack_q6_16 / unpack_q6_16 bit-exact across all 64 codes and all 16 lanes" {
     for base in 0u32..64u32 {
-        let q: [u32; 16] = [0u32; 16]
-        for j in 0u64..16u64 { q[j] = (base + j.to_u32() * 7u32) & 63u32 }
-        let (w0, w1, w2) = pack_q6_16(q)
-        assert unpack_q6_16(w0, w1, w2) == q
+        let q: [u32; 16] = [0u32; 16]; for j in 0u64..16u64 { q[j] = (base + j.to_u32() * 7u32) & 63u32 }
+        let (w0, w1, w2) = pack_q6_16(q); assert unpack_q6_16(w0, w1, w2) == q
     }
 }
 
 test "pq6_match_prefix selects exact dense projections and protects sensitive/SE tensors" {
-    let g = "language_model.model.layers.12.linear_attn"
-    let q = "language_model.model.layers.15.self_attn"
-    let m = "language_model.model.layers.15.mlp"
-    assert pq6_match_prefix("$g.in_proj_qkv.weight", "gdn-in") == .Some("$g.in_proj_qkv")
-    assert pq6_match_prefix("$g.in_proj_z.scales", "gdn-in") == .Some("$g.in_proj_z")
-    assert pq6_match_prefix("$g.out_proj.biases", "gdn-in").is_none()
-    assert pq6_match_prefix("$g.out_proj.biases", "gdn") == .Some("$g.out_proj")
-    assert pq6_match_prefix("$g.in_proj_a.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$g.in_proj_b.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$q.q_proj.weight", "gdn-qsa") == .Some("$q.q_proj")
-    assert pq6_match_prefix("$q.k_proj.weight", "gdn-qsa") == .Some("$q.k_proj")
-    assert pq6_match_prefix("$q.v_proj.weight", "gdn-qsa") == .Some("$q.v_proj")
-    assert pq6_match_prefix("$q.o_proj.weight", "gdn-qsa") == .Some("$q.o_proj")
-    assert pq6_match_prefix("$q.q_proj.weight", "gdn-in").is_none()
-    assert pq6_match_prefix("$q.indexer.index_qk_proj.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$m.shared_expert.gate_proj.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$m.shared_expert.down_proj.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$m.shared_expert_gate.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("$m.gate.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("language_model.model.layers.12.attn_hyper_connection.input_mix_weight_down.weight", "gdn-qsa").is_none()
-    assert pq6_match_prefix("mtp.layers.0.self_attn.q_proj.weight", "gdn-qsa").is_none()
+    let (g, q, m) = ("language_model.model.layers.12.linear_attn", "language_model.model.layers.15.self_attn", "language_model.model.layers.15.mlp")
+    assert pq6_match_prefix("$g.in_proj_qkv.weight", "gdn-in") == .Some("$g.in_proj_qkv") && pq6_match_prefix("$g.in_proj_z.scales", "gdn-in") == .Some("$g.in_proj_z")
+    assert pq6_match_prefix("$g.out_proj.biases", "gdn-in").is_none() && pq6_match_prefix("$g.out_proj.biases", "gdn") == .Some("$g.out_proj")
+    assert pq6_match_prefix("$g.in_proj_a.weight", "gdn-qsa").is_none() && pq6_match_prefix("$g.in_proj_b.weight", "gdn-qsa").is_none()
+    for p in ["q_proj", "k_proj", "v_proj", "o_proj"] { assert pq6_match_prefix("$q.$p.weight", "gdn-qsa") == .Some("$q.$p") }
+    assert pq6_match_prefix("$q.q_proj.weight", "gdn-in").is_none() && pq6_match_prefix("$q.indexer.index_qk_proj.weight", "gdn-qsa").is_none()
+    for blk in ["$m.shared_expert.gate_proj.weight", "$m.shared_expert.down_proj.weight", "$m.shared_expert_gate.weight", "$m.gate.weight", "language_model.model.layers.12.attn_hyper_connection.input_mix_weight_down.weight", "mtp.layers.0.self_attn.q_proj.weight"] {
+        assert pq6_match_prefix(blk, "gdn-qsa").is_none()
+    }
     assert (try parse_pack_q6_dense_args(["a.st", "b.st", "--subset", "gdn-qsa-se"])).is_err()
 }
 
 priv fn pq6_test_push_q8(mut hdr: std.bytes.Bytes, mut pay: std.bytes.Bytes, mut first: bool, name: str, n: u64, k: u64, gs: u64, seed: u64) {
-    let wc = k / 4u64; let gc = k / gs
-    let ws = pay.len(); let wb = n * wc * 4u64
-    if !first { hdr.push_byte(',') }; first = false
-    hdr.push_str("\"$name.weight\":{\"dtype\":\"U32\",\"shape\":[$n,$wc],\"data_offsets\":[$ws,${ws + wb}]}")
+    let (wc, gc, ws) = (k / 4u64, k / gs, pay.len()); let (wb, sb) = (n * wc * 4u64, n * gc * 2u64)
+    st_push_hdr_entry(mut hdr, first, "$name.weight", .U32, 2u8, [n, wc, 0u64, 0u64], ws, ws + wb); first = false
     for i in 0u64..(n * k) { pay.push_byte(((i * 37u64 + seed * 13u64) & 0xFFu64).to_u8()) }
-    let ss = pay.len(); let sb = n * gc * 2u64
-    hdr.push_str(",\"$name.scales\":{\"dtype\":\"BF16\",\"shape\":[$n,$gc],\"data_offsets\":[$ss,${ss + sb}]}")
-    let s_u16 = qwen4_wire.f32_to_bf16_rne(0.004f32)
-    for _ in 0u64..(n * gc) { pay.push_byte((s_u16 & 0xFFu16).to_u8()); pay.push_byte((s_u16 >> 8u16).to_u8()) }
-    let bs = pay.len()
-    hdr.push_str(",\"$name.biases\":{\"dtype\":\"BF16\",\"shape\":[$n,$gc],\"data_offsets\":[$bs,${bs + sb}]}")
-    let b_u16 = qwen4_wire.f32_to_bf16_rne(-0.5f32)
-    for _ in 0u64..(n * gc) { pay.push_byte((b_u16 & 0xFFu16).to_u8()); pay.push_byte((b_u16 >> 8u16).to_u8()) }
+    for (sfx, val) in [("scales", 0.004f32), ("biases", -0.5f32)] {
+        let off = pay.len(); st_push_hdr_entry(mut hdr, false, "$name.$sfx", .BF16, 2u8, [n, gc, 0u64, 0u64], off, off + sb)
+        let u = qwen4_wire.f32_to_bf16_rne(val); for _ in 0u64..(n * gc) { pay.push_u16_le(u) }
+    }
 }
 
 test "convert_q6_dense_shard preserves 16 KiB data_base alignment, untouched tensors byte-for-byte, and GPU Q6 exactness" {
     provide { std.Unsafe, std.sys.Host, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } {
-        let td = std.r#test.TempDir.with_prefix("qwen4_pack_q6_test")?
-        defer std.r#test.TempDir.close_quiet(move td)
-
-        // Build synthetic shard containing GDN Q8_g64 (qkv/a), QSA Q8_g64 (q/idx), and SE Q8_g128.
-        let hdr = std.bytes.Bytes.new(); let pay = std.bytes.Bytes.new(); let first = true
-        hdr.push_byte('{')
-        let l0 = "language_model.model.layers.0"
-        let l3 = "language_model.model.layers.3"
+        let td = std.r#test.TempDir.with_prefix("qwen4_pack_q6_test")?; defer std.r#test.TempDir.close_quiet(move td)
+        let (hdr, pay, first, l0, l3) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), true, "language_model.model.layers.0", "language_model.model.layers.3"); hdr.push_byte('{')
         pq6_test_push_q8(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_qkv", 64u64, 256u64, 64u64, 1u64)
         pq6_test_push_q8(mut hdr, mut pay, mut first, "$l0.linear_attn.in_proj_a", 32u64, 256u64, 64u64, 2u64)
         pq6_test_push_q8(mut hdr, mut pay, mut first, "$l3.self_attn.q_proj", 64u64, 256u64, 64u64, 3u64)
         pq6_test_push_q8(mut hdr, mut pay, mut first, "$l3.self_attn.indexer.index_qk_proj", 64u64, 256u64, 64u64, 4u64)
         pq6_test_push_q8(mut hdr, mut pay, mut first, "$l0.mlp.shared_expert.gate_proj", 64u64, 256u64, 128u64, 5u64)
         st_finish_hdr(mut hdr)
-        let st_all = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + pay.len())
-        st_all.push_u64_le(hdr.len()); st_all.push_bytes(hdr); st_all.push_bytes(pay)
-        let src_p = td.join("src.safetensors")?; st_write_atomic(src_p.clone(), st_all.view_of())?
-
-        let dst_a = td.join("dst_a.safetensors")?
-        let (cnt_a, _, _) = convert_q6_dense_shard(src_p.clone(), dst_a.clone(), "gdn-qsa")?
-        assert cnt_a == 2u64
-        let sf_a = st_open_sf(dst_a)?; defer qwen4_safetensors.close_safetensors(sf_a)
-        assert (sf_a.data_base & 16383u64) == 0u64
+        let st_all = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + pay.len()); st_all.push_u64_le(hdr.len()); st_all.push_bytes(hdr); st_all.push_bytes(pay)
+        let (src_p, dst_a, dst_i) = (td.join("src.safetensors")?, td.join("dst_a.safetensors")?, td.join("dst_in.safetensors")?)
+        st_write_atomic(src_p, st_all.view_of())?
+        let (cnt_a, _, _) = convert_q6_dense_shard(src_p, dst_a, "gdn-qsa")?; assert cnt_a == 2u64
+        let sf_a = st_open_sf(dst_a)?; defer qwen4_safetensors.close_safetensors(sf_a); assert (sf_a.data_base & 16383u64) == 0u64
         let .Some(qkv_w) = sf_a.tensors.get_view("$l0.linear_attn.in_proj_qkv.weight") else { assert false; return }
-        assert qkv_w.shape[0u64] == 64u64 && qkv_w.shape[1u64] == 48u64 // 256 * 6 / 32 = 48
         let .Some(ina_w) = sf_a.tensors.get_view("$l0.linear_attn.in_proj_a.weight") else { assert false; return }
-        assert ina_w.shape[1u64] == 64u64 // kept Q8!
         let .Some(se_w) = sf_a.tensors.get_view("$l0.mlp.shared_expert.gate_proj.weight") else { assert false; return }
-        assert se_w.shape[1u64] == 64u64 // kept Q8 in Subset A!
+        assert qkv_w.shape[0u64] == 64u64 && qkv_w.shape[1u64] == 48u64 && ina_w.shape[1u64] == 64u64 && se_w.shape[1u64] == 64u64
 
-        let dst_i = td.join("dst_in.safetensors")?
-        let (cnt_i, _, _) = convert_q6_dense_shard(src_p, dst_i.clone(), "gdn-in")?
-        assert cnt_i == 1u64
-        let sf_i = st_open_sf(dst_i)?; defer qwen4_safetensors.close_safetensors(sf_i)
-        assert (sf_i.data_base & 16383u64) == 0u64
+        let (cnt_i, _, _) = convert_q6_dense_shard(src_p, dst_i, "gdn-in")?; assert cnt_i == 1u64
+        let sf_i = st_open_sf(dst_i)?; defer qwen4_safetensors.close_safetensors(sf_i); assert (sf_i.data_base & 16383u64) == 0u64
         let .Some(q_keep) = sf_i.tensors.get_view("$l3.self_attn.q_proj.weight") else { assert false; return }
-        assert q_keep.shape[1u64] == 64u64 // QSA kept Q8 in gdn-in!
         let .Some(se_keep) = sf_i.tensors.get_view("$l0.mlp.shared_expert.gate_proj.weight") else { assert false; return }
-        assert se_keep.shape[1u64] == 64u64 // SE kept Q8_g128!
+        assert q_keep.shape[1u64] == 64u64 && se_keep.shape[1u64] == 64u64
 
-        // Verify GPU Q6_g64 dot product on converted in_proj_qkv matches CPU dequantized Q8 reference closely (cos >= 0.9998).
         let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
         ctx.load_shader_dir("shaders", ["qlinear.metal"], [qwen4_model.qlinear_worker_kernel_names()])?
         let .Some(qkv_s) = sf_a.tensors.get_view("$l0.linear_attn.in_proj_qkv.scales") else { assert false; return }
         let .Some(qkv_b) = sf_a.tensors.get_view("$l0.linear_attn.in_proj_qkv.biases") else { assert false; return }
-        let wb = ctx.alloc_shared(qkv_w.byte_len)?; let sb = ctx.alloc_shared(qkv_s.byte_len)?; let bb = ctx.alloc_shared(qkv_b.byte_len)?
-        let xb = ctx.alloc_shared(256u64 * 2u64)?; let yb = ctx.alloc_shared(64u64 * 2u64)?
+        let (wb, sb, bb, xb, yb) = (ctx.alloc_shared(qkv_w.byte_len)?, ctx.alloc_shared(qkv_s.byte_len)?, ctx.alloc_shared(qkv_b.byte_len)?, ctx.alloc_shared(512u64)?, ctx.alloc_shared(128u64)?)
         defer { wb.free(); sb.free(); bb.free(); xb.free(); yb.free() }
         wb.write_u8_slice(0u64, sh_test_read_tensor(sf_a, "$l0.linear_attn.in_proj_qkv.weight").view_of())?
         sb.write_u8_slice(0u64, sh_test_read_tensor(sf_a, "$l0.linear_attn.in_proj_qkv.scales").view_of())?
         bb.write_u8_slice(0u64, sh_test_read_tensor(sf_a, "$l0.linear_attn.in_proj_qkv.biases").view_of())?
-        let xh = Vec.filled<u16>(256u64, qwen4_wire.f32_to_bf16_rne(1.0f32)); xb.write_u16_slice(0u64, xh.view_of())?
+        xb.write_u16_slice(0u64, Vec.filled<u16>(256u64, qwen4_wire.f32_to_bf16_rne(1.0f32)).view_of())?
         let ql = qwen4_model.QLinearWeights { w: wb.as_ref(), s: sb.as_ref(), b: bb.as_ref(), n: 64u32, k: 256u32, bits: 6u32, gs: 64u32 }
         let cmd = ctx.begin_batch()?; qwen4_model.encode_qlinear(mut cmd, ctx, ql, xb.as_ref(), yb.as_ref(), 1u32)?; let _ = cmd.commit_and_wait()?
         let got = Vec.filled<u16>(64u64, 0u16); yb.read_u16_slice(0u64, mut got)?
-        let s_orig = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(0.004f32))
-        let b_orig = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(-0.5f32))
+        let (s_orig, b_orig) = (qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(0.004f32)), qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(-0.5f32)))
         for r in 0u64..64u64 {
-            let acc = 0.0f32
-            for k in 0u64..256u64 { acc += (((r * 256u64 + k) * 37u64 + 13u64) & 0xFFu64).to_f32() * s_orig + b_orig }
-            let diff = qwen4_wire.bf16_to_f32(got[r]) - acc
-            assert (if diff < 0.0f32 { -diff } else { diff }) < 0.25f32
+            let acc = 0.0f32; for k in 0u64..256u64 { acc += (((r * 256u64 + k) * 37u64 + 13u64) & 0xFFu64).to_f32() * s_orig + b_orig }
+            assert std.f32.abs(qwen4_wire.bf16_to_f32(got[r]) - acc) < 0.25f32
         }
     }
 }

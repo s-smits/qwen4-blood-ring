@@ -17,13 +17,11 @@ kernel void qwen4_ane_layout(
     const uint base = ((t >> 8) * p.y + c) * 256 + (t & 255);
     if (p.z == 0) {
         const float v = t + l.y < p.x ? q4_bf16_to_f32(src[(t + l.y) * p.y + c + l.x]) : 0.0f;
-        tile[l.y][l.x] = as_type<ushort>(half(v));
+        tile[l.y][l.x] = as_type<ushort>(half(clamp(v, -65504.0f, 65504.0f)));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         dst[base + l.y * 256 + l.x] = tile[l.x][l.y];
     } else {
-        const float v = float(as_type<half>(src[base + l.y * 256 + l.x]));
-        const uint bits = as_type<uint>(v);
-        tile[l.y][l.x] = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+        tile[l.y][l.x] = as_type<ushort>(bfloat(float(as_type<half>(src[base + l.y * 256 + l.x]))));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t + l.y < p.x) dst[(t + l.y) * p.y + c + l.x] = tile[l.x][l.y];
     }
@@ -35,15 +33,18 @@ kernel void qwen4_ane_layout(
 
 static inline float epm_sigmoid(float x) {
     const float e = precise::exp(-fabs(x));
-    return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+    return (x >= 0.0f) ? precise::divide(1.0f, 1.0f + e) : precise::divide(e, 1.0f + e);
 }
 
 static inline float epm_silu(float x) { return x * epm_sigmoid(x); }
 
 static inline float epm_ple_gate_sig(float tot_dot, uint H) {
-    const float raw_gate = tot_dot / precise::sqrt(float(H));
+    const float dot_bf = float(bfloat(tot_dot));
+    const float inv_sq = float(bfloat(precise::sqrt(float(H))));
+    const float raw_gate = float(bfloat(precise::divide(dot_bf, inv_sq)));
     const float sgn = (raw_gate > 0.0f) ? 1.0f : ((raw_gate < 0.0f) ? -1.0f : 0.0f);
-    return epm_sigmoid(sgn * precise::sqrt(max(fabs(raw_gate), 1e-6f)));
+    const bfloat g_bf = bfloat(sgn * float(bfloat(precise::sqrt(max(fabs(raw_gate), float(bfloat(1e-6f)))))));
+    return float(q4_sigmoid_bf16(g_bf));
 }
 
 static inline float epm_rmsnorm_scale(bfloat w, uint ones_centered) {
@@ -256,11 +257,6 @@ struct alignas(16) EpmArgmaxParams {
 };
 static_assert(sizeof(EpmArgmaxParams) == 16u, "EpmArgmaxParams must be 16 bytes");
 
-struct alignas(16) EpmVocabGreedyParams {
-    uint32_t M, N, K, w_stride, g_stride, num_blocks, _pad0, _pad1;
-};
-static_assert(sizeof(EpmVocabGreedyParams) == 32u, "EpmVocabGreedyParams must be 32 bytes");
-
 // ============================================================================
 // 1. qwen4_embed_q8_g64_tile4
 // ============================================================================
@@ -392,6 +388,7 @@ static inline void epm_ple_gate_oct(
     uint H, uint n_octs, uint oc, float eps,
     uint idx, uint lane, uint sg, uint num_sg, uint tg_size
 ) {
+    #pragma clang fp contract(off)
     const float inv_h = 1.0f / float(H);
     const bool active = !SINGLE_SG || (idx < n_octs);
     float4 h0 = 0.0f, h1 = 0.0f, k0 = 0.0f, k1 = 0.0f;
@@ -415,10 +412,11 @@ static inline void epm_ple_gate_oct(
         float4 sq0, sq1, sk0, sk1;
         q4_uint4_to_f32x2(SINGLE_SG ? epm_ld_w8_safe(nqw4, idx) : nqw_raw, sq0, sq1);
         q4_uint4_to_f32x2(SINGLE_SG ? epm_ld_w8_safe(nkw4, idx) : nkw_raw, sk0, sk1);
-        dot_kq = epm_dot4(q4_round_bf16x4((k0 * inv_k) * epm_rmsnorm_scale_4(sk0, oc)),
-                          q4_round_bf16x4((h0 * inv_q) * epm_rmsnorm_scale_4(sq0, oc)))
-               + epm_dot4(q4_round_bf16x4((k1 * inv_k) * epm_rmsnorm_scale_4(sk1, oc)),
-                          q4_round_bf16x4((h1 * inv_q) * epm_rmsnorm_scale_4(sq1, oc)));
+        const float4 p0 = q4_round_bf16x4(q4_round_bf16x4((k0 * inv_k) * epm_rmsnorm_scale_4(sk0, oc))
+                                        * q4_round_bf16x4((h0 * inv_q) * epm_rmsnorm_scale_4(sq0, oc)));
+        const float4 p1 = q4_round_bf16x4(q4_round_bf16x4((k1 * inv_k) * epm_rmsnorm_scale_4(sk1, oc))
+                                        * q4_round_bf16x4((h1 * inv_q) * epm_rmsnorm_scale_4(sq1, oc)));
+        dot_kq = ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
     }
     const uint4 v_raw = (!SINGLE_SG) ? v8[idx] : uint4(0u);
     const float tot_dot = SINGLE_SG ? simd_sum(dot_kq) : epm_tg_sum(dot_kq, part_dot, lane, sg, num_sg, tg_size);
@@ -509,7 +507,7 @@ kernel void qwen4_ple_gate_and_gv(
     for (uint k = tid; k < H; k += tg_size) {
         const float q_bf = q4_round_bf16((float(hp[k])  * inv_q) * epm_rmsnorm_scale(nqw[k], p.ones_centered));
         const float k_bf = q4_round_bf16((float(krp[k]) * inv_k) * epm_rmsnorm_scale(nkw[k], p.ones_centered));
-        dot_kq = fma(k_bf, q_bf, dot_kq);
+        dot_kq += q4_round_bf16(k_bf * q_bf);
     }
     const float sig = epm_ple_gate_sig(epm_tg_sum(dot_kq, part_dot, lane, sg, num_sg, tg_size), H);
 
@@ -543,11 +541,11 @@ static inline void epm_ple_conv_store(
 ) {
     const bfloat conv_bf = bfloat(acc);
     if (mode == 0u) {
-        const float cf = q4_bf16_to_f32(as_type<ushort>(conv_bf));
-        const float ple_f = q4_round_bf16(float(gv[idx]) + q4_round_bf16(epm_silu(cf)));
-        h[idx] = bfloat(float(h[idx]) + ple_f);
+        const bfloat silu_bf = q4_silu_bf16(conv_bf);
+        const bfloat ple_bf = bfloat(float(gv[idx]) + float(silu_bf));
+        h[idx] = bfloat(float(h[idx]) + float(ple_bf));
     } else if (mode == 1u) {
-        h[idx] = bfloat(epm_silu(q4_bf16_to_f32(as_type<ushort>(conv_bf))));
+        h[idx] = q4_silu_bf16(conv_bf);
     } else {
         h[idx] = conv_bf;
     }
@@ -570,6 +568,8 @@ kernel void qwen4_ple_depthwise_conv1d(
     device bfloat*           sci3           [[buffer(13)]],
     uint3 gid                               [[thread_position_in_grid]]
 ) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
     const uint c = gid.x, t = gid.y, b = gid.z;
     const uint C = p.channels, L = p.seq_len, K = p.kernel_size, DIL = p.dilation, S = (K - 1u) * DIL;
     if (c >= C || t >= L || b >= p.batch) return;
@@ -835,39 +835,22 @@ kernel void qwen4_mtp_embed_and_norm(
 // 5b. qwen4_gather_last_rows (zero-blit 128-bit compute row gather, B <= 4)
 // ============================================================================
 
-struct EpmGatherRowsParams {
-    uint32_t batch;
-    uint32_t row_elems;
-    uint32_t src_idx[4];
-    uint32_t _pad0;
-    uint32_t _pad1;
-};
+struct EpmGatherRowsParams { uint32_t batch, row_elems, src_idx[4], _pad0, _pad1; };
+static_assert(sizeof(EpmGatherRowsParams) == 32u, "EpmGatherRowsParams must be 32 bytes");
 
 kernel void qwen4_gather_last_rows(
-    const device ushort* src [[buffer(0)]],
-    device ushort*       dst [[buffer(1)]],
-    constant EpmGatherRowsParams& p [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]]
+    const device ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]],
+    constant EpmGatherRowsParams& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]
 ) {
     const uint b = gid.y;
     if (b >= p.batch || b >= 4u) return;
-    const size_t cols = size_t(p.row_elems);
-    const size_t src_base = size_t(p.src_idx[b]) * cols;
-    const size_t dst_base = size_t(b) * cols;
+    const size_t cols = size_t(p.row_elems), sb = size_t(p.src_idx[b]) * cols, db = size_t(b) * cols;
     if ((p.row_elems & 7u) == 0u) {
-        const uint q = gid.x;
-        if (q >= (p.row_elems >> 3u)) return;
-        reinterpret_cast<device uint4*>(dst + dst_base)[q] =
-            reinterpret_cast<const device uint4*>(src + src_base)[q];
+        if (gid.x < (p.row_elems >> 3u)) reinterpret_cast<device uint4*>(dst + db)[gid.x] = reinterpret_cast<const device uint4*>(src + sb)[gid.x];
     } else if ((p.row_elems & 3u) == 0u) {
-        const uint q = gid.x;
-        if (q >= (p.row_elems >> 2u)) return;
-        reinterpret_cast<device ushort4*>(dst + dst_base)[q] =
-            reinterpret_cast<const device ushort4*>(src + src_base)[q];
-    } else {
-        const uint c = gid.x;
-        if (c >= p.row_elems) return;
-        dst[dst_base + c] = src[src_base + c];
+        if (gid.x < (p.row_elems >> 2u)) reinterpret_cast<device ushort4*>(dst + db)[gid.x] = reinterpret_cast<const device ushort4*>(src + sb)[gid.x];
+    } else if (gid.x < p.row_elems) {
+        dst[db + gid.x] = src[sb + gid.x];
     }
 }
 
@@ -876,63 +859,46 @@ kernel void qwen4_gather_last_rows(
 // ============================================================================
 
 kernel void qwen4_argmax_bf16_248k_stage1(
-    const device bfloat*    logits       [[buffer(0)]],
-    device float*           partial_vals [[buffer(1)]],
-    device int32_t*         partial_idxs [[buffer(2)]],
-    constant EpmArgmaxParams& p          [[buffer(3)]],
+    const device bfloat* logits [[buffer(0)]], device float* partial_vals [[buffer(1)]],
+    device int32_t* partial_idxs [[buffer(2)]], constant EpmArgmaxParams& p [[buffer(3)]],
     uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint blk = tg_pos.x, b = tg_pos.y;
     if (b >= p.batch || blk >= p.num_blocks) return;
-
     const uint V = p.vocab_size, tg_size = tg_dim.x;
     const device bfloat* row = logits + size_t(b) * size_t(V);
     const size_t out_off = size_t(b) * size_t(p.num_blocks) + size_t(blk);
-    threadgroup uint tg_o[32];
-    threadgroup int  tg_i[32];
+    threadgroup uint tg_o[32]; threadgroup int tg_i[32];
 
-    // Branchless 27-bit packed simd_max fast path (covers V=248320, num_blocks=128/256, TG=256).
-    if ((V & 7u) == 0u && tg_size <= 256u) {
-        const uint n_octs = V >> 3u;
-        if (n_octs <= p.num_blocks * tg_size) {
-            const uint q_blk = blk * tg_size;
-            if (q_blk >= n_octs) {
-                if (tid == 0u) { partial_vals[out_off] = epm_neg_inf(); partial_idxs[out_off] = -1; }
-                return;
-            }
-            const uint q = q_blk + tid;
-            uint best_key = 0u;
-            if (q < n_octs) {
-                const uint4 raw = reinterpret_cast<const device uint4*>(row)[q];
-                const ushort4 o0 = epm_bf16_ord4(as_type<ushort4>(raw.xy));
-                const ushort4 o1 = epm_bf16_ord4(as_type<ushort4>(raw.zw));
-                const uint inv = 2047u - (tid << 3u);
-                const uint4 k0 = (uint4(o0) << 11u) | uint4(inv, inv - 1u, inv - 2u, inv - 3u);
-                const uint4 k1 = (uint4(o1) << 11u) | uint4(inv - 4u, inv - 5u, inv - 6u, inv - 7u);
-                const uint4 km = max(k0, k1);
-                best_key = max(max(km.x, km.y), max(km.z, km.w));
-            }
-            best_key = simd_max(best_key);
-            if (num_sg > 1u) {
-                if (lane == 0u) tg_o[sg] = best_key;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg != 0u) return;
-                best_key = simd_max((lane < num_sg) ? tg_o[lane] : 0u);
-            }
-            if (lane == 0u) {
-                const uint ord = best_key >> 11u;
-                const int best_i = (ord >= 0x80u) ? int((q_blk << 3u) + (2047u - (best_key & 2047u))) : -1;
-                partial_vals[out_off] = (best_i >= 0) ? epm_ord_to_f32(ord, row, best_i) : epm_neg_inf();
-                partial_idxs[out_off] = best_i;
-            }
-            return;
+    if ((V & 7u) == 0u && tg_size <= 256u && (V >> 3u) <= p.num_blocks * tg_size) {
+        const uint n_octs = V >> 3u, q_blk = blk * tg_size, q = q_blk + tid;
+        if (q_blk >= n_octs) { if (tid == 0u) { partial_vals[out_off] = epm_neg_inf(); partial_idxs[out_off] = -1; } return; }
+        uint best_key = 0u;
+        if (q < n_octs) {
+            const uint4 raw = reinterpret_cast<const device uint4*>(row)[q];
+            const uint inv = 2047u - (tid << 3u);
+            const uint4 k0 = (uint4(epm_bf16_ord4(as_type<ushort4>(raw.xy))) << 11u) | uint4(inv, inv - 1u, inv - 2u, inv - 3u);
+            const uint4 k1 = (uint4(epm_bf16_ord4(as_type<ushort4>(raw.zw))) << 11u) | uint4(inv - 4u, inv - 5u, inv - 6u, inv - 7u);
+            const uint4 km = max(k0, k1); best_key = max(max(km.x, km.y), max(km.z, km.w));
         }
+        best_key = simd_max(best_key);
+        if (num_sg > 1u) {
+            if (lane == 0u) tg_o[sg] = best_key;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg != 0u) return;
+            best_key = simd_max((lane < num_sg) ? tg_o[lane] : 0u);
+        }
+        if (lane == 0u) {
+            const uint ord = best_key >> 11u;
+            const int bi = (ord >= 0x80u) ? int((q_blk << 3u) + (2047u - (best_key & 2047u))) : -1;
+            partial_vals[out_off] = (bi >= 0) ? epm_ord_to_f32(ord, row, bi) : epm_neg_inf();
+            partial_idxs[out_off] = bi;
+        }
+        return;
     }
-
-    uint best_ord = 0u;
-    int  best_i   = -1;
+    uint best_ord = 0u; int best_i = -1;
     epm_scan_ord_range(row, V, blk * tg_size + tid, p.num_blocks * tg_size, best_ord, best_i);
     if (epm_tg_argmax_t(best_ord, best_i, 0u, tg_o, tg_i, lane, sg, num_sg)) {
         partial_vals[out_off] = (best_i >= 0) ? epm_ord_to_f32(best_ord, row, best_i) : epm_neg_inf();
@@ -941,397 +907,488 @@ kernel void qwen4_argmax_bf16_248k_stage1(
 }
 
 kernel void qwen4_argmax_bf16_248k_stage2(
-    const device float*     partial_vals [[buffer(0)]],
-    const device int32_t*   partial_idxs [[buffer(1)]],
-    device int32_t*         out_idxs     [[buffer(2)]],
-    device float*           out_vals     [[buffer(3)]],
-    constant EpmArgmaxParams& p          [[buffer(4)]],
+    const device float* partial_vals [[buffer(0)]], const device int32_t* partial_idxs [[buffer(1)]],
+    device int32_t* out_idxs [[buffer(2)]], device float* out_vals [[buffer(3)]], constant EpmArgmaxParams& p [[buffer(4)]],
     uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint b = tg_pos.y;
     if (b >= p.batch) return;
-
     const size_t base = size_t(b) * size_t(p.num_blocks);
-    float best_v = epm_neg_inf();
-    int   best_i = -1;
+    float best_v = epm_neg_inf(); int best_i = -1;
     for (uint i = tid; i < p.num_blocks; i += tg_dim.x) {
-        const float pv = partial_vals[base + i];
-        const int   pi = partial_idxs[base + i];
+        const float pv = partial_vals[base + i]; const int pi = partial_idxs[base + i];
         if (epm_better(pv, pi, best_v, best_i)) { best_v = pv; best_i = pi; }
     }
-
-    threadgroup float tg_v[32];
-    threadgroup int   tg_i[32];
-    const uint active_sg = min(num_sg, (p.num_blocks + 31u) >> 5u);
-    if (epm_tg_argmax_t(best_v, best_i, epm_neg_inf(), tg_v, tg_i, lane, sg, active_sg)) {
+    threadgroup float tg_v[32]; threadgroup int tg_i[32];
+    if (epm_tg_argmax_t(best_v, best_i, epm_neg_inf(), tg_v, tg_i, lane, sg, min(num_sg, (p.num_blocks + 31u) >> 5u))) {
         out_idxs[b] = (best_i >= 0) ? best_i : 0;
         if (p.write_vals != 0u) out_vals[b] = (best_i >= 0) ? best_v : epm_qnan();
     }
 }
 
 kernel void qwen4_argmax_bf16_248k(
-    const device bfloat*    logits   [[buffer(0)]],
-    device int32_t*         out_idxs [[buffer(1)]],
-    device float*           out_vals [[buffer(2)]],
-    constant EpmArgmaxParams& p      [[buffer(3)]],
+    const device bfloat* logits [[buffer(0)]], device int32_t* out_idxs [[buffer(1)]],
+    device float* out_vals [[buffer(2)]], constant EpmArgmaxParams& p [[buffer(3)]],
     uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
 ) {
     const uint b = tg_pos.y;
     if (b >= p.batch) return;
-
     const uint V = p.vocab_size, tg_size = tg_dim.x;
     const device bfloat* row = logits + size_t(b) * size_t(V);
-    uint best_ord = 0u;
-    int  best_i   = -1;
-
+    uint best_ord = 0u; int best_i = -1;
     if ((V & 7u) == 0u) {
-        const uint n_octs = V >> 3u;
-        const device uint4* row8 = reinterpret_cast<const device uint4*>(row);
-        if (n_octs <= 32u && tg_size >= 32u) {
-            if (sg != 0u) return;
-            if (lane < n_octs) epm_update_oct(row8[lane], int(lane << 3u), best_ord, best_i);
-            epm_simd_argmax_t(best_ord, best_i);
-            if (lane == 0u) epm_store_argmax_final(out_idxs, out_vals, b, best_i, best_ord, row, p.write_vals);
-            return;
-        }
-        uint q = tid;
-        for (; q + tg_size * 3u < n_octs; q += tg_size * 4u) {
-            ushort4 oa[4], ob[4];
-            ushort4 m = ushort4(0u);
-            #pragma unroll
-            for (uint u = 0u; u < 4u; ++u) {
-                const uint4 raw = row8[q + u * tg_size];
-                oa[u] = epm_bf16_ord4(as_type<ushort4>(raw.xy));
-                ob[u] = epm_bf16_ord4(as_type<ushort4>(raw.zw));
-                m = max(m, max(oa[u], ob[u]));
-            }
-            if (uint(max(max(m.x, m.y), max(m.z, m.w))) > best_ord) {
-                #pragma unroll
-                for (uint u = 0u; u < 4u; ++u) {
-                    const int base = int((q + u * tg_size) << 3u);
-                    epm_update_quad_ord(oa[u], base + 0, best_ord, best_i);
-                    epm_update_quad_ord(ob[u], base + 4, best_ord, best_i);
-                }
-            }
-        }
-        for (; q < n_octs; q += tg_size) epm_update_oct(row8[q], int(q << 3u), best_ord, best_i);
-    } else {
-        epm_scan_ord_range(row, V, tid, tg_size, best_ord, best_i);
-    }
-
-    threadgroup uint tg_o[32];
-    threadgroup int  tg_i[32];
-    if (epm_tg_argmax_t(best_ord, best_i, 0u, tg_o, tg_i, lane, sg, num_sg)) {
+        const uint n_octs = V >> 3u; const device uint4* row8 = reinterpret_cast<const device uint4*>(row);
+        for (uint q = tid; q < n_octs; q += tg_size) epm_update_oct(row8[q], int(q << 3u), best_ord, best_i);
+    } else epm_scan_ord_range(row, V, tid, tg_size, best_ord, best_i);
+    threadgroup uint tg_o[32]; threadgroup int tg_i[32];
+    if (epm_tg_argmax_t(best_ord, best_i, 0u, tg_o, tg_i, lane, sg, num_sg))
         epm_store_argmax_final(out_idxs, out_vals, b, best_i, best_ord, row, p.write_vals);
-    }
 }
 
 // ============================================================================
-// 7. Full-Vocabulary Fused Greedy + Exact Online-Softmax Prob (Q6_g64 & MSB-4, M = 1..4)
+// 7. Split Contiguous+Dynamic Shortlist & Full-Vocab Greedy Top-2 + Online-Softmax
+//    + Fused Top-8 Exact FP32 Q6 Rescore (`qwen4_shortlist_top2_*`, M = 1..4)
+//    - Scans contiguous [0..static_len) with zero indirection + scattered dyn_ids[0..dyn_len).
+//    - Strided over blocks (num_blocks <= 2048) -> handles both 32k shortlists and full 248k
+//      vocab in <= 163 KiB scratch with 15x less Stage-2 reduction traffic.
+//    - PACKED_V2 inline half2(4*s, 1.5*s + b) (flags bit 0) avoids separate scale/bias reads.
 // ============================================================================
 
-static inline void epm_online_softmax_add(
-    float v, int idx, thread float& best_v, thread int& best_i, thread float& sum_exp
+struct alignas(16) EpmShortlistTop2Params {
+    uint32_t M, N, K, w_stride;
+    uint32_t g_stride, static_len, dyn_len, num_blocks;
+    uint32_t flags, q6_w_stride, _pad0, _pad1;
+};
+static_assert(sizeof(EpmShortlistTop2Params) == 48u, "EpmShortlistTop2Params must be 48 bytes");
+
+static inline float epm_hsum4(float4 v) { return (v.x + v.y) + (v.z + v.w); }
+static inline bool  epm_is_finite(float v) { return (as_type<uint>(v) & 0x7FFFFFFFu) < 0x7F800000u; }
+
+static inline float epm_dot_q16(float4 x0, float4 x1, float4 x2, float4 x3, half4 w0, half4 w1, half4 w2, half4 w3) {
+    return dot(x0, float4(w0)) + dot(x1, float4(w1)) + dot(x2, float4(w2)) + dot(x3, float4(w3));
+}
+
+// Exact FP32 Q6 single-row dot product (1 simdgroup = 32 lanes, any K % 64 == 0).
+static inline float epm_head_q6_row_val(
+    const device bfloat* xr, const device uint32_t* w, const device bfloat* scales, const device bfloat* biases,
+    uint row, ulong Kw, ulong Kg, uint K, uint lane
 ) {
-    if (epm_isnan(v)) return;
-    if (best_i < 0) {
-        best_v = v;
-        best_i = idx;
-        sum_exp = 1.0f;
-    } else if (v > best_v) {
-        const float scale = (best_v > -1e30f) ? fast::exp(best_v - v) : 0.0f;
-        sum_exp = fma(sum_exp, scale, 1.0f);
-        best_v = v;
-        best_i = idx;
+    const device uint32_t* w_base = w + ulong(row) * Kw + ulong(lane) * 3ul;
+    const device bfloat* s_p = scales + ulong(row) * Kg, *b_p = biases + ulong(row) * Kg;
+    const uint lk = lane << 4u;
+    float acc = 0.0f;
+    for (uint k = 0u; k < K; k += 512u) {
+        if (k + lk >= K) break;
+        const uint g = (k + lk) >> 6u; const ulong kw = ulong(k >> 4u) * 3ul;
+        half4 w0, w1, w2, w3; float4 x0, x1, x2, x3;
+        q4_q6_unpack16_h4(w_base[kw], w_base[kw + 1ul], w_base[kw + 2ul], w0, w1, w2, w3);
+        q4_ld_bf16x8(xr + k + lk, x0, x1); q4_ld_bf16x8(xr + k + lk + 8u, x2, x3);
+        acc = fma(float(s_p[g]), epm_dot_q16(x0, x1, x2, x3, w0, w1, w2, w3), fma(float(b_p[g]), epm_hsum4((x0 + x1) + (x2 + x3)), acc));
+    }
+    return float(bfloat(simd_sum(acc)));
+}
+
+static inline void epm_top2_merge(
+    float av1, int ai1, float av2, int ai2, float asx,
+    thread float& v1, thread int& i1, thread float& v2, thread int& i2, thread float& sexp
+) {
+    if (ai1 < 0 || epm_isnan(av1)) return;
+    if (i1 < 0) { v1 = av1; i1 = ai1; v2 = av2; i2 = ai2; sexp = asx; return; }
+    if (av1 > v1) {
+        const float d = (epm_is_finite(av1) && epm_is_finite(v1)) ? (v1 - av1) : -100.0f;
+        sexp = (d > -80.0f ? sexp * fast::exp(d) : 0.0f) + asx;
+        const float ov1 = v1; const int oi1 = i1; v1 = av1; i1 = ai1;
+        if (ai2 != i1 && epm_better(av2, ai2, ov1, oi1)) { v2 = av2; i2 = ai2; }
+        else if (oi1 != i1) { v2 = ov1; i2 = oi1; }
     } else {
-        const float term = (v == best_v) ? 1.0f : ((v > -1e30f) ? fast::exp(v - best_v) : 0.0f);
-        sum_exp += term;
-        if (v == best_v && idx < best_i) best_i = idx;
-    }
-}
-
-static inline void epm_online_softmax_merge(
-    float pv, int pi, float ps, thread float& best_v, thread int& best_i, thread float& sum_exp
-) {
-    if (pi < 0 || epm_isnan(pv)) return;
-    if (best_i < 0) {
-        best_v = pv;
-        best_i = pi;
-        sum_exp = ps;
-    } else if (pv > best_v) {
-        const float scale = (best_v > -1e30f) ? fast::exp(best_v - pv) : 0.0f;
-        sum_exp = fma(sum_exp, scale, ps);
-        best_v = pv;
-        best_i = pi;
-    } else {
-        const float scale = (pv == best_v) ? 1.0f : ((pv > -1e30f) ? fast::exp(pv - best_v) : 0.0f);
-        sum_exp = fma(ps, scale, sum_exp);
-        if (pv == best_v && pi < best_i) best_i = pi;
-    }
-}
-
-// Stage-2 online-softmax reduction: emits exact argmax token ID (`out_idxs[b]`) and, when
-// `p.write_vals != 0`, exact full-vocabulary softmax probability `P(top1) = 1 / sum(exp(z - z_max))`.
-kernel void qwen4_argmax_prob_stage2(
-    const device float*     partial_vals [[buffer(0)]],
-    const device int32_t*   partial_idxs [[buffer(1)]],
-    const device float*     partial_sums [[buffer(2)]],
-    device int32_t*         out_idxs     [[buffer(3)]],
-    device float*           out_probs    [[buffer(4)]],
-    constant EpmArgmaxParams& p          [[buffer(5)]],
-    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint num_sg [[simdgroups_per_threadgroup]], uint2 tg_dim [[threads_per_threadgroup]]
-) {
-    const uint b = tg_pos.y;
-    if (b >= p.batch) return;
-
-    const size_t base = size_t(b) * size_t(p.num_blocks);
-    float best_v = epm_neg_inf();
-    int   best_i = -1;
-    float sum_exp = 0.0f;
-    for (uint i = tid; i < p.num_blocks; i += tg_dim.x) {
-        epm_online_softmax_merge(partial_vals[base + i], partial_idxs[base + i], partial_sums[base + i], best_v, best_i, sum_exp);
-    }
-
-    const float sg_max = simd_max(best_v);
-    const float lane_s = (best_i >= 0) ? (sum_exp * ((best_v == sg_max) ? 1.0f : ((best_v > -1e30f) ? fast::exp(best_v - sg_max) : 0.0f))) : 0.0f;
-    const float sg_sum = simd_sum(lane_s);
-    epm_simd_argmax_t(best_v, best_i);
-
-    threadgroup float tg_v[32];
-    threadgroup int   tg_i[32];
-    threadgroup float tg_s[32];
-    const uint active_sg = min(num_sg, (p.num_blocks + 31u) >> 5u);
-    if (active_sg > 1u) {
-        if (lane == 0u) {
-            tg_v[sg] = best_v;
-            tg_i[sg] = best_i;
-            tg_s[sg] = sg_sum;
+        const float d = (av1 == v1) ? 0.0f : ((epm_is_finite(av1) && epm_is_finite(v1)) ? (av1 - v1) : -100.0f);
+        sexp += (d > -80.0f ? asx * fast::exp(d) : 0.0f);
+        if (av1 == v1 && ai1 < i1) {
+            const float ov1 = v1; const int oi1 = i1; i1 = ai1;
+            if (ai2 != i1 && epm_better(av2, ai2, ov1, oi1)) { v2 = av2; i2 = ai2; }
+            else { v2 = ov1; i2 = oi1; }
+        } else {
+            if (ai1 != i1 && epm_better(av1, ai1, v2, i2)) { v2 = av1; i2 = ai1; }
+            if (ai2 != i1 && epm_better(av2, ai2, v2, i2)) { v2 = av2; i2 = ai2; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return;
-        best_v  = (lane < active_sg) ? tg_v[lane] : epm_neg_inf();
-        best_i  = (lane < active_sg) ? tg_i[lane] : -1;
-        sum_exp = (lane < active_sg) ? tg_s[lane] : 0.0f;
-        const float fin_max = simd_max(best_v);
-        const float fin_s   = (best_i >= 0) ? (sum_exp * ((best_v == fin_max) ? 1.0f : ((best_v > -1e30f) ? fast::exp(best_v - fin_max) : 0.0f))) : 0.0f;
-        const float fin_sum = simd_sum(fin_s);
-        epm_simd_argmax_t(best_v, best_i);
-        if (lane == 0u) {
-            out_idxs[b] = (best_i >= 0) ? best_i : 0;
-            if (p.write_vals != 0u) out_probs[b] = (best_i >= 0 && fin_sum > 0.0f) ? (1.0f / fin_sum) : 0.0f;
-        }
-    } else if (sg == 0u && lane == 0u) {
-        out_idxs[b] = (best_i >= 0) ? best_i : 0;
-        if (p.write_vals != 0u) out_probs[b] = (best_i >= 0 && sg_sum > 0.0f) ? (1.0f / sg_sum) : 0.0f;
     }
 }
 
-// Scans the complete contiguous vocabulary [0..N) with Q6_g64 (BITS=6) or MSB-4 Q4_g64 midpoint
-// (BITS=4: 4*s, b+1.5*s) and emits per-block (max_val, argmax_idx, sum_exp) for qwen4_argmax_prob_stage2.
-// All M=1..4 use NSG=4 (TG=(32,4,1), 128 threads/TG) with 64-bit uint2 loads (16 w/lane):
-//   - MSB-4 (BITS=4): 1 pair/SG (8 rows/TG, zero register spill on Apple7).
-//   - Q6    (BITS=6): 2 pairs/SG (16 rows/TG, half grid & stage2 partials).
+static inline void epm_top2_add(
+    float v, int idx, thread float& v1, thread int& i1, thread float& v2, thread int& i2, thread float& sexp
+) {
+    epm_top2_merge(v, idx, epm_neg_inf(), -1, 1.0f, v1, i1, v2, i2, sexp);
+}
+
+static inline void epm_write_top2_out(
+    device int32_t* out_i1, device float* out_p1, device int32_t* out_i2, device float* out_p2,
+    uint b, int fi1, int fi2, float fv1, float fv2, float z, bool write_probs
+) {
+    out_i1[b] = (fi1 >= 0) ? fi1 : 0;
+    if (write_probs) {
+        out_p1[b] = (fi1 >= 0 && z > 0.0f) ? (1.0f / z) : 0.0f;
+        out_i2[b] = (fi2 >= 0) ? fi2 : out_i1[b];
+        float p2 = 0.0f;
+        if (fi2 >= 0 && fi1 >= 0 && z > 0.0f) {
+            if (epm_is_finite(fv1)) { const float d2 = fv2 - fv1; if (epm_is_finite(fv2) && d2 > -80.0f) p2 = fast::exp(d2) / z; }
+            else if (fv2 == fv1) p2 = 1.0f / z;
+        }
+        out_p2[b] = p2;
+    }
+}
+
+static inline uint epm_shortlist_resolve(
+    uint idx, uint static_len, uint N, const device uint32_t* dyn_ids, thread bool& ok, uint fallback
+) {
+    const uint raw = (idx < static_len) ? idx : dyn_ids[idx - static_len];
+    ok = (raw < N);
+    return ok ? raw : fallback;
+}
+
+static inline void epm_shortlist_store_part(
+    device float* part_v1, device int32_t* part_i1, device float* part_v2, device int32_t* part_i2, device float* part_sum,
+    uint idx, float v1, int i1, float v2, int i2, float sx
+) {
+    part_v1[idx] = (i1 >= 0) ? v1 : epm_neg_inf(); part_i1[idx] = i1;
+    part_v2[idx] = (i2 >= 0) ? v2 : epm_neg_inf(); part_i2[idx] = i2;
+    part_sum[idx] = sx;
+}
+
 template <uint BITS, uint M>
-kernel void qwen4_vocab_greedy_prob(
-    const device bfloat*   x            [[buffer(0)]],
-    const device uint32_t* w            [[buffer(1)]],
-    const device bfloat*   scales       [[buffer(2)]],
-    const device bfloat*   biases       [[buffer(3)]],
-    device float*          partial_vals [[buffer(4)]],
-    device int32_t*        partial_idxs [[buffer(5)]],
-    device float*          partial_sums [[buffer(6)]],
-    constant EpmVocabGreedyParams& p    [[buffer(7)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint sg     [[simdgroup_index_in_threadgroup]],
-    uint lane   [[thread_index_in_simdgroup]]
+kernel void qwen4_shortlist_top2_prob(
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device uint32_t* dyn_ids [[buffer(4)]], device float* part_v1 [[buffer(5)]],
+    device int32_t* part_i1 [[buffer(6)]], device float* part_v2 [[buffer(7)]],
+    device int32_t* part_i2 [[buffer(8)]], device float* part_sum [[buffer(9)]],
+    constant EpmShortlistTop2Params& p [[buffer(10)]],
+    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     if (group.x >= p.num_blocks) return;
-
-    constexpr uint NSG   = 4u;
-    constexpr uint PAIRS = (BITS == 6u) ? 2u : 1u;
-    constexpr uint RPS   = PAIRS * 2u;
+    constexpr uint NSG = 4u, PAIRS = (BITS == 6u) ? 2u : 1u, RPS = PAIRS * 2u, BLK_R = NSG * RPS;
     constexpr ulong WORDS = (BITS == 4u) ? 2ul : 3ul;
-    threadgroup float vs[M][NSG];
-    threadgroup int   is[M][NSG];
-    threadgroup float ss[M][NSG];
+    const bool inline_sb = (BITS == 4u) && ((p.flags & 1u) != 0u);
+    const uint tot_len = p.static_len + p.dyn_len, lk = lane << 4u;
+    const ulong Kw = ulong(p.w_stride), Kg = ulong(p.g_stride);
 
-    const uint first = group.x * (NSG * RPS) + sg * RPS;
-    const ulong Kw   = ulong(p.w_stride);
-    const ulong Kg   = ulong(p.g_stride);
+    threadgroup float vs1[M][NSG], vs2[M][NSG], ss[M][NSG];
+    threadgroup int   is1[M][NSG], is2[M][NSG];
+    if (lane == 0u) for (uint r = 0u; r < M; ++r) { vs1[r][sg] = epm_neg_inf(); is1[r][sg] = -1; vs2[r][sg] = epm_neg_inf(); is2[r][sg] = -1; ss[r][sg] = 0.0f; }
 
-    float best[M];
-    int   id[M];
-    float sexp[M];
-    if (PAIRS > 1u) {
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) { best[r] = 0.0f; id[r] = -1; sexp[r] = 0.0f; }
-    }
+    for (uint blk_base = group.x * BLK_R; blk_base < tot_len; blk_base += p.num_blocks * BLK_R) {
+        for (uint pi = 0u; pi < PAIRS; ++pi) {
+            const uint idx_a = blk_base + sg * RPS + pi * 2u;
+            if (idx_a >= tot_len) break;
+            bool ok_a, ok_c = false;
+            const uint row_a = epm_shortlist_resolve(idx_a, p.static_len, p.N, dyn_ids, ok_a, 0u);
+            const uint row_c = (idx_a + 1u < tot_len) ? epm_shortlist_resolve(idx_a + 1u, p.static_len, p.N, dyn_ids, ok_c, row_a) : row_a;
+            const device uint32_t* wa_row = w + ulong(row_a) * Kw, *wc_row = w + ulong(row_c) * Kw;
+            const device bfloat* sa_p = scales + ulong(row_a) * Kg, *ba_p = biases + ulong(row_a) * Kg, *sc_p = scales + ulong(row_c) * Kg, *bc_p = biases + ulong(row_c) * Kg;
+            const device uint32_t* wa_base = wa_row + ulong(lane) * WORDS, *wc_base = wc_row + ulong(lane) * WORDS;
 
-    for (uint pi = 0u; pi < PAIRS; ++pi) {
-        const uint row_a = first + pi * 2u;
-        if (row_a >= p.N) {
-            if (PAIRS == 1u && lane == 0u) {
+            float a[M] = {}, c[M] = {};
+            for (uint k = 0u; k < p.K; k += 512u) {
+                if (k + lk >= p.K) break;
+                const uint g = (k + lk) >> 6u; const ulong kw = ulong(k >> 4u) * WORDS;
+                uint2 pwa4, pwc4; uint qa0, qa1, qa2, qc0, qc1, qc2;
+                if (BITS == 4u) { pwa4 = *reinterpret_cast<const device uint2*>(wa_base + kw); pwc4 = *reinterpret_cast<const device uint2*>(wc_base + kw); }
+                else { qa0 = wa_base[kw]; qa1 = wa_base[kw + 1ul]; qa2 = wa_base[kw + 2ul]; qc0 = wc_base[kw]; qc1 = wc_base[kw + 1ul]; qc2 = wc_base[kw + 2ul]; }
+                float sa, ba, sc, bc;
+                if (inline_sb) {
+                    const half2 sba = reinterpret_cast<const device half2*>(wa_row + ulong(p.K >> 3u))[g];
+                    const half2 sbc = reinterpret_cast<const device half2*>(wc_row + ulong(p.K >> 3u))[g];
+                    sa = float(sba.x); ba = float(sba.y); sc = float(sbc.x); bc = float(sbc.y);
+                } else {
+                    const float sa_r = float(sa_p[g]), ba_r = float(ba_p[g]), sc_r = float(sc_p[g]), bc_r = float(bc_p[g]);
+                    sa = (BITS == 4u) ? (4.0f * sa_r) : sa_r; ba = (BITS == 4u) ? fma(1.5f, sa_r, ba_r) : ba_r;
+                    sc = (BITS == 4u) ? (4.0f * sc_r) : sc_r; bc = (BITS == 4u) ? fma(1.5f, sc_r, bc_r) : bc_r;
+                }
+                half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
+                if (BITS == 4u) { q4_q4_unpack16_swar(pwa4, wa0, wa1, wa2, wa3); q4_q4_unpack16_swar(pwc4, wc0, wc1, wc2, wc3); }
+                else            { q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3); q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3); }
+                const device bfloat* xk = x + k + lk;
                 #pragma unroll
-                for (uint r = 0u; r < M; ++r) { vs[r][sg] = 0.0f; is[r][sg] = -1; ss[r][sg] = 0.0f; }
+                for (uint r = 0u; r < M; ++r) {
+                    float4 x0, x1, x2, x3; const device bfloat* xr = xk + ulong(r) * ulong(p.K);
+                    q4_ld_bf16x8(xr, x0, x1); q4_ld_bf16x8(xr + 8u, x2, x3);
+                    const float sx = epm_hsum4((x0 + x1) + (x2 + x3));
+                    a[r] = fma(sa, epm_dot_q16(x0, x1, x2, x3, wa0, wa1, wa2, wa3), fma(ba, sx, a[r]));
+                    c[r] = fma(sc, epm_dot_q16(x0, x1, x2, x3, wc0, wc1, wc2, wc3), fma(bc, sx, c[r]));
+                }
             }
-            break;
-        }
-        const bool valid_c = (row_a + 1u) < p.N;
-        const uint row_c   = valid_c ? (row_a + 1u) : row_a;
-
-        const device bfloat* sa_p = scales + ulong(row_a) * Kg;
-        const device bfloat* ba_p = biases + ulong(row_a) * Kg;
-        const device bfloat* sc_p = scales + ulong(row_c) * Kg;
-        const device bfloat* bc_p = biases + ulong(row_c) * Kg;
-
-        float a[M] = {}, c[M] = {};
-        const uint lk = lane << 4u;
-        const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * WORDS;
-        const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * WORDS;
-        for (uint k = 0u; k < p.K; k += 512u) {
-            if (k + lk >= p.K) break;
-            const uint g   = (k + lk) >> 6u;
-            const ulong kw = ulong(k >> 4u) * WORDS;
-            // Issue both weight rows + affine metadata loads together before SWAR unpack (2x MLP).
-            uint2 pwa4, pwc4;
-            uint qa0, qa1, qa2, qc0, qc1, qc2;
-            if (BITS == 4u) {
-                pwa4 = *reinterpret_cast<const device uint2*>(wa_base + kw);
-                pwc4 = *reinterpret_cast<const device uint2*>(wc_base + kw);
-            } else {
-                qa0 = wa_base[kw]; qa1 = wa_base[kw + 1ul]; qa2 = wa_base[kw + 2ul];
-                qc0 = wc_base[kw]; qc1 = wc_base[kw + 1ul]; qc2 = wc_base[kw + 2ul];
-            }
-            const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
-            const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
-            const float sa = (BITS == 4u) ? (4.0f * sa_raw) : sa_raw;
-            const float ba = (BITS == 4u) ? fma(1.5f, sa_raw, ba_raw) : ba_raw;
-            const float sc = (BITS == 4u) ? (4.0f * sc_raw) : sc_raw;
-            const float bc = (BITS == 4u) ? fma(1.5f, sc_raw, bc_raw) : bc_raw;
-            half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-            if (BITS == 4u) {
-                q4_q4_unpack16_swar(pwa4, wa0, wa1, wa2, wa3);
-                q4_q4_unpack16_swar(pwc4, wc0, wc1, wc2, wc3);
-            } else {
-                q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3);
-                q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3);
-            }
-
-            const device bfloat* xk = x + k + lk;
             #pragma unroll
             for (uint r = 0u; r < M; ++r) {
-                float4 x0, x1, x2, x3;
-                const device bfloat* xr = xk + ulong(r) * ulong(p.K);
-                q4_ld_bf16x8(xr,      x0, x1);
-                q4_ld_bf16x8(xr + 8u, x2, x3);
-                const float4 xs = (x0 + x1) + (x2 + x3);
-                const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
-                const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
-                const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
-                a[r] = fma(sa, da, fma(ba, sx, a[r]));
-                c[r] = fma(sc, dc, fma(bc, sx, c[r]));
-            }
-        }
-
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) {
-            const float av = float(bfloat(simd_sum(a[r])));
-            const float cv = float(bfloat(simd_sum(c[r])));
-            if (lane == 0u) {
-                if (PAIRS == 1u) {
-                    float bv = 0.0f;
-                    int   bi = -1;
-                    float bs = 0.0f;
-                    epm_online_softmax_add(av, int(row_a), bv, bi, bs);
-                    if (valid_c) epm_online_softmax_add(cv, int(row_c), bv, bi, bs);
-                    vs[r][sg] = bv;
-                    is[r][sg] = bi;
-                    ss[r][sg] = bs;
-                } else {
-                    epm_online_softmax_add(av, int(row_a), best[r], id[r], sexp[r]);
-                    if (valid_c) epm_online_softmax_add(cv, int(row_c), best[r], id[r], sexp[r]);
+                const float av = float(bfloat(simd_sum(a[r]))), cv = float(bfloat(simd_sum(c[r])));
+                if (lane == 0u) {
+                    float v1 = vs1[r][sg], v2 = vs2[r][sg], sx = ss[r][sg]; int i1 = is1[r][sg], i2 = is2[r][sg];
+                    if (ok_a) epm_top2_add(av, int(row_a), v1, i1, v2, i2, sx);
+                    if (ok_c) epm_top2_add(cv, int(row_c), v1, i1, v2, i2, sx);
+                    vs1[r][sg] = v1; is1[r][sg] = i1; vs2[r][sg] = v2; is2[r][sg] = i2; ss[r][sg] = sx;
                 }
             }
         }
-    }
-
-    if (PAIRS > 1u && lane == 0u) {
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) { vs[r][sg] = best[r]; is[r][sg] = id[r]; ss[r][sg] = sexp[r]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < M) {
-        float bv = 0.0f;
-        int   bi = -1;
-        float bs = 0.0f;
-        #pragma unroll
-        for (uint s = 0u; s < NSG; ++s) {
-            epm_online_softmax_merge(vs[lane][s], is[lane][s], ss[lane][s], bv, bi, bs);
-        }
-        const uint idx = lane * p.num_blocks + group.x;
-        partial_vals[idx] = (bi >= 0) ? bv : epm_neg_inf();
-        partial_idxs[idx] = bi;
-        partial_sums[idx] = bs;
+        float v1 = epm_neg_inf(), v2 = epm_neg_inf(), sx = 0.0f; int i1 = -1, i2 = -1;
+        for (uint s = 0u; s < NSG; ++s) epm_top2_merge(vs1[lane][s], is1[lane][s], vs2[lane][s], is2[lane][s], ss[lane][s], v1, i1, v2, i2, sx);
+        epm_shortlist_store_part(part_v1, part_i1, part_v2, part_i2, part_sum, lane * p.num_blocks + group.x, v1, i1, v2, i2, sx);
     }
 }
 
-#define EPM_VOCAB_GREEDY_PROB(NAME, BITS, M) \
-    template [[host_name(#NAME)]] kernel void qwen4_vocab_greedy_prob<BITS, M>( \
+#define EPM_SHORTLIST_TOP2_PROB(NAME, BITS, M) \
+    template [[host_name(#NAME)]] kernel void qwen4_shortlist_top2_prob<BITS, M>( \
         const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
-        device float*, device int32_t*, device float*, constant EpmVocabGreedyParams&, \
-        uint3, uint, uint);
-EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m1,   6u, 1u)
-EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m2,   6u, 2u)
-EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m3,   6u, 3u)
-EPM_VOCAB_GREEDY_PROB(qwen4_q6_vocab_greedy_prob_m4,   6u, 4u)
-EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m1, 4u, 1u)
-EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m2, 4u, 2u)
-EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m3, 4u, 3u)
-EPM_VOCAB_GREEDY_PROB(qwen4_msb4_vocab_greedy_prob_m4, 4u, 4u)
-#undef EPM_VOCAB_GREEDY_PROB
+        const device uint32_t*, device float*, device int32_t*, device float*, device int32_t*, device float*, \
+        constant EpmShortlistTop2Params&, uint3, uint, uint);
+EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m1,   6u, 1u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m2,   6u, 2u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m3,   6u, 3u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m4,   6u, 4u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m1, 4u, 1u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m2, 4u, 2u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m3, 4u, 3u)
+EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m4, 4u, 4u)
+#undef EPM_SHORTLIST_TOP2_PROB
+
+// Zero-shuffle half2 SWAR unpack of Q4 nibbles: lo = (0,4), hi = (1,5) (w >> 8u for (2,6),(3,7)).
+static inline half2 epm_q4_lo2_h2(uint w) { return as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - 1024.0h; }
+static inline half2 epm_q4_hi2_h2(uint w) { return fma(as_type<half2>((w & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h); }
+
+static inline void epm_q4_unpack8_noshuf(uint w, thread half4& q0, thread half4& q1) {
+    q0 = half4(epm_q4_lo2_h2(w),       epm_q4_hi2_h2(w));
+    q1 = half4(epm_q4_lo2_h2(w >> 8u), epm_q4_hi2_h2(w >> 8u));
+}
+
+static inline __attribute__((always_inline)) float epm_h16_dot4(
+    half4 x0, half4 x1, half4 x2, half4 x3, half4 q0, half4 q1, half4 q2, half4 q3
+) {
+    const half4 h = fma(x0, q0, fma(x1, q1, fma(x2, q2, x3 * q3)));
+    return (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+}
+
+// Zero-shuffle half2 H16-TG MTP Shortlist Top-2 Stage 1 (PACKED_V2 inline sb, K = 2048, M = 1..4).
+// TG=(256,1,1) (8 SGs x 32 rows/SG; maxThr=832 @ M=2 -> 3 TGs/core, 54-55.7 GB/s) + |x|>256 rescaling.
+template <uint M>
+kernel void qwen4_msb4_shortlist_top2_h16(
+    const device bfloat*   x         [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device uint32_t* dyn_ids   [[buffer(2)]], device float* part_v1 [[buffer(3)]],
+    device int32_t*        part_i1   [[buffer(4)]], device float* part_v2 [[buffer(5)]],
+    device int32_t*        part_i2   [[buffer(6)]], device float* part_sum [[buffer(7)]],
+    constant EpmShortlistTop2Params& p [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NSG = 8u;
+    if (group.x >= (p.num_blocks + NSG - 1u) / NSG) return;
+    const uint tid = sg * 32u + lane;
+    alignas(16) threadgroup half4 x_h[M * 512u];
+    threadgroup float sx_tg[M * 32u], rmax_tg[M][NSG], tg_rscale[M];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < M; ++r) {
+        float4 f0, f1;
+        q4_ld_bf16x8(x + ulong(r) * 2048ul + ulong(tid) * 8ul, f0, f1);
+        const float4 a0 = fabs(f0), a1 = fabs(f1), am = max(a0, a1);
+        const bool has_nf = any(as_type<uint4>(a0) >= 0x7F800000u) || any(as_type<uint4>(a1) >= 0x7F800000u);
+        const float lmax = simd_max(has_nf ? as_type<float>(0x7F800000u) : max(max(am.x, am.y), max(am.z, am.w)));
+        if (lane == 0u) rmax_tg[r][sg] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rmax = max(max(max(rmax_tg[r][0], rmax_tg[r][1]), max(rmax_tg[r][2], rmax_tg[r][3])),
+                               max(max(rmax_tg[r][4], rmax_tg[r][5]), max(rmax_tg[r][6], rmax_tg[r][7])));
+        const bool ok_fin = epm_is_finite(rmax);
+        const float sc = (ok_fin && rmax > 256.0f) ? (rmax * 0.00390625f) : 1.0f, inv_sc = ok_fin ? (1.0f / sc) : 0.0f;
+        if (tid == 0u) tg_rscale[r] = ok_fin ? sc : as_type<float>(0x7FC00000u);
+        const half4 h0 = half4(f0 * inv_sc), h1 = half4(f1 * inv_sc);
+        x_h[r * 512u + tid * 2u] = half4(h0.x, h1.x, h0.y, h1.y); x_h[r * 512u + tid * 2u + 1u] = half4(h0.z, h1.z, h0.w, h1.w);
+        const float4 s4 = float4(h0) + float4(h1);
+        float sv = (s4.x + s4.y) + (s4.z + s4.w);
+        sv += simd_shuffle_xor(sv, ushort(1u)); sv += simd_shuffle_xor(sv, ushort(2u)); sv += simd_shuffle_xor(sv, ushort(4u));
+        if ((lane & 7u) == 0u) sx_tg[r * 32u + (tid >> 3u)] = sv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint blk = group.x * NSG + sg;
+    if (blk >= p.num_blocks) return;
+    const uint tot_len = p.static_len + p.dyn_len, lk = lane << 4u;
+    const bool grp_lead = (lane & 3u) == 0u;
+    const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w);
+    float bv1[M], bv2[M], bsx[M]; int bi1[M], bi2[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; ++r) { bv1[r] = epm_neg_inf(); bi1[r] = -1; bv2[r] = epm_neg_inf(); bi2[r] = -1; bsx[r] = 0.0f; }
+
+    for (uint base = blk * 32u; base < tot_len; base += p.num_blocks * 32u) {
+        const uint lim = min(base + 32u, tot_len);
+        for (uint idx_a = base; idx_a < lim; idx_a += 2u) {
+            bool ok_a, ok_c = false;
+            const uint row_a = epm_shortlist_resolve(idx_a, p.static_len, p.N, dyn_ids, ok_a, 0u);
+            const uint row_c = (idx_a + 1u < lim) ? epm_shortlist_resolve(idx_a + 1u, p.static_len, p.N, dyn_ids, ok_c, row_a) : row_a;
+            const device uint2* wr0 = w_u2 + ulong(row_a) * 144ul, *wr1 = w_u2 + ulong(row_c) * 144ul;
+            float a0[M] = {}, a1[M] = {};
+            for (uint k = 0u; k < 2048u; k += 512u) {
+                const uint g = (k + lk) >> 6u, wbi = (k + lk) >> 4u, xq = (k + lk) >> 2u;
+                const uint2 pw0 = wr0[wbi], pw1 = wr1[wbi];
+                const half2 hsb0 = reinterpret_cast<const device half2*>(wr0 + 128ul)[g], hsb1 = reinterpret_cast<const device half2*>(wr1 + 128ul)[g];
+                const float sc0 = float(hsb0.x), bi0 = float(hsb0.y), sc1 = float(hsb1.x), bi1_f = float(hsb1.y);
+                half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
+                epm_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); epm_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
+                epm_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); epm_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
+                #pragma unroll
+                for (uint r = 0u; r < M; ++r) {
+                    const threadgroup half4* xr = x_h + r * 512u + xq;
+                    const half4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
+                    a0[r] = fma(sc0, epm_h16_dot4(x0, x1, x2, x3, q0_0, q0_1, q0_2, q0_3), a0[r]);
+                    a1[r] = fma(sc1, epm_h16_dot4(x0, x1, x2, x3, q1_0, q1_1, q1_2, q1_3), a1[r]);
+                    if (grp_lead) { const float sx = sx_tg[r * 32u + g]; a0[r] = fma(bi0, sx, a0[r]); a1[r] = fma(bi1_f, sx, a1[r]); }
+                }
+            }
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) {
+                const float rs = tg_rscale[r], av = float(bfloat(simd_sum(a0[r]) * rs)), cv = float(bfloat(simd_sum(a1[r]) * rs));
+                if (lane == 0u) {
+                    if (ok_a) epm_top2_add(av, int(row_a), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
+                    if (ok_c) epm_top2_add(cv, int(row_c), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
+                }
+            }
+        }
+    }
+    if (lane == 0u) for (uint r = 0u; r < M; ++r) epm_shortlist_store_part(part_v1, part_i1, part_v2, part_i2, part_sum, r * p.num_blocks + blk, bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
+}
+
+#define EPM_SHORTLIST_TOP2_H16(NAME, M) \
+    template [[host_name(#NAME)]] kernel void qwen4_msb4_shortlist_top2_h16<M>( \
+        const device bfloat*, const device uint32_t*, const device uint32_t*, \
+        device float*, device int32_t*, device float*, device int32_t*, device float*, \
+        constant EpmShortlistTop2Params&, uint3, uint, uint);
+EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m1, 1u)
+EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m2, 2u)
+EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m3, 3u)
+EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m4, 4u)
+#undef EPM_SHORTLIST_TOP2_H16
+
+// Stage 2: Reduces shortlist/full-vocab blocks (TG=256 = 8 SGs, Grid=(1, M, 1)) and, when flags bit 1 is set,
+// rescores the global Top-8 distinct candidates in parallel with exact FP32 Q6 (1 row/SG, ~12 us).
+kernel void qwen4_shortlist_top2_stage2(
+    const device float*    part_v1  [[buffer(0)]], const device int32_t* part_i1 [[buffer(1)]],
+    const device float*    part_v2  [[buffer(2)]], const device int32_t* part_i2 [[buffer(3)]],
+    const device float*    part_sum [[buffer(4)]], const device bfloat* x [[buffer(5)]],
+    const device uint32_t* w_q6     [[buffer(6)]], const device bfloat* scales [[buffer(7)]],
+    const device bfloat*   biases   [[buffer(8)]], device int32_t* out_i1 [[buffer(9)]],
+    device float*          out_p1   [[buffer(10)]], device int32_t* out_i2 [[buffer(11)]],
+    device float*          out_p2   [[buffer(12)]], constant EpmShortlistTop2Params& p [[buffer(13)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]],    uint sg  [[simdgroup_index_in_threadgroup]]
+) {
+    const uint b = tg_pos.y, nb = p.num_blocks, off = b * nb;
+    if (b >= p.M) return;
+    const bool do_rescore = (p.flags & 2u) != 0u, write_probs = (p.flags & 4u) != 0u;
+
+    float v1 = epm_neg_inf(), v2 = epm_neg_inf(), sx = 0.0f; int i1 = -1, i2 = -1;
+    for (uint i = tid; i < nb; i += 256u) epm_top2_merge(part_v1[off + i], part_i1[off + i], part_v2[off + i], part_i2[off + i], part_sum[off + i], v1, i1, v2, i2, sx);
+
+    threadgroup float sg_cv[8][4], tv1[8], tv2[8], tsx[8], cand_mv[8], cand_qv[8], tg_raw_v1, tg_raw_sx;
+    threadgroup int   sg_ci[8][4], ti1[8], ti2[8], cand_i[8];
+    threadgroup uint  tg_ncand;
+    if (do_rescore) {
+        float lv1 = v1, lv2 = v2; int li1 = i1, li2 = i2;
+        #pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+            float bv = lv1; int bi = li1;
+            if (epm_better(lv2, li2, bv, bi)) { bv = lv2; bi = li2; }
+            epm_simd_argmax_t(bv, bi);
+            const int win_i = simd_broadcast_first(bi);
+            if (lane == 0u) { sg_cv[sg][k] = bv; sg_ci[sg][k] = bi; }
+            if (win_i >= 0) {
+                if (li1 == win_i) { li1 = -1; lv1 = epm_neg_inf(); }
+                if (li2 == win_i) { li2 = -1; lv2 = epm_neg_inf(); }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint sh = 16u; sh > 0u; sh >>= 1u)
+        epm_top2_merge(simd_shuffle_down(v1, sh), simd_shuffle_down(i1, sh), simd_shuffle_down(v2, sh), simd_shuffle_down(i2, sh), simd_shuffle_down(sx, sh), v1, i1, v2, i2, sx);
+    if (lane == 0u) { tv1[sg] = v1; ti1[sg] = i1; tv2[sg] = v2; ti2[sg] = i2; tsx[sg] = sx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u && lane == 0u) {
+        float fv1 = epm_neg_inf(), fv2 = epm_neg_inf(), fsx = 0.0f; int fi1 = -1, fi2 = -1;
+        for (uint s = 0u; s < 8u; ++s) epm_top2_merge(tv1[s], ti1[s], tv2[s], ti2[s], tsx[s], fv1, fi1, fv2, fi2, fsx);
+        tg_raw_v1 = fv1; tg_raw_sx = fsx;
+        if (!do_rescore) { epm_write_top2_out(out_i1, out_p1, out_i2, out_p2, b, fi1, fi2, fv1, fv2, fsx, write_probs); tg_ncand = 0u; }
+        else {
+            uint nc = 0u;
+            for (uint k = 0u; k < 8u; ++k) {
+                float bv = epm_neg_inf(); int bi = -1;
+                for (uint s = 0u; s < 8u; ++s) for (uint j = 0u; j < 4u; ++j) {
+                    const int ci = sg_ci[s][j]; bool dup = (ci < 0);
+                    for (uint c = 0u; !dup && c < nc; ++c) if (cand_i[c] == ci) dup = true;
+                    if (!dup && epm_better(sg_cv[s][j], ci, bv, bi)) { bv = sg_cv[s][j]; bi = ci; }
+                }
+                if (bi < 0) break;
+                cand_i[nc] = bi; cand_mv[nc] = bv; ++nc;
+            }
+            for (uint c = nc; c < 8u; ++c) { cand_i[c] = -1; cand_mv[c] = epm_neg_inf(); }
+            tg_ncand = nc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!do_rescore) return;
+
+    const uint nc = tg_ncand;
+    if (sg < nc && cand_i[sg] >= 0 && uint(cand_i[sg]) < p.N) {
+        const float qv = epm_head_q6_row_val(x + ulong(b) * ulong(p.K), w_q6, scales, biases, uint(cand_i[sg]), ulong(p.q6_w_stride), ulong(p.g_stride), p.K, lane);
+        if (lane == 0u) cand_qv[sg] = epm_isnan(qv) ? epm_neg_inf() : qv;
+    } else if (lane == 0u) cand_qv[sg] = epm_neg_inf();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u && lane == 0u) {
+        float fq1 = epm_neg_inf(), fq2 = epm_neg_inf(), z_new = 0.0f; int fi1 = -1, fi2 = -1;
+        for (uint c = 0u; c < nc; ++c) {
+            const float qv = cand_qv[c]; const int ci = cand_i[c];
+            if (epm_better(qv, ci, fq1, fi1)) { fq2 = fq1; fi2 = fi1; fq1 = qv; fi1 = ci; }
+            else if (ci != fi1 && epm_better(qv, ci, fq2, fi2)) { fq2 = qv; fi2 = ci; }
+        }
+        if (write_probs && fi1 >= 0) {
+            if (epm_is_finite(fq1)) {
+                float s_cand_old = 0.0f; const float rv1 = tg_raw_v1;
+                if (epm_is_finite(rv1)) for (uint c = 0u; c < nc; ++c) { const float dm = cand_mv[c] - rv1; if (epm_is_finite(cand_mv[c]) && dm > -80.0f && dm < 80.0f) s_cand_old += fast::exp(dm); }
+                const float s_rest = max(0.0f, tg_raw_sx - s_cand_old), d_sh = epm_is_finite(rv1) ? (rv1 - fq1) : -100.0f;
+                z_new = (d_sh > -80.0f && d_sh < 80.0f) ? (s_rest * fast::exp(d_sh)) : ((d_sh >= 80.0f && s_rest > 0.0f) ? 1e30f : 0.0f);
+                for (uint c = 0u; c < nc; ++c) { const float dq = cand_qv[c] - fq1; if (epm_is_finite(cand_qv[c]) && dq > -80.0f && dq < 80.0f) z_new += fast::exp(dq); }
+            } else { for (uint c = 0u; c < nc; ++c) if (cand_qv[c] == fq1) z_new += 1.0f; }
+        }
+        epm_write_top2_out(out_i1, out_p1, out_i2, out_p2, b, fi1, fi2, fq1, fq2, z_new, write_probs);
+    }
+}
 
 // ============================================================================
 // 8. Exact 0-ULP Block-Pruned MSB-4 + Canonical FP32 Q6 Refine Head (M = 1..16, K = 2048):
-//    Load-time packer (`qwen4_head_pack_msb4_v2`): packs contiguous 1,152 B/row
-//      ([0..1024) MSB-4 nibbles + [1024..1152) 32x half2(4*s, 1.5*s + b)) +
-//      static row_stats[N] = float2(sqrt(s2), sqrt(b2)) (or negative sentinel if row_w_bad != 0).
-//    Stage 0 (prep):   Cauchy-Schwarz L2 group bounds for BOTH Stage 1 MSB-4 and Stage 3 Q6 MMA.
-//    Stage 1 (coarse): M=1..3  -> zero-shuffle half2 H16-QMV (`bp_qmv_m{1,2,3}`);
-//                      M=4..16 -> Direct-Reg BK=128 BN=64 packed half2 FMA (`block_prune_m{8,16}`).
-//    Stage 2 (filter): Single-TG 8-SG kernel (supports M=1..16): evaluates 4 exact FP32 Q6
-//                      seeds/row -> row_glb[r], compacts union list (blk | (rmask << 16)).
-//    Stage 3 (refine): Grid=(128, 1, 1) shared-weight canonical Q6 refine:
-//                      - Sparse (cnt <= 128 or M < 4): exact FP32 multi-row dot.
-//                      - Dense  (cnt > 128 and M >= 4): BK=128 BN=64 Q6 MMA screen + rigorous
-//                        per-column mma_ub >= tg_thresh[r] contender rescore via canonical
-//                        epm_head_q6_row_val -> 100% 0-ULP invariant across cnt=1..3880!
+//    - Packer (`qwen4_head_pack_msb4_v2`): 1,152 B/row + static row_stats[N].
+//    - Stage 0 (`prep_x_msb4_m8`): Cauchy-Schwarz L2 bounds for Stage 1 MSB-4 & Stage 3 Q6 MMA.
+//    - Stage 1: M=1..3 -> H16-QMV (`bp_qmv_m{1..3}`); M=4..16 -> Direct-Reg MMA (`block_prune_m{8,16}`).
+//    - Stage 2: union-block filter (`filter_blocks_m8`) + per-row survival (`filter_rows_m8`).
+//    - Stage 3: canonical FP32 Q6 per-row refine (`refine_rows_m{8,16}`) + union-block fallback (`refine_blocks_m{8,16}`).
 // ============================================================================
 
 struct alignas(16) EpmBlockPruneParams {
-    uint32_t M;
-    uint32_t N;
-    uint32_t K;
-    uint32_t w_stride;
-    uint32_t g_stride;
-    uint32_t num_blocks;
-    uint32_t refine_tgs;
-    uint32_t mode_flags; // bit 0: H16-QMV mode (|x| <= 512); bit 1: PACKED_V2; bit 2: 2-level per-row survival
+    uint32_t M, N, K, w_stride;
+    uint32_t g_stride, num_blocks, refine_tgs, mode_flags;
 };
 static_assert(sizeof(EpmBlockPruneParams) == 32u, "EpmBlockPruneParams must be 32 bytes");
 
 constant uint EPM_HEAD_ROW_CAP = 65536u;
 
-// Rigorous round-toward-+Inf FP32 -> FP16 upper bound (0-ULP fail-closed, MSL §7.4 FTZ-proof!):
-// Guarantees float(result) >= v (or +Inf if NaN / > 65504), and never returns a non-zero FP16 subnormal.
+static inline uint epm_sb_is_bad(ushort as_s, ushort as_b) {
+    return uint((as_s > 0x4440u) | (as_b > 0x467Au)
+              | ((as_s != 0u) & (as_s < 0x3880u))
+              | ((as_b != 0u) & (as_b < 0x3880u)));
+}
+
+// Rigorous round-toward-+Inf FP32 -> FP16 upper bound (0-ULP fail-closed, MSL §7.4 FTZ-proof).
 static inline half epm_f32_to_half_ceil(float v) {
-    const uint u = as_type<uint>(v);
-    const uint mag = u & 0x7FFFFFFFu;
+    const uint u = as_type<uint>(v), mag = u & 0x7FFFFFFFu;
     if (mag > 0x477FE000u) {
         return (mag <= 0x7F800000u && (u & 0x80000000u) != 0u)
             ? as_type<half>(ushort(0xFBFFu)) : as_type<half>(ushort(0x7C00u));
@@ -1353,51 +1410,109 @@ static inline uint epm_f32_to_ordered_u32(float v) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// Zero-shuffle half2 SWAR unpack of 2 Q4 nibbles: lo = (0,4), hi = (1,5) (call on w >> 8u for (2,6),(3,7)).
-static inline half2 epm_q4_lo2_h2(uint w) {
-    return as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - 1024.0h;
-}
-static inline half2 epm_q4_hi2_h2(uint w) {
-    return fma(as_type<half2>((w & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h);
-}
-
-// Zero-shuffle half2 SWAR unpack of 4 Q4 nibbles -> (0,4) and (1,5) (call on w >> 8u for (2,6),(3,7)).
-static inline void epm_q4_unpack4_h2(uint w, thread half2& p_lo, thread half2& p_hi) {
-    p_lo = epm_q4_lo2_h2(w);
-    p_hi = epm_q4_hi2_h2(w);
-}
-
-// Zero-shuffle half2 SWAR unpack of 8 Q4 nibbles -> (0,4), (1,5), (2,6), (3,7).
-static inline void epm_q4_unpack8_h2(
-    uint w, thread half2& p04, thread half2& p15, thread half2& p26, thread half2& p37
+static inline __attribute__((always_inline)) void epm_mma_h2(
+    thread simdgroup_float8x8& acc, half2 h, thread const simdgroup_half8x8& xf
 ) {
-    epm_q4_unpack4_h2(w,       p04, p15);
-    epm_q4_unpack4_h2(w >> 8u, p26, p37);
+    simdgroup_half8x8 wf;
+    wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y;
+    simdgroup_multiply_accumulate(acc, wf, xf, acc);
 }
 
-// Zero-shuffle half2 SWAR unpack of 8 Q4 nibbles -> (w0,w4,w1,w5), (w2,w6,w3,w7) matching pre-permuted x_h.
-static inline void epm_q4_unpack8_noshuf(uint w, thread half4& q0, thread half4& q1) {
-    half2 p04, p15, p26, p37;
-    epm_q4_unpack8_h2(w, p04, p15, p26, p37);
-    q0 = half4(p04, p15);
-    q1 = half4(p26, p37);
+static inline __attribute__((always_inline)) void epm_bp_eval_ub_mk(
+    float mid, float sn, float bn, float2 cs, float gd, bool row_bad, uint gn,
+    thread float& uv, thread uint& mk
+) {
+    const float er = fma(sn, cs.x, bn * cs.y);
+    const bool bad = row_bad
+        || ((as_type<uint>(gd)  & 0x7F800000u) == 0x7F800000u)
+        || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u)
+        || (as_type<uint>(er)   >= 0x6E000000u);
+    uv = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.005f, er, fma(0.0045f, fabs(mid), gd)));
+    mk = bad ? 0u : (((epm_f32_to_ordered_u32(mid) >> 18u) << 18u) | (gn & 0x3FFFFu));
+}
+
+static inline __attribute__((always_inline)) void epm_bp_simd_max8(thread float& u, thread uint& km) {
+    u = max(u, simd_shuffle_xor(u, 2u));  km = max(km, simd_shuffle_xor(km, 2u));
+    u = max(u, simd_shuffle_xor(u, 4u));  km = max(km, simd_shuffle_xor(km, 4u));
+    u = max(u, simd_shuffle_xor(u, 16u)); km = max(km, simd_shuffle_xor(km, 16u));
+}
+
+static inline __attribute__((always_inline)) void epm_bp_store_block_4sg(
+    threadgroup const float* tg_ub, threadgroup const uint* tg_mk,
+    device float* block_ub, device uint32_t* block_mkey,
+    uint num_blocks, uint blk, uint M, uint sg, uint lane
+) {
+    if (sg == 0u && lane < M) {
+        const ulong out_off = ulong(lane) * ulong(num_blocks) + ulong(blk);
+        block_ub[out_off]   = max(max(tg_ub[lane * 4u + 0u], tg_ub[lane * 4u + 1u]),
+                                  max(tg_ub[lane * 4u + 2u], tg_ub[lane * 4u + 3u]));
+        block_mkey[out_off] = max(max(tg_mk[lane * 4u + 0u], tg_mk[lane * 4u + 1u]),
+                                  max(tg_mk[lane * 4u + 2u], tg_mk[lane * 4u + 3u]));
+    }
+}
+
+static inline __attribute__((always_inline)) void epm_bp_store_row_ub(
+    threadgroup half* tg_rub, device half* row_ub_f16, uint y_col, uint N, uint M, uint tid
+) {
+    if ((N & 7u) == 0u && (y_col + 64u) <= N) {
+        const uint r_w = tid >> 3u, c8 = tid & 7u;
+        if (r_w < M) {
+            reinterpret_cast<device uint4*>(row_ub_f16 + ulong(r_w) * ulong(N) + ulong(y_col))[c8] =
+                reinterpret_cast<threadgroup uint4*>(tg_rub)[r_w * 8u + c8];
+        }
+    } else if (tid < 64u) {
+        const uint gn = y_col + tid;
+        if (gn < N) {
+            for (uint r_w = 0u; r_w < M; ++r_w) row_ub_f16[ulong(r_w) * ulong(N) + ulong(gn)] = tg_rub[r_w * 64u + tid];
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) uint epm_tg_prefix_sum_256(
+    uint keep, threadgroup uint* sg_cnt, uint lane, uint sg, thread uint& l_off, thread uint& sg_base
+) {
+    const uint n_sg = simd_sum(keep);
+    l_off = simd_prefix_exclusive_sum(keep);
+    if (lane == 0u) sg_cnt[sg] = n_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sg_base = 0u;
+    uint chunk_tot = 0u;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) sg_base += sg_cnt[s];
+        chunk_tot += sg_cnt[s];
+    }
+    return chunk_tot;
+}
+
+static inline __attribute__((always_inline)) void epm_refine_store_4sg(
+    threadgroup const float* tg_bv, threadgroup const int* tg_bi,
+    device float* partial_vals, device int32_t* partial_idxs,
+    uint M, uint refine_tgs, uint gid_x, uint sg, uint lane
+) {
+    if (sg == 0u && lane < M) {
+        float bv = tg_bv[lane * 4u + 0u];
+        int   bi = tg_bi[lane * 4u + 0u];
+        #pragma clang loop unroll(full)
+        for (uint s = 1u; s < 4u; ++s) {
+            if (epm_better(tg_bv[lane * 4u + s], tg_bi[lane * 4u + s], bv, bi)) {
+                bv = tg_bv[lane * 4u + s]; bi = tg_bi[lane * 4u + s];
+            }
+        }
+        const ulong idx = ulong(lane) * ulong(refine_tgs) + ulong(gid_x);
+        partial_vals[idx] = bv;
+        partial_idxs[idx] = bi;
+    }
 }
 
 // Load-time packer: builds contiguous 1,152 B/row (1,024 B MSB-4 nibbles + 128 B 32x half2(4*s, 1.5*s + b))
-// and static row_stats[N] = float2(sqrt(s2), sqrt(b2)) (or float2(-1.0f, -1.0f) sentinel if any group is
-// out-of-range / NaN / Inf / FP16-subnormal < 2^-14).
-// Grid = (ceil(N / 4), 1, 1), TG = (128, 1, 1) (4 simdgroups, 1 SG = 32 lanes = 32 groups per row).
+// and static row_stats[N] = float2(sqrt(s2), sqrt(b2)) (or float2(-1, -1) sentinel if any group is bad).
 kernel void qwen4_head_pack_msb4_v2(
-    const device uint32_t* w_q6      [[buffer(0)]],
-    const device bfloat*   scales    [[buffer(1)]],
-    const device bfloat*   biases    [[buffer(2)]],
-    device uint32_t*       pack_out  [[buffer(3)]],
-    device float2*         stats_out [[buffer(4)]],
-    device atomic_uint*    bad_count [[buffer(5)]],
-    constant uint4&        p         [[buffer(6)]], // (N, K=2048, w_stride=384, g_stride=32)
-    uint3 gid  [[threadgroup_position_in_grid]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]
+    const device uint32_t* w_q6 [[buffer(0)]], const device bfloat* scales [[buffer(1)]],
+    const device bfloat* biases [[buffer(2)]], device uint32_t* pack_out [[buffer(3)]],
+    device float2* stats_out [[buffer(4)]], device atomic_uint* bad_count [[buffer(5)]],
+    constant uint4& p [[buffer(6)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint row = gid.x * 4u + sg;
     if (row >= p.x) return;
@@ -1410,46 +1525,27 @@ kernel void qwen4_head_pack_msb4_v2(
         const uint blk16 = lane * 4u + c;
         const ulong src_i = ulong(blk16) * 3ul;
         const uint w0 = w_row[src_i], w1 = w_row[src_i + 1ul], w2 = w_row[src_i + 2ul];
-        const uint p0 = ((w0 >>  2u) & 0xFu)
-                      | (((w0 >>  8u) & 0xFu) <<  4u)
-                      | (((w0 >> 14u) & 0xFu) <<  8u)
-                      | (((w0 >> 20u) & 0xFu) << 12u)
-                      | (((w0 >> 26u) & 0xFu) << 16u)
-                      | (( w1         & 0xFu) << 20u)
-                      | (((w1 >>  6u) & 0xFu) << 24u)
-                      | (((w1 >> 12u) & 0xFu) << 28u);
-        const uint p1 = ((w1 >> 18u) & 0xFu)
-                      | (((w1 >> 24u) & 0xFu) <<  4u)
-                      | ((((w1 >> 30u) | (w2 << 2u)) & 0xFu) <<  8u)
-                      | (((w2 >>  4u) & 0xFu) << 12u)
-                      | (((w2 >> 10u) & 0xFu) << 16u)
-                      | (((w2 >> 16u) & 0xFu) << 20u)
-                      | (((w2 >> 22u) & 0xFu) << 24u)
-                      | (((w2 >> 28u) & 0xFu) << 28u);
+        const uint p0 = ((w0 >>  2u) & 0xFu) | (((w0 >>  8u) & 0xFu) <<  4u)
+                      | (((w0 >> 14u) & 0xFu) <<  8u) | (((w0 >> 20u) & 0xFu) << 12u)
+                      | (((w0 >> 26u) & 0xFu) << 16u) | (( w1         & 0xFu) << 20u)
+                      | (((w1 >>  6u) & 0xFu) << 24u) | (((w1 >> 12u) & 0xFu) << 28u);
+        const uint p1 = ((w1 >> 18u) & 0xFu) | (((w1 >> 24u) & 0xFu) <<  4u)
+                      | ((((w1 >> 30u) | (w2 << 2u)) & 0xFu) <<  8u) | (((w2 >>  4u) & 0xFu) << 12u)
+                      | (((w2 >> 10u) & 0xFu) << 16u) | (((w2 >> 16u) & 0xFu) << 20u)
+                      | (((w2 >> 22u) & 0xFu) << 24u) | (((w2 >> 28u) & 0xFu) << 28u);
         *reinterpret_cast<device uint2*>(dst_row + ulong(blk16) * 2ul) = uint2(p0, p1);
     }
 
     const ulong g_idx = ulong(row) * ulong(p.w) + ulong(lane);
-    const ushort rs   = as_type<ushort>(scales[g_idx]);
-    const ushort rb   = as_type<ushort>(biases[g_idx]);
-    const ushort as_s = rs & 0x7FFFu;
-    const ushort as_b = rb & 0x7FFFu;
-    const float  sf   = as_type<float>(uint(rs) << 16u);
-    const float  bf   = as_type<float>(uint(rb) << 16u);
-    const float  sc_f = 4.0f * sf;
-    const float  bi_f = fma(1.5f, sf, bf);
+    const ushort rs   = as_type<ushort>(scales[g_idx]), rb = as_type<ushort>(biases[g_idx]);
+    const float  sf   = as_type<float>(uint(rs) << 16u), bf = as_type<float>(uint(rb) << 16u);
+    const float  sc_f = 4.0f * sf, bi_f = fma(1.5f, sf, bf);
     const uint   as_bi = as_type<uint>(fabs(bi_f));
+    const uint   bad_g = epm_sb_is_bad(rs & 0x7FFFu, rb & 0x7FFFu)
+                       | uint((as_bi != 0u) & (as_bi < 0x38800000u));
+    reinterpret_cast<device half2*>(dst_row + 256ul)[lane] = (bad_g != 0u) ? half2(0.0h, 0.0h) : half2(half(sc_f), half(bi_f));
 
-    // Reject overflow/Inf/NaN AND any nonzero FP16-subnormal (< 2^-14) in s, b, or 1.5*s + b.
-    const uint bad_g = uint((as_s > 0x4440u) | (as_b > 0x467Au)
-                          | ((as_s != 0u) & (as_s < 0x3880u))
-                          | ((as_b != 0u) & (as_b < 0x3880u))
-                          | ((as_bi != 0u) & (as_bi < 0x38800000u)));
-    const half2 sb_h = (bad_g != 0u) ? half2(0.0h, 0.0h) : half2(half(sc_f), half(bi_f));
-    reinterpret_cast<device half2*>(dst_row + 256ul)[lane] = sb_h;
-
-    const float s2 = simd_sum(sf * sf);
-    const float b2 = simd_sum(bf * bf);
+    const float s2 = simd_sum(sf * sf), b2 = simd_sum(bf * bf);
     const bool  any_bad = simd_any(bad_g != 0u);
     if (lane == 0u) {
         stats_out[row] = any_bad ? float2(-1.0f, -1.0f) : float2(sqrt(s2), sqrt(b2));
@@ -1457,607 +1553,13 @@ kernel void qwen4_head_pack_msb4_v2(
     }
 }
 
-// Exact FP32 Q6 single-row dot product (1 simdgroup = 32 lanes, K = 2048).
-static inline float epm_head_q6_row_val(
-    const device bfloat* xr,
-    const device uint32_t* w,
-    const device bfloat* scales,
-    const device bfloat* biases,
-    uint row, ulong Kw, ulong Kg, uint K, uint lane
-) {
-    const device uint32_t* w_base = w + ulong(row) * Kw + ulong(lane) * 3ul;
-    const device bfloat* s_p = scales + ulong(row) * Kg;
-    const device bfloat* b_p = biases + ulong(row) * Kg;
-    const uint lk = lane << 4u;
-    float acc = 0.0f;
-    for (uint k = 0u; k < K; k += 512u) {
-        const uint g   = (k + lk) >> 6u;
-        const ulong kw = ulong(k >> 4u) * 3ul;
-        const uint q0 = w_base[kw], q1 = w_base[kw + 1ul], q2 = w_base[kw + 2ul];
-        const float sc = float(s_p[g]), bi = float(b_p[g]);
-        half4 w0, w1, w2, w3;
-        q4_q6_unpack16_h4(q0, q1, q2, w0, w1, w2, w3);
-        float4 x0, x1, x2, x3;
-        q4_ld_bf16x8(xr + k + lk,      x0, x1);
-        q4_ld_bf16x8(xr + k + lk + 8u, x2, x3);
-        const float4 xs = (x0 + x1) + (x2 + x3);
-        const float  sx = (xs.x + xs.y) + (xs.z + xs.w);
-        const float  d  = dot(x0, float4(w0)) + dot(x1, float4(w1)) + dot(x2, float4(w2)) + dot(x3, float4(w3));
-        acc = fma(sc, d, fma(bi, sx, acc));
-    }
-    return float(bfloat(simd_sum(acc)));
-}
-
-// ============================================================================
-// 7B. Split Contiguous+Dynamic MTP Shortlist Top-2 + Online-Softmax + Fused Top-8 Q6 Rescore:
-//     - Scans contiguous [0..static_len) with zero indirection + scattered dyn_ids[0..dyn_len).
-//     - PACKED_V2 inline half2(4*s, 1.5*s + b) (flags bit 0) avoids separate scale/bias reads.
-//     - Emits (top1_id, top1_prob, top2_id, top2_prob) in one pass for both linear K-step chains
-//       and zero-cost Top-2 Free-Sibling JointSeqTrees.
-//     - Fused Top-8 exact FP32 Q6 rescore in Stage 2 (flags bit 1, 8 SGs in parallel, ~12 us)
-//       eliminates MSB-4 argmax flips with zero extra dispatch or scratch.
-// ============================================================================
-
-struct alignas(16) EpmShortlistTop2Params {
-    uint32_t M, N, K, w_stride;
-    uint32_t g_stride, static_len, dyn_len, num_blocks;
-    uint32_t flags, q6_w_stride, _pad0, _pad1;
-};
-static_assert(sizeof(EpmShortlistTop2Params) == 48u, "EpmShortlistTop2Params must be 48 bytes");
-
-static inline void epm_top2_add(
-    float v, int idx, thread float& v1, thread int& i1, thread float& v2, thread int& i2, thread float& sexp
-) {
-    if (idx < 0 || epm_isnan(v)) return;
-    if (i1 < 0) { v1 = v; i1 = idx; sexp = 1.0f; return; }
-    if (v > v1) {
-        const float d = v1 - v;
-        sexp = (d > -80.0f ? sexp * fast::exp(d) : 0.0f) + 1.0f;
-        v2 = v1; i2 = i1; v1 = v; i1 = idx;
-    } else {
-        const float d = v - v1;
-        sexp += (d > -80.0f ? fast::exp(d) : 0.0f);
-        if (v == v1 && idx < i1) {
-            v2 = v1; i2 = i1; i1 = idx;
-        } else if (idx != i1 && epm_better(v, idx, v2, i2)) {
-            v2 = v; i2 = idx;
-        }
-    }
-}
-
-static inline void epm_top2_merge(
-    float av1, int ai1, float av2, int ai2, float asx,
-    thread float& v1, thread int& i1, thread float& v2, thread int& i2, thread float& sexp
-) {
-    if (ai1 < 0 || epm_isnan(av1)) return;
-    if (i1 < 0) { v1 = av1; i1 = ai1; v2 = av2; i2 = ai2; sexp = asx; return; }
-    if (av1 > v1) {
-        const float d = v1 - av1;
-        sexp = (d > -80.0f ? sexp * fast::exp(d) : 0.0f) + asx;
-        const float ov1 = v1; const int oi1 = i1;
-        v1 = av1; i1 = ai1;
-        if (ai2 != i1 && epm_better(av2, ai2, ov1, oi1)) { v2 = av2; i2 = ai2; }
-        else if (oi1 != i1) { v2 = ov1; i2 = oi1; }
-    } else {
-        const float d = av1 - v1;
-        sexp += (d > -80.0f ? asx * fast::exp(d) : 0.0f);
-        if (av1 == v1 && ai1 < i1) {
-            const float ov1 = v1; const int oi1 = i1;
-            i1 = ai1;
-            if (ai2 != i1 && epm_better(av2, ai2, ov1, oi1)) { v2 = av2; i2 = ai2; }
-            else { v2 = ov1; i2 = oi1; }
-        } else {
-            if (ai1 != i1 && epm_better(av1, ai1, v2, i2)) { v2 = av1; i2 = ai1; }
-            if (ai2 != i1 && epm_better(av2, ai2, v2, i2)) { v2 = av2; i2 = ai2; }
-        }
-    }
-}
-
-template <uint BITS, uint M>
-kernel void qwen4_shortlist_top2_prob(
-    const device bfloat*   x         [[buffer(0)]],
-    const device uint32_t* w         [[buffer(1)]],
-    const device bfloat*   scales    [[buffer(2)]],
-    const device bfloat*   biases    [[buffer(3)]],
-    const device uint32_t* dyn_ids   [[buffer(4)]],
-    device float*          part_v1   [[buffer(5)]],
-    device int32_t*        part_i1   [[buffer(6)]],
-    device float*          part_v2   [[buffer(7)]],
-    device int32_t*        part_i2   [[buffer(8)]],
-    device float*          part_sum  [[buffer(9)]],
-    constant EpmShortlistTop2Params& p [[buffer(10)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint sg     [[simdgroup_index_in_threadgroup]],
-    uint lane   [[thread_index_in_simdgroup]]
-) {
-    if (group.x >= p.num_blocks) return;
-
-    constexpr uint NSG   = 4u;
-    constexpr uint PAIRS = (BITS == 6u) ? 2u : 1u;
-    constexpr uint RPS   = PAIRS * 2u;
-    constexpr ulong WORDS = (BITS == 4u) ? 2ul : 3ul;
-    const bool inline_sb = (BITS == 4u) && ((p.flags & 1u) != 0u);
-    const uint tot_len = p.static_len + p.dyn_len;
-    const uint first = group.x * (NSG * RPS) + sg * RPS;
-    const ulong Kw = ulong(p.w_stride);
-    const ulong Kg = ulong(p.g_stride);
-
-    threadgroup float vs1[M][NSG], vs2[M][NSG], ss[M][NSG];
-    threadgroup int   is1[M][NSG], is2[M][NSG];
-
-    float bv1[M], bv2[M], bsx[M];
-    int   bi1[M], bi2[M];
-    #pragma unroll
-    for (uint r = 0u; r < M; ++r) { bv1[r] = 0.0f; bi1[r] = -1; bv2[r] = 0.0f; bi2[r] = -1; bsx[r] = 0.0f; }
-
-    for (uint pi = 0u; pi < PAIRS; ++pi) {
-        const uint idx_a = first + pi * 2u;
-        if (idx_a >= tot_len) break;
-        const uint raw_a = (idx_a < p.static_len) ? idx_a : dyn_ids[idx_a - p.static_len];
-        const bool ok_a  = (raw_a < p.N);
-        const uint row_a = ok_a ? raw_a : 0u;
-
-        const uint idx_c = idx_a + 1u;
-        const bool has_c = (idx_c < tot_len);
-        const uint raw_c = has_c ? ((idx_c < p.static_len) ? idx_c : dyn_ids[idx_c - p.static_len]) : row_a;
-        const bool ok_c  = has_c && (raw_c < p.N);
-        const uint row_c = ok_c ? raw_c : row_a;
-
-        const device uint32_t* wa_row = w + ulong(row_a) * Kw;
-        const device uint32_t* wc_row = w + ulong(row_c) * Kw;
-        const device half2* sba_in = reinterpret_cast<const device half2*>(wa_row + ulong(p.K >> 3u));
-        const device half2* sbc_in = reinterpret_cast<const device half2*>(wc_row + ulong(p.K >> 3u));
-        const device bfloat* sa_p = scales + ulong(row_a) * Kg;
-        const device bfloat* ba_p = biases + ulong(row_a) * Kg;
-        const device bfloat* sc_p = scales + ulong(row_c) * Kg;
-        const device bfloat* bc_p = biases + ulong(row_c) * Kg;
-
-        float a[M] = {}, c[M] = {};
-        const uint lk = lane << 4u;
-        const device uint32_t* wa_base = wa_row + ulong(lane) * WORDS;
-        const device uint32_t* wc_base = wc_row + ulong(lane) * WORDS;
-        for (uint k = 0u; k < p.K; k += 512u) {
-            if (k + lk >= p.K) break;
-            const uint g   = (k + lk) >> 6u;
-            const ulong kw = ulong(k >> 4u) * WORDS;
-            uint2 pwa4, pwc4;
-            uint qa0, qa1, qa2, qc0, qc1, qc2;
-            if (BITS == 4u) {
-                pwa4 = *reinterpret_cast<const device uint2*>(wa_base + kw);
-                pwc4 = *reinterpret_cast<const device uint2*>(wc_base + kw);
-            } else {
-                qa0 = wa_base[kw]; qa1 = wa_base[kw + 1ul]; qa2 = wa_base[kw + 2ul];
-                qc0 = wc_base[kw]; qc1 = wc_base[kw + 1ul]; qc2 = wc_base[kw + 2ul];
-            }
-            float sa, ba, sc, bc;
-            if (inline_sb) {
-                const half2 sba = sba_in[g];
-                const half2 sbc = sbc_in[g];
-                sa = float(sba.x); ba = float(sba.y);
-                sc = float(sbc.x); bc = float(sbc.y);
-            } else {
-                const float sa_raw = float(sa_p[g]), ba_raw = float(ba_p[g]);
-                const float sc_raw = float(sc_p[g]), bc_raw = float(bc_p[g]);
-                sa = (BITS == 4u) ? (4.0f * sa_raw) : sa_raw;
-                ba = (BITS == 4u) ? fma(1.5f, sa_raw, ba_raw) : ba_raw;
-                sc = (BITS == 4u) ? (4.0f * sc_raw) : sc_raw;
-                bc = (BITS == 4u) ? fma(1.5f, sc_raw, bc_raw) : bc_raw;
-            }
-            half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-            if (BITS == 4u) {
-                q4_q4_unpack16_swar(pwa4, wa0, wa1, wa2, wa3);
-                q4_q4_unpack16_swar(pwc4, wc0, wc1, wc2, wc3);
-            } else {
-                q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3);
-                q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3);
-            }
-
-            const device bfloat* xk = x + k + lk;
-            #pragma unroll
-            for (uint r = 0u; r < M; ++r) {
-                float4 x0, x1, x2, x3;
-                const device bfloat* xr = xk + ulong(r) * ulong(p.K);
-                q4_ld_bf16x8(xr,      x0, x1);
-                q4_ld_bf16x8(xr + 8u, x2, x3);
-                const float4 xs = (x0 + x1) + (x2 + x3);
-                const float sx  = (xs.x + xs.y) + (xs.z + xs.w);
-                const float da  = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
-                const float dc  = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
-                a[r] = fma(sa, da, fma(ba, sx, a[r]));
-                c[r] = fma(sc, dc, fma(bc, sx, c[r]));
-            }
-        }
-
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) {
-            const float av = float(bfloat(simd_sum(a[r])));
-            const float cv = float(bfloat(simd_sum(c[r])));
-            if (lane == 0u) {
-                if (ok_a) epm_top2_add(av, int(row_a), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
-                if (ok_c) epm_top2_add(cv, int(row_c), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
-            }
-        }
-    }
-
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) {
-            vs1[r][sg] = bv1[r]; is1[r][sg] = bi1[r];
-            vs2[r][sg] = bv2[r]; is2[r][sg] = bi2[r];
-            ss[r][sg]  = bsx[r];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < M) {
-        float v1 = 0.0f, v2 = 0.0f, sx = 0.0f;
-        int   i1 = -1,   i2 = -1;
-        #pragma unroll
-        for (uint s = 0u; s < NSG; ++s) {
-            epm_top2_merge(vs1[lane][s], is1[lane][s], vs2[lane][s], is2[lane][s], ss[lane][s], v1, i1, v2, i2, sx);
-        }
-        const uint idx = lane * p.num_blocks + group.x;
-        part_v1[idx]  = (i1 >= 0) ? v1 : epm_neg_inf();
-        part_i1[idx]  = i1;
-        part_v2[idx]  = (i2 >= 0) ? v2 : epm_neg_inf();
-        part_i2[idx]  = i2;
-        part_sum[idx] = sx;
-    }
-}
-
-#define EPM_SHORTLIST_TOP2_PROB(NAME, BITS, M) \
-    template [[host_name(#NAME)]] kernel void qwen4_shortlist_top2_prob<BITS, M>( \
-        const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
-        const device uint32_t*, device float*, device int32_t*, device float*, device int32_t*, device float*, \
-        constant EpmShortlistTop2Params&, uint3, uint, uint);
-EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m1,   6u, 1u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m2,   6u, 2u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m3,   6u, 3u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_q6_shortlist_top2_prob_m4,   6u, 4u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m1, 4u, 1u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m2, 4u, 2u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m3, 4u, 3u)
-EPM_SHORTLIST_TOP2_PROB(qwen4_msb4_shortlist_top2_prob_m4, 4u, 4u)
-#undef EPM_SHORTLIST_TOP2_PROB
-
-// Zero-shuffle half2 H16-TG MTP Shortlist Top-2 Stage 1 (PACKED_V2 inline sb, K = 2048, M = 1..4):
-//   - TG = (256, 1, 1) (8 SGs x 32 rows/SG = 256 rows/TG; each SG emits its own 32-row Top-2 directly
-//     -> zero final TG barrier, 4x fewer blocks than legacy 8 rows/TG, and 16 Top-8 Q6 rescore candidates
-//     across the hot [0..255] high-frequency token slice!).
-//   - Lean register footprint (maxThr = 832 @ M=2 -> 3 TGs/core, 54–55.7 GB/s!) with dynamic per-row
-//     rescaling stored in TG SRAM when max|x| > 256 (zero FP16 overflow for any finite x).
-template <uint M>
-kernel void qwen4_msb4_shortlist_top2_h16(
-    const device bfloat*   x         [[buffer(0)]],
-    const device uint32_t* w         [[buffer(1)]],
-    const device uint32_t* dyn_ids   [[buffer(2)]],
-    device float*          part_v1   [[buffer(3)]],
-    device int32_t*        part_i1   [[buffer(4)]],
-    device float*          part_v2   [[buffer(5)]],
-    device int32_t*        part_i2   [[buffer(6)]],
-    device float*          part_sum  [[buffer(7)]],
-    constant EpmShortlistTop2Params& p [[buffer(8)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint sg     [[simdgroup_index_in_threadgroup]],
-    uint lane   [[thread_index_in_simdgroup]]
-) {
-    constexpr uint NSG = 8u;
-    const uint n_tg = (p.num_blocks + NSG - 1u) / NSG;
-    if (group.x >= n_tg) return;
-    const uint tid = sg * 32u + lane;
-
-    alignas(16) threadgroup half4 x_h[M * 512u];
-    threadgroup float sx_tg[M * 32u];
-    threadgroup float rmax_tg[M][NSG];
-    threadgroup float tg_rscale[M];
-
-    // Cooperative 1-shot load & pre-permute [0..7] -> (0,4,1,5), (2,6,3,7) + group sx + dynamic rescaling.
-    #pragma clang loop unroll(full)
-    for (uint r = 0u; r < M; ++r) {
-        float4 f0, f1;
-        q4_ld_bf16x8(x + ulong(r) * 2048ul + ulong(tid) * 8ul, f0, f1);
-        const float4 a0 = fabs(f0), a1 = fabs(f1);
-        const float4 am = max(a0, a1);
-        const uint4  u0 = as_type<uint4>(a0), u1 = as_type<uint4>(a1);
-        const bool   has_nf = (u0.x >= 0x7F800000u) || (u0.y >= 0x7F800000u) || (u0.z >= 0x7F800000u) || (u0.w >= 0x7F800000u)
-                            || (u1.x >= 0x7F800000u) || (u1.y >= 0x7F800000u) || (u1.z >= 0x7F800000u) || (u1.w >= 0x7F800000u);
-        float lmax = simd_max(has_nf ? as_type<float>(0x7F800000u) : max(max(am.x, am.y), max(am.z, am.w)));
-        if (lane == 0u) rmax_tg[r][sg] = lmax;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float rmax = max(max(max(rmax_tg[r][0], rmax_tg[r][1]), max(rmax_tg[r][2], rmax_tg[r][3])),
-                               max(max(rmax_tg[r][4], rmax_tg[r][5]), max(rmax_tg[r][6], rmax_tg[r][7])));
-        const bool finite_ok = (as_type<uint>(rmax) & 0x7F800000u) < 0x7F800000u;
-        const float sc = (finite_ok && rmax > 256.0f) ? (rmax * 0.00390625f) : 1.0f;
-        const float inv_sc = finite_ok ? (1.0f / sc) : 0.0f;
-        if (tid == 0u) tg_rscale[r] = finite_ok ? sc : as_type<float>(0x7FC00000u);
-
-        const half4 h0 = half4(f0 * inv_sc);
-        const half4 h1 = half4(f1 * inv_sc);
-        x_h[r * 512u + tid * 2u + 0u] = half4(h0.x, h1.x, h0.y, h1.y);
-        x_h[r * 512u + tid * 2u + 1u] = half4(h0.z, h1.z, h0.w, h1.w);
-        const float4 s4 = float4(h0) + float4(h1);
-        float sv = (s4.x + s4.y) + (s4.z + s4.w);
-        sv += simd_shuffle_xor(sv, ushort(1u));
-        sv += simd_shuffle_xor(sv, ushort(2u));
-        sv += simd_shuffle_xor(sv, ushort(4u));
-        if ((lane & 7u) == 0u) sx_tg[r * 32u + (tid >> 3u)] = sv;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint blk = group.x * NSG + sg;
-    if (blk >= p.num_blocks) return;
-
-    const uint tot_len = p.static_len + p.dyn_len;
-    const bool grp_lead = (lane & 3u) == 0u;
-    const uint lk = lane << 4u;
-    const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w);
-
-    float bv1[M], bv2[M], bsx[M];
-    int   bi1[M], bi2[M];
-    #pragma unroll
-    for (uint r = 0u; r < M; ++r) { bv1[r] = 0.0f; bi1[r] = -1; bv2[r] = 0.0f; bi2[r] = -1; bsx[r] = 0.0f; }
-
-    for (uint base = blk * 32u; base < tot_len; base += p.num_blocks * 32u) {
-        const uint lim = min(base + 32u, tot_len);
-        for (uint idx_a = base; idx_a < lim; idx_a += 2u) {
-            const uint raw_a = (idx_a < p.static_len) ? idx_a : dyn_ids[idx_a - p.static_len];
-            const bool ok_a  = (raw_a < p.N);
-            const uint row_a = ok_a ? raw_a : 0u;
-
-            const uint idx_c = idx_a + 1u;
-            const bool has_c = (idx_c < lim);
-            const uint raw_c = has_c ? ((idx_c < p.static_len) ? idx_c : dyn_ids[idx_c - p.static_len]) : row_a;
-            const bool ok_c  = has_c && (raw_c < p.N);
-            const uint row_c = ok_c ? raw_c : row_a;
-
-            const device uint2* wr0 = w_u2 + ulong(row_a) * 144ul;
-            const device uint2* wr1 = w_u2 + ulong(row_c) * 144ul;
-            float a0[M] = {}, a1[M] = {};
-            for (uint k = 0u; k < 2048u; k += 512u) {
-                const uint g   = (k + lk) >> 6u;
-                const uint wbi = (k + lk) >> 4u;
-                const uint2 pw0 = wr0[wbi], pw1 = wr1[wbi];
-                const half2 hsb0 = reinterpret_cast<const device half2*>(wr0 + 128ul)[g];
-                const half2 hsb1 = reinterpret_cast<const device half2*>(wr1 + 128ul)[g];
-                const float sc0 = float(hsb0.x), bi0 = float(hsb0.y);
-                const float sc1 = float(hsb1.x), bi1_f = float(hsb1.y);
-                half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
-                epm_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); epm_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
-                epm_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); epm_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
-                const uint xq = (k + lk) >> 2u;
-                #pragma unroll
-                for (uint r = 0u; r < M; ++r) {
-                    const threadgroup half4* xr = x_h + r * 512u + xq;
-                    const half4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
-                    const half4 h0 = fma(x0, q0_0, fma(x1, q0_1, fma(x2, q0_2, x3 * q0_3)));
-                    const half4 h1 = fma(x0, q1_0, fma(x1, q1_1, fma(x2, q1_2, x3 * q1_3)));
-                    a0[r] = fma(sc0, (float(h0.x) + float(h0.y)) + (float(h0.z) + float(h0.w)), a0[r]);
-                    a1[r] = fma(sc1, (float(h1.x) + float(h1.y)) + (float(h1.z) + float(h1.w)), a1[r]);
-                    if (grp_lead) {
-                        const float sx = sx_tg[r * 32u + g];
-                        a0[r] = fma(bi0,   sx, a0[r]);
-                        a1[r] = fma(bi1_f, sx, a1[r]);
-                    }
-                }
-            }
-            #pragma unroll
-            for (uint r = 0u; r < M; ++r) {
-                const float rs = tg_rscale[r];
-                const float av = float(bfloat(simd_sum(a0[r]) * rs));
-                const float cv = float(bfloat(simd_sum(a1[r]) * rs));
-                if (lane == 0u) {
-                    if (ok_a) epm_top2_add(av, int(row_a), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
-                    if (ok_c) epm_top2_add(cv, int(row_c), bv1[r], bi1[r], bv2[r], bi2[r], bsx[r]);
-                }
-            }
-        }
-    }
-
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint r = 0u; r < M; ++r) {
-            const uint idx = r * p.num_blocks + blk;
-            part_v1[idx]  = (bi1[r] >= 0) ? bv1[r] : epm_neg_inf();
-            part_i1[idx]  = bi1[r];
-            part_v2[idx]  = (bi2[r] >= 0) ? bv2[r] : epm_neg_inf();
-            part_i2[idx]  = bi2[r];
-            part_sum[idx] = bsx[r];
-        }
-    }
-}
-
-#define EPM_SHORTLIST_TOP2_H16(NAME, M) \
-    template [[host_name(#NAME)]] kernel void qwen4_msb4_shortlist_top2_h16<M>( \
-        const device bfloat*, const device uint32_t*, const device uint32_t*, \
-        device float*, device int32_t*, device float*, device int32_t*, device float*, \
-        constant EpmShortlistTop2Params&, uint3, uint, uint);
-EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m1, 1u)
-EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m2, 2u)
-EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m3, 3u)
-EPM_SHORTLIST_TOP2_H16(qwen4_msb4_shortlist_top2_h16_m4, 4u)
-#undef EPM_SHORTLIST_TOP2_H16
-
-// Stage 2: Reduces shortlist blocks (TG=256 = 8 SGs, Grid=(1, M, 1)) and, when flags bit 1 is set,
-// rescores the global Top-8 distinct candidates in parallel with exact FP32 Q6 (1 row/SG, ~12 us).
-kernel void qwen4_shortlist_top2_stage2(
-    const device float*    part_v1  [[buffer(0)]],
-    const device int32_t*  part_i1  [[buffer(1)]],
-    const device float*    part_v2  [[buffer(2)]],
-    const device int32_t*  part_i2  [[buffer(3)]],
-    const device float*    part_sum [[buffer(4)]],
-    const device bfloat*   x        [[buffer(5)]],
-    const device uint32_t* w_q6     [[buffer(6)]],
-    const device bfloat*   scales   [[buffer(7)]],
-    const device bfloat*   biases   [[buffer(8)]],
-    device int32_t*        out_i1   [[buffer(9)]],
-    device float*          out_p1   [[buffer(10)]],
-    device int32_t*        out_i2   [[buffer(11)]],
-    device float*          out_p2   [[buffer(12)]],
-    constant EpmShortlistTop2Params& p [[buffer(13)]],
-    uint2 tg_pos [[threadgroup_position_in_grid]],
-    uint tid     [[thread_index_in_threadgroup]],
-    uint lane    [[thread_index_in_simdgroup]],
-    uint sg      [[simdgroup_index_in_threadgroup]]
-) {
-    const uint b = tg_pos.y;
-    if (b >= p.M) return;
-    const uint nb = p.num_blocks;
-    const uint off = b * nb;
-    const bool do_rescore = (p.flags & 2u) != 0u;
-    const bool write_probs = (p.flags & 4u) != 0u;
-
-    float v1 = epm_neg_inf(), v2 = epm_neg_inf(), sx = 0.0f;
-    int   i1 = -1,            i2 = -1;
-    if (nb <= 256u) {
-        if (tid < nb) {
-            const uint k = off + tid;
-            const int ci1 = part_i1[k];
-            const float cv1 = part_v1[k];
-            if (ci1 >= 0 && !epm_isnan(cv1)) {
-                v1 = cv1; i1 = ci1;
-                v2 = part_v2[k]; i2 = part_i2[k];
-                sx = part_sum[k];
-            }
-        }
-    } else {
-        for (uint i = tid; i < nb; i += 256u) {
-            epm_top2_merge(part_v1[off + i], part_i1[off + i], part_v2[off + i], part_i2[off + i], part_sum[off + i], v1, i1, v2, i2, sx);
-        }
-    }
-
-    // Extract per-SG top-4 candidates (for exact Top-8 Q6 rescore) BEFORE destroying per-lane v1/v2.
-    threadgroup float sg_cv[8][4], tv1[8], tv2[8], tsx[8];
-    threadgroup int   sg_ci[8][4], ti1[8], ti2[8];
-    if (do_rescore) {
-        float lv1 = v1, lv2 = v2;
-        int   li1 = i1, li2 = i2;
-        #pragma unroll
-        for (uint k = 0u; k < 4u; ++k) {
-            float bv = lv1; int bi = li1;
-            if (epm_better(lv2, li2, bv, bi)) { bv = lv2; bi = li2; }
-            epm_simd_argmax_t(bv, bi);
-            const int win_i = simd_broadcast_first(bi);
-            if (lane == 0u) { sg_cv[sg][k] = bv; sg_ci[sg][k] = bi; }
-            if (win_i >= 0) {
-                if (li1 == win_i) { li1 = -1; lv1 = epm_neg_inf(); }
-                if (li2 == win_i) { li2 = -1; lv2 = epm_neg_inf(); }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (uint sh = 16u; sh > 0u; sh >>= 1u) {
-        epm_top2_merge(
-            simd_shuffle_down(v1, sh), simd_shuffle_down(i1, sh),
-            simd_shuffle_down(v2, sh), simd_shuffle_down(i2, sh),
-            simd_shuffle_down(sx, sh), v1, i1, v2, i2, sx
-        );
-    }
-    if (lane == 0u) { tv1[sg] = v1; ti1[sg] = i1; tv2[sg] = v2; ti2[sg] = i2; tsx[sg] = sx; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    threadgroup int   cand_i[8];
-    threadgroup float cand_mv[8], cand_qv[8];
-    threadgroup float tg_raw_v1, tg_raw_sx;
-    threadgroup uint  tg_ncand;
-
-    if (sg == 0u && lane == 0u) {
-        float fv1 = epm_neg_inf(), fv2 = epm_neg_inf(), fsx = 0.0f;
-        int   fi1 = -1,            fi2 = -1;
-        #pragma unroll
-        for (uint s = 0u; s < 8u; ++s) {
-            epm_top2_merge(tv1[s], ti1[s], tv2[s], ti2[s], tsx[s], fv1, fi1, fv2, fi2, fsx);
-        }
-        tg_raw_v1 = fv1;
-        tg_raw_sx = fsx;
-
-        if (!do_rescore) {
-            out_i1[b] = (fi1 >= 0) ? fi1 : 0;
-            if (write_probs) {
-                out_p1[b] = (fi1 >= 0 && fsx > 0.0f) ? (1.0f / fsx) : 0.0f;
-                out_i2[b] = (fi2 >= 0) ? fi2 : out_i1[b];
-                const float d2 = (fi2 >= 0 && fi1 >= 0) ? (fv2 - fv1) : -100.0f;
-                out_p2[b] = (fi2 >= 0 && fsx > 0.0f && d2 > -80.0f) ? (fast::exp(d2) / fsx) : 0.0f;
-            }
-            tg_ncand = 0u;
-        } else {
-            uint nc = 0u;
-            for (uint k = 0u; k < 8u; ++k) {
-                float bv = epm_neg_inf(); int bi = -1;
-                for (uint s = 0u; s < 8u; ++s) {
-                    for (uint j = 0u; j < 4u; ++j) {
-                        const int ci = sg_ci[s][j];
-                        if (ci < 0) continue;
-                        bool dup = false;
-                        for (uint c = 0u; c < nc; ++c) if (cand_i[c] == ci) { dup = true; break; }
-                        if (!dup && epm_better(sg_cv[s][j], ci, bv, bi)) { bv = sg_cv[s][j]; bi = ci; }
-                    }
-                }
-                if (bi < 0) break;
-                cand_i[nc] = bi;
-                cand_mv[nc] = bv;
-                nc += 1u;
-            }
-            for (uint c = nc; c < 8u; ++c) { cand_i[c] = -1; cand_mv[c] = epm_neg_inf(); }
-            tg_ncand = nc;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!do_rescore) return;
-
-    const uint nc = tg_ncand;
-    if (sg < nc && cand_i[sg] >= 0 && uint(cand_i[sg]) < p.N) {
-        const float qv = epm_head_q6_row_val(
-            x + ulong(b) * ulong(p.K), w_q6, scales, biases,
-            uint(cand_i[sg]), ulong(p.q6_w_stride), ulong(p.g_stride), p.K, lane
-        );
-        if (lane == 0u) cand_qv[sg] = qv;
-    } else if (lane == 0u) {
-        cand_qv[sg] = epm_neg_inf();
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u && lane == 0u) {
-        float fq1 = epm_neg_inf(), fq2 = epm_neg_inf();
-        int   fi1 = -1,            fi2 = -1;
-        for (uint c = 0u; c < nc; ++c) {
-            const float qv = cand_qv[c]; const int ci = cand_i[c];
-            if (epm_better(qv, ci, fq1, fi1)) { fq2 = fq1; fi2 = fi1; fq1 = qv; fi1 = ci; }
-            else if (ci != fi1 && epm_better(qv, ci, fq2, fi2)) { fq2 = qv; fi2 = ci; }
-        }
-        out_i1[b] = (fi1 >= 0) ? fi1 : 0;
-        if (write_probs) {
-            float s_cand_old = 0.0f;
-            const float rv1 = tg_raw_v1;
-            for (uint c = 0u; c < nc; ++c) {
-                const float dm = cand_mv[c] - rv1;
-                if (dm > -80.0f && dm < 80.0f) s_cand_old += fast::exp(dm);
-            }
-            const float s_rest = max(0.0f, tg_raw_sx - s_cand_old);
-            const float d_sh = rv1 - fq1;
-            float z_new = (d_sh > -80.0f && d_sh < 80.0f) ? (s_rest * fast::exp(d_sh)) : ((d_sh >= 80.0f && s_rest > 0.0f) ? 1e30f : 0.0f);
-            for (uint c = 0u; c < nc; ++c) {
-                const float dq = cand_qv[c] - fq1;
-                if (dq > -80.0f && dq < 80.0f) z_new += fast::exp(dq);
-            }
-            out_p1[b] = (fi1 >= 0 && z_new > 0.0f) ? (1.0f / z_new) : 0.0f;
-            out_i2[b] = (fi2 >= 0) ? fi2 : out_i1[b];
-            const float d2 = (fi2 >= 0 && fi1 >= 0) ? (fq2 - fq1) : -100.0f;
-            out_p2[b] = (fi2 >= 0 && z_new > 0.0f && d2 > -80.0f) ? (fast::exp(d2) / z_new) : 0.0f;
-        }
-    }
-}
-
 // Stage 0: Grid = (1, M, 1), TG = (32, 1, 1) (1 simdgroup/row, 1 lane per 64-elem group).
 kernel void qwen4_head_prep_x_msb4_m8(
-    const device bfloat*     x          [[buffer(0)]],
-    device half*             x_h_out    [[buffer(1)]],
-    device float*            sx_out     [[buffer(2)]],
-    device float2*           cs_l2_out  [[buffer(3)]],
-    device float*            guard_out  [[buffer(4)]],
-    device uint32_t*         surv_count [[buffer(5)]],
-    constant EpmBlockPruneParams& p     [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]]
+    const device bfloat* x [[buffer(0)]], device half* x_h_out [[buffer(1)]],
+    device float* sx_out [[buffer(2)]], device float2* cs_l2_out [[buffer(3)]],
+    device float* guard_out [[buffer(4)]], device uint32_t* surv_count [[buffer(5)]],
+    constant EpmBlockPruneParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint r = tgid.y;
     if (r >= p.M) return;
@@ -2067,7 +1569,7 @@ kernel void qwen4_head_prep_x_msb4_m8(
     }
 
     const bool qmv_mode = (p.mode_flags & 1u) != 0u;
-    const uint max_bits = qmv_mode ? 0x44000000u : 0x477FE000u; // 512.0f for H16-QMV, 65504.0f for MMA
+    const uint max_bits = qmv_mode ? 0x44000000u : 0x477FE000u;
     const ulong base_off = ulong(r) * 2048ul + ulong(lane) * 64ul;
     const device bfloat4* xr = reinterpret_cast<const device bfloat4*>(x + base_off);
     device half4*         xh = reinterpret_cast<device half4*>(x_h_out + base_off);
@@ -2075,48 +1577,30 @@ kernel void qwen4_head_prep_x_msb4_m8(
     uint bad_lane = 0u, bad_mma_lane = 0u;
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
-        const float4 f0 = float4(xr[i * 2u + 0u]);
-        const float4 f1 = float4(xr[i * 2u + 1u]);
+        const float4 f0 = float4(xr[i * 2u]), f1 = float4(xr[i * 2u + 1u]);
         const float4 a0 = fabs(f0), a1 = fabs(f1);
-        const uint4 u0 = as_type<uint4>(a0), u1 = as_type<uint4>(a1);
-        bad_lane |= uint((u0.x > max_bits) | (u0.y > max_bits) | (u0.z > max_bits) | (u0.w > max_bits)
-                       | (u1.x > max_bits) | (u1.y > max_bits) | (u1.z > max_bits) | (u1.w > max_bits));
-        bad_mma_lane |= uint((u0.x > 0x477FE000u) | (u0.y > 0x477FE000u) | (u0.z > 0x477FE000u) | (u0.w > 0x477FE000u)
-                           | (u1.x > 0x477FE000u) | (u1.y > 0x477FE000u) | (u1.z > 0x477FE000u) | (u1.w > 0x477FE000u));
-        // Bound hypothetical MSL §7.4 FP16 FTZ (|x| < 2^-14 = 0x38800000u) without false-failing normal hidden states!
-        ftz_ax += ((u0.x < 0x38800000u) ? a0.x : 0.0f) + ((u0.y < 0x38800000u) ? a0.y : 0.0f)
-                + ((u0.z < 0x38800000u) ? a0.z : 0.0f) + ((u0.w < 0x38800000u) ? a0.w : 0.0f)
-                + ((u1.x < 0x38800000u) ? a1.x : 0.0f) + ((u1.y < 0x38800000u) ? a1.y : 0.0f)
-                + ((u1.z < 0x38800000u) ? a1.z : 0.0f) + ((u1.w < 0x38800000u) ? a1.w : 0.0f);
+        const uint4  u0 = as_type<uint4>(a0), u1 = as_type<uint4>(a1);
+        bad_lane     |= uint(any(u0 > max_bits) || any(u1 > max_bits));
+        bad_mma_lane |= uint(any(u0 > 0x477FE000u) || any(u1 > 0x477FE000u));
+        ftz_ax += epm_hsum4(select(float4(0.0f), a0, u0 < 0x38800000u) + select(float4(0.0f), a1, u1 < 0x38800000u));
         if (qmv_mode) {
-            const half4 h0 = half4(clamp(f0, -512.0f, 512.0f));
-            const half4 h1 = half4(clamp(f1, -512.0f, 512.0f));
-            // Pre-permute [0..7] -> (0,4,1,5), (2,6,3,7) for zero-shuffle half2 Q4 unpack!
+            const half4 h0 = half4(clamp(f0, -512.0f, 512.0f)), h1 = half4(clamp(f1, -512.0f, 512.0f));
             xh[i * 2u + 0u] = half4(h0.x, h1.x, h0.y, h1.y);
             xh[i * 2u + 1u] = half4(h0.z, h1.z, h0.w, h1.w);
-            const float4 hf0 = float4(h0), hf1 = float4(h1);
-            sx += ((hf0.x + hf0.y) + (hf0.z + hf0.w)) + ((hf1.x + hf1.y) + (hf1.z + hf1.w));
+            sx += epm_hsum4(float4(h0) + float4(h1));
         }
-        ax += ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
+        ax += epm_hsum4(a0 + a1);
     }
-    bad_lane     |= uint(ax > 0.0f && as_type<uint>(ax) < 0x38800000u);
-    bad_mma_lane |= uint(ax > 0.0f && as_type<uint>(ax) < 0x38800000u);
+    const uint ax_sub = uint(ax > 0.0f && as_type<uint>(ax) < 0x38800000u);
+    bad_lane |= ax_sub; bad_mma_lane |= ax_sub;
     if (qmv_mode) sx_out[ulong(r) * 32ul + ulong(lane)] = sx;
 
-    // Stage 1 MSB-4 Cauchy-Schwarz bounds (1.60 covers 1.5 truncation + half2 FMA + half x rounding).
-    const float es_c = qmv_mode ? 1.65f : 1.60f;
-    const float es_g = fma(62.0f, ftz_ax, fma(es_c, ax, 5.0e-4f));
-    const float eb_g = fma(1.0f,  ftz_ax, fma(0.002f, ax, 1.0e-5f));
-    const float es2  = simd_sum(es_g * es_g);
-    const float eb2  = simd_sum(eb_g * eb_g);
-
-    // Stage 3 Path B Q6 MMA Cauchy-Schwarz bounds (bounds FP16 w/x rounding + FTZ vs canonical FP32).
+    const float es_g  = fma(62.0f, ftz_ax, fma(qmv_mode ? 1.65f : 1.60f, ax, 5.0e-4f));
+    const float eb_g  = fma(1.0f,  ftz_ax, fma(0.002f, ax, 1.0e-5f));
     const float mes_g = (ax == 0.0f) ? 0.0f : fma(64.0f, ftz_ax, fma(0.065f, ax, 5.0e-4f));
     const float meb_g = (ax == 0.0f) ? 0.0f : fma(1.05f, ftz_ax, fma(0.0012f, ax, 1.0e-5f));
-    const float mes2  = simd_sum(mes_g * mes_g);
-    const float meb2  = simd_sum(meb_g * meb_g);
-
-    const float tot_ax      = simd_sum(ax);
+    const float es2 = simd_sum(es_g * es_g), eb2 = simd_sum(eb_g * eb_g), mes2 = simd_sum(mes_g * mes_g), meb2 = simd_sum(meb_g * meb_g);
+    const float tot_ax = simd_sum(ax);
     const bool  any_bad     = simd_any(bad_lane != 0u)     || (as_type<uint>(tot_ax) >= 0x4F000000u);
     const bool  any_bad_mma = simd_any(bad_mma_lane != 0u) || (as_type<uint>(tot_ax) >= 0x4F000000u);
     if (lane == 0u) {
@@ -2127,56 +1611,52 @@ kernel void qwen4_head_prep_x_msb4_m8(
     }
 }
 
-// Stage 1B (M = 4..8): 2-SG TG=(64,1,1) TN=4 BN=64 BK=128 PACKED_V2 MSB-4 block pruner!
-// Sharing 1 simdgroup_load(xf) across 4 accumulators + 64-bit uint2 loads + 2-SG half barrier
-// fan-in hits 12 TGs/core (maxThr=768) and 49.9 GB/s (5.73 ms @ 248k, -1.09 ms vs baseline).
-// Grid = (ceil(N / 64), 1, 1), TG = (64, 1, 1).
+static inline __attribute__((always_inline)) void epm_bp_mma_step_tn4(
+    threadgroup const half* xs_p, half2 h0, half2 h1, half2 h2, half2 h3,
+    thread simdgroup_float8x8& acc0, thread simdgroup_float8x8& acc1,
+    thread simdgroup_float8x8& acc2, thread simdgroup_float8x8& acc3
+) {
+    simdgroup_half8x8 xf;
+    simdgroup_load(xf, xs_p, 136u, ulong2(0, 0), true);
+    epm_mma_h2(acc0, h0, xf); epm_mma_h2(acc1, h1, xf); epm_mma_h2(acc2, h2, xf); epm_mma_h2(acc3, h3, xf);
+}
+
+// Stage 1B (M = 4..8): 2-SG TG=(64,1,1) TN=4 BN=64 BK=128 PACKED_V2 MSB-4 block pruner (maxThr=768, 12 TGs/core).
 kernel void qwen4_head_msb4_block_prune_m8(
-    const device bfloat*   x          [[buffer(0)]],
-    const device uint32_t* w_msb4     [[buffer(1)]],
-    const device float2*   row_stats  [[buffer(2)]],
-    const device bfloat*   biases     [[buffer(3)]],
-    const device float2*   cs_l2      [[buffer(4)]],
-    const device float*    guard      [[buffer(5)]],
-    device float*          block_ub   [[buffer(6)]],
-    device uint32_t*       block_mkey [[buffer(7)]],
-    device half*           row_ub_f16 [[buffer(8)]],
-    constant EpmBlockPruneParams& p   [[buffer(9)]],
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w_msb4 [[buffer(1)]],
+    const device float2* row_stats [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float2* cs_l2 [[buffer(4)]], const device float* guard [[buffer(5)]],
+    device float* block_ub [[buffer(6)]], device uint32_t* block_mkey [[buffer(7)]],
+    device half* row_ub_f16 [[buffer(8)]], constant EpmBlockPruneParams& p [[buffer(9)]],
     uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     (void)biases;
     constexpr uint BN = 64u, BK = 128u, BK_PAD = 136u;
-    alignas(16) threadgroup half xs[8u * BK_PAD]; // 2,176 B -> 12 TGs/core at TG=64!
+    alignas(16) threadgroup half xs[8u * BK_PAD];
 
     const uint M = min(p.M, 8u);
     if (gid.x >= p.num_blocks || gid.x * BN >= p.N || M == 0u || p.K != 2048u) return;
 
     const uint sib = ((lane & 8u) >> 2u) | (lane & 1u);
-
     const device uint2* w_row0;
     uint s1, s2, s3;
     {
         const uint sm  = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
         const uint gn0 = gid.x * BN + sg * 32u + sm;
-        const uint g0  = min(gn0,       p.N - 1u);
-        const uint g1  = min(gn0 +  8u, p.N - 1u);
-        const uint g2  = min(gn0 + 16u, p.N - 1u);
-        const uint g3  = min(gn0 + 24u, p.N - 1u);
+        const uint g0 = min(gn0, p.N - 1u), g1 = min(gn0 + 8u, p.N - 1u);
+        const uint g2 = min(gn0 + 16u, p.N - 1u), g3 = min(gn0 + 24u, p.N - 1u);
         w_row0 = reinterpret_cast<const device uint2*>(w_msb4 + ulong(g0) * 288ul);
-        s1 = (g1 - g0) * 144u;
-        s2 = (g2 - g0) * 144u;
-        s3 = (g3 - g0) * 144u;
+        s1 = (g1 - g0) * 144u; s2 = (g2 - g0) * 144u; s3 = (g3 - g0) * 144u;
     }
 
     const uint tid = sg * 32u + lane;
     const uint xr0 = tid >> 4u, xr1 = xr0 + 4u, xc = (tid & 15u) << 3u;
     const uint xco = (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u);
-    const uint xm0 = (xr0 < M) ? 0xFFFFFFFFu : 0u;
-    const uint xm1 = (xr1 < M) ? 0xFFFFFFFFu : 0u;
+    const uint xm0 = (xr0 < M) ? 0xFFFFFFFFu : 0u, xm1 = (xr1 < M) ? 0xFFFFFFFFu : 0u;
     const uint r0_c = min(xr0, M - 1u), r1_c = min(xr1, M - 1u);
     const device uint4* x_s0 = reinterpret_cast<const device uint4*>(x + ulong(r0_c) * 2048ul + xc);
     const uint dx4 = (r1_c - r0_c) * 256u;
-    threadgroup half2*  xd0  = reinterpret_cast<threadgroup half2*>(xs + xr0 * BK_PAD + xco);
+    threadgroup half2* xd0 = reinterpret_cast<threadgroup half2*>(xs + xr0 * BK_PAD + xco);
 
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2202,88 +1682,50 @@ kernel void qwen4_head_msb4_block_prune_m8(
 
         #pragma clang loop unroll(full)
         for (uint half_i = 0u; half_i < 2u; ++half_i) {
-            const uint2 c0 = w_row0[kw0 + half_i];
-            const uint2 c1 = w_row0[s1 + kw0 + half_i];
-            const uint2 c2 = w_row0[s2 + kw0 + half_i];
-            const uint2 c3 = w_row0[s3 + kw0 + half_i];
+            const uint2 c0 = w_row0[kw0 + half_i], c1 = w_row0[s1 + kw0 + half_i];
+            const uint2 c2 = w_row0[s2 + kw0 + half_i], c3 = w_row0[s3 + kw0 + half_i];
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 2u; ++wi) {
                 const uint w0 = c0[wi], w1 = c1[wi], w2 = c2[wi], w3 = c3[wi];
                 const uint xb = (half_i * 2u + wi) * 32u;
-                simdgroup_half8x8 xf, wf;
-                half2 h;
-                simdgroup_load(xf, xs + xb, BK_PAD, ulong2(0, 0), true);
-                h = fma(epm_q4_lo2_h2(w0), sb0.xx, sb0.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                h = fma(epm_q4_lo2_h2(w1), sb1.xx, sb1.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-                h = fma(epm_q4_lo2_h2(w2), sb2.xx, sb2.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc2, wf, xf, acc2);
-                h = fma(epm_q4_lo2_h2(w3), sb3.xx, sb3.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc3, wf, xf, acc3);
-
-                simdgroup_load(xf, xs + xb + 8u, BK_PAD, ulong2(0, 0), true);
-                h = fma(epm_q4_hi2_h2(w0), sb0.xx, sb0.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                h = fma(epm_q4_hi2_h2(w1), sb1.xx, sb1.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-                h = fma(epm_q4_hi2_h2(w2), sb2.xx, sb2.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc2, wf, xf, acc2);
-                h = fma(epm_q4_hi2_h2(w3), sb3.xx, sb3.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc3, wf, xf, acc3);
-
-                simdgroup_load(xf, xs + xb + 16u, BK_PAD, ulong2(0, 0), true);
-                h = fma(epm_q4_lo2_h2(w0 >> 8u), sb0.xx, sb0.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                h = fma(epm_q4_lo2_h2(w1 >> 8u), sb1.xx, sb1.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-                h = fma(epm_q4_lo2_h2(w2 >> 8u), sb2.xx, sb2.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc2, wf, xf, acc2);
-                h = fma(epm_q4_lo2_h2(w3 >> 8u), sb3.xx, sb3.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc3, wf, xf, acc3);
-
-                simdgroup_load(xf, xs + xb + 24u, BK_PAD, ulong2(0, 0), true);
-                h = fma(epm_q4_hi2_h2(w0 >> 8u), sb0.xx, sb0.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                h = fma(epm_q4_hi2_h2(w1 >> 8u), sb1.xx, sb1.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-                h = fma(epm_q4_hi2_h2(w2 >> 8u), sb2.xx, sb2.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc2, wf, xf, acc2);
-                h = fma(epm_q4_hi2_h2(w3 >> 8u), sb3.xx, sb3.yy); wf.thread_elements()[0] = h.x; wf.thread_elements()[1] = h.y; simdgroup_multiply_accumulate(acc3, wf, xf, acc3);
+                epm_bp_mma_step_tn4(xs + xb,       fma(epm_q4_lo2_h2(w0),       sb0.xx, sb0.yy), fma(epm_q4_lo2_h2(w1),       sb1.xx, sb1.yy), fma(epm_q4_lo2_h2(w2),       sb2.xx, sb2.yy), fma(epm_q4_lo2_h2(w3),       sb3.xx, sb3.yy), acc0, acc1, acc2, acc3);
+                epm_bp_mma_step_tn4(xs + xb + 8u,  fma(epm_q4_hi2_h2(w0),       sb0.xx, sb0.yy), fma(epm_q4_hi2_h2(w1),       sb1.xx, sb1.yy), fma(epm_q4_hi2_h2(w2),       sb2.xx, sb2.yy), fma(epm_q4_hi2_h2(w3),       sb3.xx, sb3.yy), acc0, acc1, acc2, acc3);
+                epm_bp_mma_step_tn4(xs + xb + 16u, fma(epm_q4_lo2_h2(w0 >> 8u), sb0.xx, sb0.yy), fma(epm_q4_lo2_h2(w1 >> 8u), sb1.xx, sb1.yy), fma(epm_q4_lo2_h2(w2 >> 8u), sb2.xx, sb2.yy), fma(epm_q4_lo2_h2(w3 >> 8u), sb3.xx, sb3.yy), acc0, acc1, acc2, acc3);
+                epm_bp_mma_step_tn4(xs + xb + 24u, fma(epm_q4_hi2_h2(w0 >> 8u), sb0.xx, sb0.yy), fma(epm_q4_hi2_h2(w1 >> 8u), sb1.xx, sb1.yy), fma(epm_q4_hi2_h2(w2 >> 8u), sb2.xx, sb2.yy), fma(epm_q4_hi2_h2(w3 >> 8u), sb3.xx, sb3.yy), acc0, acc1, acc2, acc3);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const bool write_rub = (p.mode_flags & 4u) != 0u;
-    const uint sm  = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    const uint sm = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
     const uint gn0 = gid.x * BN + sg * 32u + sm;
-    threadgroup half*  tg_rub = xs; // 8 * 64 = 512 halfs = 1,024 B
+    threadgroup half*  tg_rub = xs;
     threadgroup float* tg_ub  = reinterpret_cast<threadgroup float*>(xs + 512u);
     threadgroup uint*  tg_mk  = reinterpret_cast<threadgroup uint*>(tg_ub + 16u);
 
     #pragma clang loop unroll(full)
     for (uint mi = 0u; mi < 2u; ++mi) {
         const uint m_idx = sib * 2u + mi;
-        float u = epm_neg_inf();
-        uint  km = 0u;
+        float u = epm_neg_inf(); uint km = 0u;
         if (m_idx < M) {
-            const float  gd = guard[m_idx];
-            const float2 cs = cs_l2[m_idx];
-            const bool gd_bad = ((as_type<uint>(gd) & 0x7F800000u) == 0x7F800000u);
+            const float gd = guard[m_idx]; const float2 cs = cs_l2[m_idx];
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < 4u; ++t) {
                 const uint gn_cur = gn0 + t * 8u;
                 if (gn_cur < p.N) {
-                    const float2 st  = row_stats[gn_cur];
-                    const float  mid = (t == 0u) ? acc0.thread_elements()[mi]
-                                     : (t == 1u) ? acc1.thread_elements()[mi]
-                                     : (t == 2u) ? acc2.thread_elements()[mi]
-                                                 : acc3.thread_elements()[mi];
-                    const float  er  = fma(st.x, cs.x, st.y * cs.y);
-                    const bool   bad = ((as_type<uint>(st.x) & 0x80000000u) != 0u)
-                                    || gd_bad
-                                    || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u)
-                                    || (as_type<uint>(er)  >= 0x6E000000u);
-                    const float uv = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.005f, er, fma(0.0045f, fabs(mid), gd)));
-                    const uint  mk = bad ? 0u : (((epm_f32_to_ordered_u32(mid) >> 18u) << 18u) | (gn_cur & 0x3FFFFu));
+                    const float2 st = row_stats[gn_cur];
+                    const float mid = (t == 0u) ? acc0.thread_elements()[mi] : (t == 1u) ? acc1.thread_elements()[mi]
+                                    : (t == 2u) ? acc2.thread_elements()[mi] : acc3.thread_elements()[mi];
+                    float uv; uint mk;
+                    epm_bp_eval_ub_mk(mid, st.x, st.y, cs, gd, (as_type<uint>(st.x) & 0x80000000u) != 0u, gn_cur, uv, mk);
                     if (write_rub) tg_rub[m_idx * 64u + sg * 32u + t * 8u + sm] = epm_f32_to_half_ceil(uv);
                     u = max(u, uv); km = max(km, mk);
                 }
             }
         }
-        u = max(u, simd_shuffle_xor(u, 2u));  km = max(km, simd_shuffle_xor(km, 2u));
-        u = max(u, simd_shuffle_xor(u, 4u));  km = max(km, simd_shuffle_xor(km, 4u));
-        u = max(u, simd_shuffle_xor(u, 16u)); km = max(km, simd_shuffle_xor(km, 16u));
-        if (sm == 0u) {
-            tg_ub[m_idx * 2u + sg] = u;
-            tg_mk[m_idx * 2u + sg] = km;
-        }
+        epm_bp_simd_max8(u, km);
+        if (sm == 0u) { tg_ub[m_idx * 2u + sg] = u; tg_mk[m_idx * 2u + sg] = km; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2292,438 +1734,182 @@ kernel void qwen4_head_msb4_block_prune_m8(
         block_ub[out_off]   = max(tg_ub[lane * 2u + 0u], tg_ub[lane * 2u + 1u]);
         block_mkey[out_off] = max(tg_mk[lane * 2u + 0u], tg_mk[lane * 2u + 1u]);
     }
-    if (write_rub) {
-        if ((p.N & 7u) == 0u && (gid.x * BN + BN) <= p.N) {
-            const uint r_w = tid >> 3u, c8 = tid & 7u;
-            if (r_w < M) {
-                reinterpret_cast<device uint4*>(row_ub_f16 + ulong(r_w) * ulong(p.N) + ulong(gid.x) * 64ul)[c8] =
-                    reinterpret_cast<threadgroup uint4*>(tg_rub)[r_w * 8u + c8];
-            }
-        } else {
-            const uint gn = gid.x * BN + tid;
-            if (gn < p.N) {
-                for (uint r_w = 0u; r_w < M; ++r_w) row_ub_f16[ulong(r_w) * ulong(p.N) + ulong(gn)] = tg_rub[r_w * 64u + tid];
-            }
-        }
-    }
+    if (write_rub) epm_bp_store_row_ub(tg_rub, row_ub_f16, gid.x * BN, p.N, M, tid);
 }
 
-// Stage 1B (M = 9..16): Direct-Register Apple7 BK=128 BN=64 BM=16 PACKED_V2 MSB-4 block pruner.
-// Grid = (ceil(N / 64), 1, 1), TG = (128, 1, 1).
-kernel void qwen4_head_msb4_block_prune_m16(
-    const device bfloat*   x          [[buffer(0)]],
-    const device uint32_t* w_msb4     [[buffer(1)]],
-    const device float2*   row_stats  [[buffer(2)]],
-    const device bfloat*   biases     [[buffer(3)]],
-    const device float2*   cs_l2      [[buffer(4)]],
-    const device float*    guard      [[buffer(5)]],
-    device float*          block_ub   [[buffer(6)]],
-    device uint32_t*       block_mkey [[buffer(7)]],
-    device half*           row_ub_f16 [[buffer(8)]],
-    constant EpmBlockPruneParams& p   [[buffer(9)]],
-    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+template <uint TM, bool Q4_PERM>
+static inline __attribute__((always_inline)) void epm_load_xs_tile(
+    const device bfloat* x, threadgroup half* xs, uint M, uint K, uint k, uint tid
 ) {
-    (void)biases;
-    constexpr uint BM = 16u, BN = 64u, BK = 128u, BK_PAD = 136u, NR_SG = 16u, TM = 2u;
-    alignas(16) threadgroup half xs[BM * BK_PAD]; // 4,352 B -> 7 TGs/core
-
-    const uint M = min(p.M, BM);
-    if (gid.x >= p.num_blocks || gid.x * BN >= p.N || M == 0u || p.K != 2048u) return;
-
-    const uint sib = ((lane & 8u) >> 2u) | (lane & 1u);
-    const device uint4* w_row0;
-    uint dw1_u4;
-    {
-        const uint sm    = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
-        const uint gn0   = gid.x * BN + sg * NR_SG + sm;
-        const uint gn0_s = min(gn0, p.N - 1u);
-        const uint gn1_s = min(gn0 + 8u, p.N - 1u);
-        w_row0 = reinterpret_cast<const device uint4*>(w_msb4 + ulong(gn0_s) * 288ul);
-        dw1_u4 = (gn1_s - gn0_s) * 72u;
-    }
-
-    simdgroup_float8x8 acc0[TM], acc1[TM];
-    #pragma clang loop unroll(full)
-    for (uint tm = 0u; tm < TM; ++tm) {
-        acc0[tm] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc1[tm] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-
-    const uint k0 = (gid.x * BK) & 2047u;
-    uint4 pw0 = w_row0[(k0 >> 5u) + sib];
-    half2 sb0 = reinterpret_cast<const device half2*>(w_row0 + 64u)[(k0 >> 6u) + (sib >> 1u)];
-
-    for (uint ki = 0u; ki < 2048u; ki += BK) {
-        const uint k = (ki + k0) & 2047u;
-        const uint tid = sg * 32u + lane;
-        const uint xr  = tid >> 4u;
-        const uint xc  = (tid & 15u) << 3u;
-        const uint x_col_off = (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u);
-        #pragma clang loop unroll(full)
-        for (uint tm = 0u; tm < TM; ++tm) {
-            const uint r = tm * 8u + xr;
-            float4 f0 = float4(0.0f), f1 = float4(0.0f);
-            if (r < M) {
-                q4_uint4_to_f32x2(*reinterpret_cast<const device uint4*>(x + ulong(r) * 2048ul + k + xc), f0, f1);
-            }
-            threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(xs + r * BK_PAD + x_col_off);
-            xd2[0] = half2(f0.x, f1.x); xd2[4] = half2(f0.y, f1.y);
-            xd2[8] = half2(f0.z, f1.z); xd2[12] = half2(f0.w, f1.w);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint4 cw1 = w_row0[dw1_u4 + (k >> 5u) + sib];
-        const half2 sb1 = reinterpret_cast<const device half2*>(w_row0 + dw1_u4 + 64u)[(k >> 6u) + (sib >> 1u)];
-
-        #pragma clang loop unroll(full)
-        for (uint wi = 0u; wi < 4u; ++wi) {
-            const uint wa = pw0[wi], wb = cw1[wi];
-            const uint xbase = wi * 32u;
-            {
-                const half2 ha = fma(epm_q4_lo2_h2(wa), sb0.xx, sb0.yy);
-                const half2 hb = fma(epm_q4_lo2_h2(wb), sb1.xx, sb1.yy);
-                #pragma clang loop unroll(full)
-                for (uint tm = 0u; tm < TM; ++tm) {
-                    simdgroup_half8x8 xf, wf;
-                    simdgroup_load(xf, xs + tm * 8u * BK_PAD + xbase, BK_PAD, ulong2(0, 0), true);
-                    wf.thread_elements()[0] = ha.x; wf.thread_elements()[1] = ha.y; simdgroup_multiply_accumulate(acc0[tm], wf, xf, acc0[tm]);
-                    wf.thread_elements()[0] = hb.x; wf.thread_elements()[1] = hb.y; simdgroup_multiply_accumulate(acc1[tm], wf, xf, acc1[tm]);
-                }
-            }
-            {
-                const half2 ha = fma(epm_q4_hi2_h2(wa), sb0.xx, sb0.yy);
-                const half2 hb = fma(epm_q4_hi2_h2(wb), sb1.xx, sb1.yy);
-                #pragma clang loop unroll(full)
-                for (uint tm = 0u; tm < TM; ++tm) {
-                    simdgroup_half8x8 xf, wf;
-                    simdgroup_load(xf, xs + tm * 8u * BK_PAD + xbase + 8u, BK_PAD, ulong2(0, 0), true);
-                    wf.thread_elements()[0] = ha.x; wf.thread_elements()[1] = ha.y; simdgroup_multiply_accumulate(acc0[tm], wf, xf, acc0[tm]);
-                    wf.thread_elements()[0] = hb.x; wf.thread_elements()[1] = hb.y; simdgroup_multiply_accumulate(acc1[tm], wf, xf, acc1[tm]);
-                }
-            }
-            {
-                const half2 ha = fma(epm_q4_lo2_h2(wa >> 8u), sb0.xx, sb0.yy);
-                const half2 hb = fma(epm_q4_lo2_h2(wb >> 8u), sb1.xx, sb1.yy);
-                #pragma clang loop unroll(full)
-                for (uint tm = 0u; tm < TM; ++tm) {
-                    simdgroup_half8x8 xf, wf;
-                    simdgroup_load(xf, xs + tm * 8u * BK_PAD + xbase + 16u, BK_PAD, ulong2(0, 0), true);
-                    wf.thread_elements()[0] = ha.x; wf.thread_elements()[1] = ha.y; simdgroup_multiply_accumulate(acc0[tm], wf, xf, acc0[tm]);
-                    wf.thread_elements()[0] = hb.x; wf.thread_elements()[1] = hb.y; simdgroup_multiply_accumulate(acc1[tm], wf, xf, acc1[tm]);
-                }
-            }
-            {
-                const half2 ha = fma(epm_q4_hi2_h2(wa >> 8u), sb0.xx, sb0.yy);
-                const half2 hb = fma(epm_q4_hi2_h2(wb >> 8u), sb1.xx, sb1.yy);
-                #pragma clang loop unroll(full)
-                for (uint tm = 0u; tm < TM; ++tm) {
-                    simdgroup_half8x8 xf, wf;
-                    simdgroup_load(xf, xs + tm * 8u * BK_PAD + xbase + 24u, BK_PAD, ulong2(0, 0), true);
-                    wf.thread_elements()[0] = ha.x; wf.thread_elements()[1] = ha.y; simdgroup_multiply_accumulate(acc0[tm], wf, xf, acc0[tm]);
-                    wf.thread_elements()[0] = hb.x; wf.thread_elements()[1] = hb.y; simdgroup_multiply_accumulate(acc1[tm], wf, xf, acc1[tm]);
-                }
-            }
-        }
-
-        const uint nki = ki + BK;
-        if (nki < 2048u) {
-            const uint nk = (nki + k0) & 2047u;
-            pw0 = w_row0[(nk >> 5u) + sib];
-            sb0 = reinterpret_cast<const device half2*>(w_row0 + 64u)[(nk >> 6u) + (sib >> 1u)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const bool write_rub = (p.mode_flags & 4u) != 0u;
-    const uint sm  = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
-    const uint gn0 = gid.x * BN + sg * NR_SG + sm;
-    threadgroup half*  tg_rub = xs; // 16 * 64 = 1,024 halfs = 2,048 B
-    threadgroup float* tg_ub  = reinterpret_cast<threadgroup float*>(xs + 1024u);
-    threadgroup uint*  tg_mk  = reinterpret_cast<threadgroup uint*>(tg_ub + BM * 4u);
-
-    #pragma clang loop unroll(full)
-    for (uint tm = 0u; tm < TM; ++tm) {
-        #pragma clang loop unroll(full)
-        for (uint mi = 0u; mi < 2u; ++mi) {
-            const uint m_idx = tm * 8u + sib * 2u + mi;
-            float u = epm_neg_inf();
-            uint  km = 0u;
-            if (m_idx < M) {
-                const float  gd = guard[m_idx];
-                const float2 cs = cs_l2[m_idx];
-                const bool gd_bad = ((as_type<uint>(gd) & 0x7F800000u) == 0x7F800000u);
-                #pragma clang loop unroll(full)
-                for (uint t = 0u; t < 2u; ++t) {
-                    const uint gn_cur = gn0 + t * 8u;
-                    if (gn_cur < p.N) {
-                        const float2 st  = row_stats[gn_cur];
-                        const float  mid = (t == 0u) ? acc0[tm].thread_elements()[mi] : acc1[tm].thread_elements()[mi];
-                        const float  er  = fma(st.x, cs.x, st.y * cs.y);
-                        const bool   bad = ((as_type<uint>(st.x) & 0x80000000u) != 0u)
-                                        || gd_bad
-                                        || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u)
-                                        || (as_type<uint>(er)  >= 0x6E000000u);
-                        const float uv = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.005f, er, fma(0.0045f, fabs(mid), gd)));
-                        const uint  mk = bad ? 0u : (((epm_f32_to_ordered_u32(mid) >> 18u) << 18u) | (gn_cur & 0x3FFFFu));
-                        if (write_rub) tg_rub[m_idx * 64u + sg * NR_SG + t * 8u + sm] = epm_f32_to_half_ceil(uv);
-                        u = max(u, uv); km = max(km, mk);
-                    }
-                }
-            }
-            u = max(u, simd_shuffle_xor(u, 2u));  km = max(km, simd_shuffle_xor(km, 2u));
-            u = max(u, simd_shuffle_xor(u, 4u));  km = max(km, simd_shuffle_xor(km, 4u));
-            u = max(u, simd_shuffle_xor(u, 16u)); km = max(km, simd_shuffle_xor(km, 16u));
-            if (sm == 0u) {
-                tg_ub[m_idx * 4u + sg] = u;
-                tg_mk[m_idx * 4u + sg] = km;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u && lane < M) {
-        const float ub_f = max(max(tg_ub[lane * 4u + 0u], tg_ub[lane * 4u + 1u]),
-                               max(tg_ub[lane * 4u + 2u], tg_ub[lane * 4u + 3u]));
-        const uint  mk_f = max(max(tg_mk[lane * 4u + 0u], tg_mk[lane * 4u + 1u]),
-                               max(tg_mk[lane * 4u + 2u], tg_mk[lane * 4u + 3u]));
-        const ulong out_off = ulong(lane) * ulong(p.num_blocks) + ulong(gid.x);
-        block_ub[out_off]   = ub_f;
-        block_mkey[out_off] = mk_f;
-    }
-    if (write_rub) {
-        const uint tid = sg * 32u + lane;
-        if ((p.N & 7u) == 0u && (gid.x * BN + BN) <= p.N) {
-            const uint r_w = tid >> 3u, c8 = tid & 7u;
-            if (r_w < M) {
-                reinterpret_cast<device uint4*>(row_ub_f16 + ulong(r_w) * ulong(p.N) + ulong(gid.x) * 64ul)[c8] =
-                    reinterpret_cast<threadgroup uint4*>(tg_rub)[r_w * 8u + c8];
-            }
-        } else if (tid < 64u) {
-            const uint gn = gid.x * BN + tid;
-            if (gn < p.N) {
-                for (uint r_w = 0u; r_w < M; ++r_w) row_ub_f16[ulong(r_w) * ulong(p.N) + ulong(gn)] = tg_rub[r_w * 64u + tid];
-            }
-        }
-    }
-}
-
-// Legacy N*1024 unpacked MSB-4 block pruner (kept separate so PACKED_V2 keeps maxThr=1024 with zero spill!).
-kernel void qwen4_head_msb4_block_prune_legacy_m8(
-    const device bfloat*   x          [[buffer(0)]],
-    const device uint32_t* w_msb4     [[buffer(1)]],
-    const device bfloat*   scales     [[buffer(2)]],
-    const device bfloat*   biases     [[buffer(3)]],
-    const device float2*   cs_l2      [[buffer(4)]],
-    const device float*    guard      [[buffer(5)]],
-    device float*          block_ub   [[buffer(6)]],
-    device uint32_t*       block_mkey [[buffer(7)]],
-    device half*           row_ub_f16 [[buffer(8)]],
-    constant EpmBlockPruneParams& p   [[buffer(9)]],
-    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
-) {
-    constexpr uint BM = 8u, BN = 64u, BK = 128u, BK_PAD = 136u, NT = 2u, NR_SG = 16u;
-    alignas(16) threadgroup half xs[BM * BK_PAD];
-
-    const uint blk   = gid.x;
-    const uint y_col = blk * BN;
-    const uint M     = min(p.M, BM);
-    if (blk >= p.num_blocks || y_col >= p.N || M == 0u) return;
-
-    const uint tid   = sg * 32u + lane;
-    const ulong Kw4  = ulong(p.K >> 5u);
-    const ulong Kg   = ulong(p.g_stride);
-    const uint sm    = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
-    const uint sib   = ((lane & 8u) >> 2u) | (lane & 1u);
-    const uint g_off = sib >> 1u;
-
     const uint xr = tid >> 4u, xc = (tid & 15u) << 3u;
-    const uint xm32 = (xr < M) ? 0xFFFFFFFFu : 0u;
-    const device uint4* x_src = reinterpret_cast<const device uint4*>(x + ulong(min(xr, M - 1u)) * ulong(p.K) + xc);
-    threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(xs + xr * BK_PAD + (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u));
+    const uint xco = (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u);
+    #pragma clang loop unroll(full)
+    for (uint tm = 0u; tm < TM; ++tm) {
+        const uint r = tm * 8u + xr;
+        float4 f0 = float4(0.0f), f1 = float4(0.0f);
+        if (r < M) q4_uint4_to_f32x2(*reinterpret_cast<const device uint4*>(x + ulong(r) * ulong(K) + k + xc), f0, f1);
+        threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(xs + r * 136u + xco);
+        if (Q4_PERM) { xd2[0] = half2(f0.x, f1.x); xd2[4] = half2(f0.y, f1.y); xd2[8] = half2(f0.z, f1.z); xd2[12] = half2(f0.w, f1.w); }
+        else         { xd2[0] = half2(f0.xy);      xd2[4] = half2(f0.zw);      xd2[8] = half2(f1.xy);      xd2[12] = half2(f1.zw); }
+    }
+}
 
+static inline __attribute__((always_inline)) void epm_resolve_row_stats(
+    bool packed_v2, const device bfloat* stats_or_scales, uint gn0_s, uint gn1_s,
+    float s2_0, float b2_0, uint w_bad0, float s2_1, float b2_1, uint w_bad1,
+    thread float sn_t[2], thread float bn_t[2], thread uint wb_t[2]
+) {
+    if (packed_v2) {
+        const device float2* stats = reinterpret_cast<const device float2*>(stats_or_scales);
+        const float2 st0 = stats[gn0_s], st1 = stats[gn1_s];
+        wb_t[0] = as_type<uint>(st0.x) >> 31u; sn_t[0] = st0.x; bn_t[0] = st0.y;
+        wb_t[1] = as_type<uint>(st1.x) >> 31u; sn_t[1] = st1.x; bn_t[1] = st1.y;
+    } else {
+        sn_t[0] = sqrt(s2_0 + simd_shuffle_xor(s2_0, 8u)); bn_t[0] = sqrt(b2_0 + simd_shuffle_xor(b2_0, 8u)); wb_t[0] = w_bad0 | simd_shuffle_xor(w_bad0, 8u);
+        sn_t[1] = sqrt(s2_1 + simd_shuffle_xor(s2_1, 8u)); bn_t[1] = sqrt(b2_1 + simd_shuffle_xor(b2_1, 8u)); wb_t[1] = w_bad1 | simd_shuffle_xor(w_bad1, 8u);
+    }
+}
+
+// Unified 4-SG TG=(128,1,1) BN=64 BK=128 MSB-4 block pruner:
+//   - `<16u, true>`  (`qwen4_head_msb4_block_prune_m16`): PACKED_V2 inline sb + row_stats
+//   - `<8u,  false>` (`qwen4_head_msb4_block_prune_legacy_m8`): legacy unpacked scales/biases fallback
+template <uint BM, bool PACKED_V2>
+kernel void qwen4_head_msb4_block_prune_4sg(
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w_msb4 [[buffer(1)]],
+    const device bfloat* stats_or_scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float2* cs_l2 [[buffer(4)]], const device float* guard [[buffer(5)]],
+    device float* block_ub [[buffer(6)]], device uint32_t* block_mkey [[buffer(7)]],
+    device half* row_ub_f16 [[buffer(8)]], constant EpmBlockPruneParams& p [[buffer(9)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BN = 64u, BK = 128u, BK_PAD = 136u, NR_SG = 16u, TM = BM / 8u;
+    alignas(16) threadgroup half xs[BM * BK_PAD];
+    const uint blk = gid.x, y_col = blk * BN, M = min(p.M, BM);
+    if (blk >= p.num_blocks || y_col >= p.N || M == 0u || (PACKED_V2 && p.K != 2048u)) return;
+
+    const uint tid = sg * 32u + lane, sm = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    const uint sib = ((lane & 8u) >> 2u) | (lane & 1u), g_off = sib >> 1u;
     const uint gn0 = y_col + sg * NR_SG + sm, gn1 = gn0 + 8u;
     const bool ok0 = (gn0 < p.N), ok1 = (gn1 < p.N);
     const uint gn0_s = ok0 ? gn0 : (p.N - 1u), gn1_s = ok1 ? gn1 : (p.N - 1u);
     const ushort wm0 = ok0 ? ushort(0xFFFFu) : ushort(0u), wm1 = ok1 ? ushort(0xFFFFu) : ushort(0u);
-    const device uint4*  w_base = reinterpret_cast<const device uint4*>(w_msb4) + ulong(gn0_s) * Kw4 + sib;
-    const device ushort* s_base = reinterpret_cast<const device ushort*>(scales + ulong(gn0_s) * Kg + g_off);
-    const device ushort* b_base = reinterpret_cast<const device ushort*>(biases + ulong(gn0_s) * Kg + g_off);
+    const ulong Kw4 = PACKED_V2 ? 72ul : ulong(p.K >> 5u), Kg = ulong(p.g_stride);
+    const device uint4* w_row0 = reinterpret_cast<const device uint4*>(w_msb4) + ulong(gn0_s) * Kw4;
     const ulong dw1 = ulong(gn1_s - gn0_s) * Kw4, dg1 = ulong(gn1_s - gn0_s) * Kg;
+    const device ushort* s_base = reinterpret_cast<const device ushort*>(stats_or_scales + ulong(gn0_s) * Kg + g_off);
+    const device ushort* b_base = reinterpret_cast<const device ushort*>(biases + ulong(gn0_s) * Kg + g_off);
 
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    float s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f;
-    uint  w_bad0 = 0u, w_bad1 = 0u;
+    simdgroup_float8x8 acc0[TM], acc1[TM];
+    #pragma clang loop unroll(full)
+    for (uint tm = 0u; tm < TM; ++tm) { acc0[tm] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); acc1[tm] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
+    float s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f; uint w_bad0 = 0u, w_bad1 = 0u;
 
     const uint k_mask = p.K - 1u, k0 = (blk * BK) & k_mask;
-    uint4   pw0  = w_base[k0 >> 5u];
-    ushort2 psb0 = ushort2(s_base[k0 >> 6u], b_base[k0 >> 6u]) & wm0;
+    uint4 pw0 = w_row0[(k0 >> 5u) + sib];
+    half2 sb0 = PACKED_V2 ? reinterpret_cast<const device half2*>(w_row0 + 64u)[(k0 >> 6u) + g_off] : half2(0.0h);
+    ushort2 psb0 = PACKED_V2 ? ushort2(0u) : (ushort2(s_base[k0 >> 6u], b_base[k0 >> 6u]) & wm0);
 
     for (uint ki = 0u; ki < p.K; ki += BK) {
-        const uint k = (ki + k0) & k_mask;
-        float4 f0, f1;
-        q4_uint4_to_f32x2(x_src[k >> 3u] & xm32, f0, f1);
-        xd2[0] = half2(f0.x, f1.x); xd2[4] = half2(f0.y, f1.y); xd2[8] = half2(f0.z, f1.z); xd2[12] = half2(f0.w, f1.w);
+        const uint k = (ki + k0) & k_mask, kg = k >> 6u;
+        epm_load_xs_tile<TM, true>(x, xs, M, p.K, k, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint kg = k >> 6u;
-        const uint4   cw1  = w_base[dw1 + (k >> 5u)];
-        const ushort2 psb1 = ushort2(s_base[dg1 + kg], b_base[dg1 + kg]) & wm1;
-        const ushort as_x0 = psb0.x & 0x7FFFu, as_y0 = psb0.y & 0x7FFFu;
-        const ushort as_x1 = psb1.x & 0x7FFFu, as_y1 = psb1.y & 0x7FFFu;
-        w_bad0 |= uint((as_x0 > 0x4440u) | (as_y0 > 0x467Au) | ((as_x0 != 0u) & (as_x0 < 0x3880u)) | ((as_y0 != 0u) & (as_y0 < 0x3880u)));
-        w_bad1 |= uint((as_x1 > 0x4440u) | (as_y1 > 0x467Au) | ((as_x1 != 0u) & (as_x1 < 0x3880u)) | ((as_y1 != 0u) & (as_y1 < 0x3880u)));
-        const float2 sf0 = as_type<float2>(uint2(psb0) << 16u), sf1 = as_type<float2>(uint2(psb1) << 16u);
-        s2_0 = fma(sf0.x, sf0.x, s2_0); b2_0 = fma(sf0.y, sf0.y, b2_0);
-        s2_1 = fma(sf1.x, sf1.x, s2_1); b2_1 = fma(sf1.y, sf1.y, b2_1);
-        const float sc0 = 4.0f * sf0.x, bi0 = fma(1.5f, sf0.x, sf0.y);
-        const float sc1 = 4.0f * sf1.x, bi1 = fma(1.5f, sf1.x, sf1.y);
-
+        const uint4 cw1 = w_row0[dw1 + (k >> 5u) + sib];
+        half2 sb1 = half2(0.0h); float sc0 = 0.0f, bi0 = 0.0f, sc1 = 0.0f, bi1 = 0.0f;
+        if (PACKED_V2) sb1 = reinterpret_cast<const device half2*>(w_row0 + dw1 + 64u)[kg + g_off];
+        else {
+            const ushort2 psb1 = ushort2(s_base[dg1 + kg], b_base[dg1 + kg]) & wm1;
+            const uint b0 = epm_sb_is_bad(psb0.x & 0x7FFFu, psb0.y & 0x7FFFu), b1 = epm_sb_is_bad(psb1.x & 0x7FFFu, psb1.y & 0x7FFFu);
+            w_bad0 |= b0; w_bad1 |= b1;
+            const float2 sf0 = as_type<float2>(uint2(psb0) << 16u), sf1 = as_type<float2>(uint2(psb1) << 16u);
+            s2_0 = fma(sf0.x, sf0.x, s2_0); b2_0 = fma(sf0.y, sf0.y, b2_0); s2_1 = fma(sf1.x, sf1.x, s2_1); b2_1 = fma(sf1.y, sf1.y, b2_1);
+            sc0 = b0 ? 0.0f : (4.0f * sf0.x); bi0 = b0 ? 0.0f : fma(1.5f, sf0.x, sf0.y);
+            sc1 = b1 ? 0.0f : (4.0f * sf1.x); bi1 = b1 ? 0.0f : fma(1.5f, sf1.x, sf1.y);
+        }
         #pragma clang loop unroll(full)
         for (uint wi = 0u; wi < 4u; ++wi) {
-            half2 a04, a15, a26, a37, b04, b15, b26, b37;
-            epm_q4_unpack8_h2(pw0[wi], a04, a15, a26, a37);
-            epm_q4_unpack8_h2(cw1[wi], b04, b15, b26, b37);
-            const uint xbase = wi * 32u;
-            simdgroup_half8x8 xf, wf;
-            {
-                const half2 ha = half2(fma(float2(a04), sc0, bi0)), hb = half2(fma(float2(b04), sc1, bi1));
-                simdgroup_load(xf, xs + xbase, BK_PAD, ulong2(0, 0), true);
-                wf.thread_elements()[0]=ha.x; wf.thread_elements()[1]=ha.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                wf.thread_elements()[0]=hb.x; wf.thread_elements()[1]=hb.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-            }
-            {
-                const half2 ha = half2(fma(float2(a15), sc0, bi0)), hb = half2(fma(float2(b15), sc1, bi1));
-                simdgroup_load(xf, xs + xbase + 8u, BK_PAD, ulong2(0, 0), true);
-                wf.thread_elements()[0]=ha.x; wf.thread_elements()[1]=ha.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                wf.thread_elements()[0]=hb.x; wf.thread_elements()[1]=hb.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-            }
-            {
-                const half2 ha = half2(fma(float2(a26), sc0, bi0)), hb = half2(fma(float2(b26), sc1, bi1));
-                simdgroup_load(xf, xs + xbase + 16u, BK_PAD, ulong2(0, 0), true);
-                wf.thread_elements()[0]=ha.x; wf.thread_elements()[1]=ha.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                wf.thread_elements()[0]=hb.x; wf.thread_elements()[1]=hb.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
-            }
-            {
-                const half2 ha = half2(fma(float2(a37), sc0, bi0)), hb = half2(fma(float2(b37), sc1, bi1));
-                simdgroup_load(xf, xs + xbase + 24u, BK_PAD, ulong2(0, 0), true);
-                wf.thread_elements()[0]=ha.x; wf.thread_elements()[1]=ha.y; simdgroup_multiply_accumulate(acc0, wf, xf, acc0);
-                wf.thread_elements()[0]=hb.x; wf.thread_elements()[1]=hb.y; simdgroup_multiply_accumulate(acc1, wf, xf, acc1);
+            const uint wa = pw0[wi], wb = cw1[wi], xb = wi * 32u;
+            const half2 a[4] = { epm_q4_lo2_h2(wa), epm_q4_hi2_h2(wa), epm_q4_lo2_h2(wa >> 8u), epm_q4_hi2_h2(wa >> 8u) };
+            const half2 b[4] = { epm_q4_lo2_h2(wb), epm_q4_hi2_h2(wb), epm_q4_lo2_h2(wb >> 8u), epm_q4_hi2_h2(wb >> 8u) };
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 4u; ++s) {
+                const half2 ha = PACKED_V2 ? fma(a[s], sb0.xx, sb0.yy) : half2(fma(float2(a[s]), sc0, bi0));
+                const half2 hb = PACKED_V2 ? fma(b[s], sb1.xx, sb1.yy) : half2(fma(float2(b[s]), sc1, bi1));
+                #pragma clang loop unroll(full)
+                for (uint tm = 0u; tm < TM; ++tm) {
+                    simdgroup_half8x8 xf; simdgroup_load(xf, xs + tm * 8u * BK_PAD + xb + s * 8u, BK_PAD, ulong2(0, 0), true);
+                    epm_mma_h2(acc0[tm], ha, xf); epm_mma_h2(acc1[tm], hb, xf);
+                }
             }
         }
-        const uint nki = ki + BK;
-        if (nki < p.K) { const uint nk = (nki + k0) & k_mask; pw0 = w_base[nk >> 5u]; psb0 = ushort2(s_base[nk >> 6u], b_base[nk >> 6u]) & wm0; }
+        if (ki + BK < p.K) {
+            const uint nk = (ki + BK + k0) & k_mask; pw0 = w_row0[(nk >> 5u) + sib];
+            if (PACKED_V2) sb0 = reinterpret_cast<const device half2*>(w_row0 + 64u)[(nk >> 6u) + g_off];
+            else           psb0 = ushort2(s_base[nk >> 6u], b_base[nk >> 6u]) & wm0;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const bool write_rub = (p.mode_flags & 4u) != 0u;
-    threadgroup half*  tg_rub = xs;
-    threadgroup float* tg_ub  = reinterpret_cast<threadgroup float*>(xs + 512u);
-    threadgroup uint*  tg_mk  = reinterpret_cast<threadgroup uint*>(tg_ub + 32u);
-    const uint m0 = sib * 2u, m1 = m0 + 1u;
-    const float  gd0 = (m0 < M) ? guard[m0] : 0.0f, gd1 = (m1 < M) ? guard[m1] : 0.0f;
-    const float2 cs0 = (m0 < M) ? cs_l2[m0] : float2(0.0f), cs1 = (m1 < M) ? cs_l2[m1] : float2(0.0f);
-    float u0 = epm_neg_inf(), u1 = epm_neg_inf();
-    uint  k0_m = 0u, k1_m = 0u;
+    threadgroup half* tg_rub = xs; threadgroup float* tg_ub = reinterpret_cast<threadgroup float*>(xs + BM * 64u);
+    threadgroup uint* tg_mk = reinterpret_cast<threadgroup uint*>(tg_ub + BM * 4u);
+    float sn_t[2], bn_t[2]; uint wb_t[2];
+    epm_resolve_row_stats(PACKED_V2, stats_or_scales, gn0_s, gn1_s, s2_0, b2_0, w_bad0, s2_1, b2_1, w_bad1, sn_t, bn_t, wb_t);
+
     #pragma clang loop unroll(full)
-    for (uint t = 0u; t < NT; ++t) {
-        const bool ok_t = (t == 0u) ? ok0 : ok1;
-        const uint gn_cur = (t == 0u) ? gn0 : gn1;
-        const float s2_t = (t == 0u) ? s2_0 : s2_1, b2_t = (t == 0u) ? b2_0 : b2_1;
-        const uint  wb_t = (t == 0u) ? w_bad0 : w_bad1;
-        const float sn = sqrt(s2_t + simd_shuffle_xor(s2_t, 8u));
-        const float bn = sqrt(b2_t + simd_shuffle_xor(b2_t, 8u));
-        const uint  wb = wb_t | simd_shuffle_xor(wb_t, 8u);
-        if (ok_t) {
-            const thread auto& f = (t == 0u) ? acc0.thread_elements() : acc1.thread_elements();
-            if (m0 < M) {
-                const float mid = f[0], er = fma(sn, cs0.x, bn * cs0.y);
-                const bool bad = (wb != 0u) || ((as_type<uint>(gd0) & 0x7F800000u) == 0x7F800000u) || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u) || (as_type<uint>(er) >= 0x6E000000u);
-                const float uv0 = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.005f, er, fma(0.0045f, fabs(mid), gd0)));
-                if (write_rub) tg_rub[m0 * 64u + sg * NR_SG + t * 8u + sm] = epm_f32_to_half_ceil(uv0);
-                u0 = max(u0, uv0);
-                k0_m = max(k0_m, bad ? 0u : (((epm_f32_to_ordered_u32(mid) >> 18u) << 18u) | (gn_cur & 0x3FFFFu)));
-            }
-            if (m1 < M) {
-                const float mid = f[1], er = fma(sn, cs1.x, bn * cs1.y);
-                const bool bad = (wb != 0u) || ((as_type<uint>(gd1) & 0x7F800000u) == 0x7F800000u) || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u) || (as_type<uint>(er) >= 0x6E000000u);
-                const float uv1 = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.005f, er, fma(0.0045f, fabs(mid), gd1)));
-                if (write_rub) tg_rub[m1 * 64u + sg * NR_SG + t * 8u + sm] = epm_f32_to_half_ceil(uv1);
-                u1 = max(u1, uv1);
-                k1_m = max(k1_m, bad ? 0u : (((epm_f32_to_ordered_u32(mid) >> 18u) << 18u) | (gn_cur & 0x3FFFFu)));
+    for (uint tm = 0u; tm < TM; ++tm) for (uint mi = 0u; mi < 2u; ++mi) {
+        const uint m_idx = tm * 8u + sib * 2u + mi;
+        float u = epm_neg_inf(); uint km = 0u;
+        if (m_idx < M) {
+            const float gd = guard[m_idx]; const float2 cs = cs_l2[m_idx];
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < 2u; ++t) {
+                const uint gn_cur = gn0 + t * 8u;
+                if (gn_cur < p.N) {
+                    float uv; uint mk;
+                    epm_bp_eval_ub_mk((t == 0u ? acc0[tm] : acc1[tm]).thread_elements()[mi], sn_t[t], bn_t[t], cs, gd, wb_t[t] != 0u, gn_cur, uv, mk);
+                    if (write_rub) tg_rub[m_idx * 64u + sg * NR_SG + t * 8u + sm] = epm_f32_to_half_ceil(uv);
+                    u = max(u, uv); km = max(km, mk);
+                }
             }
         }
+        epm_bp_simd_max8(u, km);
+        if (sm == 0u) { tg_ub[m_idx * 4u + sg] = u; tg_mk[m_idx * 4u + sg] = km; }
     }
-    u0 = max(u0, simd_shuffle_xor(u0, 2u));  k0_m = max(k0_m, simd_shuffle_xor(k0_m, 2u));
-    u0 = max(u0, simd_shuffle_xor(u0, 4u));  k0_m = max(k0_m, simd_shuffle_xor(k0_m, 4u));
-    u0 = max(u0, simd_shuffle_xor(u0, 16u)); k0_m = max(k0_m, simd_shuffle_xor(k0_m, 16u));
-    u1 = max(u1, simd_shuffle_xor(u1, 2u));  k1_m = max(k1_m, simd_shuffle_xor(k1_m, 2u));
-    u1 = max(u1, simd_shuffle_xor(u1, 4u));  k1_m = max(k1_m, simd_shuffle_xor(k1_m, 4u));
-    u1 = max(u1, simd_shuffle_xor(u1, 16u)); k1_m = max(k1_m, simd_shuffle_xor(k1_m, 16u));
-    if (sm == 0u) { tg_ub[m0 * 4u + sg] = u0; tg_mk[m0 * 4u + sg] = k0_m; tg_ub[m1 * 4u + sg] = u1; tg_mk[m1 * 4u + sg] = k1_m; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < M) {
-        const ulong out_off = ulong(lane) * ulong(p.num_blocks) + ulong(blk);
-        block_ub[out_off]   = max(max(tg_ub[lane * 4u + 0u], tg_ub[lane * 4u + 1u]), max(tg_ub[lane * 4u + 2u], tg_ub[lane * 4u + 3u]));
-        block_mkey[out_off] = max(max(tg_mk[lane * 4u + 0u], tg_mk[lane * 4u + 1u]), max(tg_mk[lane * 4u + 2u], tg_mk[lane * 4u + 3u]));
-    }
-    if (write_rub && tid < 64u) {
-        if ((p.N & 7u) == 0u && (y_col + BN) <= p.N) {
-            const uint r_w = tid >> 3u, c8 = tid & 7u;
-            if (r_w < M) {
-                reinterpret_cast<device uint4*>(row_ub_f16 + ulong(r_w) * ulong(p.N) + ulong(y_col))[c8] =
-                    reinterpret_cast<threadgroup uint4*>(tg_rub)[r_w * 8u + c8];
-            }
-        } else {
-            const uint gn = y_col + tid;
-            if (gn < p.N) {
-                for (uint r_w = 0u; r_w < M; ++r_w) row_ub_f16[ulong(r_w) * ulong(p.N) + ulong(gn)] = tg_rub[r_w * 64u + tid];
-            }
-        }
-    }
+    epm_bp_store_block_4sg(tg_ub, tg_mk, block_ub, block_mkey, p.num_blocks, blk, M, sg, lane);
+    if (write_rub) epm_bp_store_row_ub(tg_rub, row_ub_f16, y_col, p.N, M, tid);
 }
 
+#define EPM_BP_4SG_INST(NAME, BM, V2) \
+    template [[host_name(#NAME)]] kernel void qwen4_head_msb4_block_prune_4sg<BM, V2>( \
+        const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device float2*, const device float*, device float*, device uint32_t*, device half*, \
+        constant EpmBlockPruneParams&, uint3, uint, uint);
+EPM_BP_4SG_INST(qwen4_head_msb4_block_prune_m16,       16u, true)
+EPM_BP_4SG_INST(qwen4_head_msb4_block_prune_legacy_m8,  8u, false)
+#undef EPM_BP_4SG_INST
+
 // Stage 2: Single-TG 8-SG union-block filter for M = 1..16 (Grid = (1, 1, 1), TG = (256, 1, 1)).
-// Evaluates 4 exact FP32 Q6 seeds/row -> tight global_lb[r] (also written to row_glb_out[r] for Stage 3),
-// then compacts ONE unified surv_blocks[] entry (blk | (rmask << 16)) per block.
 kernel void qwen4_head_filter_blocks_m8(
-    const device bfloat*   x           [[buffer(0)]],
-    const device uint32_t* w           [[buffer(1)]],
-    const device bfloat*   scales      [[buffer(2)]],
-    const device bfloat*   biases      [[buffer(3)]],
-    const device float*    block_ub    [[buffer(4)]],
-    const device uint32_t* block_mkey  [[buffer(5)]],
-    device uint32_t*       surv_blocks [[buffer(6)]],
-    device uint32_t*       surv_count  [[buffer(7)]],
-    device float*          row_glb_out [[buffer(8)]],
-    constant EpmBlockPruneParams& p    [[buffer(9)]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* block_ub [[buffer(4)]], const device uint32_t* block_mkey [[buffer(5)]],
+    device uint32_t* surv_blocks [[buffer(6)]], device uint32_t* surv_count [[buffer(7)]],
+    device float* row_glb_out [[buffer(8)]], constant EpmBlockPruneParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint M  = min(p.M, 16u);
-    const uint NB = p.num_blocks;
+    const uint M = min(p.M, 16u), NB = p.num_blocks;
+    threadgroup float tg_glb[16]; threadgroup uint tg_has_glb[16], sg_cnt[8];
 
-    threadgroup float tg_glb[16];
-    threadgroup uint  tg_has_glb[16];
-
-    // 1) Each SG evaluates 4 striped coarse winners with exact FP32 Q6 for its row(s) r = sg, sg + 8.
     for (uint r = sg; r < M; r += 8u) {
         const device uint32_t* mk_r = block_mkey + ulong(r) * ulong(NB);
-        uint bk[4] = {0u, 0u, 0u, 0u};
-        for (uint b = lane; b < NB; b += 32u) {
-            const uint q = b & 3u;
-            bk[q] = max(bk[q], mk_r[b]);
-        }
-        #pragma clang loop unroll(full)
-        for (uint q = 0u; q < 4u; ++q) bk[q] = simd_max(bk[q]);
-
-        const device bfloat* xr = x + ulong(r) * ulong(p.K);
+        uint bk[4] = {0u, 0u, 0u, 0u}, seen[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, has_g = 0u;
+        for (uint b = lane; b < NB; b += 32u) bk[b & 3u] = max(bk[b & 3u], mk_r[b]);
         float best_g = epm_neg_inf();
-        uint  has_g  = 0u;
-        uint  seen[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        const device bfloat* xr = x + ulong(r) * ulong(p.K);
         #pragma clang loop unroll(full)
         for (uint q = 0u; q < 4u; ++q) {
+            bk[q] = simd_max(bk[q]);
             if (bk[q] == 0u) continue;
             const uint seed_row = min(bk[q] & 0x3FFFFu, p.N - 1u);
             bool dup = false;
@@ -2732,536 +1918,280 @@ kernel void qwen4_head_filter_blocks_m8(
             seen[q] = seed_row;
             if (dup) continue;
             const float sv = epm_head_q6_row_val(xr, w, scales, biases, seed_row, ulong(p.w_stride), ulong(p.g_stride), p.K, lane);
-            if ((as_type<uint>(sv) & 0x7FFFFFFFu) < 0x7F800000u) {
-                if (has_g == 0u || sv > best_g) best_g = sv;
-                has_g = 1u;
-            }
+            if (epm_is_finite(sv)) { if (has_g == 0u || sv > best_g) best_g = sv; has_g = 1u; }
         }
-        if (lane == 0u) {
-            tg_glb[r]      = best_g;
-            tg_has_glb[r]  = has_g;
-            row_glb_out[r] = (has_g != 0u) ? best_g : epm_neg_inf();
-        }
+        if (lane == 0u) { tg_glb[r] = best_g; tg_has_glb[r] = has_g; row_glb_out[r] = (has_g != 0u) ? best_g : epm_neg_inf(); }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2) All 256 threads build the unified union list (blk | (rmask << 16)) via 8-SG prefix sum.
-    threadgroup uint sg_cnt[8];
     uint total = 0u;
     for (uint base = 0u; base < NB; base += 256u) {
-        const uint b = base + tid;
-        uint rmask = 0u;
+        const uint b = base + tid; uint rmask = 0u;
         if (b < NB) {
             for (uint r = 0u; r < M; ++r) {
                 const float ub = block_ub[ulong(r) * ulong(NB) + ulong(b)];
-                const bool ub_bad = ((as_type<uint>(ub) & 0x7FFFFFFFu) >= 0x7F800000u);
-                if (tg_has_glb[r] == 0u || ub_bad || ub >= tg_glb[r]) rmask |= (1u << r);
+                if (tg_has_glb[r] == 0u || !epm_is_finite(ub) || ub >= tg_glb[r]) rmask |= (1u << r);
             }
         }
-        const uint keep  = (rmask != 0u) ? 1u : 0u;
-        const uint n_sg  = simd_sum(keep);
-        const uint l_off = simd_prefix_exclusive_sum(keep);
-        if (lane == 0u) sg_cnt[sg] = n_sg;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_base = 0u;
-        #pragma clang loop unroll(full)
-        for (uint s = 0u; s < 8u; ++s) { if (s < sg) sg_base += sg_cnt[s]; }
+        const uint keep = uint(rmask != 0u); uint l_off, sg_base;
+        const uint chunk_tot = epm_tg_prefix_sum_256(keep, sg_cnt, lane, sg, l_off, sg_base);
         if (keep != 0u) surv_blocks[total + sg_base + l_off] = (b & 0xFFFFu) | (rmask << 16u);
-        uint chunk_tot = 0u;
-        #pragma clang loop unroll(full)
-        for (uint s = 0u; s < 8u; ++s) chunk_tot += sg_cnt[s];
         total += chunk_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
     if (tid == 0u) surv_count[0] = total;
 }
 
 // Stage 2B: Parallel 2-level per-row survival filter (Grid = (64, 1, 1), TG = (256, 1, 1)).
-// Inspects row_ub_f16 ONLY inside surviving 64-row blocks & active batch rows (128B coalesced),
-// compacting exact surviving individual rows (row_id, row_rmask) into surv_row_ids/masks.
-// Eliminates 64-row block survival blow-up (e.g. 1.6% row survival -> 64% block survival -> 40x less Q6 work!).
 kernel void qwen4_head_filter_rows_m8(
-    const device half*     row_ub_f16     [[buffer(0)]],
-    const device float*    row_glb        [[buffer(1)]],
-    const device uint32_t* surv_blocks    [[buffer(2)]],
-    device atomic_uint*    surv_count     [[buffer(3)]],
-    device uint32_t*       surv_row_ids   [[buffer(4)]],
-    device uint16_t*       surv_row_masks [[buffer(5)]],
-    constant EpmBlockPruneParams& p       [[buffer(6)]],
-    uint3 gid  [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]
+    const device half* row_ub_f16 [[buffer(0)]], const device float* row_glb [[buffer(1)]],
+    const device uint32_t* surv_blocks [[buffer(2)]], device atomic_uint* surv_count [[buffer(3)]],
+    device uint32_t* surv_row_ids [[buffer(4)]], device uint16_t* surv_row_masks [[buffer(5)]],
+    constant EpmBlockPruneParams& p [[buffer(6)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint bcnt = atomic_load_explicit(surv_count, memory_order_relaxed);
-    const uint M    = min(p.M, 16u);
+    const uint bcnt = atomic_load_explicit(surv_count, memory_order_relaxed), M = min(p.M, 16u);
     if (bcnt == 0u || M == 0u) return;
-
-    threadgroup float tg_glb[16];
-    threadgroup uint  tg_has_glb[16];
-    threadgroup uint  sg_cnt[8];
-    threadgroup uint  tg_base;
-
-    if (tid < M) {
-        const float g = row_glb[tid];
-        const uint gu = as_type<uint>(g);
-        tg_glb[tid]     = g;
-        tg_has_glb[tid] = ((gu != 0xFF800000u) && ((gu & 0x7FFFFFFFu) < 0x7F800000u)) ? 1u : 0u;
-    }
+    threadgroup float tg_glb[16]; threadgroup uint tg_has_glb[16], sg_cnt[8], tg_base;
+    if (tid < M) { const float g = row_glb[tid]; tg_glb[tid] = g; tg_has_glb[tid] = uint(epm_is_finite(g)); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint blk_slot   = tid >> 6u;  // 0..3 (4 surviving blocks in parallel per TG!)
-    const uint row_in_blk = tid & 63u;  // 0..63 (coalesced 128B line per active batch row!)
-
+    const uint blk_slot = tid >> 6u, row_in_blk = tid & 63u;
     for (uint base_si = gid.x * 4u; base_si < bcnt; base_si += 256u) {
-        const uint si = base_si + blk_slot;
-        uint row_rmask = 0u;
-        uint gn = 0u;
+        const uint si = base_si + blk_slot; uint row_rmask = 0u, gn = 0u;
         if (si < bcnt) {
-            const uint packed = surv_blocks[si];
-            const uint blk    = packed & 0xFFFFu;
-            uint bm           = packed >> 16u;
-            gn = blk * 64u + row_in_blk;
+            const uint packed = surv_blocks[si]; uint bm = packed >> 16u;
+            gn = (packed & 0xFFFFu) * 64u + row_in_blk;
             if (gn < p.N) {
                 while (bm != 0u) {
-                    const uint r = ctz(bm);
-                    bm &= (bm - 1u);
+                    const uint r = ctz(bm); bm &= (bm - 1u);
                     if (r < M) {
                         const half h = row_ub_f16[ulong(r) * ulong(p.N) + ulong(gn)];
-                        const ushort hb = as_type<ushort>(h);
-                        const bool h_bad = ((hb & 0x7FFFu) >= 0x7C00u);
-                        if (tg_has_glb[r] == 0u || h_bad || float(h) >= tg_glb[r]) {
-                            row_rmask |= (1u << r);
-                        }
+                        if (tg_has_glb[r] == 0u || ((as_type<ushort>(h) & 0x7FFFu) >= 0x7C00u) || float(h) >= tg_glb[r]) row_rmask |= (1u << r);
                     }
                 }
             }
         }
-        const uint keep  = (row_rmask != 0u) ? 1u : 0u;
-        const uint n_sg  = simd_sum(keep);
-        const uint l_off = simd_prefix_exclusive_sum(keep);
-        if (lane == 0u) sg_cnt[sg] = n_sg;
+        const uint keep = uint(row_rmask != 0u); uint l_off, sg_base;
+        const uint chunk_tot = epm_tg_prefix_sum_256(keep, sg_cnt, lane, sg, l_off, sg_base);
+        if (tid == 0u) tg_base = (chunk_tot > 0u) ? atomic_fetch_add_explicit(surv_count + 1u, chunk_tot, memory_order_relaxed) : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_base = 0u, chunk_tot = 0u;
-        #pragma clang loop unroll(full)
-        for (uint s = 0u; s < 8u; ++s) {
-            if (s < sg) sg_base += sg_cnt[s];
-            chunk_tot += sg_cnt[s];
-        }
-        if (tid == 0u) {
-            tg_base = (chunk_tot > 0u) ? atomic_fetch_add_explicit(surv_count + 1u, chunk_tot, memory_order_relaxed) : 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (keep != 0u) {
-            const uint dst = tg_base + sg_base + l_off;
-            if (dst < EPM_HEAD_ROW_CAP) {
-                surv_row_ids[dst]   = gn;
-                surv_row_masks[dst] = ushort(row_rmask);
-            }
-        }
+        if (keep != 0u) { const uint dst = tg_base + sg_base + l_off; if (dst < EPM_HEAD_ROW_CAP) { surv_row_ids[dst] = gn; surv_row_masks[dst] = ushort(row_rmask); } }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// Stage 3A: Exact canonical FP32 Q6 per-row refine (2x DRAM MLP, zero xs TG mem -> maxThr = 1024!).
-// Handles all waves with surv_row_cnt <= EPM_HEAD_ROW_CAP (65,536 rows); early-exits in ~2 us when
-// surv_row_cnt > EPM_HEAD_ROW_CAP so qwen4_head_refine_blocks_m{8,16} Path B handles flat worst-case!
-// Grid = (refine_tgs, 1, 1) (refine_tgs = 128), TG = (128, 1, 1) (4 SGs/TG = 512 SGs total).
+// Shared exact canonical FP32 Q6 2-row dot across up to 8 batch rows (r_base..r_base+7).
+template <bool SAME_MASK>
+static inline __attribute__((always_inline)) void epm_q6_pair_refine_8(
+    const device bfloat* x, const device uint32_t* w, const device bfloat* scales, const device bfloat* biases,
+    uint row_a, uint row_c, uint rsub_a, uint rsub_c, uint r_base,
+    ulong Kw, ulong Kg, uint K, uint lane, uint sg,
+    threadgroup float* tg_bv, threadgroup int* tg_bi
+) {
+    const uint rsub_u = SAME_MASK ? rsub_a : (rsub_a | rsub_c);
+    if (rsub_u == 0u) return;
+
+    const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * 3ul;
+    const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * 3ul;
+    const device bfloat* sa_p = scales + ulong(row_a) * Kg, *ba_p = biases + ulong(row_a) * Kg;
+    const device bfloat* sc_p = scales + ulong(row_c) * Kg, *bc_p = biases + ulong(row_c) * Kg;
+    const uint lk = lane << 4u;
+
+    float aa[8] = {}, ca[8] = {};
+    for (uint k = 0u; k < K; k += 512u) {
+        if (k + lk >= K) break;
+        const uint g = (k + lk) >> 6u; const ulong kw = ulong(k >> 4u) * 3ul;
+        const float sa = float(sa_p[g]), ba = float(ba_p[g]), sc = float(sc_p[g]), bc = float(bc_p[g]);
+        half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
+        q4_q6_unpack16_h4(wa_base[kw], wa_base[kw + 1ul], wa_base[kw + 2ul], wa0, wa1, wa2, wa3);
+        q4_q6_unpack16_h4(wc_base[kw], wc_base[kw + 1ul], wc_base[kw + 2ul], wc0, wc1, wc2, wc3);
+        for (uint rm = rsub_u; rm != 0u; ) {
+            const uint dr = ctz(rm); rm &= (rm - 1u);
+            const device bfloat* xr = x + ulong(r_base + dr) * ulong(K) + k + lk;
+            float4 x0, x1, x2, x3; q4_ld_bf16x8(xr, x0, x1); q4_ld_bf16x8(xr + 8u, x2, x3);
+            const float sx = epm_hsum4((x0 + x1) + (x2 + x3));
+            if (SAME_MASK || (((rsub_a >> dr) & 1u) != 0u)) aa[dr] = fma(sa, epm_dot_q16(x0, x1, x2, x3, wa0, wa1, wa2, wa3), fma(ba, sx, aa[dr]));
+            if (SAME_MASK || (((rsub_c >> dr) & 1u) != 0u)) ca[dr] = fma(sc, epm_dot_q16(x0, x1, x2, x3, wc0, wc1, wc2, wc3), fma(bc, sx, ca[dr]));
+        }
+    }
+    uint rm = rsub_u;
+    while (rm != 0u) {
+        const uint dr = ctz(rm); rm &= (rm - 1u);
+        const bool do_a = SAME_MASK || (((rsub_a >> dr) & 1u) != 0u);
+        const bool do_c = SAME_MASK ? (rsub_c != 0u) : (((rsub_c >> dr) & 1u) != 0u);
+        const float av = do_a ? float(bfloat(simd_sum(aa[dr]))) : epm_neg_inf();
+        const float cv = do_c ? float(bfloat(simd_sum(ca[dr]))) : epm_neg_inf();
+        if (lane == 0u) {
+            const uint slot = (r_base + dr) * 4u + sg;
+            float bv = tg_bv[slot]; int bi = tg_bi[slot];
+            if (do_a && epm_better(av, int(row_a), bv, bi)) { bv = av; bi = int(row_a); }
+            if (do_c && epm_better(cv, int(row_c), bv, bi)) { bv = cv; bi = int(row_c); }
+            tg_bv[slot] = bv; tg_bi[slot] = bi;
+        }
+    }
+}
+
+// Stage 3A: Exact canonical FP32 Q6 per-row refine (maxThr >= 512; early-exits if surv_row_cnt > ROW_CAP).
 template <uint BM>
-static inline void epm_head_refine_rows_impl(
-    const device bfloat*   x,
-    const device uint32_t* w,
-    const device bfloat*   scales,
-    const device bfloat*   biases,
-    const device uint32_t* surv_row_ids,
-    const device uint16_t* surv_row_masks,
-    const device uint32_t* surv_count,
-    device float*          partial_vals,
-    device int32_t*        partial_idxs,
-    constant EpmBlockPruneParams& p,
-    threadgroup float*     tg_bv,
-    threadgroup int*       tg_bi,
-    uint3 gid, uint sg, uint lane
+kernel void qwen4_head_refine_rows(
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device uint32_t* surv_row_ids [[buffer(4)]], const device uint16_t* surv_row_masks [[buffer(5)]],
+    const device uint32_t* surv_count [[buffer(6)]], device float* partial_vals [[buffer(7)]],
+    device int32_t* partial_idxs [[buffer(8)]], constant EpmBlockPruneParams& p [[buffer(9)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint rcnt = surv_count[1];
     if (rcnt > EPM_HEAD_ROW_CAP) return;
 
-    const uint M   = min(p.M, BM);
-    const uint tid = sg * 32u + lane;
+    threadgroup float tg_bv[BM * 4u];
+    threadgroup int   tg_bi[BM * 4u];
+    const uint M = min(p.M, BM), tid = sg * 32u + lane;
     if (tid < M * 4u) { tg_bv[tid] = epm_neg_inf(); tg_bi[tid] = -1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (rcnt > 0u) {
-        const ulong Kw = ulong(p.w_stride);
-        const ulong Kg = ulong(p.g_stride);
-        const uint lk  = lane << 4u;
-        const uint sg_start  = (gid.x * 4u + sg) * 2u;
-        const uint sg_stride = p.refine_tgs * 8u;
-
+        const ulong Kw = ulong(p.w_stride), Kg = ulong(p.g_stride);
+        const uint sg_start = (gid.x * 4u + sg) * 2u, sg_stride = p.refine_tgs * 8u;
         for (uint ri = sg_start; ri < rcnt; ri += sg_stride) {
-            const uint row_a  = surv_row_ids[ri];
-            const uint mask_a = uint(surv_row_masks[ri]);
-            const bool has_c  = (ri + 1u) < rcnt;
-            const uint row_c  = has_c ? surv_row_ids[ri + 1u] : row_a;
+            const uint row_a = surv_row_ids[ri], mask_a = uint(surv_row_masks[ri]);
+            const bool has_c = (ri + 1u) < rcnt;
+            const uint row_c = has_c ? surv_row_ids[ri + 1u] : row_a;
             const uint mask_c = has_c ? uint(surv_row_masks[ri + 1u]) : 0u;
-            const uint mask_u = mask_a | mask_c;
-
-            const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * 3ul;
-            const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * 3ul;
-            const device bfloat* sa_p = scales + ulong(row_a) * Kg;
-            const device bfloat* ba_p = biases + ulong(row_a) * Kg;
-            const device bfloat* sc_p = scales + ulong(row_c) * Kg;
-            const device bfloat* bc_p = biases + ulong(row_c) * Kg;
-
             for (uint r_base = 0u; r_base < BM; r_base += 8u) {
-                const uint rsub_u = (mask_u >> r_base) & 0xFFu;
-                if (rsub_u == 0u) continue;
-                const uint rsub_a = (mask_a >> r_base) & 0xFFu;
-                const uint rsub_c = (mask_c >> r_base) & 0xFFu;
-
-                float aa[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                float ca[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                for (uint k = 0u; k < p.K; k += 512u) {
-                    const uint g   = (k + lk) >> 6u;
-                    const ulong kw = ulong(k >> 4u) * 3ul;
-                    const uint qa0 = wa_base[kw], qa1 = wa_base[kw + 1ul], qa2 = wa_base[kw + 2ul];
-                    const uint qc0 = wc_base[kw], qc1 = wc_base[kw + 1ul], qc2 = wc_base[kw + 2ul];
-                    const float sa = float(sa_p[g]), ba = float(ba_p[g]);
-                    const float sc = float(sc_p[g]), bc = float(bc_p[g]);
-                    half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-                    q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3);
-                    q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3);
-
-                    uint rm = rsub_u;
-                    while (rm != 0u) {
-                        const uint dr = ctz(rm);
-                        rm &= (rm - 1u);
-                        const device bfloat* xr = x + ulong(r_base + dr) * ulong(p.K) + k + lk;
-                        float4 x0, x1, x2, x3;
-                        q4_ld_bf16x8(xr,      x0, x1);
-                        q4_ld_bf16x8(xr + 8u, x2, x3);
-                        const float4 xsum = (x0 + x1) + (x2 + x3);
-                        const float  sx   = (xsum.x + xsum.y) + (xsum.z + xsum.w);
-                        if (((rsub_a >> dr) & 1u) != 0u) {
-                            const float da = dot(x0, float4(wa0)) + dot(x1, float4(wa1)) + dot(x2, float4(wa2)) + dot(x3, float4(wa3));
-                            aa[dr] = fma(sa, da, fma(ba, sx, aa[dr]));
-                        }
-                        if (((rsub_c >> dr) & 1u) != 0u) {
-                            const float dc = dot(x0, float4(wc0)) + dot(x1, float4(wc1)) + dot(x2, float4(wc2)) + dot(x3, float4(wc3));
-                            ca[dr] = fma(sc, dc, fma(bc, sx, ca[dr]));
-                        }
-                    }
-                }
-                uint rm = rsub_u;
-                while (rm != 0u) {
-                    const uint dr = ctz(rm);
-                    rm &= (rm - 1u);
-                    const bool do_a = ((rsub_a >> dr) & 1u) != 0u;
-                    const bool do_c = ((rsub_c >> dr) & 1u) != 0u;
-                    const float av = do_a ? float(bfloat(simd_sum(aa[dr]))) : epm_neg_inf();
-                    const float cv = do_c ? float(bfloat(simd_sum(ca[dr]))) : epm_neg_inf();
-                    if (lane == 0u) {
-                        const uint slot = (r_base + dr) * 4u + sg;
-                        float bv = tg_bv[slot];
-                        int   bi = tg_bi[slot];
-                        if (do_a && epm_better(av, int(row_a), bv, bi)) { bv = av; bi = int(row_a); }
-                        if (do_c && epm_better(cv, int(row_c), bv, bi)) { bv = cv; bi = int(row_c); }
-                        tg_bv[slot] = bv; tg_bi[slot] = bi;
-                    }
-                }
+                epm_q6_pair_refine_8<false>(
+                    x, w, scales, biases, row_a, row_c, (mask_a >> r_base) & 0xFFu, (mask_c >> r_base) & 0xFFu,
+                    r_base, Kw, Kg, p.K, lane, sg, tg_bv, tg_bi
+                );
             }
         }
     }
-
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < M) {
-        float bv = tg_bv[lane * 4u + 0u];
-        int   bi = tg_bi[lane * 4u + 0u];
-        #pragma clang loop unroll(full)
-        for (uint s = 1u; s < 4u; ++s) {
-            if (epm_better(tg_bv[lane * 4u + s], tg_bi[lane * 4u + s], bv, bi)) {
-                bv = tg_bv[lane * 4u + s]; bi = tg_bi[lane * 4u + s];
-            }
-        }
-        const ulong idx = ulong(lane) * ulong(p.refine_tgs) + ulong(gid.x);
-        partial_vals[idx] = bv;
-        partial_idxs[idx] = bi;
-    }
+    epm_refine_store_4sg(tg_bv, tg_bi, partial_vals, partial_idxs, M, p.refine_tgs, gid.x, sg, lane);
 }
 
-#define EPM_REFINE_ROWS_KERNEL(NAME, BM) \
-kernel void NAME( \
-    const device bfloat*   x              [[buffer(0)]], \
-    const device uint32_t* w              [[buffer(1)]], \
-    const device bfloat*   scales         [[buffer(2)]], \
-    const device bfloat*   biases         [[buffer(3)]], \
-    const device uint32_t* surv_row_ids   [[buffer(4)]], \
-    const device uint16_t* surv_row_masks [[buffer(5)]], \
-    const device uint32_t* surv_count     [[buffer(6)]], \
-    device float*          partial_vals   [[buffer(7)]], \
-    device int32_t*        partial_idxs   [[buffer(8)]], \
-    constant EpmBlockPruneParams& p       [[buffer(9)]], \
-    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { \
-    threadgroup float tg_bv[BM * 4u]; \
-    threadgroup int   tg_bi[BM * 4u]; \
-    epm_head_refine_rows_impl<BM>(x, w, scales, biases, surv_row_ids, surv_row_masks, surv_count, partial_vals, partial_idxs, p, tg_bv, tg_bi, gid, sg, lane); \
+#define EPM_REFINE_ROWS_INST(NAME, BM) \
+    template [[host_name(#NAME)]] kernel void qwen4_head_refine_rows<BM>( \
+        const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device uint16_t*, const device uint32_t*, \
+        device float*, device int32_t*, constant EpmBlockPruneParams&, uint3, uint, uint);
+EPM_REFINE_ROWS_INST(qwen4_head_refine_rows_m8,   8u)
+EPM_REFINE_ROWS_INST(qwen4_head_refine_rows_m16, 16u)
+#undef EPM_REFINE_ROWS_INST
+
+static inline __attribute__((always_inline)) bool epm_mma_ub_hit(
+    float mid, float sn, float bn, float2 mcs, float mgd, uint wb, float thr
+) {
+    const float er = fma(sn, mcs.x, bn * mcs.y);
+    const bool bad = (wb != 0u)
+        || ((as_type<uint>(mgd) & 0x7F800000u) == 0x7F800000u)
+        || ((as_type<uint>(mid) & 0x7F800000u) == 0x7F800000u)
+        || (as_type<uint>(er)   >= 0x6E000000u);
+    return bad || (mid + fma(1.01f, er, fma(0.0045f, fabs(mid), mgd))) >= thr;
 }
 
-EPM_REFINE_ROWS_KERNEL(qwen4_head_refine_rows_m8,   8u)
-EPM_REFINE_ROWS_KERNEL(qwen4_head_refine_rows_m16, 16u)
-#undef EPM_REFINE_ROWS_KERNEL
-
-// Stage 3: Shared-weight canonical FP32 Q6 union-block refine for M = 1..16!
-// - Sparse (cnt <= 128 or M < 4): exact FP32 multi-row Q6 dot loading each block ONCE.
-// - Dense  (cnt > 128 and M >= 4): BK=128 BN=64 Q6 MMA screen + rigorous per-column
-//   `mma_ub >= tg_thresh[r]` contender rescore via canonical `epm_head_q6_row_val`!
-//   Eliminates the `128 vs 129` MMA rounding discrepancy completely (100% 0-ULP sibling-row invariant!).
-// Grid = (refine_tgs, 1, 1) (refine_tgs = 128), TG = (128, 1, 1).
+// Stage 3B: Shared-weight canonical FP32 Q6 union-block refine (Path A sparse / Path B dense Q6 MMA + contender rescore).
 template <uint BM>
-static inline void epm_head_refine_blocks_impl(
-    const device bfloat*   x,
-    const device uint32_t* w,
-    const device bfloat*   scales,
-    const device bfloat*   biases,
-    const device uint32_t* surv_blocks,
-    const device uint32_t* surv_count,
-    const device float2*   cs_l2,
-    const device float*    guard,
-    const device float*    row_glb,
-    const device bfloat*   stats_or_scales,
-    device float*          partial_vals,
-    device int32_t*        partial_idxs,
-    constant EpmBlockPruneParams& p,
-    threadgroup half*      xs,
-    threadgroup float*     tg_thresh,
-    threadgroup uint*      tg_cand,
-    threadgroup float*     tg_bv,
-    threadgroup int*       tg_bi,
-    uint3 gid, uint sg, uint lane
+kernel void qwen4_head_refine_blocks(
+    const device bfloat* x [[buffer(0)]], const device uint32_t* w [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device uint32_t* surv_blocks [[buffer(4)]], const device uint32_t* surv_count [[buffer(5)]],
+    const device float2* cs_l2 [[buffer(6)]], const device float* guard [[buffer(7)]],
+    const device float* row_glb [[buffer(8)]], const device bfloat* stats_or_scales [[buffer(9)]],
+    device float* partial_vals [[buffer(10)]], device int32_t* partial_idxs [[buffer(11)]],
+    constant EpmBlockPruneParams& p [[buffer(12)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint BN = 64u, BK_PAD = 136u, NT = 2u, NR_SG = 16u, TM = BM / 8u;
-
     if ((p.mode_flags & 4u) != 0u && surv_count[1] <= EPM_HEAD_ROW_CAP) return;
 
-    const uint M   = min(p.M, BM);
-    const uint tid = sg * 32u + lane;
-    const uint cnt = surv_count[0];
+    alignas(16) threadgroup half xs[BM * BK_PAD];
+    threadgroup float tg_thresh[BM], tg_bv[BM * 4u];
+    threadgroup uint  tg_cand[BM * 4u];
+    threadgroup int   tg_bi[BM * 4u];
+    const uint M = min(p.M, BM), tid = sg * 32u + lane, cnt = surv_count[0];
     if (gid.x >= cnt) {
-        if (tid < M) {
-            const ulong idx = ulong(tid) * ulong(p.refine_tgs) + ulong(gid.x);
-            partial_vals[idx] = epm_neg_inf();
-            partial_idxs[idx] = -1;
-        }
+        if (tid < M) { const ulong idx = ulong(tid) * ulong(p.refine_tgs) + ulong(gid.x); partial_vals[idx] = epm_neg_inf(); partial_idxs[idx] = -1; }
         return;
     }
 
-    const ulong Kw = ulong(p.w_stride);
-    const ulong Kg = ulong(p.g_stride);
+    const ulong Kw = ulong(p.w_stride), Kg = ulong(p.g_stride);
+    if (tid < M * 4u) { tg_bv[tid] = epm_neg_inf(); tg_bi[tid] = -1; }
 
-    // Fast Path A (sparse normal peaked tokens OR M < 4): exact FP32 multi-row Q6 loading weights ONCE!
-    // Stores best_v/best_i directly in tg_bv/tg_bi and processes 8-row halves (keeps BM=16 lean in regs!).
+    // Fast Path A (sparse normal peaked tokens OR M < 4): exact FP32 multi-row Q6.
     if (cnt <= 128u || M < 4u) {
-        const uint lk = lane << 4u;
-        if (tid < M * 4u) { tg_bv[tid] = epm_neg_inf(); tg_bi[tid] = -1; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         for (uint si = gid.x; si < cnt; si += p.refine_tgs) {
-            const uint packed = surv_blocks[si];
-            const uint blk    = packed & 0xFFFFu;
-            const uint rmask  = packed >> 16u;
-            const uint first  = blk * 64u + sg * 16u;
-            const uint lim    = min(first + 16u, p.N);
+            const uint packed = surv_blocks[si], first = (packed & 0xFFFFu) * 64u + sg * 16u, lim = min(first + 16u, p.N), rmask = packed >> 16u;
             for (uint r_base = 0u; r_base < BM; r_base += 8u) {
                 const uint rsub = (rmask >> r_base) & 0xFFu;
                 if (rsub == 0u) continue;
                 for (uint row_a = first; row_a < lim; row_a += 2u) {
                     const bool has_c = (row_a + 1u) < lim;
-                    const uint row_c = has_c ? (row_a + 1u) : row_a;
-                    const device uint32_t* wa_base = w + ulong(row_a) * Kw + ulong(lane) * 3ul;
-                    const device uint32_t* wc_base = w + ulong(row_c) * Kw + ulong(lane) * 3ul;
-                    const device bfloat* sa_p = scales + ulong(row_a) * Kg;
-                    const device bfloat* ba_p = biases + ulong(row_a) * Kg;
-                    const device bfloat* sc_p = scales + ulong(row_c) * Kg;
-                    const device bfloat* bc_p = biases + ulong(row_c) * Kg;
-
-                    float aa[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                    float ca[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                    for (uint k = 0u; k < p.K; k += 512u) {
-                        const uint g   = (k + lk) >> 6u;
-                        const ulong kw = ulong(k >> 4u) * 3ul;
-                        const uint qa0 = wa_base[kw], qa1 = wa_base[kw + 1ul], qa2 = wa_base[kw + 2ul];
-                        const uint qc0 = wc_base[kw], qc1 = wc_base[kw + 1ul], qc2 = wc_base[kw + 2ul];
-                        const float sa = float(sa_p[g]), ba = float(ba_p[g]);
-                        const float sc = float(sc_p[g]), bc = float(bc_p[g]);
-                        half4 wa0, wa1, wa2, wa3, wc0, wc1, wc2, wc3;
-                        q4_q6_unpack16_h4(qa0, qa1, qa2, wa0, wa1, wa2, wa3);
-                        q4_q6_unpack16_h4(qc0, qc1, qc2, wc0, wc1, wc2, wc3);
-                        const float4 fa0 = float4(wa0), fa1 = float4(wa1), fa2 = float4(wa2), fa3 = float4(wa3);
-                        const float4 fc0 = float4(wc0), fc1 = float4(wc1), fc2 = float4(wc2), fc3 = float4(wc3);
-
-                        uint rm = rsub;
-                        while (rm != 0u) {
-                            const uint dr = ctz(rm);
-                            rm &= (rm - 1u);
-                            const device bfloat* xr = x + ulong(r_base + dr) * ulong(p.K) + k + lk;
-                            float4 x0, x1, x2, x3;
-                            q4_ld_bf16x8(xr,      x0, x1);
-                            q4_ld_bf16x8(xr + 8u, x2, x3);
-                            const float4 xsum = (x0 + x1) + (x2 + x3);
-                            const float  sx   = (xsum.x + xsum.y) + (xsum.z + xsum.w);
-                            const float  da   = dot(x0, fa0) + dot(x1, fa1) + dot(x2, fa2) + dot(x3, fa3);
-                            const float  dc   = dot(x0, fc0) + dot(x1, fc1) + dot(x2, fc2) + dot(x3, fc3);
-                            aa[dr] = fma(sa, da, fma(ba, sx, aa[dr]));
-                            ca[dr] = fma(sc, dc, fma(bc, sx, ca[dr]));
-                        }
-                    }
-                    uint rm = rsub;
-                    while (rm != 0u) {
-                        const uint dr = ctz(rm);
-                        rm &= (rm - 1u);
-                        const float av = float(bfloat(simd_sum(aa[dr])));
-                        const float cv = float(bfloat(simd_sum(ca[dr])));
-                        if (lane == 0u) {
-                            const uint slot = (r_base + dr) * 4u + sg;
-                            float bv = tg_bv[slot];
-                            int   bi = tg_bi[slot];
-                            if (epm_better(av, int(row_a), bv, bi)) { bv = av; bi = int(row_a); }
-                            if (has_c && epm_better(cv, int(row_c), bv, bi)) { bv = cv; bi = int(row_c); }
-                            tg_bv[slot] = bv; tg_bi[slot] = bi;
-                        }
-                    }
+                    epm_q6_pair_refine_8<true>(x, w, scales, biases, row_a, has_c ? (row_a + 1u) : row_a, rsub, has_c ? 1u : 0u, r_base, Kw, Kg, p.K, lane, sg, tg_bv, tg_bi);
                 }
             }
         }
-
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane < M) {
-            float bv = tg_bv[lane * 4u + 0u];
-            int   bi = tg_bi[lane * 4u + 0u];
-            #pragma clang loop unroll(full)
-            for (uint s = 1u; s < 4u; ++s) {
-                if (epm_better(tg_bv[lane * 4u + s], tg_bi[lane * 4u + s], bv, bi)) {
-                    bv = tg_bv[lane * 4u + s]; bi = tg_bi[lane * 4u + s];
-                }
-            }
-            const ulong idx = ulong(lane) * ulong(p.refine_tgs) + ulong(gid.x);
-            partial_vals[idx] = bv;
-            partial_idxs[idx] = bi;
-        }
+        epm_refine_store_4sg(tg_bv, tg_bi, partial_vals, partial_idxs, M, p.refine_tgs, gid.x, sg, lane);
         return;
     }
 
-    // Fast Path B (dense high-entropy / flat worst-case, cnt > 128 && M >= 4):
-    // Direct-Register BK=128 BN=64 Q6 MMA screen + rigorous per-column mma_ub >= tg_thresh[r]
-    // canonical FP32 rescore via `epm_head_q6_row_val` (100% 0-ULP invariant across cnt=1..3880!).
+    // Fast Path B (dense worst-case, cnt > 128 && M >= 4): Q6 MMA screen + canonical FP32 contender rescore.
     const bool packed_v2 = (p.mode_flags & 2u) != 0u;
-    const uint sm    = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
-    const uint sib   = ((lane & 8u) >> 2u) | (lane & 1u);
-    const uint g_off = sib >> 1u;
-    const uint xr = tid >> 4u, xc = (tid & 15u) << 3u;
-    const uint x_col_off = (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u);
-
-    if (tid < M * 4u) { tg_bv[tid] = epm_neg_inf(); tg_bi[tid] = -1; }
-    if (tid < M)      { tg_thresh[tid] = row_glb[tid]; }
+    const uint sm = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u), sib = ((lane & 8u) >> 2u) | (lane & 1u), g_off = sib >> 1u;
+    if (tid < M) tg_thresh[tid] = row_glb[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint si = gid.x; si < cnt; si += p.refine_tgs) {
-        const uint packed = surv_blocks[si];
-        const uint blk    = packed & 0xFFFFu;
-        const uint rmask  = packed >> 16u;
-        const uint y_col  = blk * BN;
+        const uint packed = surv_blocks[si], y_col = (packed & 0xFFFFu) * BN, rmask = packed >> 16u;
         if (y_col >= p.N) continue;
-
-        const uint gn0 = y_col + sg * NR_SG + sm;
-        const uint gn1 = gn0 + 8u;
+        const uint gn0 = y_col + sg * NR_SG + sm, gn1 = gn0 + 8u;
         const bool ok0 = (gn0 < p.N), ok1 = (gn1 < p.N);
-        const ushort wm0 = ok0 ? ushort(0xFFFFu) : ushort(0u);
-        const ushort wm1 = ok1 ? ushort(0xFFFFu) : ushort(0u);
-        const uint gn0_s = ok0 ? gn0 : (p.N - 1u);
-        const uint gn1_s = ok1 ? gn1 : (p.N - 1u);
+        const ushort wm0 = ok0 ? ushort(0xFFFFu) : ushort(0u), wm1 = ok1 ? ushort(0xFFFFu) : ushort(0u);
+        const uint gn0_s = ok0 ? gn0 : (p.N - 1u), gn1_s = ok1 ? gn1 : (p.N - 1u);
         const device uint32_t* w_base = w + ulong(gn0_s) * Kw + ulong(sib) * 6ul;
-        const device ushort*   s_base = reinterpret_cast<const device ushort*>(scales + ulong(gn0_s) * Kg + g_off);
-        const device ushort*   b_base = reinterpret_cast<const device ushort*>(biases + ulong(gn0_s) * Kg + g_off);
-        const ulong dw1 = ulong(gn1_s - gn0_s) * Kw;
-        const ulong dg1 = ulong(gn1_s - gn0_s) * Kg;
+        const device ushort* s_base = reinterpret_cast<const device ushort*>(scales + ulong(gn0_s) * Kg + g_off);
+        const device ushort* b_base = reinterpret_cast<const device ushort*>(biases + ulong(gn0_s) * Kg + g_off);
+        const ulong dw1 = ulong(gn1_s - gn0_s) * Kw, dg1 = ulong(gn1_s - gn0_s) * Kg;
 
         simdgroup_float8x8 acc[TM][NT];
         #pragma clang loop unroll(full)
-        for (uint tm = 0u; tm < TM; ++tm) {
-            acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-        float s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f;
-        uint  w_bad0 = 0u, w_bad1 = 0u;
+        for (uint tm = 0u; tm < TM; ++tm) { acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
+        float s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f; uint w_bad0 = 0u, w_bad1 = 0u;
 
         const device uint2* wp0 = reinterpret_cast<const device uint2*>(w_base);
-        uint2 pw0 = wp0[0], pw1 = wp0[1], pw2 = wp0[2];
-        ushort2 psb = ushort2(s_base[0u], b_base[0u]) & wm0;
-
+        uint2 pw0 = wp0[0], pw1 = wp0[1], pw2 = wp0[2]; ushort2 psb = ushort2(s_base[0u], b_base[0u]) & wm0;
         for (uint k = 0u; k < p.K; k += 128u) {
-            #pragma clang loop unroll(full)
-            for (uint tm = 0u; tm < TM; ++tm) {
-                const uint r = tm * 8u + xr;
-                float4 f0 = float4(0.0f), f1 = float4(0.0f);
-                if (r < M) {
-                    q4_uint4_to_f32x2(*reinterpret_cast<const device uint4*>(x + ulong(r) * ulong(p.K) + k + xc), f0, f1);
-                }
-                threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(xs + r * BK_PAD + x_col_off);
-                xd2[0] = half2(f0.xy); xd2[4] = half2(f0.zw); xd2[8] = half2(f1.xy); xd2[12] = half2(f1.zw);
-            }
+            epm_load_xs_tile<TM, false>(x, xs, M, p.K, k, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const uint nk = k + 128u;
-            const ulong kw_cur = ulong(k >> 4u) * 3ul;
-            const uint  kg_cur = k >> 6u;
+            const uint nk = k + 128u, kg_cur = k >> 6u; const ulong kw_cur = ulong(k >> 4u) * 3ul;
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < NT; ++t) {
-                const uint2 c0 = pw0, c1 = pw1, c2 = pw2;
-                const ushort2 cur_sb = psb;
+                const uint2 c0 = pw0, c1 = pw1, c2 = pw2; const ushort2 cur_sb = psb;
                 const float2 sf = as_type<float2>(uint2(cur_sb) << 16u);
                 if (!packed_v2) {
-                    const ushort as_x = cur_sb.x & 0x7FFFu, as_y = cur_sb.y & 0x7FFFu;
-                    const uint wb_c = uint((as_x > 0x4440u) | (as_y > 0x467Au) | ((as_x != 0u) & (as_x < 0x3880u)) | ((as_y != 0u) & (as_y < 0x3880u)));
+                    const uint wb_c = epm_sb_is_bad(cur_sb.x & 0x7FFFu, cur_sb.y & 0x7FFFu);
                     if (t == 0u) { s2_0 = fma(sf.x, sf.x, s2_0); b2_0 = fma(sf.y, sf.y, b2_0); w_bad0 |= wb_c; }
                     else         { s2_1 = fma(sf.x, sf.x, s2_1); b2_1 = fma(sf.y, sf.y, b2_1); w_bad1 |= wb_c; }
                 }
-                if (t == 0u) {
-                    const device uint2* wp1 = reinterpret_cast<const device uint2*>(w_base + dw1 + kw_cur);
-                    pw0 = wp1[0]; pw1 = wp1[1]; pw2 = wp1[2];
-                    psb = ushort2(s_base[dg1 + kg_cur], b_base[dg1 + kg_cur]) & wm1;
-                } else if (nk < p.K) {
-                    const device uint2* wpn = reinterpret_cast<const device uint2*>(w_base + ulong(nk >> 4u) * 3ul);
-                    pw0 = wpn[0]; pw1 = wpn[1]; pw2 = wpn[2];
-                    psb = ushort2(s_base[nk >> 6u], b_base[nk >> 6u]) & wm0;
-                }
-                const float sc_f = sf.x, bi_f = sf.y;
+                if (t == 0u) { const device uint2* wp = reinterpret_cast<const device uint2*>(w_base + dw1 + kw_cur); pw0 = wp[0]; pw1 = wp[1]; pw2 = wp[2]; psb = ushort2(s_base[dg1 + kg_cur], b_base[dg1 + kg_cur]) & wm1; }
+                else if (nk < p.K) { const device uint2* wp = reinterpret_cast<const device uint2*>(w_base + ulong(nk >> 4u) * 3ul); pw0 = wp[0]; pw1 = wp[1]; pw2 = wp[2]; psb = ushort2(s_base[nk >> 6u], b_base[nk >> 6u]) & wm0; }
                 #pragma clang loop unroll(full)
                 for (uint ch = 0u; ch < 2u; ++ch) {
                     half4 q[4];
                     if (ch == 0u) q4_q6_unpack16_h4(c0.x, c0.y, c1.x, q[0], q[1], q[2], q[3]);
                     else          q4_q6_unpack16_h4(c1.y, c2.x, c2.y, q[0], q[1], q[2], q[3]);
                     #pragma clang loop unroll(full)
-                    for (uint j = 0u; j < 4u; j += 2u) {
-                        const half4 h0 = half4(fma(float4(q[j]),      sc_f, bi_f));
-                        const half4 h1 = half4(fma(float4(q[j + 1u]), sc_f, bi_f));
-                        const uint xoff = ch * 64u + j * 16u;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const half4 h = half4(fma(float4(q[j]), sf.x, sf.y));
                         #pragma clang loop unroll(full)
                         for (uint tm = 0u; tm < TM; ++tm) {
-                            const threadgroup half* xb = xs + tm * 8u * BK_PAD + xoff;
-                            simdgroup_half8x8 wf, xf;
-                            simdgroup_load(xf, xb,       BK_PAD, ulong2(0, 0), true);
-                            wf.thread_elements()[0]=h0.x; wf.thread_elements()[1]=h0.y; simdgroup_multiply_accumulate(acc[tm][t], wf, xf, acc[tm][t]);
-                            simdgroup_load(xf, xb + 8u,  BK_PAD, ulong2(0, 0), true);
-                            wf.thread_elements()[0]=h0.z; wf.thread_elements()[1]=h0.w; simdgroup_multiply_accumulate(acc[tm][t], wf, xf, acc[tm][t]);
-                            simdgroup_load(xf, xb + 16u, BK_PAD, ulong2(0, 0), true);
-                            wf.thread_elements()[0]=h1.x; wf.thread_elements()[1]=h1.y; simdgroup_multiply_accumulate(acc[tm][t], wf, xf, acc[tm][t]);
-                            simdgroup_load(xf, xb + 24u, BK_PAD, ulong2(0, 0), true);
-                            wf.thread_elements()[0]=h1.z; wf.thread_elements()[1]=h1.w; simdgroup_multiply_accumulate(acc[tm][t], wf, xf, acc[tm][t]);
+                            const threadgroup half* xb = xs + tm * 8u * BK_PAD + ch * 64u + j * 16u; simdgroup_half8x8 xf;
+                            simdgroup_load(xf, xb,      BK_PAD, ulong2(0, 0), true); epm_mma_h2(acc[tm][t], h.xy, xf);
+                            simdgroup_load(xf, xb + 8u, BK_PAD, ulong2(0, 0), true); epm_mma_h2(acc[tm][t], h.zw, xf);
                         }
                     }
                 }
@@ -3269,90 +2199,28 @@ static inline void epm_head_refine_blocks_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        float sn0, bn0, sn1, bn1;
-        uint  wb0, wb1;
-        if (packed_v2) {
-            const device float2* stats = reinterpret_cast<const device float2*>(stats_or_scales);
-            const float2 st0 = stats[gn0_s];
-            const float2 st1 = stats[gn1_s];
-            wb0 = (as_type<uint>(st0.x) >> 31u); sn0 = st0.x; bn0 = st0.y;
-            wb1 = (as_type<uint>(st1.x) >> 31u); sn1 = st1.x; bn1 = st1.y;
-        } else {
-            sn0 = sqrt(s2_0 + simd_shuffle_xor(s2_0, 8u));
-            bn0 = sqrt(b2_0 + simd_shuffle_xor(b2_0, 8u));
-            wb0 = w_bad0 | simd_shuffle_xor(w_bad0, 8u);
-            sn1 = sqrt(s2_1 + simd_shuffle_xor(s2_1, 8u));
-            bn1 = sqrt(b2_1 + simd_shuffle_xor(b2_1, 8u));
-            wb1 = w_bad1 | simd_shuffle_xor(w_bad1, 8u);
-        }
-
-        // Build per-(row, sg) 16-bit contender bitmask of columns with `bad || mma_ub >= tg_thresh[r]`.
+        float sn_t[2], bn_t[2]; uint wb_t[2];
+        epm_resolve_row_stats(packed_v2, stats_or_scales, gn0_s, gn1_s, s2_0, b2_0, w_bad0, s2_1, b2_1, w_bad1, sn_t, bn_t, wb_t);
         #pragma clang loop unroll(full)
-        for (uint tm = 0u; tm < TM; ++tm) {
-            const uint m0 = tm * 8u + sib * 2u, m1 = m0 + 1u;
-            const bool a0 = (m0 < M) && (((rmask >> m0) & 1u) != 0u);
-            const bool a1 = (m1 < M) && (((rmask >> m1) & 1u) != 0u);
-            const float2 mcs0 = a0 ? cs_l2[p.M + m0] : float2(0.0f);
-            const float  mgd0 = a0 ? guard[p.M + m0] : 0.0f;
-            const float  thr0 = a0 ? tg_thresh[m0]   : epm_neg_inf();
-            const float2 mcs1 = a1 ? cs_l2[p.M + m1] : float2(0.0f);
-            const float  mgd1 = a1 ? guard[p.M + m1] : 0.0f;
-            const float  thr1 = a1 ? tg_thresh[m1]   : epm_neg_inf();
-            uint cm0 = 0u, cm1 = 0u;
-
-            #pragma clang loop unroll(full)
-            for (uint t = 0u; t < NT; ++t) {
-                const bool  ok_t = (t == 0u) ? ok0 : ok1;
-                if (!ok_t) continue;
-                const float sn = (t == 0u) ? sn0 : sn1;
-                const float bn = (t == 0u) ? bn0 : bn1;
-                const uint  wb = (t == 0u) ? wb0 : wb1;
-                const uint  bit = 1u << (t * 8u + sm);
-                const thread auto& f = acc[tm][t].thread_elements();
-                if (a0) {
-                    const float mid = f[0];
-                    const float er  = fma(sn, mcs0.x, bn * mcs0.y);
-                    const bool bad  = (wb != 0u)
-                                   || ((as_type<uint>(mgd0) & 0x7F800000u) == 0x7F800000u)
-                                   || ((as_type<uint>(mid)  & 0x7F800000u) == 0x7F800000u)
-                                   || (as_type<uint>(er)   >= 0x6E000000u);
-                    const float mub = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.01f, er, fma(0.0045f, fabs(mid), mgd0)));
-                    if (bad || mub >= thr0) cm0 |= bit;
-                }
-                if (a1) {
-                    const float mid = f[1];
-                    const float er  = fma(sn, mcs1.x, bn * mcs1.y);
-                    const bool bad  = (wb != 0u)
-                                   || ((as_type<uint>(mgd1) & 0x7F800000u) == 0x7F800000u)
-                                   || ((as_type<uint>(mid)  & 0x7F800000u) == 0x7F800000u)
-                                   || (as_type<uint>(er)   >= 0x6E000000u);
-                    const float mub = bad ? as_type<float>(0x7F800000u) : (mid + fma(1.01f, er, fma(0.0045f, fabs(mid), mgd1)));
-                    if (bad || mub >= thr1) cm1 |= bit;
-                }
+        for (uint tm = 0u; tm < TM; ++tm) for (uint mi = 0u; mi < 2u; ++mi) {
+            const uint m_idx = tm * 8u + sib * 2u + mi; uint cm = 0u;
+            if (m_idx < M && (((rmask >> m_idx) & 1u) != 0u)) {
+                const float2 mcs = cs_l2[p.M + m_idx]; const float mgd = guard[p.M + m_idx], thr = tg_thresh[m_idx];
+                #pragma clang loop unroll(full)
+                for (uint t = 0u; t < NT; ++t) if ((t == 0u ? ok0 : ok1) && epm_mma_ub_hit(acc[tm][t].thread_elements()[mi], sn_t[t], bn_t[t], mcs, mgd, wb_t[t], thr)) cm |= (1u << (t * 8u + sm));
             }
-            cm0 |= simd_shuffle_xor(cm0, 2u);  cm1 |= simd_shuffle_xor(cm1, 2u);
-            cm0 |= simd_shuffle_xor(cm0, 4u);  cm1 |= simd_shuffle_xor(cm1, 4u);
-            cm0 |= simd_shuffle_xor(cm0, 16u); cm1 |= simd_shuffle_xor(cm1, 16u);
-            if (sm == 0u) {
-                tg_cand[m0 * 4u + sg] = cm0;
-                tg_cand[m1 * 4u + sg] = cm1;
-            }
+            cm |= simd_shuffle_xor(cm, 2u); cm |= simd_shuffle_xor(cm, 4u); cm |= simd_shuffle_xor(cm, 16u);
+            if (sm == 0u) tg_cand[m_idx * 4u + sg] = cm;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Rescore ONLY flagged contenders with exact canonical FP32 `epm_head_q6_row_val`!
-        bool any_hit = false;
         for (uint r = 0u; r < M; ++r) {
             uint mask16 = tg_cand[r * 4u + sg];
             if (mask16 == 0u) continue;
-            any_hit = true;
             const device bfloat* xr_p = x + ulong(r) * ulong(p.K);
-            float bv = tg_bv[r * 4u + sg];
-            int   bi = tg_bi[r * 4u + sg];
+            float bv = tg_bv[r * 4u + sg]; int bi = tg_bi[r * 4u + sg];
             while (mask16 != 0u) {
-                const uint lc = ctz(mask16);
-                mask16 &= (mask16 - 1u);
-                const uint gn = y_col + sg * 16u + lc;
+                const uint gn = y_col + sg * 16u + ctz(mask16); mask16 &= (mask16 - 1u);
                 const float v = epm_head_q6_row_val(xr_p, w, scales, biases, gn, Kw, Kg, p.K, lane);
                 if (lane == 0u && epm_better(v, int(gn), bv, bi)) { bv = v; bi = int(gn); }
             }
@@ -3361,329 +2229,130 @@ static inline void epm_head_refine_blocks_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < M) {
             float mx = tg_thresh[tid];
-            #pragma clang loop unroll(full)
-            for (uint s = 0u; s < 4u; ++s) {
-                const float sv = tg_bv[tid * 4u + s];
-                if (tg_bi[tid * 4u + s] >= 0 && sv > mx) mx = sv;
-            }
+            for (uint s = 0u; s < 4u; ++s) if (tg_bi[tid * 4u + s] >= 0 && tg_bv[tid * 4u + s] > mx) mx = tg_bv[tid * 4u + s];
             tg_thresh[tid] = mx;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        (void)any_hit;
     }
-
-    if (sg == 0u && lane < M) {
-        float bv = tg_bv[lane * 4u + 0u];
-        int   bi = tg_bi[lane * 4u + 0u];
-        #pragma clang loop unroll(full)
-        for (uint s = 1u; s < 4u; ++s) {
-            if (epm_better(tg_bv[lane * 4u + s], tg_bi[lane * 4u + s], bv, bi)) {
-                bv = tg_bv[lane * 4u + s]; bi = tg_bi[lane * 4u + s];
-            }
-        }
-        const ulong idx = ulong(lane) * ulong(p.refine_tgs) + ulong(gid.x);
-        partial_vals[idx] = bv;
-        partial_idxs[idx] = bi;
-    }
+    epm_refine_store_4sg(tg_bv, tg_bi, partial_vals, partial_idxs, M, p.refine_tgs, gid.x, sg, lane);
 }
 
-#define EPM_REFINE_BLOCKS_KERNEL(NAME, BM) \
-kernel void NAME( \
-    const device bfloat*   x               [[buffer(0)]], \
-    const device uint32_t* w               [[buffer(1)]], \
-    const device bfloat*   scales          [[buffer(2)]], \
-    const device bfloat*   biases          [[buffer(3)]], \
-    const device uint32_t* surv_blocks     [[buffer(4)]], \
-    const device uint32_t* surv_count      [[buffer(5)]], \
-    const device float2*   cs_l2           [[buffer(6)]], \
-    const device float*    guard           [[buffer(7)]], \
-    const device float*    row_glb         [[buffer(8)]], \
-    const device bfloat*   stats_or_scales [[buffer(9)]], \
-    device float*          partial_vals    [[buffer(10)]], \
-    device int32_t*        partial_idxs    [[buffer(11)]], \
-    constant EpmBlockPruneParams& p        [[buffer(12)]], \
-    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { \
-    alignas(16) threadgroup half  xs[BM * 136u]; \
-    threadgroup float             tg_thresh[BM]; \
-    threadgroup uint              tg_cand[BM * 4u]; \
-    threadgroup float             tg_bv[BM * 4u]; \
-    threadgroup int               tg_bi[BM * 4u]; \
-    epm_head_refine_blocks_impl<BM>(x, w, scales, biases, surv_blocks, surv_count, cs_l2, guard, row_glb, stats_or_scales, partial_vals, partial_idxs, p, xs, tg_thresh, tg_cand, tg_bv, tg_bi, gid, sg, lane); \
-}
+#define EPM_REFINE_BLOCKS_INST(NAME, BM) \
+    template [[host_name(#NAME)]] kernel void qwen4_head_refine_blocks<BM>( \
+        const device bfloat*, const device uint32_t*, const device bfloat*, const device bfloat*, \
+        const device uint32_t*, const device uint32_t*, const device float2*, const device float*, \
+        const device float*, const device bfloat*, device float*, device int32_t*, \
+        constant EpmBlockPruneParams&, uint3, uint, uint);
+EPM_REFINE_BLOCKS_INST(qwen4_head_refine_blocks_m8,   8u)
+EPM_REFINE_BLOCKS_INST(qwen4_head_refine_blocks_m16, 16u)
+#undef EPM_REFINE_BLOCKS_INST
 
-EPM_REFINE_BLOCKS_KERNEL(qwen4_head_refine_blocks_m8,   8u)
-EPM_REFINE_BLOCKS_KERNEL(qwen4_head_refine_blocks_m16, 16u)
-#undef EPM_REFINE_BLOCKS_KERNEL
-
-// Stage 1A (M = 2..4): Zero-shuffle pre-permuted FP16-pipe streaming QMV MSB-4 + Cauchy-Schwarz!
-// Grid = (ceil(N / 64), 1, 1), TG = (128, 1, 1) (4 SGs x 16 rows/SG, RPS=2). ~6.64 ms @ M=4, 248k!
-template <uint BM_Q>
-static inline void epm_head_msb4_qmv_h16_impl(
-    const device half*     x_h,
-    const device float*    sx_in,
-    const device float2*   cs_l2,
-    const device float*    guard,
-    const device uint32_t* w_msb4,
-    const device bfloat*   scales,
-    const device bfloat*   biases,
-    device float*          block_ub,
-    device uint32_t*       block_mkey,
-    device half*           row_ub_f16,
-    constant EpmBlockPruneParams& p,
-    threadgroup half*      tg_rub,
-    threadgroup float*     tg_ub,
-    threadgroup uint*      tg_mk,
-    uint3 gid, uint sg, uint lane
+static inline __attribute__((always_inline)) void epm_qmv_record_row(
+    float mid, float sn, float bn, float2 cs, float gd, bool wb, uint gn, uint y_col, uint r, bool write_rub,
+    threadgroup half* tg_rub, thread float& best_ub, thread uint& best_mk
 ) {
-    const uint blk   = gid.x;
-    const uint y_col = blk * 64u;
-    if (blk >= p.num_blocks || y_col >= p.N) return;
+    float u; uint k;
+    epm_bp_eval_ub_mk(mid, sn, bn, cs, gd, wb, gn, u, k);
+    if (write_rub) tg_rub[r * 64u + (gn - y_col)] = epm_f32_to_half_ceil(u);
+    best_ub = max(best_ub, u); best_mk = max(best_mk, k);
+}
 
-    const bool write_rub = (p.mode_flags & 4u) != 0u;
-    const bool grp_lead = (lane & 3u) == 0u;
-    const uint lk       = lane << 4u;
-    const uint first    = y_col + sg * 16u;
-    const uint lim      = min(first + 16u, p.N);
-
-    float  best_ub[BM_Q];
-    uint   best_mk[BM_Q];
-    float2 cs_r[BM_Q];
-    float  gd_r[BM_Q];
-    #pragma clang loop unroll(full)
-    for (uint r = 0u; r < BM_Q; ++r) {
-        best_ub[r] = epm_neg_inf();
-        best_mk[r] = 0u;
-        cs_r[r]    = (r < p.M) ? cs_l2[r] : float2(0.0f);
-        gd_r[r]    = (r < p.M) ? guard[r] : 0.0f;
-    }
-
-    const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w_msb4);
-    if ((p.mode_flags & 2u) != 0u) {
-        // Dedicated lean PACKED_V2 loop: 0 s2/b2/w_bad live regs, 1 base ptr per row, compile-time stride 144!
-        const device float2* stats = reinterpret_cast<const device float2*>(scales);
-        for (uint row = first; row < lim; row += 2u) {
-            const bool has_b = (row + 1u) < lim;
-            const uint r0 = row, r1 = has_b ? (row + 1u) : row;
-            const device uint2* w_r0 = w_u2 + ulong(r0) * 144ul;
-            const device uint2* w_r1 = w_u2 + ulong(r1) * 144ul;
-
-            float a0[BM_Q], a1[BM_Q];
-            #pragma clang loop unroll(full)
-            for (uint r = 0u; r < BM_Q; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
-
-            for (uint k = 0u; k < 2048u; k += 512u) {
-                const uint g   = (k + lk) >> 6u;
-                const uint wbi = (k + lk) >> 4u;
-                const uint2 pw0 = w_r0[wbi];
-                const uint2 pw1 = w_r1[wbi];
-                const half2 hsb0 = reinterpret_cast<const device half2*>(w_r0 + 128ul)[g];
-                const half2 hsb1 = reinterpret_cast<const device half2*>(w_r1 + 128ul)[g];
-                const float sc0 = float(hsb0.x), bi0 = float(hsb0.y);
-                const float sc1 = float(hsb1.x), bi1 = float(hsb1.y);
-                half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
-                epm_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); epm_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
-                epm_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); epm_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
-
-                #pragma clang loop unroll(full)
-                for (uint r = 0u; r < BM_Q; ++r) {
-                    const device half4* xr = reinterpret_cast<const device half4*>(x_h + ulong(r) * 2048ul + k + lk);
-                    const half4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
-                    const half4 h0 = fma(x0, q0_0, fma(x1, q0_1, fma(x2, q0_2, x3 * q0_3)));
-                    const half4 h1 = fma(x0, q1_0, fma(x1, q1_1, fma(x2, q1_2, x3 * q1_3)));
-                    const float d0 = (float(h0.x) + float(h0.y)) + (float(h0.z) + float(h0.w));
-                    const float d1 = (float(h1.x) + float(h1.y)) + (float(h1.z) + float(h1.w));
-                    a0[r] = fma(sc0, d0, a0[r]);
-                    a1[r] = fma(sc1, d1, a1[r]);
-                    if (grp_lead) {
-                        const float sx_g = sx_in[ulong(r) * 32ul + g];
-                        a0[r] = fma(bi0, sx_g, a0[r]);
-                        a1[r] = fma(bi1, sx_g, a1[r]);
-                    }
-                }
-            }
-            const float2 st0 = stats[r0], st1 = stats[r1];
-            const bool wb0 = (as_type<uint>(st0.x) & 0x80000000u) != 0u;
-            const bool wb1 = (as_type<uint>(st1.x) & 0x80000000u) != 0u;
-            #pragma clang loop unroll(full)
-            for (uint r = 0u; r < BM_Q; ++r) {
-                if (r >= p.M) continue;
-                const float m0 = simd_sum(a0[r]);
-                const float m1 = simd_sum(a1[r]);
-                if (lane == 0u) {
-                    const float er0 = fma(st0.x, cs_r[r].x, st0.y * cs_r[r].y);
-                    const bool bad0 = wb0
-                                   || ((as_type<uint>(gd_r[r]) & 0x7F800000u) == 0x7F800000u)
-                                   || ((as_type<uint>(m0)      & 0x7F800000u) == 0x7F800000u)
-                                   || (as_type<uint>(er0) >= 0x6E000000u);
-                    const float u0 = bad0 ? as_type<float>(0x7F800000u) : (m0 + fma(1.005f, er0, fma(0.0045f, fabs(m0), gd_r[r])));
-                    const uint  k0 = bad0 ? 0u : (((epm_f32_to_ordered_u32(m0) >> 18u) << 18u) | (r0 & 0x3FFFFu));
-                    if (write_rub) tg_rub[r * 64u + (r0 - y_col)] = epm_f32_to_half_ceil(u0);
-                    best_ub[r] = max(best_ub[r], u0);
-                    best_mk[r] = max(best_mk[r], k0);
-                    if (has_b) {
-                        const float er1 = fma(st1.x, cs_r[r].x, st1.y * cs_r[r].y);
-                        const bool bad1 = wb1
-                                       || ((as_type<uint>(gd_r[r]) & 0x7F800000u) == 0x7F800000u)
-                                       || ((as_type<uint>(m1)      & 0x7F800000u) == 0x7F800000u)
-                                       || (as_type<uint>(er1) >= 0x6E000000u);
-                        const float u1 = bad1 ? as_type<float>(0x7F800000u) : (m1 + fma(1.005f, er1, fma(0.0045f, fabs(m1), gd_r[r])));
-                        const uint  k1 = bad1 ? 0u : (((epm_f32_to_ordered_u32(m1) >> 18u) << 18u) | (r1 & 0x3FFFFu));
-                        if (write_rub) tg_rub[r * 64u + (r1 - y_col)] = epm_f32_to_half_ceil(u1);
-                        best_ub[r] = max(best_ub[r], u1);
-                        best_mk[r] = max(best_mk[r], k1);
-                    }
-                }
-            }
-        }
-    } else {
-        for (uint row = first; row < lim; row += 2u) {
-            const bool has_b = (row + 1u) < lim;
-            const uint r0 = row, r1 = has_b ? (row + 1u) : row;
-
-            float a0[BM_Q], a1[BM_Q];
-            #pragma clang loop unroll(full)
-            for (uint r = 0u; r < BM_Q; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
-            float s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f;
-            uint w_bad0 = 0u, w_bad1 = 0u;
-
-            for (uint k = 0u; k < 2048u; k += 512u) {
-                const uint g   = (k + lk) >> 6u;
-                const uint wbi = (k + lk) >> 4u;
-                const uint2 pw0 = w_u2[ulong(r0) * 128ul + wbi];
-                const uint2 pw1 = w_u2[ulong(r1) * 128ul + wbi];
-                half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
-                epm_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); epm_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
-                epm_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); epm_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
-
-                const ushort rs0 = as_type<ushort>(scales[ulong(r0) * 32ul + g]);
-                const ushort rb0 = as_type<ushort>(biases[ulong(r0) * 32ul + g]);
-                const ushort rs1 = as_type<ushort>(scales[ulong(r1) * 32ul + g]);
-                const ushort rb1 = as_type<ushort>(biases[ulong(r1) * 32ul + g]);
-                const float s0 = as_type<float>(uint(rs0) << 16u);
-                const float b0 = as_type<float>(uint(rb0) << 16u);
-                const float s1 = as_type<float>(uint(rs1) << 16u);
-                const float b1 = as_type<float>(uint(rb1) << 16u);
-                const float sc0 = 4.0f * s0, bi0 = fma(1.5f, s0, b0);
-                const float sc1 = 4.0f * s1, bi1 = fma(1.5f, s1, b1);
-
+// Stage 1A (M = 1..3): Zero-shuffle pre-permuted FP16-pipe streaming QMV MSB-4 + Cauchy-Schwarz.
+// Compile-time PACKED_V2 specialization keeps 0 s2/b2/w_bad live regs on the PACKED_V2 fast path!
+template <uint BM_Q, bool PACKED_V2>
+static inline __attribute__((always_inline)) void epm_head_msb4_qmv_loop(
+    const device half* x_h, const device float* sx_in,
+    const device uint2* w_u2, const device bfloat* scales, const device bfloat* biases,
+    const thread float2* cs_r, const thread float* gd_r,
+    thread float* best_ub, thread uint* best_mk, threadgroup half* tg_rub,
+    uint first, uint lim, uint y_col, uint M, bool write_rub, uint lane
+) {
+    const bool grp_lead = (lane & 3u) == 0u; const uint lk = lane << 4u;
+    const device float2* stats = reinterpret_cast<const device float2*>(scales);
+    for (uint row = first; row < lim; row += 2u) {
+        const bool has_b = (row + 1u) < lim; const uint r0 = row, r1 = has_b ? (row + 1u) : row;
+        const device uint2* w_r0 = w_u2 + ulong(r0) * (PACKED_V2 ? 144ul : 128ul), *w_r1 = w_u2 + ulong(r1) * (PACKED_V2 ? 144ul : 128ul);
+        float a0[BM_Q] = {}, a1[BM_Q] = {}, s2_0 = 0.0f, b2_0 = 0.0f, s2_1 = 0.0f, b2_1 = 0.0f; uint w_bad0 = 0u, w_bad1 = 0u;
+        for (uint k = 0u; k < 2048u; k += 512u) {
+            const uint g = (k + lk) >> 6u, wbi = (k + lk) >> 4u;
+            const uint2 pw0 = w_r0[wbi], pw1 = w_r1[wbi];
+            float sc0, bi0, sc1, bi1;
+            if (PACKED_V2) {
+                const half2 hsb0 = reinterpret_cast<const device half2*>(w_r0 + 128ul)[g], hsb1 = reinterpret_cast<const device half2*>(w_r1 + 128ul)[g];
+                sc0 = float(hsb0.x); bi0 = float(hsb0.y); sc1 = float(hsb1.x); bi1 = float(hsb1.y);
+            } else {
+                const ushort rs0 = as_type<ushort>(scales[ulong(r0) * 32ul + g]), rb0 = as_type<ushort>(biases[ulong(r0) * 32ul + g]);
+                const ushort rs1 = as_type<ushort>(scales[ulong(r1) * 32ul + g]), rb1 = as_type<ushort>(biases[ulong(r1) * 32ul + g]);
+                const float s0 = as_type<float>(uint(rs0) << 16u), b0 = as_type<float>(uint(rb0) << 16u), s1 = as_type<float>(uint(rs1) << 16u), b1 = as_type<float>(uint(rb1) << 16u);
+                sc0 = 4.0f * s0; bi0 = fma(1.5f, s0, b0); sc1 = 4.0f * s1; bi1 = fma(1.5f, s1, b1);
                 if (grp_lead) {
-                    const ushort as0 = rs0 & 0x7FFFu, ab0 = rb0 & 0x7FFFu;
-                    const ushort as1 = rs1 & 0x7FFFu, ab1 = rb1 & 0x7FFFu;
-                    w_bad0 |= uint((as0 > 0x4440u) | (ab0 > 0x467Au) | ((as0 != 0u) & (as0 < 0x3880u)) | ((ab0 != 0u) & (ab0 < 0x3880u)));
-                    w_bad1 |= uint((as1 > 0x4440u) | (ab1 > 0x467Au) | ((as1 != 0u) & (as1 < 0x3880u)) | ((ab1 != 0u) & (ab1 < 0x3880u)));
-                    s2_0 = fma(s0, s0, s2_0); b2_0 = fma(b0, b0, b2_0);
-                    s2_1 = fma(s1, s1, s2_1); b2_1 = fma(b1, b1, b2_1);
-                }
-
-                #pragma clang loop unroll(full)
-                for (uint r = 0u; r < BM_Q; ++r) {
-                    const device half4* xr = reinterpret_cast<const device half4*>(x_h + ulong(r) * 2048ul + k + lk);
-                    const half4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
-                    const half4 h0 = fma(x0, q0_0, fma(x1, q0_1, fma(x2, q0_2, x3 * q0_3)));
-                    const half4 h1 = fma(x0, q1_0, fma(x1, q1_1, fma(x2, q1_2, x3 * q1_3)));
-                    const float d0 = (float(h0.x) + float(h0.y)) + (float(h0.z) + float(h0.w));
-                    const float d1 = (float(h1.x) + float(h1.y)) + (float(h1.z) + float(h1.w));
-                    a0[r] = fma(sc0, d0, a0[r]);
-                    a1[r] = fma(sc1, d1, a1[r]);
-                    if (grp_lead) {
-                        const float sx_g = sx_in[ulong(r) * 32ul + g];
-                        a0[r] = fma(bi0, sx_g, a0[r]);
-                        a1[r] = fma(bi1, sx_g, a1[r]);
-                    }
+                    w_bad0 |= epm_sb_is_bad(rs0 & 0x7FFFu, rb0 & 0x7FFFu); w_bad1 |= epm_sb_is_bad(rs1 & 0x7FFFu, rb1 & 0x7FFFu);
+                    s2_0 = fma(s0, s0, s2_0); b2_0 = fma(b0, b0, b2_0); s2_1 = fma(s1, s1, s2_1); b2_1 = fma(b1, b1, b2_1);
                 }
             }
-            const float sn0 = sqrt(simd_sum(s2_0)), bn0 = sqrt(simd_sum(b2_0));
-            const float sn1 = sqrt(simd_sum(s2_1)), bn1 = sqrt(simd_sum(b2_1));
-            const bool wb0 = simd_any(w_bad0 != 0u), wb1 = simd_any(w_bad1 != 0u);
+            half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
+            epm_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); epm_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
+            epm_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); epm_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
             #pragma clang loop unroll(full)
             for (uint r = 0u; r < BM_Q; ++r) {
-                if (r >= p.M) continue;
-                const float m0 = simd_sum(a0[r]);
-                const float m1 = simd_sum(a1[r]);
-                if (lane == 0u) {
-                    const float er0 = fma(sn0, cs_r[r].x, bn0 * cs_r[r].y);
-                    const bool bad0 = wb0
-                                   || ((as_type<uint>(gd_r[r]) & 0x7F800000u) == 0x7F800000u)
-                                   || ((as_type<uint>(m0)      & 0x7F800000u) == 0x7F800000u)
-                                   || (as_type<uint>(er0) >= 0x6E000000u);
-                    const float u0 = bad0 ? as_type<float>(0x7F800000u) : (m0 + fma(1.005f, er0, fma(0.0045f, fabs(m0), gd_r[r])));
-                    const uint  k0 = bad0 ? 0u : (((epm_f32_to_ordered_u32(m0) >> 18u) << 18u) | (r0 & 0x3FFFFu));
-                    if (write_rub) tg_rub[r * 64u + (r0 - y_col)] = epm_f32_to_half_ceil(u0);
-                    best_ub[r] = max(best_ub[r], u0);
-                    best_mk[r] = max(best_mk[r], k0);
-                    if (has_b) {
-                        const float er1 = fma(sn1, cs_r[r].x, bn1 * cs_r[r].y);
-                        const bool bad1 = wb1
-                                       || ((as_type<uint>(gd_r[r]) & 0x7F800000u) == 0x7F800000u)
-                                       || ((as_type<uint>(m1)      & 0x7F800000u) == 0x7F800000u)
-                                       || (as_type<uint>(er1) >= 0x6E000000u);
-                        const float u1 = bad1 ? as_type<float>(0x7F800000u) : (m1 + fma(1.005f, er1, fma(0.0045f, fabs(m1), gd_r[r])));
-                        const uint  k1 = bad1 ? 0u : (((epm_f32_to_ordered_u32(m1) >> 18u) << 18u) | (r1 & 0x3FFFFu));
-                        if (write_rub) tg_rub[r * 64u + (r1 - y_col)] = epm_f32_to_half_ceil(u1);
-                        best_ub[r] = max(best_ub[r], u1);
-                        best_mk[r] = max(best_mk[r], k1);
-                    }
-                }
+                const device half4* xr = reinterpret_cast<const device half4*>(x_h + ulong(r) * 2048ul + k + lk);
+                a0[r] = fma(sc0, epm_h16_dot4(xr[0], xr[1], xr[2], xr[3], q0_0, q0_1, q0_2, q0_3), a0[r]);
+                a1[r] = fma(sc1, epm_h16_dot4(xr[0], xr[1], xr[2], xr[3], q1_0, q1_1, q1_2, q1_3), a1[r]);
+                if (grp_lead) { const float sx_g = sx_in[ulong(r) * 32ul + g]; a0[r] = fma(bi0, sx_g, a0[r]); a1[r] = fma(bi1, sx_g, a1[r]); }
+            }
+        }
+        const float sn0 = PACKED_V2 ? stats[r0].x : sqrt(simd_sum(s2_0)), bn0 = PACKED_V2 ? stats[r0].y : sqrt(simd_sum(b2_0));
+        const float sn1 = PACKED_V2 ? stats[r1].x : sqrt(simd_sum(s2_1)), bn1 = PACKED_V2 ? stats[r1].y : sqrt(simd_sum(b2_1));
+        const bool  wb0 = PACKED_V2 ? ((as_type<uint>(sn0) & 0x80000000u) != 0u) : simd_any(w_bad0 != 0u);
+        const bool  wb1 = PACKED_V2 ? ((as_type<uint>(sn1) & 0x80000000u) != 0u) : simd_any(w_bad1 != 0u);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < BM_Q; ++r) {
+            if (r >= M) continue;
+            const float m0 = simd_sum(a0[r]), m1 = simd_sum(a1[r]);
+            if (lane == 0u) {
+                epm_qmv_record_row(m0, sn0, bn0, cs_r[r], gd_r[r], wb0, r0, y_col, r, write_rub, tg_rub, best_ub[r], best_mk[r]);
+                if (has_b) epm_qmv_record_row(m1, sn1, bn1, cs_r[r], gd_r[r], wb1, r1, y_col, r, write_rub, tg_rub, best_ub[r], best_mk[r]);
             }
         }
     }
+}
 
+template <uint BM_Q>
+kernel void qwen4_head_msb4_bp_qmv(
+    const device half* x_h [[buffer(0)]], const device float* sx_in [[buffer(1)]],
+    const device float2* cs_l2 [[buffer(2)]], const device float* guard [[buffer(3)]],
+    const device uint32_t* w_msb4 [[buffer(4)]], const device bfloat* scales [[buffer(5)]],
+    const device bfloat* biases [[buffer(6)]], device float* block_ub [[buffer(7)]],
+    device uint32_t* block_mkey [[buffer(8)]], device half* row_ub_f16 [[buffer(9)]],
+    constant EpmBlockPruneParams& p [[buffer(10)]],
+    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint blk = gid.x, y_col = blk * 64u;
+    if (blk >= p.num_blocks || y_col >= p.N) return;
+    alignas(16) threadgroup half tg_rub[BM_Q * 64u]; threadgroup float tg_ub[BM_Q * 4u]; threadgroup uint tg_mk[BM_Q * 4u];
+    const bool write_rub = (p.mode_flags & 4u) != 0u; const uint first = y_col + sg * 16u, lim = min(first + 16u, p.N);
+    float best_ub[BM_Q], gd_r[BM_Q]; uint best_mk[BM_Q]; float2 cs_r[BM_Q];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < BM_Q; ++r) { best_ub[r] = epm_neg_inf(); best_mk[r] = 0u; cs_r[r] = (r < p.M) ? cs_l2[r] : float2(0.0f); gd_r[r] = (r < p.M) ? guard[r] : 0.0f; }
+    const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w_msb4);
+    if ((p.mode_flags & 2u) != 0u) epm_head_msb4_qmv_loop<BM_Q, true>(x_h, sx_in, w_u2, scales, biases, cs_r, gd_r, best_ub, best_mk, tg_rub, first, lim, y_col, p.M, write_rub, lane);
+    else                           epm_head_msb4_qmv_loop<BM_Q, false>(x_h, sx_in, w_u2, scales, biases, cs_r, gd_r, best_ub, best_mk, tg_rub, first, lim, y_col, p.M, write_rub, lane);
     if (lane == 0u) {
         #pragma clang loop unroll(full)
         for (uint r = 0u; r < BM_Q; ++r) { tg_ub[r * 4u + sg] = best_ub[r]; tg_mk[r * 4u + sg] = best_mk[r]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < min(p.M, BM_Q)) {
-        const float u0 = max(tg_ub[lane * 4u + 0u], tg_ub[lane * 4u + 1u]);
-        const float u1 = max(tg_ub[lane * 4u + 2u], tg_ub[lane * 4u + 3u]);
-        const uint  m0 = max(tg_mk[lane * 4u + 0u], tg_mk[lane * 4u + 1u]);
-        const uint  m1 = max(tg_mk[lane * 4u + 2u], tg_mk[lane * 4u + 3u]);
-        const ulong out_off = ulong(lane) * ulong(p.num_blocks) + ulong(blk);
-        block_ub[out_off]   = max(u0, u1);
-        block_mkey[out_off] = max(m0, m1);
-    }
-    if (write_rub) {
-        const uint M_eff = min(p.M, BM_Q);
-        const uint tid = sg * 32u + lane;
-        if ((p.N & 7u) == 0u && (y_col + 64u) <= p.N) {
-            if (tid < M_eff * 8u) {
-                const uint r_w = tid >> 3u, c8 = tid & 7u;
-                reinterpret_cast<device uint4*>(row_ub_f16 + ulong(r_w) * ulong(p.N) + ulong(y_col))[c8] =
-                    reinterpret_cast<threadgroup uint4*>(tg_rub)[r_w * 8u + c8];
-            }
-        } else if (tid < 64u) {
-            const uint gn = y_col + tid;
-            if (gn < p.N) {
-                for (uint r_w = 0u; r_w < M_eff; ++r_w) row_ub_f16[ulong(r_w) * ulong(p.N) + ulong(gn)] = tg_rub[r_w * 64u + tid];
-            }
-        }
-    }
+    const uint M_eff = min(p.M, BM_Q);
+    epm_bp_store_block_4sg(tg_ub, tg_mk, block_ub, block_mkey, p.num_blocks, blk, M_eff, sg, lane);
+    if (write_rub) epm_bp_store_row_ub(tg_rub, row_ub_f16, y_col, p.N, M_eff, sg * 32u + lane);
 }
 
-#define EPM_QMV_H16_KERNEL(NAME, BM_Q) \
-kernel void NAME( \
-    const device half*     x_h        [[buffer(0)]], \
-    const device float*    sx_in      [[buffer(1)]], \
-    const device float2*   cs_l2      [[buffer(2)]], \
-    const device float*    guard      [[buffer(3)]], \
-    const device uint32_t* w_msb4     [[buffer(4)]], \
-    const device bfloat*   scales     [[buffer(5)]], \
-    const device bfloat*   biases     [[buffer(6)]], \
-    device float*          block_ub   [[buffer(7)]], \
-    device uint32_t*       block_mkey [[buffer(8)]], \
-    device half*           row_ub_f16 [[buffer(9)]], \
-    constant EpmBlockPruneParams& p   [[buffer(10)]], \
-    uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]] \
-) { \
-    alignas(16) threadgroup half tg_rub[BM_Q * 64u]; \
-    threadgroup float tg_ub[BM_Q * 4u]; \
-    threadgroup uint  tg_mk[BM_Q * 4u]; \
-    epm_head_msb4_qmv_h16_impl<BM_Q>(x_h, sx_in, cs_l2, guard, w_msb4, scales, biases, block_ub, block_mkey, row_ub_f16, p, tg_rub, tg_ub, tg_mk, gid, sg, lane); \
-}
-
-EPM_QMV_H16_KERNEL(qwen4_head_msb4_bp_qmv_m1, 1u)
-EPM_QMV_H16_KERNEL(qwen4_head_msb4_bp_qmv_m2, 2u)
-EPM_QMV_H16_KERNEL(qwen4_head_msb4_bp_qmv_m3, 3u)
-#undef EPM_QMV_H16_KERNEL
+#define EPM_QMV_H16_INST(NAME, BM_Q) \
+    template [[host_name(#NAME)]] kernel void qwen4_head_msb4_bp_qmv<BM_Q>( \
+        const device half*, const device float*, const device float2*, const device float*, \
+        const device uint32_t*, const device bfloat*, const device bfloat*, \
+        device float*, device uint32_t*, device half*, constant EpmBlockPruneParams&, uint3, uint, uint);
+EPM_QMV_H16_INST(qwen4_head_msb4_bp_qmv_m1, 1u)
+EPM_QMV_H16_INST(qwen4_head_msb4_bp_qmv_m2, 2u)
+EPM_QMV_H16_INST(qwen4_head_msb4_bp_qmv_m3, 3u)
+#undef EPM_QMV_H16_INST

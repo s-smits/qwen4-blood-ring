@@ -5,124 +5,65 @@ priv struct SlabShard { priv lru: cache.Lru<i64, u32>, priv data: Vec<u16>, priv
 
 /// SSD-backed interleaved Q4 PLE table (`Shareable` linear; consume via `PleStore.close`).
 pub struct PleStore {
-    priv fd: std.os.Fd,
-    priv row_count: u64,
-    priv row_width: u64,
-    priv row_stride: u64,
-    priv cache_rows: u64,
-    priv workers: u64,
-    priv num_shards: u64,
-    priv shard_mask: u64,
+    priv fd: std.os.Fd, priv row_count: u64, priv row_width: u64, priv row_stride: u64,
+    priv cache_rows: u64, priv workers: u64, priv num_shards: u64, priv shard_mask: u64,
     priv slab_shards: Vec<std.sync.CachePadded<std.sync.Mutex<SlabShard>>>,
-    priv stat_hits: std.sync.Atomic<u64>,
-    priv stat_misses: std.sync.Atomic<u64>,
+    priv stat_hits: std.sync.Atomic<u64>, priv stat_misses: std.sync.Atomic<u64>,
 }
 
-@inline
-priv fn ple_shard_quota(total: u64, shards: u64, idx: u64) -> u64 {
-    total / shards + (if idx < total % shards { 1u64 } else { 0u64 })
-}
-
-@inline(always) @overflow(wrap)
-priv fn ple_shard_index(rid: i64, shard_mask: u64) -> u64 {
-    ((rid.to_u64() * 0x9E37_79B9_7F4A_7C15u64) >> 56u64) & shard_mask
-}
-
-priv fn choose_shard_count(cache_rows: u64) -> u64 {
-    if cache_rows == 0u64 { return 0u64 }
-    let s: u64 = DEFAULT_SHARDS
-    while s > 1u64 && cache_rows < s * 4u64 { s = s >> 1u64 }
-    s
-}
-
-priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.close(move fd)
-}
-
+@inline(always) @overflow(wrap) priv fn ple_shard_index(rid: i64, mask: u64) -> u64 { ((rid.to_u64() * SPLITMIX_GAMMA) >> 56u64) & mask }
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.close(move fd) }
 priv fn drain_slab_shards(move shards: Vec<std.sync.CachePadded<std.sync.Mutex<SlabShard>>>) {
     shards.drain_with { move p => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move p)) }
 }
 
 /// Opens an interleaved Q4 g32 PLE row store file with `F_RDAHEAD=0` and `F_NOCACHE=1`.
-pub fn PleStore.open(
-    data_path: str, row_count: u64, row_width: u64, cache_rows: u64, workers: u64,
-) -> PleStore needs { std.sys.Fs } fails { PleError } {
+pub fn PleStore.open(data_path: str, row_count: u64, row_width: u64, cache_rows: u64, workers: u64) -> PleStore needs { std.sys.Fs } fails { PleError } {
     if row_count == 0u64 || row_width == 0u64 || (row_width & 31u64) != 0u64 {
         fail PleError.InvalidConfig { msg: "row_count must be > 0 and row_width a positive multiple of 32" }
     }
-    let row_stride: u64 = q4_row_stride(row_width, GROUP_SIZE)
-    let expected_bytes: u64 = row_count * row_stride
-    let fd: std.os.Fd = try { std.sys.Fs.open(data_path, .Read)? } catch { e => fail PleError.Io { msg: "open $data_path failed: ${e}" } }
-
+    let (row_stride, fd) = (q4_row_stride(row_width, GROUP_SIZE), try { std.sys.Fs.open(data_path, .Read)? } catch { e => fail PleError.Io { msg: "open $data_path failed: ${e}" } })
     let size_ok: Result<u64, PleError> = try {
-        let len: u64 = try { std.sys.Fs.size(fd)? } catch { e => fail PleError.Io { msg: "stat size failed: ${e}" } }
-        if len < expected_bytes { fail PleError.InvalidConfig { msg: "PLE file too small: got $len B, expected >= $expected_bytes B" } }
-        len
+        let len = try { std.sys.Fs.size(fd)? } catch { e => fail PleError.Io { msg: "stat size failed: ${e}" } }
+        if row_stride == 0u64 || len / row_stride < row_count { fail PleError.InvalidConfig { msg: "PLE file too small: got $len B" } }; len
     }
     if size_ok is .Err(e) { close_fd_quiet(move fd); fail e }
-    let _ = try std.sys.advise_file(fd.borrow(), 0u64, 0u64, .Random)
-    let _ = try std.sys.set_file_nocache(fd.borrow(), true)
+    let _ = try std.sys.advise_file(fd.borrow(), 0u64, 0u64, .Random); let _ = try std.sys.set_file_nocache(fd.borrow(), true)
 
-    let eff_workers: u64 = std.num.clamp(workers, 1u64, DEFAULT_WORKERS)
-    let num_shards: u64 = choose_shard_count(cache_rows)
-    let shard_mask: u64 = if num_shards > 0u64 { num_shards - 1u64 } else { 0u64 }
-
-    let slab_shards: Vec<std.sync.CachePadded<std.sync.Mutex<SlabShard>>> =
-        Vec.with_capacity<std.sync.CachePadded<std.sync.Mutex<SlabShard>>>(num_shards)
+    let num_shards = if cache_rows == 0u64 { 0u64 } else { let s = DEFAULT_SHARDS; while s > 1u64 && cache_rows < s * 4u64 { s = s >> 1u64 }; s }
+    let slab_shards = Vec.with_capacity<std.sync.CachePadded<std.sync.Mutex<SlabShard>>>(num_shards)
     for s in 0u64..num_shards {
-        let cap_s: u64 = ple_shard_quota(cache_rows, num_shards, s)
-        let lru_s: cache.Lru<i64, u32> = match (try cache.Lru.with_capacity<i64, u32>(cap_s)) {
+        let cap_s = cache_rows / num_shards + (if s < cache_rows % num_shards { 1u64 } else { 0u64 })
+        if cap_s > 4_294_967_295u64 || cap_s > 1_099_511_627_775u64 / row_width { drain_slab_shards(move slab_shards); close_fd_quiet(move fd); fail PleError.InvalidConfig { msg: "PLE cache_rows shard cap exceeds limit" } }
+        let lru_s = match (try cache.Lru.with_capacity<i64, u32>(cap_s)) {
             .Ok(c) => move c,
-            .Err(_) => {
-                drain_slab_shards(move slab_shards)
-                close_fd_quiet(move fd)
-                fail PleError.InvalidConfig { msg: "invalid cache_rows for Lru shard" }
-            },
+            .Err(_) => { drain_slab_shards(move slab_shards); close_fd_quiet(move fd); fail PleError.InvalidConfig { msg: "invalid cache_rows for Lru shard" } },
         }
-        let shard = SlabShard { lru: move lru_s, data: Vec.filled<u16>(cap_s * row_width, 0u16), cap: cap_s.to_u32(), filled: 0u32 }
-        slab_shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new<SlabShard>(move shard)))
+        slab_shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new<SlabShard>(SlabShard { lru: move lru_s, data: Vec.filled<u16>(cap_s * row_width, 0u16), cap: cap_s.to_u32(), filled: 0u32 })))
     }
-
     PleStore {
-        fd: move fd, row_count, row_width, row_stride, cache_rows,
-        workers: eff_workers, num_shards, shard_mask, slab_shards: move slab_shards,
+        fd: move fd, row_count, row_width, row_stride, cache_rows, workers: std.num.clamp(workers, 1u64, DEFAULT_WORKERS),
+        num_shards, shard_mask: if num_shards > 0u64 { num_shards - 1u64 } else { 0u64 }, slab_shards: move slab_shards,
         stat_hits: std.sync.Atomic.new<u64>(0u64), stat_misses: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
-/// Opens a `PleStore` from a `ple_manifest.json`.
 pub fn PleStore.open_manifest(manifest_path: str, cache_rows: u64, workers: u64) -> PleStore needs { std.sys.Fs } fails { PleError } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(manifest_path)? } catch { e => fail PleError.Io { msg: "read manifest failed: ${e}" } }
-    let (data_file, row_width, row_count): (str, u64, u64) = try {
-        let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
-        let layout: str = root.field("layout")?.as_str()?
-        if layout != "interleaved_q4" { fail PleError.InvalidManifest { msg: "unsupported PLE layout: $layout" } }
-        let df: str = root.field("data_file")?.as_str()?
-        let rw: u64 = root.field("row_width")?.as_u64()?
-        let rc: u64 = root.field("row_count")?.as_u64()?
-        let rs: u64 = root.field("row_stride")?.as_u64()?
-        let quant: std.json.Cursor = root.field("quantization")?
-        let bits: u64 = quant.field("bits")?.as_u64()?
-        let gs: u64 = quant.field("group_size")?.as_u64()?
-        let mode: str = quant.str_or("mode", "affine")?
-        if bits != 4u64 || gs != 32u64 || mode != "affine" {
-            fail PleError.InvalidManifest { msg: "expected affine 4-bit g32, got mode=$mode bits=$bits gs=$gs" }
+    let raw = try { std.sys.Fs.read(manifest_path)? } catch { e => fail PleError.Io { msg: "read manifest failed: ${e}" } }
+    let (df, rw, rc): (str, u64, u64) = try {
+        let root = std.json.Cursor.new(raw.view_of())
+        if root.field("layout")?.as_str()? != "interleaved_q4" { fail PleError.InvalidManifest { msg: "unsupported PLE layout" } }
+        let (df, rw, rc, rs, quant) = (root.field("data_file")?.as_str()?, root.field("row_width")?.as_u64()?, root.field("row_count")?.as_u64()?, root.field("row_stride")?.as_u64()?, root.field("quantization")?)
+        if quant.field("bits")?.as_u64()? != 4u64 || quant.field("group_size")?.as_u64()? != 32u64 || quant.str_or("mode", "affine")? != "affine" || rs != q4_row_stride(rw, GROUP_SIZE) {
+            fail PleError.InvalidManifest { msg: "expected affine 4-bit g32 with matching row_stride" }
         }
-        let expected_stride: u64 = q4_row_stride(rw, GROUP_SIZE)
-        if rs != expected_stride { fail PleError.InvalidManifest { msg: "row_stride mismatch: got $rs, expected $expected_stride" } }
         (move df, rw, rc)
-    } catch {
-        std.json.Bad { .. } => fail PleError.InvalidManifest { msg: "malformed PLE manifest JSON" },
-        e => fail e,
-    }
-    let parent_dir: str = try { std.path.parent(manifest_path)? } catch { NotFound => "." }
-    PleStore.open(std.path.join(parent_dir, data_file), row_count, row_width, cache_rows, workers)?
+    } catch { std.json.Bad { .. } => fail PleError.InvalidManifest { msg: "malformed PLE manifest JSON" }, e => fail e }
+    PleStore.open(std.path.join(try { std.path.parent(manifest_path)? } catch { NotFound => "." }, df), rc, rw, cache_rows, workers)?
 }
 
 pub fn PleStore.close(move store: PleStore) needs { std.sys.Fs } {
-    let PleStore { fd, slab_shards, .. } = move store
-    drain_slab_shards(move slab_shards)
-    close_fd_quiet(move fd)
+    let PleStore { fd, slab_shards, .. } = move store; drain_slab_shards(move slab_shards); close_fd_quiet(move fd)
 }
 
 @inline pub fn PleStore.row_count(store: PleStore) -> u64 { store.row_count }
@@ -131,276 +72,144 @@ pub fn PleStore.close(move store: PleStore) needs { std.sys.Fs } {
 @inline pub fn PleStore.cache_rows(store: PleStore) -> u64 { store.cache_rows }
 @inline pub fn PleStore.shard_count(store: PleStore) -> u64 { store.num_shards }
 @inline pub fn PleStore.workers(store: PleStore) -> u64 { store.workers }
+@inline pub fn PleStore.hit_miss_counts(store: PleStore) -> (u64, u64) { (store.stat_hits.load(.Relaxed), store.stat_misses.load(.Relaxed)) }
 
-/// Lock-free `(hits, misses)` read for hot worker telemetry (avoids locking all 64 LRU shards).
-@inline
-pub fn PleStore.hit_miss_counts(store: PleStore) -> (u64, u64) {
-    (store.stat_hits.load(.Relaxed), store.stat_misses.load(.Relaxed))
-}
-
-/// Probes `rid` under ONE combined shard lock; zero-alloc `[u16; 128]` transfer on `row_width == 128`.
+/// Probes `rid` under ONE shard lock; zero-alloc `[u16; 128]` fast path for standard Qwen4 rows.
 @inline(always)
 priv fn cache_try_hit(store: PleStore, rid: i64, mut dst: [u16]) -> bool {
-    let si: u64 = ple_shard_index(rid, store.shard_mask)
-    let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-    let w: u64 = store.row_width
+    let (slab_v, si, w) = (store.slab_shards.view_linear(), ple_shard_index(rid, store.shard_mask), store.row_width)
     if w == 128u64 {
-        let hit: Option<[u16; 128]> = std.sync.Mutex.with<SlabShard, Option<[u16; 128]>>(slab_v[si].value, { mut sl =>
+        let hit = std.sync.Mutex.with<SlabShard, Option<[u16; 128]>>(slab_v[si].value, { mut sl =>
             match sl.lru.get(rid) {
                 .None => .None,
                 .Some(slot) => {
-                    let off: u64 = slot.to_u64() * 128u64
-                    let buf: [u16; 128] = [0u16; 128]
-                    let _ = std.slice.copy_from<u16>(mut buf, sl.data.view_of()[off..off + 128u64])
-                    .Some(buf)
+                    let (off, out) = (slot.to_u64() * 128u64, [0u16; 128])
+                    let _ = std.slice.copy_from<u16>(mut out, sl.data.view_of()[off..off + 128u64])
+                    .Some(out)
                 },
             }
         })
-        return match hit { .Some(buf) => { let _ = std.slice.copy_from<u16>(mut dst[0u64..128u64], buf); true }, .None => false }
+        return match hit { .Some(row) => { let _ = std.slice.copy_from<u16>(mut dst[0u64..128u64], row); true }, .None => false }
     }
-    let hit_v: Option<Vec<u16>> = std.sync.Mutex.with<SlabShard, Option<Vec<u16>>>(slab_v[si].value, { mut sl =>
+    let hit = std.sync.Mutex.with<SlabShard, Option<Vec<u16>>>(slab_v[si].value, { mut sl =>
         match sl.lru.get(rid) {
             .None => .None,
             .Some(slot) => {
-                let off: u64 = slot.to_u64() * w
-                let v: Vec<u16> = Vec.filled<u16>(w, 0u16)
-                let _ = std.slice.copy_from<u16>(mut v.view_of_mut(), sl.data.view_of()[off..off + w])
-                .Some(v)
+                let (off, out) = (slot.to_u64() * w, Vec.filled<u16>(w, 0u16))
+                let _ = std.slice.copy_from<u16>(mut out.view_of_mut(), sl.data.view_of()[off..off + w])
+                .Some(move out)
             },
         }
     })
-    match move hit_v { .Some(v) => { let _ = std.slice.copy_from<u16>(mut dst[0u64..w], v.view_of()); true }, .None => false }
-}
-
-/// Checks whether `rid` is already cached without copying any BF16 data (for `warmup_tokens`).
-@inline(always)
-priv fn cache_has_row(store: PleStore, rid: i64) -> bool {
-    let si: u64 = ple_shard_index(rid, store.shard_mask)
-    let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-    std.sync.Mutex.with<SlabShard, bool>(slab_v[si].value, { mut sl => sl.lru.promote(rid) })
+    match move hit { .Some(row) => { let _ = std.slice.copy_from<u16>(mut dst[0u64..w], row.view_of()); true }, .None => false }
 }
 
 priv fn cache_insert_row(store: PleStore, rid: i64, row_bf16: [u16]) -> bool {
-    let si: u64 = ple_shard_index(rid, store.shard_mask)
-    let slab_v: [std.sync.CachePadded<std.sync.Mutex<SlabShard>>] = store.slab_shards.view_linear()
-    let w: u64 = store.row_width
-    std.sync.Mutex.with<SlabShard, bool>(slab_v[si].value, { mut sl =>
+    let (slab_v, w) = (store.slab_shards.view_linear(), store.row_width)
+    std.sync.Mutex.with<SlabShard, bool>(slab_v[ple_shard_index(rid, store.shard_mask)].value, { mut sl =>
         if sl.lru.promote(rid) { return false }
-        let slot: u32 = if sl.lru.len() >= sl.lru.capacity() {
-            match sl.lru.pop_lru() { .Some((_, vs)) => vs, .None => 0u32 }
-        } else {
-            let cur: u32 = sl.filled
-            if cur < sl.cap { sl.filled = cur + 1u32; cur } else { 0u32 }
-        }
-        let off: u64 = slot.to_u64() * w
-        let dst_m: [u16] = sl.data.view_of_mut()
-        let _ = std.slice.copy_from<u16>(mut dst_m[off..off + w], row_bf16)
-        let _ = sl.lru.put(rid, slot)
-        true
+        let slot: u32 = if sl.lru.len() >= sl.lru.capacity() { match sl.lru.pop_lru() { .Some((_, vs)) => vs, .None => 0u32 } }
+            else { let cur = sl.filled; if cur < sl.cap { sl.filled = cur + 1u32; cur } else { 0u32 } }
+        let (off, d_mut) = (slot.to_u64() * w, sl.data.view_of_mut())
+        let _ = std.slice.copy_from<u16>(mut d_mut[off..off + w], row_bf16); let _ = sl.lru.put(rid, slot); true
     })
 }
 
-priv fn pread_and_dequant_one(
-    fd: std.os.Fd, rid: i64, row_stride: u64, row_width: u64, mut raw_buf: std.bytes.Bytes, mut dst_bf16: [u16],
-) needs { std.sys.Fs } fails { PleError } {
-    raw_buf.clear()
-    let off: u64 = rid.to_u64() * row_stride
-    let got: u64 = try { std.sys.Fs.read_at(fd, off, row_stride, mut raw_buf)? }
-        catch { e => fail PleError.Io { msg: "pread failed at offset $off: ${e}" } }
+priv fn pread_and_dequant_one(fd: std.os.Fd, rid: i64, row_stride: u64, row_width: u64, mut raw_buf: std.bytes.Bytes, mut dst_bf16: [u16]) needs { std.sys.Fs } fails { PleError } {
+    raw_buf.clear(); let off = rid.to_u64() * row_stride
+    let got = try { std.sys.Fs.read_at(fd, off, row_stride, mut raw_buf)? } catch { e => fail PleError.Io { msg: "pread failed at offset $off: ${e}" } }
     if got != row_stride { fail PleError.ShortRead { expected: row_stride, got, offset: off } }
     dequant_q4_g32_row_bf16(raw_buf.view_of(), row_width, mut dst_bf16)
 }
 
-priv fn fetch_misses_dense(
-    store: PleStore, rids: [i64], primary_positions: [u64], mut out_bf16: [u16],
-) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    let n_miss: u64 = primary_positions.len(); let w: u64 = store.row_width; let stride: u64 = store.row_stride
-    let max_chunks: u64 = std.num.min(n_miss, store.workers)
-    let rows_per_chunk: u64 = (n_miss + max_chunks - 1u64) / max_chunks
-    let tmp: Vec<u16> = Vec.filled<u16>(n_miss * w, 0u16)
-    let err_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    std.tasks.par_for_chunks_mut<u16>(mut tmp.view_of_mut(), rows_per_chunk * w, { chunk_idx, mut chunk_out =>
+priv fn fetch_misses_par_into(store: PleStore, rids: [i64], primary_positions: [u64], mut dst_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
+    let (n_miss, w, stride) = (primary_positions.len(), store.row_width, store.row_stride)
+    let max_chunks = std.num.min(n_miss, store.workers)
+    let (rows_per_chunk, err_flag) = ((n_miss + max_chunks - 1u64) / max_chunks, std.sync.Atomic.new<u64>(0u64))
+    std.tasks.par_for_chunks_mut<u16>(mut dst_bf16, rows_per_chunk * w, { chunk_idx, mut chunk_out =>
         if err_flag.load(.Relaxed) != 0u64 { return }
-        let mi0: u64 = chunk_idx * rows_per_chunk; let chunk_rows: u64 = chunk_out.len() / w
-        let raw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stride)
+        let (mi0, chunk_rows, raw_buf) = (chunk_idx * rows_per_chunk, chunk_out.len() / w, std.bytes.Bytes.with_capacity(stride))
         for lr in 0u64..chunk_rows {
-            let pos: u64 = primary_positions[mi0 + lr]
             if err_flag.load(.Relaxed) != 0u64 { return }
-            if (try pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut chunk_out[lr * w..(lr + 1u64) * w])).is_err() {
-                err_flag.store(pos + 1u64, .Release); return
-            }
+            let pos = primary_positions[mi0 + lr]
+            if (try pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut chunk_out[lr * w..(lr + 1u64) * w])).is_err() { err_flag.store(pos + 1u64, .Release); return }
         }
     })
-    let failed: u64 = err_flag.load(.Acquire)
-    if failed != 0u64 { fail PleError.Io { msg: "parallel pread failed for row_id=${rids[failed - 1u64]}" } }
-    let tmp_v: [u16] = tmp.view_of()
-    for k in 0u64..n_miss {
-        let pos: u64 = primary_positions[k]
-        let _ = std.slice.copy_from<u16>(mut out_bf16[pos * w..(pos + 1u64) * w], tmp_v[k * w..(k + 1u64) * w])
-    }
+    let failed = err_flag.load(.Acquire); if failed != 0u64 { fail PleError.Io { msg: "parallel pread failed for row_id=${rids[failed - 1u64]}" } }
 }
 
-priv fn fetch_misses_parallel(
-    store: PleStore, rids: [i64], miss_kind: [u8], mut out_bf16: [u16],
-) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    let n_total: u64 = rids.len(); let w: u64 = store.row_width; let stride: u64 = store.row_stride
-    let max_chunks: u64 = std.num.min(n_total, store.workers)
-    let rows_per_chunk: u64 = (n_total + max_chunks - 1u64) / max_chunks
-    let err_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-
-    std.tasks.par_for_chunks_mut<u16>(mut out_bf16[0u64..n_total * w], rows_per_chunk * w, { chunk_idx, mut chunk_out =>
-        if err_flag.load(.Relaxed) != 0u64 { return }
-        let row_lo: u64 = chunk_idx * rows_per_chunk; let chunk_rows: u64 = chunk_out.len() / w
-        let any_miss: bool = for lr in 0u64..chunk_rows { if miss_kind[row_lo + lr] == 1u8 { break true } } else { false }
-        if !any_miss { return }
-        let raw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stride)
-        for lr in 0u64..chunk_rows {
-            let pos: u64 = row_lo + lr
-            if miss_kind[pos] != 1u8 { continue }
-            if err_flag.load(.Relaxed) != 0u64 { return }
-            if (try pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut chunk_out[lr * w..(lr + 1u64) * w])).is_err() {
-                err_flag.store(pos + 1u64, .Release); return
-            }
-        }
-    })
-    let failed: u64 = err_flag.load(.Acquire)
-    if failed != 0u64 { fail PleError.Io { msg: "parallel pread failed for row_id=${rids[failed - 1u64]}" } }
-}
-
-priv fn validate_rid(rid: i64, row_count: u64) fails { PleError } {
-    if rid < 0i64 || rid.to_u64() >= row_count { fail PleError.RowOutOfBounds { row_id: rid, row_count } }
-}
-
-priv fn record_lookup_stats(store: PleStore, n_hits: u64, n_misses: u64) {
-    if n_hits > 0u64 { let _ = store.stat_hits.fetch_add(n_hits, .Relaxed) }
-    if n_misses > 0u64 { let _ = store.stat_misses.fetch_add(n_misses, .Relaxed) }
-}
+priv fn validate_rid(rid: i64, row_count: u64) fails { PleError } { if rid < 0i64 || rid.to_u64() >= row_count { fail PleError.RowOutOfBounds { row_id: rid, row_count } } }
 
 /// Looks up `rids` into `out_bf16` with zero-alloc 100%-hit warm fast path and parallel cold `pread`.
 pub fn lookup_rows(store: PleStore, rids: [i64], mut out_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    let n_total: u64 = rids.len(); let w: u64 = store.row_width
+    let (n_total, w) = (rids.len(), store.row_width)
     if out_bf16.len() < n_total * w { fail PleError.OutputTooSmall { need: n_total * w, got: out_bf16.len() } }
     if n_total == 0u64 { return }
-
-    let has_cache: bool = store.num_shards > 0u64
-    let first_miss: u64 = n_total
+    let (has_cache, first_miss) = (store.num_shards > 0u64, if store.num_shards > 0u64 { n_total } else { 0u64 })
     if has_cache {
         for pos in 0u64..n_total {
             validate_rid(rids[pos], store.row_count)?
-            if !cache_try_hit(store, rids[pos], mut out_bf16[pos * w..(pos + 1u64) * w]) {
-                first_miss = pos; break
-            }
+            if !cache_try_hit(store, rids[pos], mut out_bf16[pos * w..(pos + 1u64) * w]) { first_miss = pos; break }
         }
-        if first_miss == n_total { record_lookup_stats(store, n_total, 0u64); return }
-    } else {
-        first_miss = 0u64
+        if first_miss == n_total { let _ = store.stat_hits.fetch_add(n_total, .Relaxed); return }
     }
-
-    let miss_kind: Vec<u8> = Vec.filled<u8>(n_total, 0u8)
-    let dup_src: Vec<u64> = Vec.filled<u64>(n_total, 0u64)
-    let first_miss_pos: Map<i64, u64> = Map.new<i64, u64>()
-    let primary_positions: Vec<u64> = []
-    let hits: u64 = first_miss; let dup_hits: u64 = 0u64
-    let miss_kind_m: [u8] = miss_kind.view_of_mut(); let dup_src_m: [u64] = dup_src.view_of_mut()
-
+    let (first_miss_pos, primary_positions, dup_pairs, hits): (Map<i64, u64>, Vec<u64>, Vec<(u64, u64)>, u64) = (Map.new<i64, u64>(), [], [], first_miss)
     for pos in first_miss..n_total {
-        let rid: i64 = rids[pos]
-        validate_rid(rid, store.row_count)?
-        let is_hit: bool = if pos == first_miss && has_cache { false }
-            else if has_cache { cache_try_hit(store, rid, mut out_bf16[pos * w..(pos + 1u64) * w]) }
-            else { false }
-        if is_hit {
-            hits += 1u64
-        } else if first_miss_pos.lookup(rid) is .Some(src_p) {
-            miss_kind_m[pos] = 2u8; dup_src_m[pos] = src_p; dup_hits += 1u64
-        } else {
-            first_miss_pos.insert(rid, pos); miss_kind_m[pos] = 1u8; primary_positions.push(pos)
-        }
+        let rid = rids[pos]; validate_rid(rid, store.row_count)?
+        if has_cache && pos != first_miss && cache_try_hit(store, rid, mut out_bf16[pos * w..(pos + 1u64) * w]) { hits += 1u64 }
+        else if first_miss_pos.lookup(rid) is .Some(src_p) { dup_pairs.push((pos, src_p)) }
+        else { first_miss_pos.insert(rid, pos); primary_positions.push(pos) }
     }
-
-    let n_miss: u64 = primary_positions.len(); let stride: u64 = store.row_stride
+    let (n_miss, stride) = (primary_positions.len(), store.row_stride)
     if n_miss > 0u64 {
-        if n_miss <= 4u64 || store.workers <= 1u64 {
-            let raw_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stride)
-            for k in 0u64..n_miss {
-                let pos: u64 = primary_positions[k]
-                pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut out_bf16[pos * w..(pos + 1u64) * w])?
-            }
+        if n_miss <= 1u64 || store.workers <= 1u64 {
+            let raw_buf = std.bytes.Bytes.with_capacity(stride)
+            for pos in primary_positions { pread_and_dequant_one(store.fd, rids[pos], stride, w, mut raw_buf, mut out_bf16[pos * w..(pos + 1u64) * w])? }
         } else {
-            // Primary positions are ordered. Partition contiguous spans in-place, or compact sparse misses evenly.
-            let lo = primary_positions[0u64]
-            let hi = primary_positions[n_miss - 1u64] + 1u64
-            let kinds = miss_kind.view_of()
-            if hi - lo == n_miss {
-                fetch_misses_parallel(store, rids[lo..hi], kinds[lo..hi], mut out_bf16[lo * w..hi * w])?
-            } else {
-                fetch_misses_dense(store, rids, primary_positions.view_of(), mut out_bf16)?
+            let (lo, hi) = (primary_positions[0u64], primary_positions[n_miss - 1u64] + 1u64)
+            if hi - lo == n_miss { fetch_misses_par_into(store, rids, primary_positions.view_of(), mut out_bf16[lo * w..hi * w])? }
+            else {
+                let tmp = Vec.filled<u16>(n_miss * w, 0u16); fetch_misses_par_into(store, rids, primary_positions.view_of(), mut tmp.view_of_mut())?
+                let tmp_v = tmp.view_of()
+                for k in 0u64..n_miss { let pos = primary_positions[k]; let _ = std.slice.copy_from<u16>(mut out_bf16[pos * w..(pos + 1u64) * w], tmp_v[k * w..(k + 1u64) * w]) }
             }
         }
-        if dup_hits > 0u64 {
-            let mk_v: [u8] = miss_kind.view_of(); let ds_v: [u64] = dup_src.view_of()
-            for pos in 0u64..n_total { if mk_v[pos] == 2u8 { std.slice.copy_within<u16>(mut out_bf16, pos * w, ds_v[pos] * w, w) } }
-        }
-        if has_cache {
-            for k in 0u64..n_miss {
-                let pos: u64 = primary_positions[k]
-                let _ = cache_insert_row(store, rids[pos], out_bf16[pos * w..(pos + 1u64) * w])
-            }
-        }
+        for (pos, src_p) in dup_pairs { std.slice.copy_within<u16>(mut out_bf16, pos * w, src_p * w, w) }
+        if has_cache { for pos in primary_positions { let _ = cache_insert_row(store, rids[pos], out_bf16[pos * w..(pos + 1u64) * w]) } }
     }
-    record_lookup_stats(store, hits + dup_hits, n_miss)
+    if hits + dup_pairs.len() > 0u64 { let _ = store.stat_hits.fetch_add(hits + dup_pairs.len(), .Relaxed) }
+    if n_miss > 0u64 { let _ = store.stat_misses.fetch_add(n_miss, .Relaxed) }
 }
+pub fn PleStore.lookup_rows(store: PleStore, rids: [i64], mut out_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } { lookup_rows(store, rids, mut out_bf16)? }
 
-pub fn PleStore.lookup_rows(store: PleStore, rids: [i64], mut out_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    lookup_rows(store, rids, mut out_bf16)?
-}
-
-/// Zero-alloc fast path for small decode batches (`tokens.len() <= 8`, up to 128 PLE rows).
-pub fn lookup_tokens(store: PleStore, tokens: [i64], hist: [i64; 2], mut out_bf16: [u16]) -> [i64; 2] needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    let n_tok: u64 = tokens.len()
+priv fn lookup_tokens_core(store: PleStore, tokens: [i64], parents_opt: Option<[i8]>, hist: [i64; 2], mut out_bf16: [u16]) -> [i64; 2]
+    needs { std.sys.Fs, std.tasks.Tasks } fails { PleError }
+{
+    let n_tok = tokens.len(); if n_tok == 0u64 { return hist }
+    if parents_opt is .Some(pars) && (pars.len() < n_tok || n_tok > 128u64) {
+        fail PleError.InvalidConfig { msg: "lookup_tokens_tree invalid n_tok=$n_tok / parents.len=${pars.len()}" }
+    }
     if n_tok <= 8u64 {
-        let stack_rids: [i64; 128] = [0i64; 128]
-        let n_rids: u64 = n_tok * 16u64
-        let next_hist: [i64; 2] = compute_ple_row_ids_into(tokens, hist, mut stack_rids[0u64..n_rids])
-        lookup_rows(store, stack_rids[0u64..n_rids], mut out_bf16)?
-        return next_hist
+        let (stack_rids, n_rids) = ([0i64; 128], n_tok * 16u64)
+        let nh = match parents_opt { .Some(pars) => { compute_ple_row_ids_tree_into(tokens, pars, hist, mut stack_rids[0u64..n_rids]); hist }, .None => compute_ple_row_ids_into(tokens, hist, mut stack_rids[0u64..n_rids]) }
+        lookup_rows(store, stack_rids[0u64..n_rids], mut out_bf16)?; return nh
     }
-    let (rids, next_hist): (Vec<i64>, [i64; 2]) = compute_ple_row_ids(tokens, hist)
-    lookup_rows(store, rids.view_of(), mut out_bf16)?
-    next_hist
-}
-
-/// Tree-aware PLE lookup (`tokens.len() <= 8`, `parents[0] < 0`, `parents[i] < i`).
-/// Computes exact per-node N-gram hashes along each branch's ancestor chain (`0-ULP`).
-pub fn lookup_tokens_tree(store: PleStore, tokens: [i64], parents: [i8], hist: [i64; 2], mut out_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
-    let n_tok: u64 = tokens.len()
-    if n_tok == 0u64 { return }
-    if n_tok <= 8u64 {
-        let stack_rids: [i64; 128] = [0i64; 128]
-        let n_rids: u64 = n_tok * 16u64
-        compute_ple_row_ids_tree_into(tokens, parents, hist, mut stack_rids[0u64..n_rids])
-        lookup_rows(store, stack_rids[0u64..n_rids], mut out_bf16)?
-        return
+    let (rids, nh) = match parents_opt {
+        .Some(pars) => { let r = Vec.filled<i64>(n_tok * 16u64, 0i64); compute_ple_row_ids_tree_into(tokens, pars, hist, mut r.view_of_mut()); (move r, hist) },
+        .None => compute_ple_row_ids(tokens, hist),
     }
-    let rids: Vec<i64> = Vec.filled<i64>(n_tok * 16u64, 0i64)
-    compute_ple_row_ids_tree_into(tokens, parents, hist, mut rids.view_of_mut())
-    lookup_rows(store, rids.view_of(), mut out_bf16)?
+    lookup_rows(store, rids.view_of(), mut out_bf16)?; nh
 }
+pub fn lookup_tokens(store: PleStore, tokens: [i64], hist: [i64; 2], mut out_bf16: [u16]) -> [i64; 2] needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } { lookup_tokens_core(store, tokens, .None, hist, mut out_bf16)? }
+pub fn lookup_tokens_tree(store: PleStore, tokens: [i64], parents: [i8], hist: [i64; 2], mut out_bf16: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } { let _ = lookup_tokens_core(store, tokens, .Some(parents), hist, mut out_bf16)? }
 
-/// Warms `PleStore`'s sharded LRU cache for upcoming `tokens` without copying already-cached rows.
 pub fn warmup_tokens(store: PleStore, tokens: [i64], hist: [i64; 2]) needs { std.sys.Fs, std.tasks.Tasks } fails { PleError } {
     if tokens.is_empty() || store.num_shards == 0u64 { return }
-    let (rids, _): (Vec<i64>, [i64; 2]) = compute_ple_row_ids(tokens, hist)
-    let misses: Vec<i64> = []
-    let seen: Set<i64> = Set.new<i64>()
+    let ((rids, _), slab_v, misses, seen) = (compute_ple_row_ids(tokens, hist), store.slab_shards.view_linear(), Vec.new<i64>(), Set.new<i64>())
     for rid in rids {
         validate_rid(rid, store.row_count)?
-        if !cache_has_row(store, rid) && !seen.contains(rid) {
-            let _ = seen.insert(rid)
-            misses.push(rid)
-        }
+        if !std.sync.Mutex.with<SlabShard, bool>(slab_v[ple_shard_index(rid, store.shard_mask)].value, { mut sl => sl.lru.promote(rid) }) && !seen.contains(rid) { let _ = seen.insert(rid); misses.push(rid) }
     }
     if misses.is_empty() { return }
-    let scratch: Vec<u16> = Vec.filled<u16>(misses.len() * store.row_width, 0u16)
-    lookup_rows(store, misses.view_of(), mut scratch.view_of_mut())?
+    let scratch = Vec.filled<u16>(misses.len() * store.row_width, 0u16); lookup_rows(store, misses.view_of(), mut scratch.view_of_mut())?
 }

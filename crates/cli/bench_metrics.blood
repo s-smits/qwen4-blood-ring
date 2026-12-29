@@ -1,161 +1,82 @@
 namespace qwen4_cli
 
 // Honest HTTP/SSE wave & continuous-batching (`--replenish`) throughput diagnostics.
-// Headline `agg_tps = total_tokens / wall_s` stays 100% unchanged and apples-to-apples
-// (tail drain remains included in headline `agg_tps`); these diagnostics decompose
-// full-occupancy `steady_tps`, drain `tail_s`, and per-request straggler latency.
+// Headline `agg_tps = total_tokens / wall_s` stays unchanged (tail drain remains included).
 
 @derive(Show)
 pub struct WaveDiagnostics {
-    pub conc: u32 = 0u32,
-    pub total_requests: u32 = 0u32,
-    pub ok_requests: u32 = 0u32,
-    pub full_requests: u32 = 0u32,
-    pub total_tokens: u64 = 0u64,
-    pub wall_s: f64 = 0.0,
-    pub agg_tps: f64 = 0.0,
-    pub steady_s: f64 = 0.0,
-    pub steady_tokens: f64 = 0.0,
-    pub steady_tps: f64 = 0.0,
-    pub tail_s: f64 = 0.0,
-    pub finish_min_s: f64 = 0.0,
-    pub finish_med_s: f64 = 0.0,
-    pub finish_max_s: f64 = 0.0,
-    pub req_tps_min: f64 = 0.0,
-    pub req_tps_med: f64 = 0.0,
-    pub req_tps_max: f64 = 0.0,
-    pub straggler_idx: u32 = 0u32,
-    pub straggler_finish_s: f64 = 0.0,
-    pub straggler_tokens: u64 = 0u64,
-    pub straggler_tps: f64 = 0.0,
-    pub straggler_prompt: str = "",
+    pub conc: u32 = 0u32, pub total_requests: u32 = 0u32, pub ok_requests: u32 = 0u32, pub full_requests: u32 = 0u32,
+    pub total_tokens: u64 = 0u64, pub wall_s: f64 = 0.0, pub agg_tps: f64 = 0.0,
+    pub steady_s: f64 = 0.0, pub steady_tokens: f64 = 0.0, pub steady_tps: f64 = 0.0, pub tail_s: f64 = 0.0,
+    pub finish_min_s: f64 = 0.0, pub finish_med_s: f64 = 0.0, pub finish_max_s: f64 = 0.0,
+    pub req_tps_min: f64 = 0.0, pub req_tps_med: f64 = 0.0, pub req_tps_max: f64 = 0.0,
+    pub straggler_idx: u32 = 0u32, pub straggler_finish_s: f64 = 0.0, pub straggler_tokens: u64 = 0u64,
+    pub straggler_tps: f64 = 0.0, pub straggler_prompt: str = "",
 }
 
-@derive(Copy)
-priv struct OccEvent { ts: u64, delta: i32 }
+@derive(Copy) priv struct OccEvent { ts: u64, delta: i32 }
 
+// Note: currently prorates `completion_tokens - 1` across received SSE deltas; when the server
+// emits exact committed token counts per delta, sum those exact increments directly here.
 priv fn sample_tokens_in_window(sp: HttpStreamSample, t_lo: u64, t_hi: u64) -> f64 {
     if !sp.ok || sp.completion_tokens == 0u64 || t_hi <= t_lo { return 0.0 }
-    let d_len = sp.delta_ts_ns.len()
-    let toks = sp.completion_tokens.to_f64()
+    let (d_len, toks) = (sp.delta_ts_ns.len(), sp.completion_tokens.to_f64())
     if d_len >= 2u64 {
-        let sum = 0.0f64
-        let ts0 = sp.delta_ts_ns[0u64]
-        if ts0 > t_lo && ts0 <= t_hi { sum += 1.0f64 }
-        let rem_toks = if sp.completion_tokens > 1u64 { (sp.completion_tokens - 1u64).to_f64() } else { 0.0f64 }
-        let per_delta = rem_toks / (d_len - 1u64).to_f64()
-        for j in 1u64..d_len {
-            let tj = sp.delta_ts_ns[j]
-            if tj > t_lo && tj <= t_hi { sum += per_delta }
-        }
+        let sum = if sp.delta_ts_ns[0u64] > t_lo && sp.delta_ts_ns[0u64] <= t_hi { 1.0f64 } else { 0.0f64 }
+        let per_delta = (if sp.completion_tokens > 1u64 { (sp.completion_tokens - 1u64).to_f64() } else { 0.0f64 }) / (d_len - 1u64).to_f64()
+        for j in 1u64..d_len { let tj = sp.delta_ts_ns[j]; if tj > t_lo && tj <= t_hi { sum += per_delta } }
         return sum
     }
-    // Single-chunk or synthetic fallback without per-delta timestamps: prorate across decode span.
-    let s0 = if sp.first_tok_ns > 0u64 { sp.first_tok_ns } else { sp.submit_ns }
-    let s1 = sp.finish_ns
+    let (s0, s1) = (if sp.first_tok_ns > 0u64 { sp.first_tok_ns } else { sp.submit_ns }, sp.finish_ns)
     if s1 > s0 {
-        let lo = if s0 > t_lo { s0 } else { t_lo }
-        let hi = if s1 < t_hi { s1 } else { t_hi }
-        if hi > lo {
-            let frac = (hi - lo).to_f64() / (s1 - s0).to_f64()
-            return toks * frac
-        }
-        return 0.0
+        let (lo, hi) = (if s0 > t_lo { s0 } else { t_lo }, if s1 < t_hi { s1 } else { t_hi })
+        return if hi > lo { toks * ((hi - lo).to_f64() / (s1 - s0).to_f64()) } else { 0.0 }
     }
     if s1 > t_lo && s1 <= t_hi { toks } else { 0.0 }
 }
 
-/// Computes `steady_tps` (full-occupancy window), `tail_s` (drain window), and per-request
-/// finish / rate summary + straggler identification, while preserving `agg_tps = total_tokens / wall_s`.
-pub fn compute_wave_diagnostics(
-    samples: [HttpStreamSample], conc: u32, wall_s: f64, max_tokens: u32,
-) -> WaveDiagnostics {
-    let total_req = samples.len().to_u32()
-    let (ok_cnt, full_cnt, total_toks) = (0u32, 0u32, 0u64)
-    let events = Vec.with_capacity<OccEvent>(samples.len() * 2u64)
-    let t_last_finish = 0u64
-    let finish_secs = Vec.with_capacity<f64>(samples.len())
-    let req_rates = Vec.with_capacity<f64>(samples.len())
+pub fn compute_wave_diagnostics(samples: [HttpStreamSample], conc: u32, wall_s: f64, max_tokens: u32) -> WaveDiagnostics {
+    let (total_req, ok_cnt, full_cnt, total_toks, t_last_finish) = (samples.len().to_u32(), 0u32, 0u32, 0u64, 0u64)
+    let (events, finish_secs, req_rates) = (Vec.with_capacity<OccEvent>(samples.len() * 2u64), Vec.with_capacity<f64>(samples.len()), Vec.with_capacity<f64>(samples.len()))
+    let ((has_strag, strag_score, strag_idx, strag_fin_s, strag_toks, strag_tps, strag_prompt), is_replenish) = ((false, -1.0f64, 0u32, 0.0f64, 0u64, 0.0f64, ""), total_req > conc)
 
-    let has_straggler = false
-    let strag_score = -1.0f64
-    let strag_idx = 0u32
-    let strag_fin_s = 0.0f64
-    let strag_toks = 0u64
-    let strag_tps = 0.0f64
-    let strag_prompt = ""
-    let is_replenish = total_req > conc
-
-    for i in 0u64..samples.len() {
-        let sp = samples[i]
+    for sp in samples {
         if http_full_sample(sp, max_tokens) { full_cnt += 1u32 }
         if !sp.ok { continue }
-        ok_cnt += 1u32
-        total_toks += sp.completion_tokens
+        ok_cnt += 1u32; total_toks += sp.completion_tokens
         let ft = if sp.first_tok_ns > 0u64 { sp.first_tok_ns } else { sp.submit_ns }
         if sp.finish_ns > t_last_finish { t_last_finish = sp.finish_ns }
-        if sp.finish_ns > ft {
-            events.push(OccEvent { ts: ft, delta: 1i32 })
-            events.push(OccEvent { ts: sp.finish_ns, delta: -1i32 })
-        }
-        let req_s = if sp.total_ms > 0.0 { sp.total_ms / 1000.0 }
-            else if sp.finish_ns > sp.submit_ns { (sp.finish_ns - sp.submit_ns).to_f64() / 1_000_000_000.0 }
-            else { 0.0 }
+        if sp.finish_ns > ft { events.push(OccEvent { ts: ft, delta: 1i32 }); events.push(OccEvent { ts: sp.finish_ns, delta: -1i32 }) }
+        let req_s = if sp.total_ms > 0.0 { sp.total_ms / 1000.0 } else if sp.finish_ns > sp.submit_ns { (sp.finish_ns - sp.submit_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
         let req_tps = if req_s > 0.0 { sp.completion_tokens.to_f64() / req_s } else { 0.0 }
-        finish_secs.push(req_s)
-        req_rates.push(req_tps)
-        // Closed wave: latest wall finisher dictates `tail_s`. Replenished: slowest request latency.
+        finish_secs.push(req_s); req_rates.push(req_tps)
         let score = if !is_replenish && sp.finish_ns > 0u64 { sp.finish_ns.to_f64() } else { req_s }
-        if !has_straggler || score > strag_score {
-            has_straggler = true
-            strag_score = score
-            strag_idx = sp.prompt_idx
-            strag_fin_s = req_s
-            strag_toks = sp.completion_tokens
-            strag_tps = req_tps
-            strag_prompt = sp.prompt_preview.clone()
+        if !has_strag || score > strag_score {
+            has_strag = true; strag_score = score; strag_idx = sp.prompt_idx; strag_fin_s = req_s; strag_toks = sp.completion_tokens; strag_tps = req_tps; strag_prompt = sp.prompt_preview.clone()
         }
     }
 
     let agg_tps = if wall_s > 0.0 { total_toks.to_f64() / wall_s } else { 0.0 }
-    if ok_cnt == 0u32 {
-        return WaveDiagnostics { conc, total_requests: total_req, wall_s, agg_tps, ..WaveDiagnostics {} }
-    }
-
-    // True occupancy event sweep: finishes (-1) precede starts (+1) on equal timestamps.
-    events.sort_by { a, b =>
-        if a.ts < b.ts { .Less }
-        else if a.ts > b.ts { .Greater }
-        else if a.delta < b.delta { .Less }
-        else if a.delta > b.delta { .Greater }
-        else { .Equal }
-    }
-    let eff_conc = if conc == 0u32 { 1u32 } else { conc }
-    let eff_i32 = eff_conc.to_i32()
-    let (active, prev_ts, has_full, last_full_end) = (0i32, 0u64, false, 0u64)
-    let (steady_s, steady_tokens) = (0.0f64, 0.0f64)
+    if ok_cnt == 0u32 { return WaveDiagnostics { conc, total_requests: total_req, wall_s, agg_tps, ..WaveDiagnostics {} } }
+    events.sort_by { a, b => if a.ts < b.ts { .Less } else if a.ts > b.ts { .Greater } else if a.delta < b.delta { .Less } else if a.delta > b.delta { .Greater } else { .Equal } }
+    let eff_i32 = (if conc == 0u32 { 1u32 } else { conc }).to_i32()
+    let (active, prev_ts, has_full, last_full_end, steady_s, steady_tokens) = (0i32, 0u64, false, 0u64, 0.0f64, 0.0f64)
     for ev in events {
         if ev.ts > prev_ts && active >= eff_i32 {
             steady_s += (ev.ts - prev_ts).to_f64() / 1_000_000_000.0
             for sp in samples { steady_tokens += sample_tokens_in_window(sp, prev_ts, ev.ts) }
-            has_full = true
-            last_full_end = ev.ts
+            has_full = true; last_full_end = ev.ts
         }
-        active += ev.delta
-        prev_ts = ev.ts
+        active += ev.delta; prev_ts = ev.ts
     }
-    let steady_tps = if steady_s > 0.0 { steady_tokens / steady_s } else { 0.0f64 }
-    let tail_s = if has_full && t_last_finish > last_full_end { (t_last_finish - last_full_end).to_f64() / 1_000_000_000.0 } else { 0.0f64 }
-
-    let sf = sort_f64_copy(finish_secs.view_of())
-    let sr = sort_f64_copy(req_rates.view_of())
+    let (sf, sr) = (sort_f64_copy(finish_secs.view_of()), sort_f64_copy(req_rates.view_of()))
     WaveDiagnostics {
-        conc, total_requests: total_req, ok_requests: ok_cnt, full_requests: full_cnt,
-        total_tokens: total_toks, wall_s, agg_tps, steady_s, steady_tokens, steady_tps, tail_s,
+        conc, total_requests: total_req, ok_requests: ok_cnt, full_requests: full_cnt, total_tokens: total_toks, wall_s, agg_tps,
+        steady_s, steady_tokens, steady_tps: if steady_s > 0.0 { steady_tokens / steady_s } else { 0.0 },
+        tail_s: if has_full && t_last_finish > last_full_end { (t_last_finish - last_full_end).to_f64() / 1_000_000_000.0 } else { 0.0 },
         finish_min_s: sf[0u64], finish_med_s: median_of_sorted(sf.view_of()), finish_max_s: sf[sf.len() - 1u64],
         req_tps_min: sr[0u64], req_tps_med: median_of_sorted(sr.view_of()), req_tps_max: sr[sr.len() - 1u64],
-        straggler_idx: strag_idx, straggler_finish_s: strag_fin_s, straggler_tokens: strag_toks,
-        straggler_tps: strag_tps, straggler_prompt: move strag_prompt,
+        straggler_idx: strag_idx, straggler_finish_s: strag_fin_s, straggler_tokens: strag_toks, straggler_tps: strag_tps, straggler_prompt: move strag_prompt,
     }
 }
 

@@ -102,122 +102,75 @@ static inline float gdn_log1p(float x) {
     const float xp1 = 1.0f + x;
     if (xp1 == numeric_limits<float>::max()) return numeric_limits<float>::max();
     if (xp1 == 1.0f) return x;
-    return x * precise::divide(fast::log(xp1), xp1 - 1.0f);
+    return x * precise::divide(precise::log(xp1), xp1 - 1.0f);
 }
 
 static inline bfloat gdn_softplus_bf16(bfloat x, bool prefill) {
     const float xf = float(x);
     const bfloat neg_abs = bfloat(-abs(xf));
     const bfloat positive = bfloat(max(xf, 0.0f));
-    const bfloat exp_term = bfloat(prefill ? fast::exp(float(neg_abs)) : precise::exp(float(neg_abs)));
+    const bfloat exp_term = bfloat(precise::exp(float(neg_abs)));
     return bfloat(float(positive) + float(bfloat(gdn_log1p(float(exp_term)))));
 }
 
-static inline float gdn_sigmoid_f32(float x) {
-    const float sy = precise::divide(1.0f, 1.0f + precise::exp(abs(x)));
-    return (x < 0.0f) ? sy : (1.0f - sy);
-}
-
-static inline float gdn_load_a_log(const device bfloat* A_log, uint hv, uint flags) {
-    return ((flags & GDN_FLAG_A_LOG_F32) != 0u) ? reinterpret_cast<const device float*>(A_log)[hv] : float(A_log[hv]);
-}
-
+static inline float gdn_sigmoid_f32(float x) { const float sy = precise::divide(1.0f, 1.0f + precise::exp(abs(x))); return (x < 0.0f) ? sy : (1.0f - sy); }
+static inline float gdn_load_a_log(const device bfloat* A_log, uint hv, uint flags) { return ((flags & GDN_FLAG_A_LOG_F32) != 0u) ? reinterpret_cast<const device float*>(A_log)[hv] : float(A_log[hv]); }
 static inline float gdn_compute_g(bfloat a_val, bfloat dt_bias_val, float a_log_f32, bool prefill = false) {
-    const bfloat sp = gdn_softplus_bf16(bfloat(float(a_val) + float(dt_bias_val)), prefill);
-    return precise::exp(-(precise::exp(a_log_f32) * float(sp)));
+    return precise::exp(-(precise::exp(a_log_f32) * float(gdn_softplus_bf16(bfloat(float(a_val) + float(dt_bias_val)), prefill))));
 }
-
 static inline float gdn_l2_row_sum_bf16(bfloat partial) {
     float tv = float(partial);
-    tv += simd_shuffle_xor(tv, ushort(16u));
-    tv += simd_shuffle_xor(tv, ushort(8u));
-    tv += simd_shuffle_xor(tv, ushort(4u));
-    tv += simd_shuffle_xor(tv, ushort(2u));
-    tv += simd_shuffle_xor(tv, ushort(1u));
-    return tv;
+    tv += simd_shuffle_xor(tv, ushort(16u)); tv += simd_shuffle_xor(tv, ushort(8u));
+    tv += simd_shuffle_xor(tv, ushort(4u));  tv += simd_shuffle_xor(tv, ushort(2u));
+    tv += simd_shuffle_xor(tv, ushort(1u));  return tv;
 }
-
 static inline uint gdn_channel_base(uint kind, uint hk, uint hv) {
-    return (kind == 0u) ? (hk * kGdnDK)
-         : ((kind == 1u) ? (kGdnHK * kGdnDK + hk * kGdnDK) : (2u * kGdnHK * kGdnDK + hv * kGdnDV));
+    return (kind == 0u) ? (hk * kGdnDK) : ((kind == 1u) ? (kGdnHK * kGdnDK + hk * kGdnDK) : (2u * kGdnHK * kGdnDK + hv * kGdnDV));
 }
-
 static inline vec<bfloat, 4> gdn_l2_norm4(const thread bfloat* act, bfloat l2acc, float l2_eps_f, bool scale_q, float q_scale) {
     const bfloat inv = bfloat(precise::rsqrt(float(bfloat(float(bfloat(gdn_l2_row_sum_bf16(l2acc))) + float(bfloat(l2_eps_f))))));
     vec<bfloat, 4> out4;
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const bfloat l2 = bfloat(float(act[i]) * float(inv));
-        out4[i] = scale_q ? bfloat(float(l2) * float(bfloat(q_scale))) : l2;
-    }
+    for (uint i = 0u; i < 4u; ++i) { const bfloat l2 = bfloat(float(act[i]) * float(inv)); out4[i] = scale_q ? bfloat(float(l2) * float(bfloat(q_scale))) : l2; }
     return out4;
 }
-
-static inline void gdn_conv4_tap_step(
-    vec<bfloat, 4> x0, vec<bfloat, 4> x1, vec<bfloat, 4> x2, vec<bfloat, 4> x3,
-    const thread vec<bfloat, 4> ws[4], thread bfloat* act_out, thread bfloat& l2acc
-) {
+static inline void gdn_conv4_tap_step(vec<bfloat, 4> x0, vec<bfloat, 4> x1, vec<bfloat, 4> x2, vec<bfloat, 4> x3, const thread vec<bfloat, 4> ws[4], thread bfloat* act_out, thread bfloat& l2acc) {
     l2acc = bfloat(0.0f);
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
         float acc = 0.0f;
-        acc += float(x0[i]) * float(ws[i].x);
-        acc += float(x1[i]) * float(ws[i].y);
-        acc += float(x2[i]) * float(ws[i].z);
-        acc += float(x3[i]) * float(ws[i].w);
+        acc += float(x0[i]) * float(ws[i].x); acc += float(x1[i]) * float(ws[i].y);
+        acc += float(x2[i]) * float(ws[i].z); acc += float(x3[i]) * float(ws[i].w);
         const bfloat act = q4_silu_bf16(bfloat(acc));
-        act_out[i] = act;
-        l2acc = bfloat(float(l2acc) + float(bfloat(float(act) * float(act))));
+        act_out[i] = act; l2acc = bfloat(float(l2acc) + float(bfloat(float(act) * float(act))));
     }
 }
-
 static inline void gdn_store_conv3(device bfloat* dst, uint ch4, vec<bfloat, 4> x0, vec<bfloat, 4> x1, vec<bfloat, 4> x2) {
     *reinterpret_cast<device vec<bfloat, 4>*>(dst + 0u * size_t(kGdnC) + ch4) = x0;
     *reinterpret_cast<device vec<bfloat, 4>*>(dst + 1u * size_t(kGdnC) + ch4) = x1;
     *reinterpret_cast<device vec<bfloat, 4>*>(dst + 2u * size_t(kGdnC) + ch4) = x2;
 }
-
-static inline vec<bfloat, 4> gdn_seq_ld4(
-    const device bfloat* conv_in, const device bfloat* rproj, const device bfloat* proj_row,
-    size_t p_stride, uint k_rep, uint rep_map, uint ch4, uint idx
-) {
+static inline vec<bfloat, 4> gdn_seq_ld4(const device bfloat* conv_in, const device bfloat* rproj, const device bfloat* proj_row, size_t p_stride, uint k_rep, uint rep_map, uint ch4, uint idx) {
     if (idx < 3u) return *reinterpret_cast<const device vec<bfloat, 4>*>(conv_in + size_t(idx) * size_t(kGdnC) + ch4);
     if (idx < 3u + k_rep) {
-        const uint tr = idx - 3u;
-        const uint r_src = (rep_map != 0u) ? ((rep_map >> (tr * 4u)) & 0xFu) : tr;
+        const uint tr = idx - 3u, r_src = (rep_map != 0u) ? ((rep_map >> (tr * 4u)) & 0xFu) : tr;
         return *reinterpret_cast<const device vec<bfloat, 4>*>(rproj + size_t(r_src) * size_t(kGdnCompactProjDim) + ch4);
     }
     return *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(idx - 3u - k_rep) * p_stride + ch4);
 }
-
-static inline void gdn_save_compact_proj_step(
-    const device bfloat* proj_row, device bfloat* saved_proj_row, size_t p_stride, uint t, uint hv, uint lane
-) {
+static inline void gdn_save_compact_proj_step(const device bfloat* proj_row, device bfloat* saved_proj_row, size_t p_stride, uint t, uint hv, uint lane) {
     const uint qkv_u4_off = hv * 32u + lane;
-    const device uint4* src_qkv = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride);
     device uint4* dst_row = reinterpret_cast<device uint4*>(saved_proj_row + size_t(t) * size_t(kGdnCompactProjDim));
-    dst_row[qkv_u4_off] = src_qkv[qkv_u4_off];
-    constexpr uint QKV_VEC = kGdnC / 8u;
-    constexpr uint BA_VEC  = (2u * kGdnHV) / 8u;
-    static_assert(kGdnC == kGdnHV * 32u * 8u && kGdnHV % 4u == 0u && BA_VEC <= 32u,
-                  "one SIMD per value head, vector-aligned BA tail");
-    if (hv == 0u && lane < BA_VEC) {
-        dst_row[QKV_VEC + lane] = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride + size_t(kGdnBOff))[lane];
-    }
+    dst_row[qkv_u4_off] = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride)[qkv_u4_off];
+    constexpr uint QKV_VEC = kGdnC / 8u, BA_VEC = (2u * kGdnHV) / 8u;
+    static_assert(kGdnC == kGdnHV * 32u * 8u && kGdnHV % 4u == 0u && BA_VEC <= 32u, "one SIMD per value head, vector-aligned BA tail");
+    if (hv == 0u && lane < BA_VEC) dst_row[QKV_VEC + lane] = reinterpret_cast<const device uint4*>(proj_row + size_t(t) * p_stride + size_t(kGdnBOff))[lane];
 }
-
-static inline void gdn_load_gb_step(
-    const device bfloat* proj_row, size_t p_stride, size_t b_off, size_t a_off,
-    const device bfloat* A_log, const device bfloat* dt_bias,
-    uint hv, uint flags, uint src_t, uint dst_t, threadgroup float* tg_g, threadgroup float* tg_beta
-) {
+static inline void gdn_load_gb_step(const device bfloat* proj_row, size_t p_stride, size_t b_off, size_t a_off, const device bfloat* A_log, const device bfloat* dt_bias, uint hv, uint flags, uint src_t, uint dst_t, threadgroup float* tg_g, threadgroup float* tg_beta) {
     tg_beta[dst_t] = float(q4_sigmoid_bf16(proj_row[size_t(src_t) * p_stride + b_off + hv]));
     tg_g[dst_t] = gdn_compute_g(proj_row[size_t(src_t) * p_stride + a_off + hv], dt_bias[hv], gdn_load_a_log(A_log, hv, flags));
 }
-
-static inline void gdn_norm_gate_v4(
-    vec<bfloat, 4> yv4, vec<bfloat, 4> zv4, vec<bfloat, 4> nw, device bfloat* out_ptr, float norm_eps, bool use_silu
-) {
+static inline void gdn_norm_gate_v4(vec<bfloat, 4> yv4, vec<bfloat, 4> zv4, vec<bfloat, 4> nw, device bfloat* out_ptr, float norm_eps, bool use_silu) {
     float xs[4], sumsq = 0.0f;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) { xs[i] = float(yv4[i]); sumsq += xs[i] * xs[i]; }
@@ -246,6 +199,14 @@ static inline float gdn_dot4(float4 a, float4 b) {
 
 static inline float gdn_dot_hw8(GdnHw8 a, GdnHw8 b) {
     return gdn_dot4(a.lo, b.lo) + gdn_dot4(a.hi, b.hi);
+}
+
+static inline float gdn_hw16_sum1(float a) {
+    a += simd_shuffle_xor(a, ushort(1u));
+    a += simd_shuffle_xor(a, ushort(2u));
+    a += simd_shuffle_xor(a, ushort(4u));
+    a += simd_shuffle_xor(a, ushort(8u));
+    return a;
 }
 
 static inline float2 gdn_hw16_sum2(float a, float b) {
@@ -290,6 +251,24 @@ static inline GdnHw8 gdn_carry_hw8(GdnHw8 s) {
 }
 
 template <bool WRITE_Y>
+static inline void gdn_step_hw8_one(
+    thread GdnHw8& s0, float gt, float bt,
+    uint col8, uint dv0, uint l16,
+    const threadgroup bfloat* tk_row, const threadgroup bfloat* tq_row, threadgroup bfloat* tvy_row
+) {
+    const GdnHw8 kv = gdn_ld_tg_hw8(tk_row + col8);
+    s0.lo *= gt; s0.hi *= gt;
+    const float dot0 = gdn_hw16_sum1(gdn_dot_hw8(s0, kv));
+    const float d0 = (float(tvy_row[dv0]) - dot0) * bt;
+    s0.lo = fma(kv.lo, d0, s0.lo); s0.hi = fma(kv.hi, d0, s0.hi);
+    if (WRITE_Y) {
+        const GdnHw8 qv = gdn_ld_tg_hw8(tq_row + col8);
+        const float out0 = gdn_hw16_sum1(gdn_dot_hw8(s0, qv));
+        if (l16 == 0u) tvy_row[dv0] = bfloat(out0);
+    }
+}
+
+template <bool WRITE_Y>
 static inline void gdn_step_hw8_pair(
     thread GdnHw8& s0, thread GdnHw8& s1, float gt, float bt,
     uint col8, uint dv0, uint dv1, uint l16,
@@ -322,39 +301,26 @@ static inline void gdn_s4_inplace_loop(
     const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
     const threadgroup float* tg_g, const threadgroup float* tg_beta
 ) {
-    const float g0 = tg_g[0], g1 = tg_g[1], g2 = tg_g[2], g3 = (N_S >= 4u) ? tg_g[3] : 0.0f;
-    const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2], b3 = (N_S >= 4u) ? tg_beta[3] : 0.0f;
+    float gs[N_S], bs[N_S];
+    #pragma unroll
+    for (uint t = 0u; t < N_S; ++t) { gs[t] = tg_g[t]; bs[t] = tg_beta[t]; }
+    const uint n_rep = (K_MODE <= 2u) ? K_MODE : k_rep;
     for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
         const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
-        const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
-        const size_t o1 = head_off + size_t(dv1) * size_t(kGdnDK);
-        GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
-        GdnHw8 s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
-        if (K_MODE == 1u) {
-            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[0], tg_b_rep[0], col8, dv0, dv1, l16, tk_rep, nullptr, tv_rep);
-        } else if (K_MODE == 2u) {
-            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[0], tg_b_rep[0], col8, dv0, dv1, l16, tk_rep + 0u * kGdnDK, nullptr, tv_rep + 0u * kGdnDV);
-            s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-            gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[1], tg_b_rep[1], col8, dv0, dv1, l16, tk_rep + 1u * kGdnDK, nullptr, tv_rep + 1u * kGdnDV);
-        } else if (K_MODE == 3u) {
-            for (uint tr = 0u; tr < k_rep; ++tr) {
+        const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK), o1 = head_off + size_t(dv1) * size_t(kGdnDK);
+        GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0), s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
+        if (K_MODE > 0u) {
+            for (uint tr = 0u; tr < n_rep; ++tr) {
                 if (tr != 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
                 gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, dv1, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
             }
-        }
-        if (K_MODE > 0u) {
-            gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0);
-            gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1);
+            gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1);
             s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
         }
-        gdn_step_hw8_pair<true>(s0, s1, g0, b0, col8, dv0, dv1, l16, tk + 0u * kGdnDK, tq + 0u * kGdnDK, tvy + 0u * kGdnDV);
-        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-        gdn_step_hw8_pair<true>(s0, s1, g1, b1, col8, dv0, dv1, l16, tk + 1u * kGdnDK, tq + 1u * kGdnDK, tvy + 1u * kGdnDV);
-        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-        gdn_step_hw8_pair<true>(s0, s1, g2, b2, col8, dv0, dv1, l16, tk + 2u * kGdnDK, tq + 2u * kGdnDK, tvy + 2u * kGdnDV);
-        if (N_S >= 4u) {
-            s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-            gdn_step_hw8_pair<true>(s0, s1, g3, b3, col8, dv0, dv1, l16, tk + 3u * kGdnDK, tq + 3u * kGdnDK, tvy + 3u * kGdnDV);
+        #pragma unroll
+        for (uint t = 0u; t < N_S; ++t) {
+            if (t != 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
+            gdn_step_hw8_pair<true>(s0, s1, gs[t], bs[t], col8, dv0, dv1, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
         }
     }
 }
@@ -418,18 +384,26 @@ static inline void gdn_step_core(
                 if (MAX_REP > 0u && k_rep > 0u && conv_commit != nullptr && owns_qk) gdn_store_conv3(conv_commit, ch4, x0, x1, x2);
                 if (ALLOW_TREE && has_tree) {
                     const vec<bfloat, 4> c0 = x0, c1 = x1, c2 = x2;
-                    vec<bfloat, 4> th[MAX_S];
                     for (uint t = 0u; t < S; ++t) {
                         const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(t) * p_stride + ch4);
-                        th[t] = x3;
                         const uint p1 = (tp >> (t * 4u)) & 0xFu;
                         const uint p2 = (p1 < t) ? ((tp >> (p1 * 4u)) & 0xFu) : 0xFu;
                         const uint p3 = (p2 < p1) ? ((tp >> (p2 * 4u)) & 0xFu) : 0xFu;
                         vec<bfloat, 4> w0, w1, w2;
-                        if (p1 >= t)       { w0 = c0;     w1 = c1;     w2 = c2; }
-                        else if (p2 >= p1) { w0 = c1;     w1 = c2;     w2 = th[p1]; }
-                        else if (p3 >= p2) { w0 = c2;     w1 = th[p2]; w2 = th[p1]; }
-                        else               { w0 = th[p3]; w1 = th[p2]; w2 = th[p1]; }
+                        if (p1 >= t) {
+                            w0 = c0; w1 = c1; w2 = c2;
+                        } else if (p2 >= p1) {
+                            w0 = c1; w1 = c2;
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        } else if (p3 >= p2) {
+                            w0 = c2;
+                            w1 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p2) * p_stride + ch4);
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        } else {
+                            w0 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p3) * p_stride + ch4);
+                            w1 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p2) * p_stride + ch4);
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        }
                         bfloat act[4], l2acc;
                         gdn_conv4_tap_step(w0, w1, w2, x3, ws, act, l2acc);
                         *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tq + t * kGdnDK + lane * 4u) = gdn_l2_norm4(act, l2acc, l2_eps_f, true, a.p.q_scale);
@@ -462,18 +436,26 @@ static inline void gdn_step_core(
                 }
                 if (ALLOW_TREE && has_tree) {
                     const vec<bfloat, 4> c0 = x0, c1 = x1, c2 = x2;
-                    vec<bfloat, 4> th[MAX_S];
                     for (uint t = 0u; t < S; ++t) {
                         const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(t) * p_stride + ch4);
-                        th[t] = x3;
                         const uint p1 = (tp >> (t * 4u)) & 0xFu;
                         const uint p2 = (p1 < t) ? ((tp >> (p1 * 4u)) & 0xFu) : 0xFu;
                         const uint p3 = (p2 < p1) ? ((tp >> (p2 * 4u)) & 0xFu) : 0xFu;
                         vec<bfloat, 4> w0, w1, w2;
-                        if (p1 >= t)       { w0 = c0;     w1 = c1;     w2 = c2; }
-                        else if (p2 >= p1) { w0 = c1;     w1 = c2;     w2 = th[p1]; }
-                        else if (p3 >= p2) { w0 = c2;     w1 = th[p2]; w2 = th[p1]; }
-                        else               { w0 = th[p3]; w1 = th[p2]; w2 = th[p1]; }
+                        if (p1 >= t) {
+                            w0 = c0; w1 = c1; w2 = c2;
+                        } else if (p2 >= p1) {
+                            w0 = c1; w1 = c2;
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        } else if (p3 >= p2) {
+                            w0 = c2;
+                            w1 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p2) * p_stride + ch4);
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        } else {
+                            w0 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p3) * p_stride + ch4);
+                            w1 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p2) * p_stride + ch4);
+                            w2 = *reinterpret_cast<const device vec<bfloat, 4>*>(proj_row + size_t(p1) * p_stride + ch4);
+                        }
                         bfloat act[4], l2acc;
                         gdn_conv4_tap_step(w0, w1, w2, x3, ws, act, l2acc);
                         if (is_k) *reinterpret_cast<threadgroup vec<bfloat, 4>*>(tk + t * kGdnDK + lane * 4u) = gdn_l2_norm4(act, l2acc, l2_eps_f, false, 1.0f);
@@ -550,47 +532,67 @@ static inline void gdn_step_core(
         }
     } else if (ALLOW_TREE && MAX_S > 1u && has_tree) {
         // 0-ULP register-saved speculative tree verify (zero DRAM checkpoints!).
+        // Single-dv inner loop halves live SSM+branch GPRs (32->16 regs on t1, 64->32 on t3 -> high Apple7 occupancy!).
         constexpr uint ARR_BR = (MAX_BR > 0u) ? MAX_BR : 1u;
-        uint8_t br_slot[MAX_S];
-        for (uint t = 0u; t < MAX_S; ++t) br_slot[t] = 0xFFu;
+        uint br_map = 0xFFFFFFFFu; // 4-bit slot per token (0xF = none) -> 1 scalar uint reg instead of byte array!
         uint n_br = 0u;
         for (uint t = 1u; t < S; ++t) {
             const uint par = (tp >> (t * 4u)) & 0xFu;
-            if (par < t && t > par + 1u && br_slot[par] == 0xFFu && n_br < ARR_BR) {
-                br_slot[par] = uint8_t(n_br++);
+            if (par < t && t > par + 1u && ((br_map >> (par * 4u)) & 0xFu) == 0xFu && n_br < ARR_BR) {
+                br_map = (br_map & ~(0xFu << (par * 4u))) | (n_br++ << (par * 4u));
             }
         }
         for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
-            const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
-            const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
-            const size_t o1 = head_off + size_t(dv1) * size_t(kGdnDK);
-            GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
-            GdnHw8 s1 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o1);
-            if (MAX_REP > 0u && k_rep > 0u) {
-                for (uint tr = 0u; tr < k_rep; ++tr) {
-                    if (tr != 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
-                    gdn_step_hw8_pair<false>(s0, s1, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, dv1, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint dv0 = dv_blk + hw + sub * 2u;
+                const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
+                GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
+                if (MAX_REP > 0u && k_rep > 0u) {
+                    for (uint tr = 0u; tr < k_rep; ++tr) {
+                        if (tr != 0u) s0 = gdn_carry_hw8<SSM_MODE>(s0);
+                        gdn_step_hw8_one<false>(s0, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
+                    }
+                    if (do_commit) gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0);
                 }
-                if (do_commit) { gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1); }
+                GdnHw8 br0[ARR_BR];
+                int cur_node = -1;
+                for (uint t = 0u; t < S; ++t) {
+                    const uint par = (tp >> (t * 4u)) & 0xFu;
+                    if (t == 0u) {
+                        if (MAX_REP > 0u && k_rep > 0u) s0 = gdn_carry_hw8<SSM_MODE>(s0);
+                    } else if (int(par) == cur_node) {
+                        s0 = gdn_carry_hw8<SSM_MODE>(s0);
+                    } else if (par < S) {
+                        const uint bs = (br_map >> (par * 4u)) & 0xFu;
+                        if (bs < ARR_BR) s0 = br0[bs];
+                    }
+                    gdn_step_hw8_one<true>(s0, tg_g[t], tg_beta[t], col8, dv0, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
+                    cur_node = int(t);
+                    const uint bt = (br_map >> (t * 4u)) & 0xFu;
+                    if (bt < ARR_BR) br0[bt] = gdn_carry_hw8<SSM_MODE>(s0);
+                }
             }
-            GdnHw8 br0[ARR_BR], br1[ARR_BR];
-            int cur_node = -1;
-            for (uint t = 0u; t < S; ++t) {
-                const uint par = (tp >> (t * 4u)) & 0xFu;
-                if (t == 0u) {
-                    if (MAX_REP > 0u && k_rep > 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
-                } else if (int(par) == cur_node) {
-                    s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-                } else if (par < S && br_slot[par] < ARR_BR) {
-                    const uint bs = uint(br_slot[par]);
-                    s0 = br0[bs]; s1 = br1[bs];
+        }
+    } else if (ALLOW_TREE) {
+        // Tree-capable PSO fallback when a linear wave runs: keep single-dv s0-only so ALLOW_TREE PSOs stay spill-free!
+        for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint dv0 = dv_blk + hw + sub * 2u;
+                const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
+                GdnHw8 s0 = gdn_ssm_ld_hw8<SSM_MODE>(ssm_in, o0);
+                if (MAX_REP > 0u && k_rep > 0u) {
+                    for (uint tr = 0u; tr < k_rep; ++tr) {
+                        if (tr != 0u) s0 = gdn_carry_hw8<SSM_MODE>(s0);
+                        gdn_step_hw8_one<false>(s0, tg_g_rep[tr], tg_b_rep[tr], col8, dv0, l16, tk_rep + tr * kGdnDK, nullptr, tv_rep + tr * kGdnDV);
+                    }
+                    if (do_commit) gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0);
                 }
-                gdn_step_hw8_pair<true>(s0, s1, tg_g[t], tg_beta[t], col8, dv0, dv1, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
-                cur_node = int(t);
-                if (br_slot[t] < ARR_BR) {
-                    const uint bs = uint(br_slot[t]);
-                    br0[bs] = gdn_carry_hw8<SSM_MODE>(s0);
-                    br1[bs] = gdn_carry_hw8<SSM_MODE>(s1);
+                if (S > 0u) {
+                    for (uint t = 0u; t < S; ++t) {
+                        if (t != 0u || (MAX_REP > 0u && k_rep > 0u)) s0 = gdn_carry_hw8<SSM_MODE>(s0);
+                        gdn_step_hw8_one<true>(s0, tg_g[t], tg_beta[t], col8, dv0, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
+                    }
+                    if (do_out) gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o0, s0);
                 }
             }
         }
@@ -634,141 +636,78 @@ static inline void gdn_step_core(
 }
 
 template <uint SSM_MODE>
-kernel void gdn_step_s1_t(
-    constant GdnStepArgs& a [[buffer(0)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
-) {
+kernel void gdn_step_s1_t(constant GdnStepArgs& a [[buffer(0)]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]) {
     const uint B = (a.p.batch != 0u) ? a.p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
     if (batch_row >= B || batch_row >= 4u) return;
-    alignas(16) threadgroup bfloat tq[kGdnDK], tk[kGdnDK], tvy[kGdnDV];
-    threadgroup float tg_g[1], tg_beta[1];
+    alignas(16) threadgroup bfloat tq[kGdnDK], tk[kGdnDK], tvy[kGdnDV]; threadgroup float tg_g[1], tg_beta[1];
     gdn_step_core<1u, 0u, SSM_MODE, 0u>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr);
 }
 
 template <uint MAX_S, uint MAX_REP, uint SSM_MODE, uint MAX_BR>
-kernel void gdn_step_multi_t(
-    constant GdnStepArgs& a [[buffer(0)]],
-    threadgroup uchar* tg_raw [[threadgroup(0)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
-) {
+kernel void gdn_step_multi_t(constant GdnStepArgs& a [[buffer(0)]], threadgroup uchar* tg_raw [[threadgroup(0)]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]) {
     const uint B = (a.p.batch != 0u) ? a.p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
     if (batch_row >= B || batch_row >= 4u) return;
-    const uint m0 = a.lane_meta[0];
-    const uint smem_s = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 16u) & 0xFFu) : MAX_S;
-    const uint smem_r = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 24u) & 0xFFu) : MAX_REP;
-    threadgroup bfloat* tq      = reinterpret_cast<threadgroup bfloat*>(tg_raw);
-    threadgroup bfloat* tk      = tq + smem_s * kGdnDK;
-    threadgroup bfloat* tvy     = tk + smem_s * kGdnDK;
-    threadgroup bfloat* tk_rep  = tvy + smem_s * kGdnDV;
-    threadgroup bfloat* tv_rep  = tk_rep + smem_r * kGdnDK;
-    threadgroup float*  tg_g    = reinterpret_cast<threadgroup float*>(tv_rep + smem_r * kGdnDV);
-    threadgroup float*  tg_beta = tg_g + smem_s;
-    threadgroup float*  tg_g_rep = tg_beta + smem_s;
-    threadgroup float*  tg_b_rep = tg_g_rep + smem_r;
+    const uint m0 = a.lane_meta[0], smem_s = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 16u) & 0xFFu) : MAX_S, smem_r = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 24u) & 0xFFu) : MAX_REP;
+    threadgroup bfloat *tq = reinterpret_cast<threadgroup bfloat*>(tg_raw), *tk = tq + smem_s * kGdnDK, *tvy = tk + smem_s * kGdnDK;
+    threadgroup bfloat *tk_rep = tvy + smem_s * kGdnDV, *tv_rep = tk_rep + smem_r * kGdnDK;
+    threadgroup float *tg_g = reinterpret_cast<threadgroup float*>(tv_rep + smem_r * kGdnDV), *tg_beta = tg_g + smem_s, *tg_g_rep = tg_beta + smem_s, *tg_b_rep = tg_g_rep + smem_r;
     gdn_step_core<MAX_S, MAX_REP, SSM_MODE, MAX_BR>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
 }
 
-#define GDN_INST2(MACRO, BASE) \
-    MACRO(BASE, 0u) \
-    MACRO(BASE##_f16, 2u)
-
-#define GDN_S1(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_s1_t<MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
-#define GDN_S4(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<4u, 4u, MODE, 0u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
-#define GDN_S8(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 0u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
-#define GDN_S8_T1(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 1u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
-#define GDN_S8_T3(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 3u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
-
-GDN_INST2(GDN_S1, qwen4_gdn_step_s1)
-GDN_INST2(GDN_S4, qwen4_gdn_step_s4)
-GDN_INST2(GDN_S8, qwen4_gdn_step_s8)
-GDN_INST2(GDN_S8_T1, qwen4_gdn_step_s8_t1)
-GDN_INST2(GDN_S8_T3, qwen4_gdn_step_s8_t3)
-
+#define GDN_S1(BASE) \
+    template [[host_name(#BASE)]]        kernel void gdn_step_s1_t<0u>(constant GdnStepArgs&, uint, uint, uint, uint3); \
+    template [[host_name(#BASE "_f16")]] kernel void gdn_step_s1_t<2u>(constant GdnStepArgs&, uint, uint, uint, uint3);
+#define GDN_MULTI(BASE, S, R, BR) \
+    template [[host_name(#BASE)]]        kernel void gdn_step_multi_t<S, R, 0u, BR>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3); \
+    template [[host_name(#BASE "_f16")]] kernel void gdn_step_multi_t<S, R, 2u, BR>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
+GDN_S1(qwen4_gdn_step_s1)
+GDN_MULTI(qwen4_gdn_step_s4,    4u, 4u, 0u)
+GDN_MULTI(qwen4_gdn_step_s8,    8u, 8u, 0u)
+GDN_MULTI(qwen4_gdn_step_s8_t1, 8u, 8u, 1u)
+GDN_MULTI(qwen4_gdn_step_s8_t3, 8u, 8u, 3u)
 #undef GDN_S1
-#undef GDN_S4
-#undef GDN_S8
-#undef GDN_S8_T1
-#undef GDN_S8_T3
-#undef GDN_INST2
+#undef GDN_MULTI
 
-// ============================================================================
 // 4. Prefill Prework (Sliding-Window Conv1d + SiLU + L2 Norm + g/beta)
-// ============================================================================
-
 kernel void qwen4_gdn_prefill_prework(
-    const device bfloat* qkv [[buffer(0)]], const device bfloat* conv_state [[buffer(1)]],
-    const device bfloat* conv_w [[buffer(2)]], const device bfloat* b_in [[buffer(3)]],
-    const device bfloat* a_in [[buffer(4)]], const device bfloat* A_log [[buffer(5)]],
-    const device bfloat* dt_bias [[buffer(6)]], device bfloat* q_out [[buffer(7)]],
-    device bfloat* k_out [[buffer(8)]], device bfloat* v_out [[buffer(9)]],
-    device bfloat* conv_out [[buffer(10)]], device float* g_out [[buffer(11)]],
+    const device bfloat* qkv [[buffer(0)]], const device bfloat* conv_state [[buffer(1)]], const device bfloat* conv_w [[buffer(2)]],
+    const device bfloat* b_in [[buffer(3)]], const device bfloat* a_in [[buffer(4)]], const device bfloat* A_log [[buffer(5)]],
+    const device bfloat* dt_bias [[buffer(6)]], device bfloat* q_out [[buffer(7)]], device bfloat* k_out [[buffer(8)]],
+    device bfloat* v_out [[buffer(9)]], device bfloat* conv_out [[buffer(10)]], device float* g_out [[buffer(11)]],
     device bfloat* beta_out [[buffer(12)]], constant GdnVerifyParams& p [[buffer(13)]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     const uint t_start = tgid.y * 32u + sg * 8u, logical_head = tgid.z, L = p.steps;
     if (t_start >= L || logical_head >= (2u * kGdnHK + kGdnHV)) return;
-
-    const bool is_q = (logical_head < kGdnHK);
-    const bool is_k = (logical_head >= kGdnHK && logical_head < 2u * kGdnHK);
+    const bool is_q = (logical_head < kGdnHK), is_k = (logical_head >= kGdnHK && logical_head < 2u * kGdnHK);
     const uint head = is_q ? logical_head : (is_k ? logical_head - kGdnHK : logical_head - 2u * kGdnHK);
-    const uint ch4 = gdn_channel_base(is_q ? 0u : (is_k ? 1u : 2u), head, head) + lane * 4u;
-    const uint qkv_stride_u = (p.proj_stride != 0u) ? p.proj_stride : kGdnC;
-    const size_t qkv_stride = size_t(qkv_stride_u);
-    const size_t ba_stride = size_t(((p.flags & GDN_FLAG_BA_CONTIGUOUS) != 0u) ? kGdnHV : ((qkv_stride_u >= kGdnProjDim) ? qkv_stride_u : kGdnHV));
-    const float l2_eps_f = (p.l2_eps > 0.0f) ? p.l2_eps : 1e-6f;
-    const float a_log_f = (!is_q && !is_k && lane == 0u) ? gdn_load_a_log(A_log, head, p.flags) : 0.0f;
+    const uint ch4 = gdn_channel_base(is_q ? 0u : (is_k ? 1u : 2u), head, head) + lane * 4u, qkv_stride_u = (p.proj_stride != 0u) ? p.proj_stride : kGdnC;
+    const size_t qkv_stride = size_t(qkv_stride_u), ba_stride = size_t(((p.flags & GDN_FLAG_BA_CONTIGUOUS) != 0u) ? kGdnHV : ((qkv_stride_u >= kGdnProjDim) ? qkv_stride_u : kGdnHV));
+    const float l2_eps_f = (p.l2_eps > 0.0f) ? p.l2_eps : 1e-6f, a_log_f = (!is_q && !is_k && lane == 0u) ? gdn_load_a_log(A_log, head, p.flags) : 0.0f;
     const bfloat dt_b = (!is_q && !is_k && lane == 0u) ? dt_bias[head] : bfloat(0.0f);
-
-    const uint4 w01 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u);
-    const uint4 w23 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u + 8u);
-    const vec<bfloat, 4> ws[4] = {
-        as_type<vec<bfloat, 4>>(w01.xy), as_type<vec<bfloat, 4>>(w01.zw),
-        as_type<vec<bfloat, 4>>(w23.xy), as_type<vec<bfloat, 4>>(w23.zw),
-    };
-
+    const uint4 w01 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u), w23 = *reinterpret_cast<const device uint4*>(conv_w + ch4 * 4u + 8u);
+    const vec<bfloat, 4> ws[4] = { as_type<vec<bfloat, 4>>(w01.xy), as_type<vec<bfloat, 4>>(w01.zw), as_type<vec<bfloat, 4>>(w23.xy), as_type<vec<bfloat, 4>>(w23.zw) };
     vec<bfloat, 4> x0 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, 0u, ch4, t_start);
     vec<bfloat, 4> x1 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, 0u, ch4, t_start + 1u);
     vec<bfloat, 4> x2 = gdn_seq_ld4(conv_state, nullptr, qkv, qkv_stride, 0u, 0u, ch4, t_start + 2u);
-
-    if (L < kGdnConvKeep && t_start == 0u) {
-        for (uint old_row = 0u; old_row < (kGdnConvKeep - L); ++old_row) {
-            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out + size_t(old_row) * size_t(kGdnC) + ch4) =
-                *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state + size_t(old_row + L) * size_t(kGdnC) + ch4);
-        }
-    }
-
-    const uint t_end = min(L, t_start + 8u);
-    for (uint row = t_start; row < t_end; ++row) {
+    if (L < kGdnConvKeep && t_start == 0u)
+        for (uint old_row = 0u; old_row < (kGdnConvKeep - L); ++old_row)
+            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out + size_t(old_row) * size_t(kGdnC) + ch4) = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state + size_t(old_row + L) * size_t(kGdnC) + ch4);
+    for (uint row = t_start, t_end = min(L, t_start + 8u); row < t_end; ++row) {
         const vec<bfloat, 4> x3 = *reinterpret_cast<const device vec<bfloat, 4>*>(qkv + size_t(row) * qkv_stride + ch4);
-        bfloat act[4], l2acc;
-        gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc);
-        x0 = x1; x1 = x2; x2 = x3;
-
+        bfloat act[4], l2acc; gdn_conv4_tap_step(x0, x1, x2, x3, ws, act, l2acc); x0 = x1; x1 = x2; x2 = x3;
         if (is_q || is_k) {
             const size_t out_base = (size_t(row) * size_t(kGdnHK) + size_t(head)) * size_t(kGdnDK) + size_t(lane) * 4u;
-            *reinterpret_cast<device vec<bfloat, 4>*>((is_q ? q_out : k_out) + out_base) =
-                gdn_l2_norm4(act, l2acc, l2_eps_f, is_q, p.q_scale);
+            *reinterpret_cast<device vec<bfloat, 4>*>((is_q ? q_out : k_out) + out_base) = gdn_l2_norm4(act, l2acc, l2_eps_f, is_q, p.q_scale);
         } else {
             const size_t out_base = (size_t(row) * size_t(kGdnHV) + size_t(head)) * size_t(kGdnDV) + size_t(lane) * 4u;
             *reinterpret_cast<device vec<bfloat, 4>*>(v_out + out_base) = vec<bfloat, 4>(act[0], act[1], act[2], act[3]);
             if (lane == 0u) {
-                const size_t ba_off = size_t(row) * ba_stride + size_t(head);
-                const size_t gb_off = size_t(row) * size_t(kGdnHV) + size_t(head);
-                beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]);
-                g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_b, a_log_f, true);
+                const size_t ba_off = size_t(row) * ba_stride + size_t(head), gb_off = size_t(row) * size_t(kGdnHV) + size_t(head);
+                beta_out[gb_off] = q4_sigmoid_bf16(b_in[ba_off]); g_out[gb_off] = gdn_compute_g(a_in[ba_off], dt_b, a_log_f, true);
             }
         }
-        if (row + kGdnConvKeep >= L) {
-            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out + size_t(row + kGdnConvKeep - L) * size_t(kGdnC) + ch4) = x3;
-        }
+        if (row + kGdnConvKeep >= L) *reinterpret_cast<device vec<bfloat, 4>*>(conv_out + size_t(row + kGdnConvKeep - L) * size_t(kGdnC) + ch4) = x3;
     }
 }
 
@@ -776,7 +715,7 @@ kernel void qwen4_gdn_prefill_prework(
 // 5 & 6. OXIL WY Block-16 Solve & FP32 simdgroup_float8x8 Scan
 // ============================================================================
 
-#pragma clang fp contract(fast)
+#pragma clang fp contract(off)
 kernel void qwen4_gdn_wy_solve16(
     const device bfloat* q [[buffer(0)]], const device bfloat* k [[buffer(1)]],
     const device float* g [[buffer(2)]], const device bfloat* beta [[buffer(3)]],
@@ -798,24 +737,15 @@ kernel void qwen4_gdn_wy_solve16(
     const device bfloat* beta_b = beta + size_t(b_idx) * size_t(L) * size_t(kGdnHV);
     device float*        sol_b  = sol_out + size_t(b_idx) * size_t(kGdnHV) * size_t(n_blks) * sol_stride;
 
-    union GdnSolveSmem {
-        ushort4 k_s[16u * 32u];
-        float c_s[2u][16u][16u];
-    };
+    union GdnSolveSmem { ushort4 k_s[16u * 32u]; float c_s[2u][16u][16u]; };
     alignas(16) threadgroup GdnSolveSmem sm;
     threadgroup float kk_s[16u][16u], kq_s[16u][16u];
 
     #pragma unroll
     for (uint pass = 0u; pass < 2u; ++pass) {
-        const uint idx = tid + pass * 128u;
-        const uint r = idx >> 4u, l8 = idx & 15u;
-        threadgroup uint4* kd = reinterpret_cast<threadgroup uint4*>(&sm.k_s[r * 32u + (l8 << 1u)]);
-        if (r < B) {
-            const size_t ko = (size_t(t0 + r) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(l8) * 8u;
-            *kd = *reinterpret_cast<const device uint4*>(k_b + ko);
-        } else {
-            *kd = uint4(0u);
-        }
+        const uint idx = tid + pass * 128u, r = idx >> 4u, l8 = idx & 15u;
+        const size_t ko = (size_t(t0 + r) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(l8) * 8u;
+        *reinterpret_cast<threadgroup uint4*>(&sm.k_s[r * 32u + (l8 << 1u)]) = (r < B) ? *reinterpret_cast<const device uint4*>(k_b + ko) : uint4(0u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -823,30 +753,20 @@ kernel void qwen4_gdn_wy_solve16(
     #pragma unroll
     for (uint ri = 0u; ri < 4u; ++ri) {
         const uint t = rows4[ri];
-        if (t < B) {
-            const float4 kt = q4_u16x4_to_f4(sm.k_s[t * 32u + lane]);
-            const size_t qo = (size_t(t0 + t) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(lane) * 4u;
-            const float4 qt = q4_ld_bf16x4(q_b + qo);
-            uint i = 0u;
-            for (; i + 1u < t; i += 2u) {
-                const float4 k0 = q4_u16x4_to_f4(sm.k_s[i * 32u + lane]);
-                const float4 k1 = q4_u16x4_to_f4(sm.k_s[(i + 1u) * 32u + lane]);
-                const float dq0 = simd_sum(dot(qt, k0)), dk0 = simd_sum(dot(kt, k0));
-                const float dq1 = simd_sum(dot(qt, k1)), dk1 = simd_sum(dot(kt, k1));
-                if (lane == 0u) {
-                    kq_s[t][i] = dq0; kk_s[t][i] = dk0;
-                    kq_s[t][i + 1u] = dq1; kk_s[t][i + 1u] = dk1;
-                }
-            }
-            for (; i <= t; ++i) {
-                const float4 ki = q4_u16x4_to_f4(sm.k_s[i * 32u + lane]);
-                const float dq = simd_sum(dot(qt, ki));
-                const float dk = (i < t) ? simd_sum(dot(kt, ki)) : 0.0f;
-                if (lane == 0u) {
-                    kq_s[t][i] = dq;
-                    if (i < t) kk_s[t][i] = dk;
-                }
-            }
+        if (t >= B) continue;
+        const float4 kt = q4_u16x4_to_f4(sm.k_s[t * 32u + lane]);
+        const float4 qt = q4_ld_bf16x4(q_b + (size_t(t0 + t) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(lane) * 4u);
+        uint i = 0u;
+        for (; i + 1u < t; i += 2u) {
+            const float4 k0 = q4_u16x4_to_f4(sm.k_s[i * 32u + lane]), k1 = q4_u16x4_to_f4(sm.k_s[(i + 1u) * 32u + lane]);
+            const float dq0 = simd_sum(dot(qt, k0)), dk0 = simd_sum(dot(kt, k0));
+            const float dq1 = simd_sum(dot(qt, k1)), dk1 = simd_sum(dot(kt, k1));
+            if (lane == 0u) { kq_s[t][i] = dq0; kk_s[t][i] = dk0; kq_s[t][i + 1u] = dq1; kk_s[t][i + 1u] = dk1; }
+        }
+        for (; i <= t; ++i) {
+            const float4 ki = q4_u16x4_to_f4(sm.k_s[i * 32u + lane]);
+            const float dq = simd_sum(dot(qt, ki)), dk = (i < t) ? simd_sum(dot(kt, ki)) : 0.0f;
+            if (lane == 0u) { kq_s[t][i] = dq; if (i < t) kk_s[t][i] = dk; }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -856,7 +776,6 @@ kernel void qwen4_gdn_wy_solve16(
         const float g_lane = (lane < B) ? g_b[size_t(t0 + lane) * size_t(kGdnHV) + size_t(hv)] : 1.0f;
         const float b_lane = (lane < B) ? float(beta_b[size_t(t0 + lane) * size_t(kGdnHV) + size_t(hv)]) : 0.0f;
         device float* dst = sol_b + (size_t(hv) * size_t(n_blks) + size_t(blk)) * sol_stride;
-
         float d_run = 1.0f, gam_i = 1.0f;
         for (uint t = 0u; t < 16u; ++t) {
             d_run = (t < B) ? (d_run * simd_shuffle(g_lane, ushort(t))) : 0.0f;
@@ -864,7 +783,6 @@ kernel void qwen4_gdn_wy_solve16(
             if (t + 1u == B && lane == 0u) dst[528u] = d_run;
         }
         if (lane >= 1u && lane < 16u) dst[528u + lane] = 0.0f;
-
         for (uint t = 0u; t < B; ++t) {
             const float gt = simd_shuffle(g_lane, ushort(t)), bt = simd_shuffle(b_lane, ushort(t));
             if (lane < t) gam_i *= gt;
@@ -892,97 +810,64 @@ kernel void qwen4_gdn_wy_solve16(
 }
 
 #pragma clang fp contract(off)
-static inline void gdn_wy_tri_mma(
-    simdgroup_float8x8 r0, simdgroup_float8x8 r1, const threadgroup float mat_s[16u][kGdnSmallStride],
-    thread simdgroup_float8x8& o0, thread simdgroup_float8x8& o1
-) {
+static inline void gdn_wy_tri_mma(simdgroup_float8x8 r0, simdgroup_float8x8 r1, const threadgroup float mat_s[16u][kGdnSmallStride], thread simdgroup_float8x8& o0, thread simdgroup_float8x8& o1) {
     simdgroup_float8x8 t00, t10, t11;
     simdgroup_load(t00, &mat_s[0][0], kGdnSmallStride, ulong2(0, 0), true);
     simdgroup_load(t10, &mat_s[8][0], kGdnSmallStride, ulong2(0, 0), true);
     simdgroup_load(t11, &mat_s[8][8], kGdnSmallStride, ulong2(0, 0), true);
-    o0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    o1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_multiply_accumulate(o0, r0, t00, o0);
-    simdgroup_multiply_accumulate(o1, r0, t10, o1);
-    simdgroup_multiply_accumulate(o1, r1, t11, o1);
+    o0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); o1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_multiply_accumulate(o0, r0, t00, o0); simdgroup_multiply_accumulate(o1, r0, t10, o1); simdgroup_multiply_accumulate(o1, r1, t11, o1);
 }
 
-static inline void gdn_wy_smat_dot16_dual(
-    const thread simdgroup_float8x8 s_mat[16],
-    const threadgroup float q_s[16u][128u], const threadgroup float k_s[16u][128u],
-    thread simdgroup_float8x8& o0, thread simdgroup_float8x8& o1,
-    thread simdgroup_float8x8& m0, thread simdgroup_float8x8& m1
-) {
-    o0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    o1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    m0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    m1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+static inline void gdn_wy_smat_dot16_dual(const thread simdgroup_float8x8 s_mat[16], const threadgroup float q_s[16u][128u], const threadgroup float k_s[16u][128u], thread simdgroup_float8x8& o0, thread simdgroup_float8x8& o1, thread simdgroup_float8x8& m0, thread simdgroup_float8x8& m1) {
+    o0 = o1 = m0 = m1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma unroll
     for (uint c = 0u; c < 16u; ++c) {
         simdgroup_float8x8 q0, q1, k0, k1;
-        simdgroup_load(q0, &q_s[0][c * 8u], 128u, ulong2(0, 0), true);
-        simdgroup_load(k0, &k_s[0][c * 8u], 128u, ulong2(0, 0), true);
-        simdgroup_load(q1, &q_s[8][c * 8u], 128u, ulong2(0, 0), true);
-        simdgroup_load(k1, &k_s[8][c * 8u], 128u, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(o0, s_mat[c], q0, o0);
-        simdgroup_multiply_accumulate(m0, s_mat[c], k0, m0);
-        simdgroup_multiply_accumulate(o1, s_mat[c], q1, o1);
-        simdgroup_multiply_accumulate(m1, s_mat[c], k1, m1);
+        simdgroup_load(q0, &q_s[0][c * 8u], 128u, ulong2(0, 0), true); simdgroup_load(k0, &k_s[0][c * 8u], 128u, ulong2(0, 0), true);
+        simdgroup_load(q1, &q_s[8][c * 8u], 128u, ulong2(0, 0), true); simdgroup_load(k1, &k_s[8][c * 8u], 128u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(o0, s_mat[c], q0, o0); simdgroup_multiply_accumulate(m0, s_mat[c], k0, m0);
+        simdgroup_multiply_accumulate(o1, s_mat[c], q1, o1); simdgroup_multiply_accumulate(m1, s_mat[c], k1, m1);
     }
 }
 
 static inline void gdn_wy_store_pair16(simdgroup_float8x8 a0, simdgroup_float8x8 a1, threadgroup float* work) {
-    simdgroup_store(a0, work, 16u);
-    simdgroup_store(a1, work + 8u, 16u);
+    simdgroup_store(a0, work, 16u); simdgroup_store(a1, work + 8u, 16u);
 }
 
 kernel void qwen4_gdn_wy_scan16(
-    const device bfloat* q [[buffer(0)]], const device bfloat* k [[buffer(1)]],
-    const device bfloat* v [[buffer(2)]], const device float* sol_in [[buffer(3)]],
-    const device float* state_in [[buffer(4)]], device bfloat* y_raw [[buffer(5)]],
+    const device bfloat* q [[buffer(0)]], const device bfloat* k [[buffer(1)]], const device bfloat* v [[buffer(2)]],
+    const device float* sol_in [[buffer(3)]], const device float* state_in [[buffer(4)]], device bfloat* y_raw [[buffer(5)]],
     device float* state_out [[buffer(6)]], constant GdnWyParams& p [[buffer(7)]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    const uint batch = (p.batch != 0u) ? p.batch : 1u, L = p.seq_len;
-    const uint tile = tgid.x, hv = tgid.y, b_idx = tgid.z;
+    const uint batch = (p.batch != 0u) ? p.batch : 1u, L = p.seq_len, tile = tgid.x, hv = tgid.y, b_idx = tgid.z;
     if (b_idx >= batch || tile >= 4u || hv >= kGdnHV || L == 0u) return;
+    const uint tid = sg * 32u + lane, dv_sg = tile * 32u + sg * 8u, kh = hv / kGdnHvPerHk, n_blks = (p.num_blocks != 0u) ? p.num_blocks : ((L + 15u) / 16u);
+    const size_t sol_stride = size_t((p.sol_stride != 0u) ? p.sol_stride : kGdnSolFloats), b_hk = size_t(b_idx) * size_t(L) * size_t(kGdnHK) * size_t(kGdnDK), b_hv = size_t(b_idx) * size_t(L) * size_t(kGdnHV) * size_t(kGdnDK);
+    const device bfloat *q_b = q + b_hk, *k_b = k + b_hk, *v_b = v + b_hv;
+    const device float* sol_b = sol_in + size_t(b_idx) * size_t(kGdnHV) * size_t(n_blks) * sol_stride;
+    device bfloat* y_b = y_raw + b_hv;
 
-    const uint tid = sg * 32u + lane, dv_sg = tile * 32u + sg * 8u, kh = hv / kGdnHvPerHk;
-    const uint n_blks = (p.num_blocks != 0u) ? p.num_blocks : ((L + 15u) / 16u);
-    const size_t sol_stride = size_t((p.sol_stride != 0u) ? p.sol_stride : kGdnSolFloats);
-
-    const device bfloat* q_b   = q + size_t(b_idx) * size_t(L) * size_t(kGdnHK) * size_t(kGdnDK);
-    const device bfloat* k_b   = k + size_t(b_idx) * size_t(L) * size_t(kGdnHK) * size_t(kGdnDK);
-    const device bfloat* v_b   = v + size_t(b_idx) * size_t(L) * size_t(kGdnHV) * size_t(kGdnDK);
-    const device float*  sol_b = sol_in + size_t(b_idx) * size_t(kGdnHV) * size_t(n_blks) * sol_stride;
-    device bfloat*       y_b   = y_raw + size_t(b_idx) * size_t(L) * size_t(kGdnHV) * size_t(kGdnDK);
-
-    alignas(16) threadgroup float k_s[16u][128u];
-    alignas(16) threadgroup GdnScanSmem smem;
-    threadgroup float* my_w0 = smem.cyw.work0[sg];
-    threadgroup float* my_w1 = smem.cyw.work1[sg];
+    alignas(16) threadgroup float k_s[16u][128u]; alignas(16) threadgroup GdnScanSmem smem;
+    threadgroup float *my_w0 = smem.cyw.work0[sg], *my_w1 = smem.cyw.work1[sg];
     threadgroup float* tg_ssm_rows = (sg < 2u) ? &k_s[sg * 8u][0u] : &smem.q_s[(sg - 2u) * 8u][0u];
-
-    const size_t s_head = (size_t(b_idx) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) * size_t(kGdnDK);
+    const size_t s_off = (size_t(b_idx) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) * size_t(kGdnDK) + size_t(dv_sg) * size_t(kGdnDK);
     const bool ssm_f16 = (p.flags & GDN_WY_FLAG_SSM_FP16) != 0u;
     simdgroup_float8x8 s_mat[16];
 
     if ((p.flags & GDN_WY_FLAG_HAS_INIT_STATE) != 0u) {
         if (ssm_f16) {
-            const device half* h_in = reinterpret_cast<const device half*>(state_in) + s_head + size_t(dv_sg) * size_t(kGdnDK);
-            for (uint r = 0u; r < 8u; ++r) {
-                *reinterpret_cast<threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u) =
-                    float4(*reinterpret_cast<const device half4*>(h_in + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u));
-            }
+            const device half* h_in = reinterpret_cast<const device half*>(state_in) + s_off;
+            for (uint r = 0u; r < 8u; ++r)
+                *reinterpret_cast<threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u) = float4(*reinterpret_cast<const device half4*>(h_in + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u));
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint c = 0u; c < 16u; ++c) simdgroup_load(s_mat[c], tg_ssm_rows + c * 8u, kGdnDK);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            const device float* st_in = state_in + s_head + size_t(dv_sg) * size_t(kGdnDK);
             #pragma unroll
-            for (uint c = 0u; c < 16u; ++c) simdgroup_load(s_mat[c], st_in + size_t(c) * 8u, kGdnDK);
+            for (uint c = 0u; c < 16u; ++c) simdgroup_load(s_mat[c], state_in + s_off + size_t(c) * 8u, kGdnDK);
         }
     } else {
         #pragma unroll
@@ -991,68 +876,42 @@ kernel void qwen4_gdn_wy_scan16(
 
     for (uint blk = 0u; blk < n_blks; ++blk) {
         const uint t0 = blk * 16u, B = min(16u, L - t0);
-        const bool cold = blk == 0u && (p.flags & GDN_WY_FLAG_HAS_INIT_STATE) == 0u;
+        const bool cold = (blk == 0u && (p.flags & GDN_WY_FLAG_HAS_INIT_STATE) == 0u);
         const device float* sol = sol_b + (size_t(hv) * size_t(n_blks) + size_t(blk)) * sol_stride;
-
         #pragma unroll
         for (uint pass = 0u; pass < 2u; ++pass) {
-            const uint idx = tid + pass * 128u;
-            const uint r = idx >> 4u, l8 = idx & 15u;
-            threadgroup float4* kd = reinterpret_cast<threadgroup float4*>(&k_s[r][l8 << 3u]);
-            threadgroup float4* qd = reinterpret_cast<threadgroup float4*>(&smem.q_s[r][l8 << 3u]);
+            const uint idx = tid + pass * 128u, r = idx >> 4u, l8 = idx & 15u;
+            threadgroup float4 *kd = reinterpret_cast<threadgroup float4*>(&k_s[r][l8 << 3u]), *qd = reinterpret_cast<threadgroup float4*>(&smem.q_s[r][l8 << 3u]);
             if (r < B) {
                 const size_t qko = (size_t(t0 + r) * size_t(kGdnHK) + size_t(kh)) * size_t(kGdnDK) + size_t(l8) * 8u;
-                const uint4 kr = *reinterpret_cast<const device uint4*>(k_b + qko);
-                kd[0] = q4_u16x4_to_f4(as_type<ushort4>(kr.xy));
-                kd[1] = q4_u16x4_to_f4(as_type<ushort4>(kr.zw));
-                if (!cold) {
-                    const uint4 qr = *reinterpret_cast<const device uint4*>(q_b + qko);
-                    qd[0] = q4_u16x4_to_f4(as_type<ushort4>(qr.xy));
-                    qd[1] = q4_u16x4_to_f4(as_type<ushort4>(qr.zw));
-                }
-            } else {
-                kd[0] = float4(0.0f); kd[1] = float4(0.0f);
-                qd[0] = float4(0.0f); qd[1] = float4(0.0f);
-            }
+                float4 f0, f1;
+                q4_ld_bf16x8(k_b + qko, f0, f1); kd[0] = f0; kd[1] = f1;
+                if (!cold) { q4_ld_bf16x8(q_b + qko, f0, f1); qd[0] = f0; qd[1] = f1; }
+            } else { kd[0] = kd[1] = qd[0] = qd[1] = float4(0.0f); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 o0, o1, m0, m1;
-        if (cold) {
-            const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            o0 = zero; o1 = zero; m0 = zero; m1 = zero;
-        } else {
-            gdn_wy_smat_dot16_dual(s_mat, smem.q_s, k_s, o0, o1, m0, m1);
-        }
+        if (cold) o0 = o1 = m0 = m1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        else      gdn_wy_smat_dot16_dual(s_mat, smem.q_s, k_s, o0, o1, m0, m1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint idx = tid; idx < 256u; idx += 128u) {
-            smem.cyw.c_s[idx >> 4u][idx & 15u] = sol[idx];
-            smem.cyw.y_s[idx >> 4u][idx & 15u] = sol[256u + idx];
-        }
-        gdn_wy_store_pair16(o0, o1, my_w0);
-        gdn_wy_store_pair16(m0, m1, my_w1);
+        for (uint idx = tid; idx < 256u; idx += 128u) { smem.cyw.c_s[idx >> 4u][idx & 15u] = sol[idx]; smem.cyw.y_s[idx >> 4u][idx & 15u] = sol[256u + idx]; }
+        gdn_wy_store_pair16(o0, o1, my_w0); gdn_wy_store_pair16(m0, m1, my_w1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint t_l = lane >> 1u, r4 = (lane & 1u) << 2u;
         const float d_t = sol[512u + t_l];
-        const float4 vv = (t_l < B)
-            ? q4_ld_bf16x4(v_b + (size_t(t0 + t_l) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) + size_t(dv_sg + r4))
-            : float4(0.0f);
+        const size_t vy_off = (size_t(t0 + t_l) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) + size_t(dv_sg + r4);
+        const float4 vv = (t_l < B) ? q4_ld_bf16x4(v_b + vy_off) : float4(0.0f);
         float4 op_reg;
         #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) {
-            const uint w_idx = (r4 + j) * 16u + t_l;
-            op_reg[j] = my_w0[w_idx] * d_t;
-            my_w0[w_idx] = (t_l < B) ? fma(-d_t, my_w1[w_idx], vv[j]) : 0.0f;
-        }
+        for (uint j = 0u; j < 4u; ++j) { const uint w_idx = (r4 + j) * 16u + t_l; op_reg[j] = my_w0[w_idx] * d_t; my_w0[w_idx] = (t_l < B) ? fma(-d_t, my_w1[w_idx], vv[j]) : 0.0f; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 r0, r1, oa0, oa1, u0, u1;
-        simdgroup_load(r0, my_w0, 16u);
-        simdgroup_load(r1, my_w0 + 8u, 16u);
-        gdn_wy_tri_mma(r0, r1, smem.cyw.y_s, oa0, oa1);
-        gdn_wy_tri_mma(r0, r1, smem.cyw.c_s, u0, u1);
+        simdgroup_load(r0, my_w0, 16u); simdgroup_load(r1, my_w0 + 8u, 16u);
+        gdn_wy_tri_mma(r0, r1, smem.cyw.y_s, oa0, oa1); gdn_wy_tri_mma(r0, r1, smem.cyw.c_s, u0, u1);
         gdn_wy_store_pair16(oa0, oa1, my_w1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1060,19 +919,15 @@ kernel void qwen4_gdn_wy_scan16(
             float4 yv;
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) yv[j] = op_reg[j] + my_w1[(r4 + j) * 16u + t_l];
-            q4_st_bf16x4(y_b + (size_t(t0 + t_l) * size_t(kGdnHV) + size_t(hv)) * size_t(kGdnDK) + size_t(dv_sg + r4), yv);
+            q4_st_bf16x4(y_b + vy_off, yv);
         }
-
         const float d_blk = sol[528u];
         #pragma unroll
         for (uint c = 0u; c < 16u; ++c) {
-            s_mat[c].thread_elements()[0] *= d_blk;
-            s_mat[c].thread_elements()[1] *= d_blk;
+            s_mat[c].thread_elements()[0] *= d_blk; s_mat[c].thread_elements()[1] *= d_blk;
             simdgroup_float8x8 k0, k1;
-            simdgroup_load(k0, &k_s[0][c * 8u], 128u);
-            simdgroup_load(k1, &k_s[8][c * 8u], 128u);
-            simdgroup_multiply_accumulate(s_mat[c], u0, k0, s_mat[c]);
-            simdgroup_multiply_accumulate(s_mat[c], u1, k1, s_mat[c]);
+            simdgroup_load(k0, &k_s[0][c * 8u], 128u); simdgroup_load(k1, &k_s[8][c * 8u], 128u);
+            simdgroup_multiply_accumulate(s_mat[c], u0, k0, s_mat[c]); simdgroup_multiply_accumulate(s_mat[c], u1, k1, s_mat[c]);
         }
         if (blk + 1u < n_blks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1082,42 +937,30 @@ kernel void qwen4_gdn_wy_scan16(
         #pragma unroll
         for (uint c = 0u; c < 16u; ++c) simdgroup_store(s_mat[c], tg_ssm_rows + c * 8u, kGdnDK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        device half* h_out = reinterpret_cast<device half*>(state_out) + s_head + size_t(dv_sg) * size_t(kGdnDK);
-        for (uint r = 0u; r < 8u; ++r) {
-            const float4 s = *reinterpret_cast<const threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u);
-            *reinterpret_cast<device half4*>(h_out + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u) = q4_clamp_h4(s);
-        }
+        device half* h_out = reinterpret_cast<device half*>(state_out) + s_off;
+        for (uint r = 0u; r < 8u; ++r)
+            *reinterpret_cast<device half4*>(h_out + size_t(r) * size_t(kGdnDK) + size_t(lane) * 4u) = q4_clamp_h4(*reinterpret_cast<const threadgroup float4*>(tg_ssm_rows + r * 128u + lane * 4u));
     } else {
-        device float* st_out = state_out + s_head + size_t(dv_sg) * size_t(kGdnDK);
         #pragma unroll
-        for (uint c = 0u; c < 16u; ++c) simdgroup_store(s_mat[c], st_out + size_t(c) * 8u, kGdnDK);
+        for (uint c = 0u; c < 16u; ++c) simdgroup_store(s_mat[c], state_out + s_off + size_t(c) * 8u, kGdnDK);
     }
 }
 
-// ============================================================================
 // 7. qwen4_gdn_prefill_norm_gate
-// ============================================================================
-
 #pragma clang fp contract(off)
 kernel void qwen4_gdn_prefill_norm_gate(
-    const device bfloat* y [[buffer(0)]], const device bfloat* z [[buffer(1)]],
-    const device bfloat* norm_w [[buffer(2)]], device bfloat* out [[buffer(3)]],
-    constant GdnVerifyParams& p [[buffer(4)]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    const device bfloat* y [[buffer(0)]], const device bfloat* z [[buffer(1)]], const device bfloat* norm_w [[buffer(2)]],
+    device bfloat* out [[buffer(3)]], constant GdnVerifyParams& p [[buffer(4)]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     const uint t_start = tgid.y * 16u + sg * 4u, head = tgid.z, L = p.steps;
     if (t_start >= L || head >= kGdnHV) return;
     const size_t z_stride = size_t((p.proj_stride != 0u) ? p.proj_stride : kGdnZDim);
     const vec<bfloat, 4> nw = *reinterpret_cast<const device vec<bfloat, 4>*>(norm_w + lane * 4u);
     const bool use_silu = (p.flags & GDN_FLAG_SILU_GATE) != 0u;
-    const uint t_end = min(L, t_start + 4u);
-    for (uint row = t_start; row < t_end; ++row) {
+    for (uint row = t_start, t_end = min(L, t_start + 4u); row < t_end; ++row) {
         const size_t y_base = (size_t(row) * size_t(kGdnHV) + size_t(head)) * size_t(kGdnDV) + size_t(lane) * 4u;
         const size_t z_base = size_t(row) * z_stride + size_t(head) * size_t(kGdnDV) + size_t(lane) * 4u;
-        gdn_norm_gate_v4(
-            *reinterpret_cast<const device vec<bfloat, 4>*>(y + y_base),
-            *reinterpret_cast<const device vec<bfloat, 4>*>(z + z_base),
-            nw, out + y_base, p.norm_eps, use_silu);
+        gdn_norm_gate_v4(*reinterpret_cast<const device vec<bfloat, 4>*>(y + y_base), *reinterpret_cast<const device vec<bfloat, 4>*>(z + z_base), nw, out + y_base, p.norm_eps, use_silu);
     }
 }
