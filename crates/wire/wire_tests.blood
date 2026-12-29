@@ -1,7 +1,45 @@
 namespace qwen4_wire
 
 // Unit & live loopback TCP tests for lossless raw BF16 framing (`MSG_STEP_BATCH`),
-// zero-alloc GPU writev (+ taps), hybrid busy-spin RX + coalesced framing, and USB4 pair / Split `lm_head` merge.
+// zero-alloc GPU writev (+ taps), hybrid busy-spin RX + coalesced framing, and Split `lm_head` merge.
+
+priv fn send_gpu_nb_or_fallback(
+    fd: std.os.BorrowedFd, hdr: FrameHeader, items: [BatchItem], shape: [u32],
+    raw_ptr: u64, raw_len: u64, meta: [WireMeta], taps_dim: u32, taps_ptr: u64, taps_len: u64, fd_nb: bool,
+) needs { std.os.Libc, WireSys } fails { WireError } {
+    match try_send_raw_bf16_gpu_nonblock(fd, hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, fd_nb)? {
+        .SentAll => {},
+        .WouldBlock => send_raw_bf16_with_taps_gpu(fd, hdr, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?,
+        .Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
+            send_gpu_raw_tail_all(fd, hdr_tail.view_of(), raw_ptr + body_off, body_rem, suf_tail.view_of(), mid_tail.view_of(),
+                if taps_rem > 0u64 { taps_ptr + taps_off } else { 0u64 }, taps_rem)?
+        },
+    }
+}
+
+priv fn getsockopt_i32(fd: std.os.BorrowedFd, level: i32, name: i32) -> Option<i32> needs { std.os.Libc } {
+    let (val, slen) = (std.os.SockValue { bytes: [0u8; 128] }, std.os.SockLen { len: 4u32 })
+    if (try std.os.Libc.getsockopt(fd.raw_fd(), level, name, mut val, mut slen)).is_ok() { .Some(val.load_u32_le(0u64).to_i32()) } else { .None }
+}
+
+priv fn make_pattern(len: u64, mul: u64, add: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len); for i in 0u64..len { v.push(((i * mul + add) & 0xFFu64).to_u8()) }; move v
+}
+
+priv fn open_loopback(buf_kb: u32) -> (std.os.Fd, u16, std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { WireError } {
+    let (l, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?; errdefer close_fd_quiet(move l)
+    let c = connect_tcp("127.0.0.1", port, buf_kb, "vo", 5000u64)?; errdefer close_fd_quiet(move c)
+    let s = accept_tcp(l, buf_kb, "vo")?
+    (move l, port, move c, move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stack_frame_pack(
+    hdr: FrameHeader, items: [BatchItem], shape: [u32], raw_len: u64, meta: [WireMeta], mut hdst: [u8], mut sdst: [u8],
+) -> Option<(u64, u64, u64)> fails { WireError } {
+    let empty_mid: [u8; 0] = []
+    pack_raw_bf16_with_taps_stack(hdr, items, shape, raw_len, 0u32, 0u64, meta, mut hdst, mut empty_mid, mut sdst)?
+}
 
 test "bf16 rne and fp16 conversion edge cases" {
     assert f32_to_bf16_rne(1.0f32) == 0x3F80u16 && bf16_to_f32(0x3F80u16) == 1.0f32
@@ -9,14 +47,12 @@ test "bf16 rne and fp16 conversion edge cases" {
     assert f32_to_bf16_rne(std.f32.from_bits(0x3F80_8000u32)) == 0x3F80u16
     assert f32_to_bf16_rne(std.f32.from_bits(0x3F81_8000u32)) == 0x3F82u16
     assert f32_to_bf16_rne(std.f32.from_bits(0x3F80_8001u32)) == 0x3F81u16
-    assert f32_to_fp16_bits(1.0f32) == 0x3C00u16 && fp16_bits_to_f32(0x3C00u16) == 1.0f32
-    assert f32_to_fp16_bits(0.5f32) == 0x3800u16 && fp16_bits_to_f32(0x3800u16) == 0.5f32
+    assert bf16_to_f32(f32_to_bf16_rne(std.f32.from_bits(0x7FC0_0001u32))).is_nan()
+    assert fp16_bits_to_f32(0x3C00u16) == 1.0f32 && fp16_bits_to_f32(0x3800u16) == 0.5f32
 }
 
 test "binary frame header, raw BF16, unified MSG_STEP_BATCH (B=1 & B=2), and token payload roundtrips" {
-    let aux = encode_commit_aux(3u32, 2u32)
-    assert decode_commit_aux(aux) == (3u32, 2u32)
-
+    let aux = encode_commit_aux(3u32, 2u32); assert decode_commit_aux(aux) == (3u32, 2u32)
     let flags = FLAG_VERIFY | FLAG_SAVE_PREFIX
     let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags, req_id: 0x0102_0304u32, step_id: 42u32, aux, payload_len: 1024u32 }
     let raw = pack_header(hdr)
@@ -31,10 +67,7 @@ test "binary frame header, raw BF16, unified MSG_STEP_BATCH (B=1 & B=2), and tok
     match dec.tensors[0u64].data { .Bf16 { values } => assert values == h, _ => assert false }
     assert dec.meta.len() == 2u64 && dec.meta[0u64].key == "r1_ms" && dec.meta[1u64].value == 0.5
 
-    let items: [BatchItem; 2] = [
-        BatchItem { req_id: 101u32, step_id: 7u32, aux: encode_commit_aux(2u32, 2u32) },
-        BatchItem { req_id: 202u32, step_id: 7u32, aux: encode_commit_aux(2u32, 1u32) },
-    ]
+    let items: [BatchItem; 2] = [BatchItem { req_id: 101u32, step_id: 7u32, aux: encode_commit_aux(2u32, 2u32) }, BatchItem { req_id: 202u32, step_id: 7u32, aux: encode_commit_aux(2u32, 1u32) }]
     let b_dec = unpack_payload(MSG_STEP_BATCH, pack_batch_payload(items, h, [2u32, 1u32, 128u32], meta)?)?
     assert b_dec.batch_items == [items[0u64], items[1u64]] && b_dec.tensors[0u64].wire_dtype == DTYPE_BF16
 
@@ -46,251 +79,163 @@ test "binary frame header, raw BF16, unified MSG_STEP_BATCH (B=1 & B=2), and tok
 }
 
 test "FLAG_TREE_VERIFY commit path aux + NaN-safe tree lane WireMeta + ragged token/BF16 roundtrip" {
-    // 1) Commit path aux: legacy linear, forced path-mode full-accept, and alt-branch non-contiguous paths
     let lin_aux = encode_commit_path_aux(4u32, [0u32, 1u32, 2u32])
-    assert (lin_aux & 0x8000_0000u32) == 0u32
-    let (is_p0, pv0, wn0) = decode_commit_path_aux(lin_aux)
-    assert !is_p0 && pv0 == 4u32 && wn0 == [0u32, 1u32, 2u32]
-
+    assert (lin_aux & 0x8000_0000u32) == 0u32 && decode_commit_path_aux(lin_aux) == (false, 4u32, [0u32, 1u32, 2u32])
     let full_tree_aux = encode_commit_path_aux(4u32, [0u32, 1u32, 2u32, 3u32], true)
-    assert (full_tree_aux & 0x8000_0000u32) != 0u32
-    let (is_p1, pv1, wn1) = decode_commit_path_aux(full_tree_aux)
-    assert is_p1 && pv1 == 4u32 && wn1 == [0u32, 1u32, 2u32, 3u32]
-
+    assert (full_tree_aux & 0x8000_0000u32) != 0u32 && decode_commit_path_aux(full_tree_aux) == (true, 4u32, [0u32, 1u32, 2u32, 3u32])
     let alt_aux = encode_commit_path_aux(7u32, [0u32, 2u32, 5u32, 7u32])
-    assert (alt_aux & 0x8000_0000u32) != 0u32
-    let (is_p2, pv2, wn2) = decode_commit_path_aux(alt_aux)
-    assert is_p2 && pv2 == 7u32 && wn2 == [0u32, 2u32, 5u32, 7u32]
+    assert (alt_aux & 0x8000_0000u32) != 0u32 && decode_commit_path_aux(alt_aux) == (true, 7u32, [0u32, 2u32, 5u32, 7u32])
 
-    // 2) NaN-safe f64 WireMeta tree lane packing (including extreme parent_packed bit patterns)
-    let m0 = encode_tree_lane_meta(0u32, 4u32, 0x0000_020Fu32) // [root, p0=0, p1=1 -> Wait: 0x020F has p3=0, p2=2? just bit-exact roundtrip]
-    let m1 = encode_tree_lane_meta(1u32, 3u32, 0u32)
-    let m2 = encode_tree_lane_meta(2u32, 8u32, 0x7654_321Fu32)
+    let (m0, m1, m2) = (encode_tree_lane_meta(0u32, 4u32, 0x0000_020Fu32), encode_tree_lane_meta(1u32, 3u32, 0u32), encode_tree_lane_meta(2u32, 8u32, 0x7654_321Fu32))
     assert !m0.value.is_nan() && !m1.value.is_nan() && !m2.value.is_nan()
-    let .Some((dl, dp)) = decode_tree_lanes_meta([m0.clone(), WireMeta { key: "r1_gpu_ms", value: 27.1 }, m1.clone()], 2u64) else { assert false; return }
-    assert dl == [4u32, 3u32] && dp == [0x0000_020Fu32, 0u32]
-    let .Some((dl3, dp3)) = decode_tree_lanes_meta([m0.clone(), m1.clone(), m2.clone()], 3u64) else { assert false; return }
-    assert dl3 == [4u32, 3u32, 8u32] && dp3 == [0x0000_020Fu32, 0u32, 0x7654_321Fu32]
-    // Invalid tag or missing lane must fail closed
-    assert decode_tree_lanes_meta([WireMeta { key: "t0", value: 1.5 }], 1u64).is_none()
-    assert decode_tree_lanes_meta([m0.clone()], 2u64).is_none()
+    assert decode_tree_lanes_meta([m0.clone(), WireMeta { key: "r1_gpu_ms", value: 27.1 }, m1.clone()], 2u64) == .Some(([4u32, 3u32], [0x0000_020Fu32, 0u32]))
+    assert decode_tree_lanes_meta([m0.clone(), m1.clone(), m2.clone()], 3u64) == .Some(([4u32, 3u32, 8u32], [0x0000_020Fu32, 0u32, 0x7654_321Fu32]))
+    assert decode_tree_lanes_meta([WireMeta { key: "t0", value: 1.5 }], 1u64).is_none() && decode_tree_lanes_meta([m0.clone()], 2u64).is_none()
 
-    // 3) Flat ragged [1, 7] token frame + [1, 7, 64] raw BF16+taps zero-alloc stack frame roundtrip
-    let tree_items: [BatchItem; 2] = [
-        BatchItem { req_id: 11u32, step_id: 5u32, aux: alt_aux },
-        BatchItem { req_id: 22u32, step_id: 5u32, aux: full_tree_aux },
-    ]
+    let tree_items: [BatchItem; 2] = [BatchItem { req_id: 11u32, step_id: 5u32, aux: alt_aux }, BatchItem { req_id: 22u32, step_id: 5u32, aux: full_tree_aux }]
     let t_meta: [WireMeta; 2] = [m0.clone(), m1.clone()]
     let tbuf = std.bytes.Bytes.new()
     pack_tokens_batch_payload_into(tree_items, [10i32, 20i32, 30i32, 40i32, 50i32, 60i32, 70i32], 1u32, 7u32, mut tbuf, .None, t_meta)?
     let td = unpack_payload(MSG_STEP_BATCH, tbuf.view_of())?
-    assert td.batch_items == [tree_items[0u64], tree_items[1u64]] && td.tensors.len() == 1u64
-    assert td.tensors[0u64].shape == [1u32, 7u32]
-    let .Some((rl, rp)) = decode_tree_lanes_meta(td.meta.view_of(), 2u64) else { assert false; return }
-    assert rl == [4u32, 3u32] && rp == [0x0000_020Fu32, 0u32]
+    assert td.batch_items == [tree_items[0u64], tree_items[1u64]] && td.tensors.len() == 1u64 && td.tensors[0u64].shape == [1u32, 7u32]
+    assert decode_tree_lanes_meta(td.meta.view_of(), 2u64) == .Some(([4u32, 3u32], [0x0000_020Fu32, 0u32]))
 
-    let h_len: u64 = 7u64 * 64u64 * 2u64; let t_len: u64 = 7u64 * 32u64 * 2u64
+    let (h_len, t_len) = (7u64 * 64u64 * 2u64, 7u64 * 32u64 * 2u64)
     let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY | FLAG_TREE_VERIFY, req_id: 0u32, step_id: 5u32, aux: 2u32, payload_len: 0u32 }
-    let hdst: [u8; 256] = [0u8; 256]; let mdst: [u8; 64] = [0u8; 64]; let sdst: [u8; 512] = [0u8; 512]
+    let (hdst, mdst, sdst) = ([0u8; 256], [0u8; 64], [0u8; 512])
     let .Some((hl, ml, sl)) = pack_raw_bf16_with_taps_stack(hdr, tree_items, [1u32, 7u32, 64u32], h_len, 32u32, t_len, t_meta, mut hdst, mut mdst, mut sdst)? else { assert false; return }
     let pl = std.bytes.Bytes.with_capacity(hl - FRAME_HEADER_LEN + h_len + ml + t_len + sl)
     pl.push_bytes(hdst[FRAME_HEADER_LEN..hl]); pl.resize(pl.len() + h_len, 0x3Cu8)
     pl.push_bytes(mdst[0u64..ml]); pl.resize(pl.len() + t_len, 0x5Au8); pl.push_bytes(sdst[0u64..sl])
     let .Some(fv) = try_parse_raw_bf16_view(MSG_STEP_BATCH, pl.view_of()) else { assert false; return }
     assert fv.batch == 1u32 && fv.seq_len == 7u32 && fv.data_len == h_len && fv.taps_dim == 32u32 && fv.taps_len == t_len
-    let .Some((rl2, rp2)) = decode_tree_lanes_meta(fv.meta.view_of(), 2u64) else { assert false; return }
-    assert rl2 == [4u32, 3u32] && rp2 == [0x0000_020Fu32, 0u32]
-}
-
-priv fn getsockopt_i32(fd: std.os.BorrowedFd, level: i32, name: i32) -> Option<i32> needs { std.os.Libc } {
-    let val = std.os.SockValue { bytes: [0u8; 128] }; let slen = std.os.SockLen { len: 4u32 }
-    match (try std.os.Libc.getsockopt(fd.raw_fd(), level, name, mut val, mut slen)) {
-        .Ok(_) => .Some(val.load_u32_le(0u64).to_i32()), .Err(_) => .None,
-    }
-}
-
-priv fn spin_partial_writer(cfd: i32, pat: Vec<u8>) needs { std.os.Libc, std.sys.Clock } {
-    let _ = try std.os.Libc.write(cfd, pat.view_of()[0u64..17u64])
-    std.sys.Clock.sleep(std.time.Duration { ns: 30_000i64 })
-    let _ = try std.os.Libc.write(cfd, pat.view_of()[17u64..4096u64])
-    std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
-    let _ = try std.os.Libc.write(cfd, pat.view_of()[4096u64..16384u64])
+    assert decode_tree_lanes_meta(fv.meta.view_of(), 2u64) == .Some(([4u32, 3u32], [0x0000_020Fu32, 0u32]))
 }
 
 test "TCP_SENDMOREACKS + hybrid busy-spin RX partial reads, EAGAIN fallback, and EOF" {
     provide { std.os.Libc, WireSys, std.sys.Host, std.sys.Threads.Live } {
-        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?
-        defer close_fd_quiet(move listener)
-        let client = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?; defer close_fd_quiet(move client)
-        let server = accept_tcp(listener, 256u32, "vo")?; defer close_fd_quiet(move server)
-
+        let (listener, port, client, server) = open_loopback(256u32)?
+        defer { close_fd_quiet(move server); close_fd_quiet(move client); close_fd_quiet(move listener) }
         assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY) is .Some(v) && v != 0i32
         assert getsockopt_i32(server.borrow(), std.os.IPPROTO_TCP, TCP_NOPUSH) == .Some(0i32)
-        if std.os.target() is .MacOs {
-            assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, TCP_SENDMOREACKS) is .Some(v) && v != 0i32
-        }
+        if std.os.target() is .MacOs { assert getsockopt_i32(client.borrow(), std.os.IPPROTO_TCP, TCP_SENDMOREACKS) is .Some(v) && v != 0i32 }
 
         let idle_buf: [u8; 18] = [0u8; 18]
-        assert recv_some_spin(server.borrow(), mut idle_buf, 0u64)? == 0u64
-        assert recv_some_spin(server.borrow(), mut idle_buf, 100u64)? == 0u64
+        assert recv_some_spin(server.borrow(), mut idle_buf, 0u64)? == 0u64 && recv_some_spin(server.borrow(), mut idle_buf, 100u64)? == 0u64
 
-        let pattern = Vec.with_capacity<u8>(16384u64)
-        for i in 0u64..16384u64 { pattern.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8()) }
-        let cfd = client.borrow().raw_fd()
-        let .Ok(th) = std.sys.Thread.spawn((cfd, pattern.clone()), std.sys.Thread.Options {}, { move arg =>
-            let (fd, pat) = move arg; spin_partial_writer(fd, pat)
+        let pattern = make_pattern(16384u64, 31u64, 7u64)
+        let .Ok(th) = std.sys.Thread.spawn((client.borrow().raw_fd(), pattern.clone()), std.sys.Thread.Options {}, { move arg =>
+            let (fd, pat) = move arg
+            let _ = try std.os.Libc.write(fd, pat.view_of()[0u64..17u64]); std.sys.Clock.sleep(std.time.Duration { ns: 30_000i64 })
+            let _ = try std.os.Libc.write(fd, pat.view_of()[17u64..4096u64]); std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+            let _ = try std.os.Libc.write(fd, pat.view_of()[4096u64..16384u64])
         }) else { assert false; return }
         let got = Vec.filled<u8>(16384u64, 0u8)
         let res = try recv_exact(server.borrow(), mut got, 100u64)
-        std.sys.Thread.join(move th)
-        let _ = res?; assert got == pattern
+        std.sys.Thread.join(move th); let _ = res?; assert got == pattern
 
         let c_eof = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?; errdefer close_fd_quiet(move c_eof)
         let s_eof = accept_tcp(listener, 256u32, "vo")?; defer close_fd_quiet(move s_eof)
-        let _ = try std.os.Libc.write(c_eof.borrow().raw_fd(), b"abc")
-        close_fd_quiet(move c_eof)
+        let _ = try std.os.Libc.write(c_eof.borrow().raw_fd(), b"abc"); close_fd_quiet(move c_eof)
         let eof_buf: [u8; 16] = [0u8; 16]
         assert (try recv_exact(s_eof.borrow(), mut eof_buf, 100u64)) is .Err(.PeerClosed)
         assert (try recv_some_spin(s_eof.borrow(), mut eof_buf, 0u64)) is .Err(.PeerClosed)
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_stack_frame_pack(
-    hdr: FrameHeader, items: [BatchItem], shape: [u32], raw_len: u64, meta: [WireMeta],
-    mut hdst: [u8], mut sdst: [u8],
-) -> Option<(u64, u64, u64)> fails { WireError } {
-    let empty_mid: [u8; 0] = []
-    pack_raw_bf16_with_taps_stack(hdr, items, shape, raw_len, 0u32, 0u64, meta, mut hdst, mut empty_mid, mut sdst)?
+priv fn recv_expect_bf16(
+    fd: std.os.BorrowedFd, mut rx_buf: std.bytes.Bytes, mut carry: std.bytes.Bytes, mut carry_len: u64,
+    spin: u64, to_ms: i32, mut active: bool, head_spin: u64,
+) -> (FrameHeader, u64, RawBf16View) needs { std.os.Libc, WireSys } fails { WireError } {
+    let .Some((h, off)) = recv_raw_frame_coalesced(fd, mut rx_buf, mut carry, mut carry_len, spin, to_ms, mut active, head_spin)? else { assert false; fail .PeerClosed }
+    let .Some(fv) = try_parse_raw_bf16_view(h.msg_type, rx_buf.view_of()[off..(off + h.payload_len.to_u64())]) else { assert false; fail .InvalidShape { reason: "expected raw bf16" } }
+    (h, off, move fv)
 }
 
 test "zero-alloc stack raw BF16 GPU writev + DFlash taps + nonblock sendmsg + coalesced RX + subnet classifiers" {
     provide { std.os.Libc, WireSys } {
-        let items: [BatchItem; 2] = [
-            BatchItem { req_id: 101u32, step_id: 9u32, aux: encode_commit_aux(4u32, 3u32) },
-            BatchItem { req_id: 202u32, step_id: 9u32, aux: encode_commit_aux(4u32, 2u32) },
-        ]
+        let items: [BatchItem; 2] = [BatchItem { req_id: 101u32, step_id: 9u32, aux: encode_commit_aux(4u32, 3u32) }, BatchItem { req_id: 202u32, step_id: 9u32, aux: encode_commit_aux(4u32, 2u32) }]
         let meta: [WireMeta; 2] = [WireMeta { key: "r1_gpu_ms", value: 30.5 }, WireMeta { key: "ple_ms", value: 0.9 }]
-        let shape: [u32; 3] = [2u32, 4u32, 64u32]
-        let raw_len: u64 = 2u64 * 4u64 * 64u64 * 2u64
+        let (shape, raw_len) = ([2u32, 4u32, 64u32], 2u64 * 4u64 * 64u64 * 2u64)
         let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY, req_id: 0u32, step_id: 9u32, aux: 2u32, payload_len: 0u32 }
-        let hdst: [u8; 256] = [0u8; 256]; let sdst: [u8; 512] = [0u8; 512]
+        let (hdst, sdst) = ([0u8; 256], [0u8; 512])
         assert zero_alloc_stack_frame_pack(hdr, items, shape, raw_len, meta, mut hdst, mut sdst)?.is_some()
 
-        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?; defer close_fd_quiet(move listener)
-        let cli = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?; defer close_fd_quiet(move cli)
-        let srv = accept_tcp(listener, 256u32, "vo")?; defer close_fd_quiet(move srv)
-
-        let raw_buf = Vec.filled<u8>(raw_len, 0u8)
-        for i in 0u64..raw_len { raw_buf[i] = ((i * 17u64 + 3u64) & 0xFFu64).to_u8() }
-        let taps_dim: u32 = 512u32; let taps_len: u64 = 2u64 * 4u64 * taps_dim.to_u64() * 2u64
-        let taps_buf = Vec.filled<u8>(taps_len, 0u8)
-        for i in 0u64..taps_len { taps_buf[i] = ((i * 29u64 + 7u64) & 0xFFu64).to_u8() }
-        let raw_ptr = WireSys.slice_addr(raw_buf, raw_buf, 0u64)
-        let taps_ptr = WireSys.slice_addr(taps_buf, taps_buf, 0u64)
+        let (listener, _, cli, srv) = open_loopback(256u32)?
+        defer { close_fd_quiet(move srv); close_fd_quiet(move cli); close_fd_quiet(move listener) }
+        let (taps_dim, taps_len) = (512u32, 2u64 * 4u64 * 512u64 * 2u64)
+        let (raw_buf, taps_buf) = (make_pattern(raw_len, 17u64, 3u64), make_pattern(taps_len, 29u64, 7u64))
+        let (raw_ptr, taps_ptr) = (WireSys.slice_addr(raw_buf, raw_buf, 0u64), WireSys.slice_addr(taps_buf, taps_buf, 0u64))
         defer keep_bytes(raw_buf); defer keep_bytes(taps_buf)
 
         let rx_buf = std.bytes.Bytes.with_capacity(65_536u64); rx_buf.resize(65_536u64, 0u8)
-        let carry = std.bytes.Bytes.with_capacity(65_536u64); let active = false
-        assert recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 10i32, mut active)?.is_none()
+        let carry = std.bytes.Bytes.with_capacity(65_536u64); carry.resize(65_536u64, 0u8)
+        let (carry_len, active) = (0u64, false)
+        assert recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, mut carry_len, DEFAULT_WIRED_RX_SPIN_US, 10i32, mut active)?.is_none()
 
         send_raw_bf16_with_taps_gpu(cli.borrow(), hdr, items, shape, raw_ptr, raw_len, 0u32, 0u64, 0u64, meta)?
         let ping_pl = pack_meta_only_payload([WireMeta { key: "r1_rss_mb", value: 512.0 }])
         send_frame(cli.borrow(), FrameHeader { msg_type: MSG_PING, flags: 0u8, req_id: 7u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }, ping_pl.view_of())?
-        // Back-to-back >4 KiB BF16+taps frames exercise zero-copy coalesced carry swap!
         send_raw_bf16_with_taps_gpu(cli.borrow(), hdr, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?
-        match try_send_raw_bf16_gpu_nonblock(cli.borrow(), hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len)? {
-            .SentAll => {},
-            .WouldBlock => send_raw_bf16_with_taps_gpu(cli.borrow(), hdr, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?,
-            .Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
-                send_gpu_raw_tail_all(cli.borrow(), hdr_tail.view_of(), raw_ptr + body_off, body_rem, suf_tail.view_of(), mid_tail.view_of(), if taps_rem > 0u64 { taps_ptr + taps_off } else { 0u64 }, taps_rem)?
-            },
-        }
+        send_gpu_nb_or_fallback(cli.borrow(), hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, false)?
 
-        let .Some((h1, o1)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active)? else { assert false; return }
-        let .Some(fv1) = try_parse_raw_bf16_view(h1.msg_type, rx_buf.view_of()[o1..(o1 + h1.payload_len.to_u64())]) else { assert false; return }
+        let (_, o1, fv1) = recv_expect_bf16(srv.borrow(), mut rx_buf, mut carry, mut carry_len, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active, 0u64)?
         assert fv1.data_len == raw_len && rx_buf.view_of()[(o1 + fv1.data_off)..(o1 + fv1.data_off + fv1.data_len)] == raw_buf.view_of()
 
-        let .Some((h2, o2)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active)? else { assert false; return }
+        let .Some((h2, o2)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, mut carry_len, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active)? else { assert false; return }
         assert h2.msg_type == MSG_PING && rx_buf.view_of()[o2..(o2 + h2.payload_len.to_u64())] == ping_pl.view_of()
 
         for _k in 0u64..2u64 {
-            let .Some((hk, ok)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active)? else { assert false; return }
-            let .Some(fvk) = try_parse_raw_bf16_view(hk.msg_type, rx_buf.view_of()[ok..(ok + hk.payload_len.to_u64())]) else { assert false; return }
+            let (_, ok, fvk) = recv_expect_bf16(srv.borrow(), mut rx_buf, mut carry, mut carry_len, DEFAULT_WIRED_RX_SPIN_US, 50i32, mut active, 0u64)?
             assert fvk.taps_dim == taps_dim && fvk.taps_len == taps_len
             assert rx_buf.view_of()[(ok + fvk.data_off)..(ok + fvk.data_off + fvk.data_len)] == raw_buf.view_of()
             assert rx_buf.view_of()[(ok + fvk.taps_off)..(ok + fvk.taps_off + fvk.taps_len)] == taps_buf.view_of()
         }
-
-        assert is_eth25g_host("10.10.10.13") && !is_usb4_host("10.10.10.13")
-        assert is_usb4_host("10.10.20.10") && is_usb4_host("10.10.21.12") && !is_eth25g_host("10.10.20.10")
-        assert is_eth25g_ipv4(0x0D0A_0A0Au32) && !is_usb4_ipv4(0x0D0A_0A0Au32)
-        assert is_usb4_ipv4(0x0A14_0A0Au32) && is_usb4_ipv4(0x0C15_0A0Au32) && !is_eth25g_ipv4(0x0A14_0A0Au32)
+        assert is_eth25g_host("10.10.10.13") && !is_usb4_host("10.10.10.13") && is_usb4_host("10.10.20.10") && is_usb4_host("10.10.21.12") && !is_eth25g_host("10.10.20.10")
+        assert is_eth25g_ipv4(0x0D0A_0A0Au32) && !is_usb4_ipv4(0x0D0A_0A0Au32) && is_usb4_ipv4(0x0A14_0A0Au32) && is_usb4_ipv4(0x0C15_0A0Au32) && !is_eth25g_ipv4(0x0A14_0A0Au32)
     }
 }
 
 test "USB4 pair header and Split lm_head k=1 & Top-16 merge (ties/NaN/pack)" {
-    let k1_ids: [i32; 3] = [0i32; 3]; let k1_sc: [f32; 3] = [0.0f32; 3]
+    let (k1_ids, k1_sc) = ([0i32; 3], [0.0f32; 3])
     merge_split_head_topk(3u64, 1u64, [42i32, 42i32, 42i32], [3.5f32, 4.0f32, 1.0f32], [10i32, 10i32, 5i32], [4.0f32, 4.0f32, 0.0f32 / 0.0f32], 124160i32, mut k1_ids, mut k1_sc)
     assert k1_ids == [124170i32, 42i32, 42i32] && k1_sc[0u64] == 4.0f32
 
-    let out_ids: [i32; 4] = [0i32; 4]; let out_sc: [f32; 4] = [0.0f32; 4]
+    let (out_ids, out_sc) = ([0i32; 4], [0.0f32; 4])
     merge_split_head_topk(1u64, 4u64, [10i32, 20i32, 30i32, 40i32], [9.0f32, 7.0f32, 5.0f32, 1.0f32], [1i32, 2i32, 3i32, 4i32], [10.0f32, 7.0f32, 6.0f32, 2.0f32], 124160i32, mut out_ids, mut out_sc)
     assert out_ids == [124161i32, 10i32, 20i32, 124162i32]
 
-    let pbuf: [u8; 32] = [0u8; 32]
-    pack_split_head_picks(out_ids, out_sc, mut pbuf)?
-    let uids: [i32; 4] = [0i32; 4]; let usc: [f32; 4] = [0.0f32; 4]
-    unpack_split_head_picks(pbuf, 4u64, mut uids, mut usc)?
+    let (pbuf, uids, usc) = ([0u8; 32], [0i32; 4], [0.0f32; 4])
+    pack_split_head_picks(out_ids, out_sc, mut pbuf)?; unpack_split_head_picks(pbuf, 4u64, mut uids, mut usc)?
     assert uids == out_ids && usc == out_sc
 
-    let hdr = PairHeader { op: PAIR_OP_ALLREDUCE_BF16, flags: PAIR_FLAG_MOE, slot: 1u8, rows: 16u32, layer: 7u32, seq_tag: 99u32, payload_bytes: 65_536u64 }
-    let hbuf: [u8; 24] = [0u8; 24]
-    pack_pair_header_into(hdr, mut hbuf)?
-    assert unpack_pair_header(hbuf)? == hdr
+    let (hdr, hbuf) = (PairHeader { op: PAIR_OP_SPLIT_HEAD_GREEDY, flags: PAIR_FLAG_MSB4, slot: 1u8, rows: 16u32, layer: 7u32, seq_tag: 99u32, payload_bytes: 65_536u64 }, [0u8; 24])
+    pack_pair_header_into(hdr, mut hbuf)?; assert unpack_pair_header(hbuf)? == hdr
 }
 
 test "O_NONBLOCK 1-syscall writev5 GPU TX + coalesced adaptive-spin RX microbench, timeout & EOF fail-closed" {
     provide { std.os.Libc, WireSys, std.sys.SystemStdio, std.sys.Threads.Live } {
-        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?; defer close_fd_quiet(move listener)
-        let cli = connect_tcp("127.0.0.1", port, 4096u32, "vo", 5000u64)?; defer close_fd_quiet(move cli)
-        let srv = accept_tcp(listener, 4096u32, "vo")?; defer close_fd_quiet(move srv)
+        let (listener, port, cli, srv) = open_loopback(4096u32)?
+        defer { close_fd_quiet(move srv); close_fd_quiet(move cli); close_fd_quiet(move listener) }
         std.os.set_nonblocking(cli)?
 
-        let items: [BatchItem; 2] = [
-            BatchItem { req_id: 11u32, step_id: 1u32, aux: 0u32 },
-            BatchItem { req_id: 22u32, step_id: 1u32, aux: 0u32 },
-        ]
+        let items: [BatchItem; 2] = [BatchItem { req_id: 11u32, step_id: 1u32, aux: 0u32 }, BatchItem { req_id: 22u32, step_id: 1u32, aux: 0u32 }]
         let meta: [WireMeta; 2] = [WireMeta { key: "r1_gpu_ms", value: 7.25 }, WireMeta { key: "r1_q_ms", value: 0.05 }]
-        let shape: [u32; 3] = [2u32, 4u32, 8192u32]
-        let raw_len: u64 = 2u64 * 4u64 * 8192u64 * 2u64 // 128 KiB H
-        let taps_dim: u32 = 4096u32
-        let taps_len: u64 = 2u64 * 4u64 * taps_dim.to_u64() * 2u64 // 64 KiB taps (192 KiB total)
-        let raw_buf = Vec.filled<u8>(raw_len, 0u8); for i in 0u64..raw_len { raw_buf[i] = ((i * 13u64 + 5u64) & 0xFFu64).to_u8() }
-        let taps_buf = Vec.filled<u8>(taps_len, 0u8); for i in 0u64..taps_len { taps_buf[i] = ((i * 19u64 + 11u64) & 0xFFu64).to_u8() }
-        let raw_ptr = WireSys.slice_addr(raw_buf, raw_buf, 0u64)
-        let taps_ptr = WireSys.slice_addr(taps_buf, taps_buf, 0u64)
+        let (shape, raw_len, taps_dim, taps_len) = ([2u32, 4u32, 8192u32], 2u64 * 4u64 * 8192u64 * 2u64, 4096u32, 2u64 * 4u64 * 4096u64 * 2u64)
+        let (raw_buf, taps_buf) = (make_pattern(raw_len, 13u64, 5u64), make_pattern(taps_len, 19u64, 11u64))
+        let (raw_ptr, taps_ptr) = (WireSys.slice_addr(raw_buf, raw_buf, 0u64), WireSys.slice_addr(taps_buf, taps_buf, 0u64))
         defer keep_bytes(raw_buf); defer keep_bytes(taps_buf)
 
         let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY, req_id: 0u32, step_id: 1u32, aux: 2u32, payload_len: 0u32 }
         let rx_buf = std.bytes.Bytes.with_capacity(540_672u64); rx_buf.resize(540_672u64, 0u8)
-        let carry = std.bytes.Bytes.with_capacity(540_672u64); let active = false
+        let carry = std.bytes.Bytes.with_capacity(540_672u64); carry.resize(540_672u64, 0u8)
+        let (carry_len, active, rounds, t0) = (0u64, false, 128u64, 0u64)
 
-        // Warmup + 128-round loopback one-way writev5(O_NONBLOCK) -> coalesced adaptive-spin RX microbench.
-        let rounds = 128u64
-        let t0 = 0u64
         for it in 0u64..(rounds + 8u64) {
             if it == 8u64 { t0 = std.perf.now_ns() }
             let cur_hdr = FrameHeader { step_id: (it + 1u64).to_u32(), ..hdr }
-            match try_send_raw_bf16_gpu_nonblock(cli.borrow(), cur_hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, true)? {
-                .SentAll => {},
-                .WouldBlock => send_raw_bf16_with_taps_gpu(cli.borrow(), cur_hdr, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?,
-                .Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
-                    send_gpu_raw_tail_all(cli.borrow(), hdr_tail.view_of(), raw_ptr + body_off, body_rem, suf_tail.view_of(), mid_tail.view_of(), if taps_rem > 0u64 { taps_ptr + taps_off } else { 0u64 }, taps_rem)?
-                },
-            }
-            let .Some((rh, off)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 100i32, mut active, DEFAULT_WIRED_RX_SPIN_US)? else { assert false; return }
-            let .Some(fv) = try_parse_raw_bf16_view(rh.msg_type, rx_buf.view_of()[off..(off + rh.payload_len.to_u64())]) else { assert false; return }
+            send_gpu_nb_or_fallback(cli.borrow(), cur_hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, true)?
+            let (rh, off, fv) = recv_expect_bf16(srv.borrow(), mut rx_buf, mut carry, mut carry_len, DEFAULT_WIRED_RX_SPIN_US, 100i32, mut active, DEFAULT_WIRED_RX_SPIN_US)?
             assert rh.step_id == cur_hdr.step_id && fv.data_len == raw_len && fv.taps_len == taps_len
             if it == 0u64 || it == rounds + 7u64 {
                 assert rx_buf.view_of()[(off + fv.data_off)..(off + fv.data_off + fv.data_len)] == raw_buf.view_of()
@@ -300,21 +245,11 @@ test "O_NONBLOCK 1-syscall writev5 GPU TX + coalesced adaptive-spin RX microbenc
         let avg_us = (std.perf.now_ns() - t0).to_f64() / (1000.0f64 * rounds.to_f64())
         std.sys.Stdio.eprintln("[bench-wire] writev5_nb+coalesced_192k rounds=$rounds avg_us=$avg_us")
 
-        // Verify 2.5 GbE head_spin=0 + bounded mid-frame body_spin=250 coalesced frame reassembly.
-        let hdr_e = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY, req_id: 0u32, step_id: 999u32, aux: 2u32, payload_len: 0u32 }
-        match try_send_raw_bf16_gpu_nonblock(cli.borrow(), hdr_e, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, true)? {
-            .SentAll => {},
-            .WouldBlock => send_raw_bf16_with_taps_gpu(cli.borrow(), hdr_e, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?,
-            .Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
-                send_gpu_raw_tail_all(cli.borrow(), hdr_tail.view_of(), raw_ptr + body_off, body_rem, suf_tail.view_of(), mid_tail.view_of(), if taps_rem > 0u64 { taps_ptr + taps_off } else { 0u64 }, taps_rem)?
-            },
-        }
-        let .Some((rh_e, off_e)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, 250u64, 100i32, mut active, 0u64)? else { assert false; return }
-        let .Some(fv_e) = try_parse_raw_bf16_view(rh_e.msg_type, rx_buf.view_of()[off_e..(off_e + rh_e.payload_len.to_u64())]) else { assert false; return }
-        assert rh_e.step_id == 999u32 && fv_e.data_len == raw_len && fv_e.taps_len == taps_len
-        assert rx_buf.view_of()[(off_e + fv_e.data_off)..(off_e + fv_e.data_off + fv_e.data_len)] == raw_buf.view_of()
+        let hdr_e = FrameHeader { step_id: 999u32, ..hdr }
+        send_gpu_nb_or_fallback(cli.borrow(), hdr_e, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, true)?
+        let (rh_e, off_e, fv_e) = recv_expect_bf16(srv.borrow(), mut rx_buf, mut carry, mut carry_len, 250u64, 100i32, mut active, 0u64)?
+        assert rh_e.step_id == 999u32 && fv_e.data_len == raw_len && fv_e.taps_len == taps_len && rx_buf.view_of()[(off_e + fv_e.data_off)..(off_e + fv_e.data_off + fv_e.data_len)] == raw_buf.view_of()
 
-        // Verify recv_exact_timeout fails closed on timeout (ETIMEDOUT=60) and EOF (PeerClosed).
         let tmo_buf: [u8; 16] = [0u8; 16]
         assert (try recv_exact_timeout(srv.borrow(), mut tmo_buf, 0u64, 0u64, 15u64)) is .Err(.Os { code: 60i32, .. })
         let c2 = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?; errdefer close_fd_quiet(move c2)

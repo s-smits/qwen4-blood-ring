@@ -1,200 +1,94 @@
 namespace qwen4_runtime
 
-// Value-owning bounded-slot deterministic LRU prefix snapshot table (`SnapshotTable<V>`)
-// shared by `worker`, `pair_engine`, and `coordinator` over `SequenceSharedPrefix` /
-// `CoordRamPrefixEntry`. Returns evicted/removed values so callers free GPU slabs deterministically.
+// Value-owning bounded-slot deterministic LRU prefix snapshot table (`SnapshotTable<V>`).
 
-@derive(Copy, Eq, Show)
-pub struct PrefixKey {
-    pub hash: u64,
-    pub len: u32,
-}
+@derive(Copy, Eq, Show) pub struct PrefixKey { pub hash: u64, pub len: u32 }
 
 @overflow(wrap)
 pub fn hash_prefix_tokens(tokens: [i32]) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325u64
-    for t in tokens {
-        h = (h ^ t.to_u32().to_u64()).wrapping_mul(0x0000_0100_0000_01B3u64)
-    }
-    h ^= h >> 33u64
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCDu64)
-    h ^ (h >> 33u64)
+    let h = 0xCBF2_9CE4_8422_2325u64
+    for t in tokens { h = (h ^ t.to_u32().to_u64()).wrapping_mul(0x0000_0100_0000_01B3u64) }
+    h ^= h >> 33u64; h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCDu64); h ^ (h >> 33u64)
 }
+pub fn PrefixKey.from_tokens(tokens: [i32]) -> PrefixKey { PrefixKey { hash: hash_prefix_tokens(tokens), len: tokens.len().to_u32() } }
 
-pub fn PrefixKey.from_tokens(tokens: [i32]) -> PrefixKey {
-    PrefixKey { hash: hash_prefix_tokens(tokens), len: tokens.len().to_u32() }
-}
+@derive(Copy, Eq, Show) pub struct SnapStats { pub restores: u64 = 0u64, pub saves: u64 = 0u64, pub evictions: u64 = 0u64 }
+pub struct SnapEntry<V> { pub key: PrefixKey, pub req_id: u64, pub last_used: u64, pub val: V }
+pub enum SnapPutResult<V> { Inserted { evicted: Option<(u64, V)> }, Rejected { val: V } }
+pub struct SnapshotTable<V> { pub max_slots: u64, pub entries: Vec<SnapEntry<V>>, pub clock: u64 = 0u64, pub stats: SnapStats = SnapStats {} }
 
-@derive(Copy, Eq, Show)
-pub struct SnapStats {
-    pub restores: u64 = 0u64,
-    pub saves: u64 = 0u64,
-    pub evictions: u64 = 0u64,
-}
-
-pub struct SnapEntry<V> {
-    pub key: PrefixKey,
-    pub req_id: u64,
-    pub last_used: u64,
-    pub val: V,
-}
-
-pub enum SnapPutResult<V> {
-    Inserted { evicted: Option<(u64, V)> },
-    Rejected { val: V },
-}
-
-pub struct SnapshotTable<V> {
-    pub max_slots: u64,
-    pub entries: Vec<SnapEntry<V>>,
-    pub clock: u64 = 0u64,
-    pub stats: SnapStats = SnapStats {},
-}
-
-pub fn SnapshotTable.new<V>(max_slots: u64) -> SnapshotTable<V> {
-    SnapshotTable { max_slots, entries: Vec.with_capacity<SnapEntry<V>>(max_slots) }
-}
-
+pub fn SnapshotTable.new<V>(max_slots: u64) -> SnapshotTable<V> { SnapshotTable { max_slots, entries: Vec.with_capacity<SnapEntry<V>>(max_slots) } }
 pub fn SnapshotTable.len<V>(t: SnapshotTable<V>) -> u64 { t.entries.len() }
 pub fn SnapshotTable.is_empty<V>(t: SnapshotTable<V>) -> bool { t.entries.is_empty() }
-
-pub fn SnapshotTable.contains_key<V>(t: SnapshotTable<V>, key: PrefixKey) -> bool {
-    for e in t.entries { if e.key == key { return true } }
-    false
-}
-
+pub fn SnapshotTable.contains_key<V>(t: SnapshotTable<V>, key: PrefixKey) -> bool { for e in t.entries { if e.key == key { return true } }; false }
 pub fn SnapshotTable.idx_for_req<V>(t: SnapshotTable<V>, req_id: u64) -> Option<u64> {
     if req_id == 0u64 { return .None }
-    for i in 0u64..t.entries.len() { if t.entries[i].req_id == req_id { return .Some(i) } }
-    .None
+    for i in 0u64..t.entries.len() { if t.entries[i].req_id == req_id { return .Some(i) } }; .None
 }
+pub fn SnapshotTable.contains_req<V>(t: SnapshotTable<V>, req_id: u64) -> bool { t.idx_for_req(req_id).is_some() }
 
-pub fn SnapshotTable.contains_req<V>(t: SnapshotTable<V>, req_id: u64) -> bool {
-    t.idx_for_req(req_id).is_some()
-}
-
-/// Marks entry `idx` as most-recently-used and records a restore hit.
-pub fn SnapshotTable.touch<V>(mut t: SnapshotTable<V>, idx: u64) {
-    if idx < t.entries.len() {
-        t.clock += 1u64
-        t.entries[idx].last_used = t.clock
-        t.stats.restores += 1u64
+priv fn SnapshotTable.lru_victim<V>(t: SnapshotTable<V>, exclude_req: u64) -> Option<u64> {
+    let (victim, best_age): (Option<u64>, u64) = (.None, 0u64)
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        if (exclude_req == 0u64 || e.req_id != exclude_req) && (victim.is_none() || e.last_used < best_age) { victim = .Some(i); best_age = e.last_used }
     }
+    victim
 }
 
-/// Removes entry at `idx` and increments eviction count; caller frees the returned value.
+pub fn SnapshotTable.touch<V>(mut t: SnapshotTable<V>, idx: u64) {
+    if idx < t.entries.len() { t.clock += 1u64; t.entries[idx].last_used = t.clock; t.stats.restores += 1u64 }
+}
 pub fn SnapshotTable.evict_idx<V: std.Storable>(mut t: SnapshotTable<V>, idx: u64) -> Option<(u64, V)> {
     let .Some(e) = rt_take_at(mut t.entries, idx) else { return .None }
-    t.stats.evictions += 1u64
-    .Some((e.req_id, move e.val))
+    t.stats.evictions += 1u64; .Some((e.req_id, move e.val))
 }
-
-/// Removes entry for `req_id` without counting as an eviction.
 pub fn SnapshotTable.remove_req<V: std.Storable>(mut t: SnapshotTable<V>, req_id: u64) -> Option<V> {
     let .Some(idx) = t.idx_for_req(req_id) else { return .None }
     match rt_take_at(mut t.entries, idx) { .Some(e) => .Some(move e.val), .None => .None }
 }
-
-/// Drains all entries and returns their stored values so callers can free resources deterministically.
 pub fn SnapshotTable.drain_all<V: std.Storable>(mut t: SnapshotTable<V>) -> Vec<V> {
     let old = std.mem.replace(mut t.entries, Vec.with_capacity<SnapEntry<V>>(t.max_slots))
-    let vals = Vec.with_capacity<V>(old.len())
-    for e in move old { vals.push(move e.val) }
-    move vals
+    let vals = Vec.with_capacity<V>(old.len()); for e in move old { vals.push(move e.val) }; move vals
 }
-
-/// Lowers `max_slots` to `new_max` and evicts LRU entries (skipping `exclude_req`) until
-/// `len <= max_slots`, returning every displaced `(req_id, val)` for deterministic resource release.
-pub fn SnapshotTable.shrink_to<V: std.Storable>(
-    mut t: SnapshotTable<V>, new_max: u64, exclude_req: u64 = 0u64,
-) -> Vec<(u64, V)> {
-    t.max_slots = new_max
-    let evicted: Vec<(u64, V)> = []
+pub fn SnapshotTable.shrink_to<V: std.Storable>(mut t: SnapshotTable<V>, new_max: u64, exclude_req: u64 = 0u64) -> Vec<(u64, V)> {
+    t.max_slots = new_max; let evicted: Vec<(u64, V)> = []
     while t.entries.len() > t.max_slots {
-        let (victim, best_age): (Option<u64>, u64) = (.None, 0u64)
-        for i in 0u64..t.entries.len() {
-            let e = t.entries[i]
-            if exclude_req == 0u64 || e.req_id != exclude_req {
-                if victim.is_none() || e.last_used < best_age {
-                    victim = .Some(i)
-                    best_age = e.last_used
-                }
-            }
-        }
-        let .Some(vi) = victim else { break }
+        let .Some(vi) = t.lru_victim(exclude_req) else { break }
         if t.evict_idx(vi) is .Some(pair) { evicted.push(move pair) } else { break }
     }
     move evicted
 }
 
-/// Inserts `(key, req_id, val)`, evicting the LRU entry (skipping `exclude_req`) if full.
-/// Replacing an existing `req_id` returns its previous value in `evicted` without counting an eviction.
-pub fn SnapshotTable.put<V: std.Storable>(
-    mut t: SnapshotTable<V>, key: PrefixKey, req_id: u64, move val: V, exclude_req: u64 = 0u64,
-) -> SnapPutResult<V> {
+pub fn SnapshotTable.put<V: std.Storable>(mut t: SnapshotTable<V>, key: PrefixKey, req_id: u64, move val: V, exclude_req: u64 = 0u64) -> SnapPutResult<V> {
     if t.max_slots == 0u64 { return .Rejected { val: move val } }
     if t.idx_for_req(req_id) is .Some(existing) {
-        t.clock += 1u64
-        t.stats.saves += 1u64
+        t.clock += 1u64; t.stats.saves += 1u64
         let old_val = std.mem.replace(mut t.entries[existing].val, move val)
-        t.entries[existing].key = key
-        t.entries[existing].last_used = t.clock
+        t.entries[existing].key = key; t.entries[existing].last_used = t.clock
         return .Inserted { evicted: .Some((req_id, move old_val)) }
     }
     if t.contains_key(key) { return .Rejected { val: move val } }
     let evicted: Option<(u64, V)> = if t.entries.len() >= t.max_slots {
-        let (victim, best_age): (Option<u64>, u64) = (.None, 0u64)
-        for i in 0u64..t.entries.len() {
-            let e = t.entries[i]
-            if exclude_req == 0u64 || e.req_id != exclude_req {
-                if victim.is_none() || e.last_used < best_age {
-                    victim = .Some(i)
-                    best_age = e.last_used
-                }
-            }
-        }
-        let .Some(vi) = victim else { return .Rejected { val: move val } }
+        let .Some(vi) = t.lru_victim(exclude_req) else { return .Rejected { val: move val } }
         t.evict_idx(vi)
     } else { .None }
-    t.clock += 1u64
-    t.stats.saves += 1u64
+    t.clock += 1u64; t.stats.saves += 1u64
     t.entries.push(SnapEntry { key, req_id, last_used: t.clock, val: move val })
     .Inserted { evicted: move evicted }
 }
 
 test "SnapshotTable bounded LRU put, touch, exclude_req eviction, replace, and drain_all" {
-    let t = SnapshotTable.new<u64>(2u64)
-    let k1 = PrefixKey.from_tokens([1i32, 2i32, 3i32])
-    let k2 = PrefixKey.from_tokens([4i32, 5i32, 6i32])
-    let k3 = PrefixKey.from_tokens([7i32, 8i32, 9i32])
-    assert t.put(k1, 10u64, 100u64) is .Inserted { evicted: .None }
-    assert t.put(k1, 11u64, 110u64) is .Rejected { val: 110u64 }
-    assert t.put(k2, 20u64, 200u64) is .Inserted { evicted: .None }
-    assert t.len() == 2u64
-    // Touch k1 so k2 is LRU, then exclude req 20 so k1 (req 10) must be evicted instead.
-    let .Some(i0) = t.idx_for_req(10u64) else { assert false; return }
-    t.touch(i0)
-    match t.put(k3, 30u64, 300u64, 20u64) {
-        .Inserted { evicted: .Some((ev_rid, ev_val)) } => assert ev_rid == 10u64 && ev_val == 100u64,
-        _ => assert false,
-    }
-    // Replacing an existing req_id returns its old value without bumping eviction count.
-    match t.put(k3, 30u64, 301u64) {
-        .Inserted { evicted: .Some((ev_rid, ev_val)) } => assert ev_rid == 30u64 && ev_val == 300u64,
-        _ => assert false,
-    }
-    assert t.stats.restores == 1u64 && t.stats.saves == 4u64 && t.stats.evictions == 1u64
-    assert t.remove_req(20u64) == .Some(200u64)
-    let drained = t.drain_all()
-    assert drained.len() == 1u64 && drained[0u64] == 301u64 && t.is_empty()
+    let (t, k1, k2, k3) = (SnapshotTable.new<u64>(2u64), PrefixKey.from_tokens([1i32, 2i32, 3i32]), PrefixKey.from_tokens([4i32, 5i32, 6i32]), PrefixKey.from_tokens([7i32, 8i32, 9i32]))
+    assert t.put(k1, 10u64, 100u64) is .Inserted { evicted: .None } && t.put(k1, 11u64, 110u64) is .Rejected { val: 110u64 } && t.put(k2, 20u64, 200u64) is .Inserted { evicted: .None } && t.len() == 2u64
+    let .Some(i0) = t.idx_for_req(10u64) else { assert false; return }; t.touch(i0)
+    match t.put(k3, 30u64, 300u64, 20u64) { .Inserted { evicted: .Some((10u64, 100u64)) } => {}, _ => assert false }
+    match t.put(k3, 30u64, 301u64) { .Inserted { evicted: .Some((30u64, 300u64)) } => {}, _ => assert false }
+    assert t.stats.restores == 1u64 && t.stats.saves == 4u64 && t.stats.evictions == 1u64 && t.remove_req(20u64) == .Some(200u64)
+    let drained = t.drain_all(); assert drained == [301u64] && t.is_empty()
 
-    // Multi-evict shrink_to (3 -> 1 -> 0) respecting exclude_req and returning all displaced owners.
     let ts = SnapshotTable.new<u64>(3u64)
-    assert ts.put(k1, 1u64, 10u64) is .Inserted { evicted: .None }
-    assert ts.put(k2, 2u64, 20u64) is .Inserted { evicted: .None }
-    assert ts.put(k3, 3u64, 30u64) is .Inserted { evicted: .None }
-    let ev1 = ts.shrink_to(1u64, 1u64) // exclude oldest req 1 -> evicts 2 and 3!
-    assert ev1.len() == 2u64 && ts.len() == 1u64 && ts.contains_req(1u64)
-    let ev0 = ts.shrink_to(0u64)
-    assert ev0.len() == 1u64 && ev0[0u64].0 == 1u64 && ev0[0u64].1 == 10u64 && ts.is_empty()
+    assert ts.put(k1, 1u64, 10u64) is .Inserted { evicted: .None } && ts.put(k2, 2u64, 20u64) is .Inserted { evicted: .None } && ts.put(k3, 3u64, 30u64) is .Inserted { evicted: .None }
+    let ev1 = ts.shrink_to(1u64, 1u64); assert ev1.len() == 2u64 && ts.len() == 1u64 && ts.contains_req(1u64)
+    let ev0 = ts.shrink_to(0u64); assert ev0.len() == 1u64 && ev0[0u64] == (1u64, 10u64) && ts.is_empty()
 }
