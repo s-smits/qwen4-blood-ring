@@ -17,11 +17,11 @@ pub struct StreamDelta { pub kind: DeltaKind, pub call_id: str, pub call_index: 
 pub struct ParsedToolCall { pub index: u64, pub id: str, pub name: str, pub arguments_json: str }
 
 pub struct Qwen4StreamParser {
-    priv buf: str
+    priv buf: std.bytes.Bytes
     priv tool_buf: std.bytes.Bytes
+    priv thinking_buf: std.bytes.Bytes
     priv channel: ParseChannel
     pub stopped: bool
-    pub thinking_parts: Vec<str>
     pub content_parts: Vec<str>
     pub tool_calls: Vec<ParsedToolCall>
     priv tool_schemas: Map<str, Map<str, str>>
@@ -90,18 +90,17 @@ pub fn Qwen4StreamParser.new(start_in_thinking: bool) -> Qwen4StreamParser {
 
 pub fn Qwen4StreamParser.with_tools_json(start_in_thinking: bool, tools_json: Option<str>) -> Qwen4StreamParser {
     Qwen4StreamParser {
-        buf: "",
+        buf: std.bytes.Bytes.new(),
         tool_buf: std.bytes.Bytes.new(),
+        thinking_buf: std.bytes.Bytes.new(),
         channel: if start_in_thinking { .Thinking } else { .Text },
         stopped: false,
-        thinking_parts: [],
         content_parts: [],
         tool_calls: [],
         tool_schemas: match tools_json { .Some(tj) => parse_tool_schemas(tj), .None => Map.new() },
     }
 }
 
-pub fn Qwen4StreamParser.channel(p: Qwen4StreamParser) -> ParseChannel { p.channel }
 pub fn Qwen4StreamParser.in_thinking(p: Qwen4StreamParser) -> bool { p.channel == .Thinking }
 
 priv fn join_parts(parts: [str]) -> str {
@@ -112,7 +111,10 @@ priv fn join_parts(parts: [str]) -> str {
     out.into_str_lossy()
 }
 
-pub fn Qwen4StreamParser.reasoning_text(p: Qwen4StreamParser) -> str { join_parts(p.thinking_parts.view_of()) }
+pub fn Qwen4StreamParser.reasoning_text(p: Qwen4StreamParser) -> str {
+    std.text.from_utf8_lossy(p.thinking_buf.view_of())
+}
+
 pub fn Qwen4StreamParser.content_text(p: Qwen4StreamParser) -> str { join_parts(p.content_parts.view_of()) }
 
 priv fn is_valid_json_number_str(s: str) -> bool {
@@ -144,29 +146,29 @@ priv fn is_valid_json_number_str(s: str) -> bool {
     i == n
 }
 
-priv fn push_coerced_param_json(raw: str, stype_opt: Option<str>, mut out: std.bytes.Bytes) {
+priv fn push_coerced_param_json(raw: str, stype: str, mut out: std.bytes.Bytes) {
     let s = raw.trim()
-    if stype_opt is .Some(st) {
-        if st == "string" {
+    if !stype.is_empty() {
+        if stype == "string" {
             std.json.push_str(mut out, raw)
             return
         }
-        if st == "integer" && (try std.num.parse_i64(s)).ok() is .Some(v) {
+        if stype == "integer" && (try std.num.parse_i64(s)).ok() is .Some(v) {
             out.push_i64(v)
             return
         }
-        if st == "number" && is_valid_json_number_str(s) && (try std.num.parse_f64(s)).is_ok() {
+        if stype == "number" && is_valid_json_number_str(s) && (try std.num.parse_f64(s)).is_ok() {
             out.push_str(s)
             return
         }
-        if st == "boolean" {
+        if stype == "boolean" {
             let low = s.lower()
             if low == "true" || low == "false" {
                 out.push_str(low)
                 return
             }
         }
-        if st == "object" || st == "array" {
+        if stype == "object" || stype == "array" {
             let sb: [u8] = s
             if (try format_json_slice(sb, false)).ok() is .Some(compact) {
                 out.push_str(compact)
@@ -253,16 +255,15 @@ priv fn parse_xml_tool_call(body: str, tool_schemas: Map<str, Map<str, str>>) ->
         let kv: view str = inner[key_start..gt_pos]
         let key = kv.trim()
         let vv: view str = inner[vs..ve]
-        let stype_opt: Option<str> = if tool_schemas.get_view_str(fn_name) is .Some(props) && props.get_view_str(key) is .Some(t) {
-            .Some(t.to_owned())
-        } else {
-            .None
-        }
         if !first_param { out.push_byte(',') }
         first_param = false
         std.json.push_str(mut out, key)
         out.push_byte(':')
-        push_coerced_param_json(vv.to_owned(), stype_opt, mut out)
+        if tool_schemas.get_view_str(fn_name) is .Some(props) && props.get_view_str(key) is .Some(t) {
+            push_coerced_param_json(vv.to_owned(), t.to_owned(), mut out)
+        } else {
+            push_coerced_param_json(vv.to_owned(), "", mut out)
+        }
         pos = close_pos + close_param.len()
     }
     out.push_byte('}')
@@ -306,7 +307,7 @@ priv fn parser_emit_body(mut p: Qwen4StreamParser, move text: str, mut events: V
     if text.is_empty() { return }
     match p.channel {
         .Thinking => {
-            p.thinking_parts.push(text.clone())
+            p.thinking_buf.push_str(text)
             events.push(StreamDelta { kind: .Reasoning { text: move text }, call_id: "", call_index: 0u64 })
         }
         .Tool => p.tool_buf.push_str(text)
@@ -314,6 +315,15 @@ priv fn parser_emit_body(mut p: Qwen4StreamParser, move text: str, mut events: V
             p.content_parts.push(text.clone())
             events.push(StreamDelta { kind: .Content { text: move text }, call_id: "", call_index: 0u64 })
         }
+    }
+}
+
+priv fn parser_emit_slice(mut p: Qwen4StreamParser, slice: [u8], mut events: Vec<StreamDelta>) {
+    if slice.is_empty() { return }
+    if p.channel == .Tool {
+        p.tool_buf.push_bytes(slice)
+    } else {
+        parser_emit_body(mut p, std.text.from_utf8_lossy(slice), mut events)
     }
 }
 
@@ -359,16 +369,16 @@ priv fn find_next_stream_marker(raw: [u8]) -> (u64, u64) {
 }
 
 @overflow(wrap)
-priv fn pending_marker_suffix_len(buf: str) -> u64 {
-    let raw: [u8] = buf
+priv fn pending_marker_suffix_len(raw: [u8]) -> u64 {
     let n = raw.len()
     let sz = if n < MAX_STREAM_MARKER_LEN - 1u64 { n } else { MAX_STREAM_MARKER_LEN - 1u64 }
     while sz > 0u64 {
         let start = n - sz
         if raw[start] == 60u8 {
-            let tail: view str = buf[start..n]
+            let tail = raw[start..n]
             for m in STREAM_MARKERS {
-                if m.starts_with(tail) { return sz }
+                let mb: [u8] = m
+                if sz <= mb.len() && std.bytes.eq(mb[0u64..sz], tail) { return sz }
             }
         }
         sz -= 1u64
@@ -380,26 +390,22 @@ pub fn Qwen4StreamParser.feed_into(mut p: Qwen4StreamParser, chunk: str, mut eve
     if chunk.is_empty() || p.stopped { return }
     let cb: [u8] = chunk
     if p.buf.is_empty() && simd_find_byte(cb, 0u64, 60u8) == cb.len() {
-        parser_emit_body(mut p, chunk.clone(), mut events)
+        if p.channel == .Tool {
+            p.tool_buf.push_bytes(cb)
+        } else {
+            parser_emit_body(mut p, chunk.clone(), mut events)
+        }
         return
     }
-    p.buf.push(chunk)
+    p.buf.push_bytes(cb)
 
     while !p.buf.is_empty() && !p.stopped {
-        let braw: [u8] = p.buf
-        let (best_pos, best_id) = find_next_stream_marker(braw)
+        let (best_pos, best_id) = find_next_stream_marker(p.buf.view_of())
         if best_pos != std.u64.MAX {
             if best_pos > 0u64 {
-                let pv: view str = p.buf[0u64..best_pos]
-                parser_emit_body(mut p, pv.to_owned(), mut events)
+                parser_emit_slice(mut p, p.buf.view_range(0u64, best_pos), mut events)
             }
-            let after = best_pos + STREAM_MARKERS[best_id].len()
-            p.buf = if after >= p.buf.len() {
-                ""
-            } else {
-                let rv: view str = p.buf[after..p.buf.len()]
-                rv.to_owned()
-            }
+            p.buf.consume(best_pos + STREAM_MARKERS[best_id].len())
             match best_id {
                 0u64 => p.channel = .Thinking
                 1u64 => if p.channel == .Thinking { p.channel = .Text }
@@ -418,19 +424,11 @@ pub fn Qwen4StreamParser.feed_into(mut p: Qwen4StreamParser, chunk: str, mut eve
             }
             continue
         }
-        let keep = pending_marker_suffix_len(p.buf)
+        let keep = pending_marker_suffix_len(p.buf.view_of())
         let emit_end = p.buf.len() - keep
         if emit_end > 0u64 {
-            let head = if keep == 0u64 {
-                std.mem.replace(mut p.buf, "")
-            } else {
-                let hv: view str = p.buf[0u64..emit_end]
-                let tv: view str = p.buf[emit_end..p.buf.len()]
-                let h = hv.to_owned()
-                p.buf = tv.to_owned()
-                move h
-            }
-            parser_emit_body(mut p, move head, mut events)
+            parser_emit_slice(mut p, p.buf.view_range(0u64, emit_end), mut events)
+            p.buf.consume(emit_end)
         }
         break
     }
@@ -445,7 +443,8 @@ pub fn Qwen4StreamParser.feed(mut p: Qwen4StreamParser, chunk: str) -> Vec<Strea
 pub fn Qwen4StreamParser.finish(mut p: Qwen4StreamParser) -> Vec<StreamDelta> {
     let events: Vec<StreamDelta> = []
     if !p.buf.is_empty() && !p.stopped {
-        parser_emit_body(mut p, std.mem.replace(mut p.buf, ""), mut events)
+        parser_emit_slice(mut p, p.buf.view_of(), mut events)
+        p.buf.clear()
     }
     if p.channel == .Tool {
         parser_flush_tool(mut p, mut events)

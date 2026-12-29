@@ -19,14 +19,8 @@ ensure_local_bin() {
 }
 
 if [ "${1:-}" = "config" ]; then
-  shift
-  ensure_local_bin
-  sub="${1:-compare}"
-  if [ "$sub" = "compare" ]; then
-    "$BLOOD_BIN" config compare
-  else
-    "$BLOOD_BIN" config --profile "$sub"
-  fi
+  shift; ensure_local_bin; sub="${1:-compare}"
+  if [ "$sub" = "compare" ]; then "$BLOOD_BIN" config compare; else "$BLOOD_BIN" config --profile "$sub"; fi
   exit 0
 fi
 
@@ -43,55 +37,18 @@ HTTP_PORT="${HTTP_PORT:-8127}"
 REMOTE_DIR="${REMOTE_DIR:-\$HOME/qwen4-mlx-ring}"
 ALL_HOSTS=("$R0_SSH" "$R1_SSH" "$R2_SSH" "$R3_SSH")
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
+ssh_node() { local host="$1"; shift; ssh "${SSH_OPTS[@]}" "$host" "$@"; }
 
-ssh_node() {
-  local host="$1"; shift
-  ssh "${SSH_OPTS[@]}" "$host" "$@"
-}
-
-load_profile_defaults() {
+load_profile_shell() {
   local prof="$1" cfg_path="${2:-}"
   ensure_local_bin
-  if [ -n "$cfg_path" ]; then
-    eval "$("$BLOOD_BIN" config --config "$cfg_path" --shell)"
-  else
-    eval "$("$BLOOD_BIN" config --profile "$prof" --shell)"
-  fi
+  if [ -n "$cfg_path" ]; then eval "$("$BLOOD_BIN" config --config "$cfg_path" --shell)"
+  else eval "$("$BLOOD_BIN" config --profile "$prof" --shell)"; fi
   PROFILE="$CFG_PROFILE"
-  TOPOLOGY="${TOPOLOGY:-$CFG_TOPOLOGY}"
   PARALLELISM="${PARALLELISM:-${CFG_PARALLELISM:-pp4}}"
-  WIRE_MODE="${WIRE_MODE:-$CFG_WIRE_MODE}"
-  KV_BITS="${KV_BITS:-$CFG_R0_KV_BITS}"
-  R1_KV_BITS="${R1_KV_BITS:-$CFG_R1_KV_BITS}"
-  R2_KV_BITS="${R2_KV_BITS:-$CFG_R2_KV_BITS}"
-  R3_KV_BITS="${R3_KV_BITS:-$CFG_R3_KV_BITS}"
-  DRAFT_LM_HEAD_BITS="${DRAFT_LM_HEAD_BITS:-$CFG_DRAFT_LM_HEAD_BITS}"
-  MAX_CONCURRENCY="${MAX_CONCURRENCY:-$CFG_MAX_CONCURRENCY}"
-  MAX_RING_INFLIGHT="${MAX_RING_INFLIGHT:-$CFG_MAX_RING_INFLIGHT}"
-  MAX_ACTIVE_TOKENS="${MAX_ACTIVE_TOKENS:-$CFG_MAX_ACTIVE_TOKENS}"
-  PIPELINE_SLOTS="${PIPELINE_SLOTS:-$CFG_PIPELINE_SLOTS}"
-  MICRO_BATCH_MAX="${MICRO_BATCH_MAX:-$CFG_MICRO_BATCH_MAX}"
-  ADAPTIVE_K0_AT="${ADAPTIVE_K0_AT:-$CFG_ADAPTIVE_K0_AT}"
-  BATCH_DRAFT_K="${BATCH_DRAFT_K:-$CFG_BATCH_DRAFT_K}"
-  PREFILL_CHUNK="${PREFILL_CHUNK:-$CFG_PREFILL_CHUNK}"
-  DEFAULT_DRAFT_K="${DEFAULT_DRAFT_K:-$CFG_DEFAULT_DRAFT_K}"
-  MTP_PRIME_TAIL_TOKENS="${MTP_PRIME_TAIL_TOKENS:-$CFG_MTP_PRIME_TAIL_TOKENS}"
-  FAST_VERIFY="${FAST_VERIFY:-$CFG_FAST_VERIFY}"
-  PLE_INTERLEAVED="${PLE_INTERLEAVED:-$CFG_PLE_INTERLEAVED}"
-  PLE_CACHE_ROWS="${PLE_CACHE_ROWS:-$CFG_PLE_CACHE_ROWS}"
-  QWEN4_TCP_CONNS="${QWEN4_TCP_CONNS:-$CFG_TCP_CONNS}"
-  QWEN4_TCP_QOS="${QWEN4_TCP_QOS:-$CFG_TCP_QOS}"
-  QWEN4_TCP_BUF_KB="${QWEN4_TCP_BUF_KB:-$CFG_TCP_BUF_KB}"
-  TCP_SLOWSTART="${TCP_SLOWSTART:-$CFG_TCP_SLOWSTART}"
-  QWEN4_ANE="${QWEN4_ANE:-$CFG_ANE_MODE}"
-  QWEN4_ANE_DECODE="${QWEN4_ANE_DECODE:-$CFG_ANE_DECODE_MODE}"
-  QWEN4_OS_RESERVE_MB="${QWEN4_OS_RESERVE_MB:-$CFG_OS_RESERVE_MB}"
   USB4_ENABLED="${USB4_ENABLED:-$CFG_USB4_ENABLED}"
-  DRAFTER_CFG="${CFG_DRAFTER:-}"
-  DFLASH_DIR_CFG="${CFG_DFLASH_DIR:-}"
-  DFLASH_BLOCK_SIZE_CFG="${CFG_DFLASH_BLOCK_SIZE:-}"
-  DFLASH_HEAD_CFG="${CFG_DFLASH_HEAD:-}"
-  DFLASH_TAPS_CFG="${CFG_DFLASH_TAPS:-}"
+  TCP_SLOWSTART="${TCP_SLOWSTART:-$CFG_TCP_SLOWSTART}"
+  QWEN4_OS_RESERVE_MB="${QWEN4_OS_RESERVE_MB:-$CFG_OS_RESERVE_MB}"
 }
 
 stop_host() {
@@ -100,18 +57,13 @@ stop_host() {
     mkdir -p $REMOTE_DIR/pids
     for r in rank0 rank1 rank2 rank3; do
       pf=\"$REMOTE_DIR/pids/\$r.pid\"
-      if [ -f \"\$pf\" ]; then
-        pid=\$(cat \"\$pf\")
-        if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then
-          kill -TERM \"\$pid\" 2>/dev/null || true
-          sleep 0.4
-          kill -9 \"\$pid\" 2>/dev/null || true
-        fi
-        rm -f \"\$pf\"
-        echo \"[$host] stopped \$r pid \$pid\"
+      [ -f \"\$pf\" ] || continue
+      pid=\$(cat \"\$pf\")
+      if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then
+        kill -TERM \"\$pid\" 2>/dev/null || true; sleep 0.4; kill -9 \"\$pid\" 2>/dev/null || true
       fi
-    done
-  "
+      rm -f \"\$pf\"; echo \"[$host] stopped \$r pid \$pid\"
+    done"
 }
 
 cmd="${1:-status}"
@@ -166,95 +118,75 @@ case "$cmd" in
     if [ -z "$CONFIG_PATH" ] && [ -f "$REPO_ROOT/configs/$PROFILE.json" ]; then
       CONFIG_PATH="$REPO_ROOT/configs/$PROFILE.json"
     fi
-    load_profile_defaults "$PROFILE" "$CONFIG_PATH"
+    load_profile_shell "$PROFILE" "$CONFIG_PATH"
 
-    NO_MTP=0
-    DRAFTER="${DRAFTER_CFG:-}"
-    DFLASH_DIR="${DFLASH_DIR_CFG:-}"
-    DFLASH_BLOCK_SIZE="${DFLASH_BLOCK_SIZE_CFG:-}"
-    DFLASH_HEAD="${DFLASH_HEAD_CFG:-}"
-    DFLASH_TAPS="${DFLASH_TAPS_CFG:-}"
-    [ "$DRAFTER" = "mtp" ] && DRAFTER=""
-    EXPLICIT_DEFAULT_K=0
-    EXPLICIT_BATCH_K=0
+    SHARED_OVR=""
+    COORD_OVR=""
+    WORKER_OVR=""
+    DRAFTER_OVR=""
+    HAS_TAPS_OVR=0
+    for pair in \
+      "--wire-mode:${WIRE_MODE:-}" "--tcp-qos:${QWEN4_TCP_QOS:-}" "--ple-cache-rows:${PLE_CACHE_ROWS:-}"; do
+      fl="${pair%%:*}"; val="${pair#*:}"
+      [ -n "$val" ] && SHARED_OVR="$SHARED_OVR $fl $val"
+    done
+    for pair in \
+      "--draft-lm-head-bits:${DRAFT_LM_HEAD_BITS:-}" "--max-concurrency:${MAX_CONCURRENCY:-}" \
+      "--max-ring-inflight:${MAX_RING_INFLIGHT:-}" "--max-active-tokens:${MAX_ACTIVE_TOKENS:-}" \
+      "--pipeline-slots:${PIPELINE_SLOTS:-}" "--micro-batch-max:${MICRO_BATCH_MAX:-}" \
+      "--prefill-chunk:${PREFILL_CHUNK:-}" "--adaptive-k0-at:${ADAPTIVE_K0_AT:-}" \
+      "--default-draft-k:${DEFAULT_DRAFT_K:-}" "--batch-draft-k:${BATCH_DRAFT_K:-}" \
+      "--mtp-prime-tail-tokens:${MTP_PRIME_TAIL_TOKENS:-}" "--dflash-dir:${QWEN4_DFLASH_DIR:-}"; do
+      fl="${pair%%:*}"; val="${pair#*:}"
+      [ -n "$val" ] && COORD_OVR="$COORD_OVR $fl $val"
+    done
+
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --profile|--config) shift 2 ;;
-        --wire-mode) WIRE_MODE="$2"; shift 2 ;;
+        --http-port) HTTP_PORT="$2"; shift 2 ;;
+        --usb4) USB4_ENABLED=1; COORD_OVR="$COORD_OVR --usb4"; shift ;;
+        --no-usb4) USB4_ENABLED=0; COORD_OVR="$COORD_OVR --no-usb4"; shift ;;
         --kv-bits) KV_BITS="$2"; R1_KV_BITS="$2"; shift 2 ;;
         --r2-kv-bits) R2_KV_BITS="$2"; shift 2 ;;
         --r3-kv-bits) R3_KV_BITS="$2"; shift 2 ;;
-        --draft-lm-head-bits) DRAFT_LM_HEAD_BITS="$2"; shift 2 ;;
-        --pipeline-slots) PIPELINE_SLOTS="$2"; shift 2 ;;
-        --micro-batch-max) MICRO_BATCH_MAX="$2"; shift 2 ;;
-        --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
-        --max-ring-inflight) MAX_RING_INFLIGHT="$2"; shift 2 ;;
-        --prefill-chunk) PREFILL_CHUNK="$2"; shift 2 ;;
-        --default-draft-k) DEFAULT_DRAFT_K="$2"; EXPLICIT_DEFAULT_K=1; shift 2 ;;
-        --batch-draft-k) BATCH_DRAFT_K="$2"; EXPLICIT_BATCH_K=1; shift 2 ;;
-        --mtp-prime-tail-tokens) MTP_PRIME_TAIL_TOKENS="$2"; shift 2 ;;
         --ane-decode) QWEN4_ANE_DECODE="$2"; shift 2 ;;
-        --drafter) DRAFTER="$2"; shift 2 ;;
-        --dflash-dir) DFLASH_DIR="$2"; shift 2 ;;
-        --dflash-block-size) DFLASH_BLOCK_SIZE="$2"; shift 2 ;;
-        --dflash-head) DFLASH_HEAD="$2"; shift 2 ;;
-        --dflash-taps) DFLASH_TAPS="$2"; shift 2 ;;
-        --http-port) HTTP_PORT="$2"; shift 2 ;;
-        --usb4) USB4_ENABLED=1; shift ;;
-        --no-mtp) NO_MTP=1; shift ;;
+        --dflash-taps) WORKER_OVR="$WORKER_OVR --dflash-taps $2"; HAS_TAPS_OVR=1; shift 2 ;;
+        --drafter) DRAFTER_OVR="$2"; COORD_OVR="$COORD_OVR --drafter $2"; shift 2 ;;
+        --wire-mode|--tcp-qos|--tcp-buf-kb|--ple-cache-rows|--os-reserve-mb) SHARED_OVR="$SHARED_OVR $1 $2"; shift 2 ;;
+        --draft-lm-head-bits|--pipeline-slots|--micro-batch-max|--max-concurrency|--max-ring-inflight|--max-active-tokens|--prefill-chunk|--default-draft-k|--batch-draft-k|--adaptive-k0-at|--mtp-prime-tail-tokens|--dflash-dir|--dflash-block-size|--dflash-head)
+          COORD_OVR="$COORD_OVR $1 $2"; shift 2 ;;
+        --no-mtp|--fast-verify|--no-fast-verify|--swap-r0-r1|--no-swap-r0-r1)
+          COORD_OVR="$COORD_OVR $1"; shift ;;
         *) echo "Unknown start flag: $1" >&2; exit 2 ;;
       esac
     done
 
-    EXTRA_COORD=""
-    EXTRA_WORKER=""
-    [ "$FAST_VERIFY" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --fast-verify" || EXTRA_COORD="$EXTRA_COORD --no-fast-verify"
-    [ "$NO_MTP" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --no-mtp"
-    [ "$USB4_ENABLED" -eq 1 ] && EXTRA_COORD="$EXTRA_COORD --usb4"
-    if [ -n "$DRAFTER" ]; then
-      EXTRA_COORD="$EXTRA_COORD --drafter $DRAFTER"
-      if [ "$DRAFTER" = "dflash2" ] && [ -z "$DFLASH_DIR" ]; then
-        DFLASH_DIR="${QWEN4_DFLASH_DIR:-\$HOME/.qwen4-cluster/dflash2-radixark-mixed}"
-      fi
-      [ -n "$DFLASH_DIR" ] && EXTRA_COORD="$EXTRA_COORD --dflash-dir $DFLASH_DIR"
-      [ -n "$DFLASH_BLOCK_SIZE" ] && EXTRA_COORD="$EXTRA_COORD --dflash-block-size $DFLASH_BLOCK_SIZE"
-      [ -n "$DFLASH_HEAD" ] && EXTRA_COORD="$EXTRA_COORD --dflash-head $DFLASH_HEAD"
-      if [ "$DRAFTER" = "dflash2" ] && [ -n "$DFLASH_BLOCK_SIZE" ] && [ "$DFLASH_BLOCK_SIZE" -gt 1 ]; then
-        [ "$EXPLICIT_DEFAULT_K" -eq 0 ] && DEFAULT_DRAFT_K=$((DFLASH_BLOCK_SIZE - 1))
-        [ "$EXPLICIT_BATCH_K" -eq 0 ] && BATCH_DRAFT_K=$((DFLASH_BLOCK_SIZE - 1))
-      fi
-      if [ "$DRAFTER" = "dflash2" ] && [ -z "$DFLASH_TAPS" ]; then
-        DFLASH_TAPS="20,24,28,32,36"
-      fi
+    if [ "$DRAFTER_OVR" = "dflash2" ] && [ "$HAS_TAPS_OVR" -eq 0 ] && [ -z "${CFG_DFLASH_TAPS:-}" ]; then
+      WORKER_OVR="$WORKER_OVR --dflash-taps 20,24,28,32,36"
     fi
-    [ -n "$DFLASH_TAPS" ] && EXTRA_WORKER="$EXTRA_WORKER --dflash-taps $DFLASH_TAPS"
-    EXTRA_COORD="$EXTRA_COORD --micro-batch-max $MICRO_BATCH_MAX --pipeline-slots $PIPELINE_SLOTS --adaptive-k0-at $ADAPTIVE_K0_AT --batch-draft-k $BATCH_DRAFT_K --prefill-chunk $PREFILL_CHUNK --default-draft-k $DEFAULT_DRAFT_K --mtp-prime-tail-tokens $MTP_PRIME_TAIL_TOKENS --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS"
 
-    PLE_FLAGS="--no-ple-interleaved"
-    [ "$PLE_INTERLEAVED" -eq 1 ] && PLE_FLAGS="--ple-interleaved --ple-cache-rows $PLE_CACHE_ROWS"
-
-    R0_RING="${R0_RING_IP:-$R0_IP}"
-    R1_RING="${R1_RING_IP:-$R1_IP}"
-    R2_RING="${R2_RING_IP:-$R2_IP}"
-    R3_RING="${R3_RING_IP:-$R3_IP}"
+    R0_RING="${R0_RING_IP:-$R0_IP}"; R1_RING="${R1_RING_IP:-$R1_IP}"
+    R2_RING="${R2_RING_IP:-$R2_IP}"; R3_RING="${R3_RING_IP:-$R3_IP}"
     if [ "$USB4_ENABLED" -eq 1 ]; then
-      R1_TO_R2="${R2_USB4_IP:-$R2_RING}"
-      R3_TO_R0="${R0_USB4_IP:-$R0_RING}"
+      R1_TO_R2="${R2_USB4_IP:-$R2_RING}"; R3_TO_R0="${R0_USB4_IP:-$R0_RING}"
     else
-      R1_TO_R2="$R2_RING"
-      R3_TO_R0="$R0_RING"
+      R1_TO_R2="$R2_RING"; R3_TO_R0="$R0_RING"
     fi
 
-    echo "Starting 4-node pure-Blood Qwen4-35B-A3B ring [Profile=$PROFILE, split=$CFG_SPLIT, wire=$WIRE_MODE, conns=$QWEN4_TCP_CONNS, qos=$QWEN4_TCP_QOS, usb4=$USB4_ENABLED, slots=${PIPELINE_SLOTS}xB${MICRO_BATCH_MAX}, chunk=$PREFILL_CHUNK, kv=$KV_BITS/$R1_KV_BITS/$R2_KV_BITS/$R3_KV_BITS]..."
+    echo "Starting 4-node pure-Blood Qwen4-35B-A3B ring [Profile=$PROFILE, split=$CFG_SPLIT, usb4=$USB4_ENABLED, kv=${KV_BITS:-$CFG_R0_KV_BITS}/${R1_KV_BITS:-$CFG_R1_KV_BITS}/${R2_KV_BITS:-$CFG_R2_KV_BITS}/${R3_KV_BITS:-$CFG_R3_KV_BITS}]..."
     echo "  R0=$R0_SSH ($R0_RING) -> R1=$R1_SSH ($R1_RING) -> R2=$R2_SSH ($R1_TO_R2) -> R3=$R3_SSH ($R3_RING) -> R0 ($R3_TO_R0)"
 
     STAGE_DIR="${STAGE_DIR:-\$HOME/.qwen4-cluster/weights$CFG_STAGE_SUFFIX}"
     CFG_SEL="--profile $PROFILE"
-    if [ -n "$CONFIG_PATH" ]; then
-      CFG_REL="${CONFIG_PATH#$REPO_ROOT/}"
-      CFG_SEL="--config $CFG_REL"
-    fi
-    WORKER_COMMON="bin/qwen4-blood worker $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --wire-mode $WIRE_MODE --tcp-conns $QWEN4_TCP_CONNS --tcp-qos $QWEN4_TCP_QOS$EXTRA_WORKER"
+    [ -n "$CONFIG_PATH" ] && CFG_SEL="--config ${CONFIG_PATH#$REPO_ROOT/}"
+    R0_KV_OVR="${KV_BITS:+--kv-bits $KV_BITS}"; R1_KV_OVR="${R1_KV_BITS:+--kv-bits $R1_KV_BITS}"
+    R2_KV_OVR="${R2_KV_BITS:+--kv-bits $R2_KV_BITS}"; R3_KV_OVR="${R3_KV_BITS:+--kv-bits $R3_KV_BITS}"
+    ANE_PRE_OVR="${QWEN4_ANE:+--ane $QWEN4_ANE}"; ANE_DEC_OVR="${QWEN4_ANE_DECODE:+--ane-decode $QWEN4_ANE_DECODE}"
+
+    WORKER_COMMON="bin/qwen4-blood worker $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders$SHARED_OVR$WORKER_OVR"
+    COORD_COMMON="bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT$SHARED_OVR$COORD_OVR $R0_KV_OVR $ANE_PRE_OVR"
+
     HOSTS=("$R0_SSH" "$R3_SSH" "$R2_SSH" "$R1_SSH")
     RANKS=(rank0 rank3 rank2 rank1)
     if [ "$PARALLELISM" = "tp2_pp2" ]; then
@@ -262,17 +194,17 @@ case "$cmd" in
       HOSTS=("$R3_SSH" "$R2_SSH" "$R0_SSH" "$R1_SSH")
       RANKS=(rank3 rank2 rank0 rank1)
       CMDS=(
-        "$WORKER_COMMON --rank 3 --kv-bits $R3_KV_BITS --ane off --ane-decode off"
-        "$WORKER_COMMON --rank 2 --kv-bits $R2_KV_BITS --ane off --ane-decode off"
-        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE $PLE_FLAGS$EXTRA_COORD"
-        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R0_RING --next-port 19204 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE $PLE_FLAGS"
+        "$WORKER_COMMON --rank 3 $R3_KV_OVR --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 2 $R2_KV_OVR --ane off --ane-decode off"
+        "$COORD_COMMON $ANE_DEC_OVR"
+        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R0_RING --next-port 19204 $R1_KV_OVR $ANE_PRE_OVR"
       )
     else
       CMDS=(
-        "bin/qwen4-blood coordinator $CFG_SEL --stage-dir $STAGE_DIR --shaders-dir shaders --rank1-host listen --rank1-port 19201 --r3-port 19204 --http-port $HTTP_PORT --max-concurrency $MAX_CONCURRENCY --max-ring-inflight $MAX_RING_INFLIGHT --max-active-tokens $MAX_ACTIVE_TOKENS --draft-lm-head-bits $DRAFT_LM_HEAD_BITS --kv-bits $KV_BITS --ane $QWEN4_ANE --ane-decode ${QWEN4_R0_ANE_DECODE:-off} $PLE_FLAGS$EXTRA_COORD"
-        "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 --kv-bits $R3_KV_BITS --ane off --ane-decode off"
-        "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 --kv-bits $R2_KV_BITS --ane off --ane-decode off"
-        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 --kv-bits $R1_KV_BITS --ane $QWEN4_ANE --ane-decode $QWEN4_ANE_DECODE $PLE_FLAGS"
+        "$COORD_COMMON --ane-decode ${QWEN4_R0_ANE_DECODE:-off}"
+        "$WORKER_COMMON --rank 3 --port 19203 --next-host $R3_TO_R0 --next-port 19204 $R3_KV_OVR --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 2 --port 19202 --next-host $R3_RING --next-port 19203 $R2_KV_OVR --ane off --ane-decode off"
+        "$WORKER_COMMON --rank 1 --upstream-host $R0_RING --port 19201 --next-host $R1_TO_R2 --next-port 19202 $R1_KV_OVR $ANE_PRE_OVR $ANE_DEC_OVR"
       )
     fi
 

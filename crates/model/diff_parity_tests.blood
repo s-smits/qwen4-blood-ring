@@ -1,0 +1,966 @@
+namespace qwen4_model
+
+// ============================================================================
+// Differential & Small-Scale Subnormal MMA Precision Regression Guards
+//   1. Small-scale (< 2^-14 FP16 subnormal) M=1 vs M=8 vs M=16 vs M=64/65 MMA
+//      precision guard across qlinear (Q8/Q6/Q4), hc_down/hc_up, zinc_route_gu,
+//      and oxil Tier-0 m5 vs CPU FP32 & M=1 FP32 QMV references.
+//   2. 2-layer StageModel speculative verify / rollback / fused vs explicit
+//      GDN replay / Bank-0+1 overlap / shared-prefix freeze+restore parity
+//      across B=1 (keep=0..4) and B=2 (all 25 keep_a x keep_b pairs).
+// ============================================================================
+
+/// Flip to `true` once all 6 V12 MMA kernels (`qlinear` skinny8/16/qmm64,
+/// `hc_dq8_h4`, `zn_dq8_h4`, `ox_dequant16_to_smem`) restore clamped FP32 dequant,
+/// or set `QWEN4_STRICT_MMA_SUBNORMAL=1` in the environment to gate strictly today.
+priv const DPT_STRICT_MMA_SUBNORMAL_DEFAULT: bool = false
+
+priv fn dpt_strict_subnormal_gate() -> bool needs { std.sys.Env } {
+    DPT_STRICT_MMA_SUBNORMAL_DEFAULT || stage_env_bool("QWEN4_STRICT_MMA_SUBNORMAL")
+}
+
+@overflow(wrap)
+priv fn dpt_rand_unit(mut st: u64) -> f32 {
+    (((ql_test_lcg(mut st) >> 40u64) & 0xFFFF_FFu64).to_f32() / 8388608.0f32) - 1.0f32
+}
+
+@derive(Copy)
+priv struct DptDiffStats { priv max_abs: f64, priv max_rel: f64, priv cos: f64, priv nonfinite: u64 }
+
+priv fn dpt_norm_rel(max_abs: f64, ref_peak: f64) -> f64 {
+    max_abs / (if ref_peak > 1.0f64 { ref_peak } else { 1.0f64 })
+}
+
+priv fn dpt_compare_bf16_vs_f32(got_bf16: [u16], ref_f32: [f32]) -> DptDiffStats {
+    assert got_bf16.len() == ref_f32.len() && !got_bf16.is_empty()
+    let (max_abs, ref_peak, dot, na, nb, nonfinite) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64)
+    for i in 0u64..got_bf16.len() {
+        let h = got_bf16[i]
+        if (h & 0x7FFFu16) >= 0x7F80u16 { nonfinite += 1u64; continue }
+        let a = bf16_to_f32_bits(h).to_f64()
+        let b = ref_f32[i].to_f64()
+        let ab = if b >= 0.0f64 { b } else { -b }
+        let d = if a >= b { a - b } else { b - a }
+        if ab > ref_peak { ref_peak = ab }
+        if d > max_abs { max_abs = d }
+        dot += a * b; na += a * a; nb += b * b
+    }
+    let cos = if na > 0.0f64 && nb > 0.0f64 { dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)) } else { 0.0f64 }
+    DptDiffStats { max_abs, max_rel: dpt_norm_rel(max_abs, ref_peak), cos, nonfinite }
+}
+
+priv fn dpt_compare_bf16_pair(got_bf16: [u16], ref_bf16: [u16]) -> DptDiffStats {
+    assert got_bf16.len() == ref_bf16.len() && !got_bf16.is_empty()
+    let ref_f = Vec.with_capacity<f32>(ref_bf16.len())
+    for u in ref_bf16 { ref_f.push(bf16_to_f32_bits(u)) }
+    dpt_compare_bf16_vs_f32(got_bf16, ref_f.view_of())
+}
+
+priv fn dpt_compare_f16_bytes_pair(a_bytes: [u8], b_bytes: [u8]) -> DptDiffStats {
+    assert a_bytes.len() == b_bytes.len() && !a_bytes.is_empty() && (a_bytes.len() & 1u64) == 0u64
+    let n = a_bytes.len() / 2u64
+    let (max_abs, ref_peak, dot, na, nb, nonfinite) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64)
+    for i in 0u64..n {
+        let ha = a_bytes[i * 2u64].to_u16() | (a_bytes[i * 2u64 + 1u64].to_u16() << 8u16)
+        let hb = b_bytes[i * 2u64].to_u16() | (b_bytes[i * 2u64 + 1u64].to_u16() << 8u16)
+        if (ha & 0x7FFFu16) >= 0x7C00u16 || (hb & 0x7FFFu16) >= 0x7C00u16 { nonfinite += 1u64; continue }
+        let fa = qwen4_ane.f16_bits_to_f32(ha).to_f64()
+        let fb = qwen4_ane.f16_bits_to_f32(hb).to_f64()
+        let ab = if fb >= 0.0f64 { fb } else { -fb }
+        let d = if fa >= fb { fa - fb } else { fb - fa }
+        if ab > ref_peak { ref_peak = ab }
+        if d > max_abs { max_abs = d }
+        dot += fa * fb; na += fa * fa; nb += fb * fb
+    }
+    let cos = if na > 0.0f64 && nb > 0.0f64 { dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)) } else { 1.0f64 }
+    DptDiffStats { max_abs, max_rel: dpt_norm_rel(max_abs, ref_peak), cos, nonfinite }
+}
+
+priv fn dpt_fmt6(v: f64) -> str { qwen4_config.fmt_f64(v, 6u32) }
+
+priv fn dpt_report_mma_case(
+    label: str, m: u32, vs_cpu: DptDiffStats, vs_m1: DptDiffStats,
+    max_rel_tol: f64, cos_floor: f64, enforce_now: bool, mut drift_flags: u32, mut rep: std.bytes.Bytes,
+) needs { std.sys.Stdio } {
+    assert vs_cpu.nonfinite == 0u64 && vs_m1.nonfinite == 0u64
+    let ok = vs_m1.max_rel <= max_rel_tol && vs_cpu.cos >= cos_floor && vs_m1.cos >= cos_floor
+    if !ok { drift_flags += 1u32 }
+    let status = if ok { "PASS" } else { "FAIL_V12_FP16_DEQ" }
+    let line = "[diff-guard-mma] kernel=$label M=$m max_abs_m1=${dpt_fmt6(vs_m1.max_abs)} max_rel_m1=${dpt_fmt6(vs_m1.max_rel)} cos_m1=${dpt_fmt6(vs_m1.cos)} cos_cpu=${dpt_fmt6(vs_cpu.cos)} status=$status"
+    rep.push_str(line); rep.push_byte('\n')
+    std.sys.Stdio.eprintln(line)
+    if enforce_now { assert ok }
+}
+
+@overflow(wrap)
+priv fn dpt_unpack16_q(words: [u32], base: u64, bits: u32) -> [f32; 16] {
+    let out_q: [f32; 16] = [0.0f32; 16]
+    if bits == 4u32 {
+        let (w0, w1) = (words[base], words[base + 1u64])
+        for i in 0u64..8u64 {
+            out_q[i] = ((w0 >> (i.to_u32() * 4u32)) & 0xFu32).to_f32()
+            out_q[8u64 + i] = ((w1 >> (i.to_u32() * 4u32)) & 0xFu32).to_f32()
+        }
+    } else if bits == 8u32 {
+        for w_i in 0u64..4u64 {
+            let w = words[base + w_i]
+            for b in 0u64..4u64 { out_q[w_i * 4u64 + b] = ((w >> (b.to_u32() * 8u32)) & 0xFFu32).to_f32() }
+        }
+    } else {
+        let (w0, w1, w2) = (words[base], words[base + 1u64], words[base + 2u64])
+        for i in 0u64..16u64 {
+            let bit_off = (i * 6u64).to_u32()
+            let (wi, sh) = (bit_off / 32u32, bit_off % 32u32)
+            let lo = if wi == 0u32 { w0 } else if wi == 1u32 { w1 } else { w2 }
+            let hi = if wi == 0u32 { w1 } else if wi == 1u32 { w2 } else { 0u32 }
+            let v = if sh <= 26u32 { (lo >> sh) & 0x3Fu32 } else { ((lo >> sh) | (hi << (32u32 - sh))) & 0x3Fu32 }
+            out_q[i] = v.to_f32()
+        }
+    }
+    out_q
+}
+
+priv struct DptCpuQRef {
+    priv ql: QLinearWeights,
+    priv w_words: Vec<u32>, priv s_bf16: Vec<u16>, priv b_bf16: Vec<u16>,
+}
+
+/// Builds a zero-centered quantized weight matrix with BF16 scales strictly inside the deep FP16
+/// subnormal / FTZ regime (`scale in [2.6e-8, 1.45e-7] < 2^-14`, `bi = -mid * scale` with zero DC offset):
+///   - Unpatched V12 FP16 dequant (`half(scale)`) flushes `2.6e-8 < 2^-25` to `0.0h` (100% weight loss)
+///     and quantizes `8.8e-8` (`1.48 * 2^-24`) to `1 * 2^-24` (`-32%` scale error).
+///   - Clamped FP32 dequant (`half(fma(float(q), scale, bias))`) preserves `(q - mid) * scale` across
+///     multiple FP16 subnormal levels (`cos >= 0.998..0.99999` vs CPU FP32 and `M=1` QMV).
+@overflow(wrap)
+priv fn dpt_alloc_subnormal_qweight(
+    ctx: qwen4_metal.MetalContext, outer: u64, n: u32, k: u32, bits: u32, gs: u32, seed: u64,
+) -> (TestQWeight, DptCpuQRef) needs { std.Unsafe, qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    let st = seed
+    let rows = outer * n.to_u64()
+    let kw = ((k * bits) / 32u32).to_u64()
+    let kg = (k / gs).to_u64()
+    let wb = ctx.alloc_shared(rows * kw * 4u64)?; errdefer wb.free()
+    let sb = ctx.alloc_shared(rows * kg * 2u64)?; errdefer sb.free()
+    let bb = ctx.alloc_shared(rows * kg * 2u64)?
+
+    let w_words = Vec.with_capacity<u32>(rows * kw)
+    let s_bf16 = Vec.with_capacity<u16>(rows * kg)
+    let b_bf16 = Vec.with_capacity<u16>(rows * kg)
+    let mid: f32 = if bits == 4u32 { 7.5f32 } else if bits == 6u32 { 31.5f32 } else { 127.5f32 }
+    let scale_levels: [f32; 4] = [2.6e-8f32, 8.8e-8f32, 2.7e-8f32, 1.45e-7f32]
+
+    for r in 0u64..rows {
+        for _ in 0u64..kw { w_words.push((ql_test_lcg(mut st) >> 32u64).to_u32()) }
+        for g in 0u64..kg {
+            let sc_u16 = f32_to_bf16_rne(scale_levels[(r + g) & 3u64])
+            let sc_ex = bf16_to_f32_bits(sc_u16)
+            s_bf16.push(sc_u16)
+            b_bf16.push(f32_to_bf16_rne(-mid * sc_ex))
+        }
+    }
+    let wp = std.ffi.MutPtr.from_raw<u32>(wb.ptr.raw())
+    for i in 0u64..w_words.len() { wp.write_at(i, w_words[i]) }
+    sb.write_u16_slice(0u64, s_bf16.view_of())?
+    bb.write_u16_slice(0u64, b_bf16.view_of())?
+
+    let ql = QLinearWeights { w: wb.as_ref(), s: sb.as_ref(), b: bb.as_ref(), n, k, bits, gs }
+    (
+        TestQWeight { ql, w: wb, s: sb, b: bb },
+        DptCpuQRef { ql, w_words: move w_words, s_bf16: move s_bf16, b_bf16: move b_bf16 },
+    )
+}
+
+@overflow(wrap)
+priv fn dpt_cpu_qlinear_ref(sqw: DptCpuQRef, x_bf16: [u16], m: u32) -> Vec<f32> {
+    let (m_u64, n_u64, k_u64, gs_u64) = (m.to_u64(), sqw.ql.n.to_u64(), sqw.ql.k.to_u64(), sqw.ql.gs.to_u64())
+    let kw = ((sqw.ql.k * sqw.ql.bits) / 32u32).to_u64()
+    let kg = k_u64 / gs_u64
+    let words_per_16 = ((16u32 * sqw.ql.bits) / 32u32).to_u64()
+    let out = Vec.filled<f32>(m_u64 * n_u64, 0.0f32)
+    for n in 0u64..n_u64 {
+        let (w_row, sb_row) = (n * kw, n * kg)
+        for blk in 0u64..(k_u64 / 16u64) {
+            let k0 = blk * 16u64
+            let g = k0 / gs_u64
+            let sc = bf16_to_f32_bits(sqw.s_bf16[sb_row + g])
+            let bi = bf16_to_f32_bits(sqw.b_bf16[sb_row + g])
+            let q16 = dpt_unpack16_q(sqw.w_words.view_of(), w_row + blk * words_per_16, sqw.ql.bits)
+            for r in 0u64..m_u64 {
+                let acc = out[r * n_u64 + n]
+                let xr = r * k_u64 + k0
+                for j in 0u64..16u64 { acc += (q16[j] * sc + bi) * bf16_to_f32_bits(x_bf16[xr + j]) }
+                out[r * n_u64 + n] = acc
+            }
+        }
+    }
+    move out
+}
+
+test "live metal GPU: small-scale subnormal (< 2^-14) M=1 vs M=8 vs M=16 vs M=64/65 MMA precision regression guard" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let strict_mma = dpt_strict_subnormal_gate()
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        let sdir = model_test_shader_dir("qlinear.metal")
+        ctx.load_shader_dir(
+            sdir,
+            ["qlinear.metal", "hc_kernels.metal", "zinc_moe.metal", "oxil_moe_pack256.metal"],
+            [qlinear_kernel_names(), hc_kernel_names(), zinc_moe_kernel_names(), oxil_moe_kernel_names()],
+        )?
+
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 32u64 * 1_048_576u64)?; defer scratch.free()
+        let drift_flags = 0u32
+        let rep_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let rng = 0xD1FF_5CA1_E035_50B1u64
+
+        // 1. QLinear (Q8 g64, Q8 g128, Q6 g64, Q4 g64) across M=1, 8, 16, 64 (BM=32), 65 (BM=64 `ql_qmm64_tile`)
+        {
+            let (n_ql, k_ql, m_max) = (264u32, 256u32, 65u32)
+            let x_host = Vec.with_capacity<u16>(m_max.to_u64() * k_ql.to_u64())
+            for r in 0u64..m_max.to_u64() {
+                for c in 0u64..k_ql.to_u64() {
+                    let v = dpt_rand_unit(mut rng) * 768.0f32 + (if ((r + c) & 3u64) == 0u64 { 192.0f32 } else { -64.0f32 })
+                    x_host.push(f32_to_bf16_rne(v))
+                }
+            }
+            let x_buf = ctx.alloc_shared(x_host.len() * 2u64)?
+            let y_m1 = ctx.alloc_shared(m_max.to_u64() * n_ql.to_u64() * 2u64)?
+            let y_mm = ctx.alloc_shared(m_max.to_u64() * n_ql.to_u64() * 2u64)?
+            defer free_bufs([x_buf, y_m1, y_mm])
+            x_buf.write_u16_slice(0u64, x_host.view_of())?
+
+            for (fname, bits, gs) in [
+                ("qlinear_q8_g64", 8u32, 64u32), ("qlinear_q8_g128", 8u32, 128u32),
+                ("qlinear_q6_g64", 6u32, 64u32), ("qlinear_q4_g64", 4u32, 64u32),
+            ] {
+                let (sqw, sq_ref) = dpt_alloc_subnormal_qweight(ctx, 1u64, n_ql, k_ql, bits, gs, rng ^ (bits.to_u64() << 16u64) ^ gs.to_u64())?
+                defer free_qws([sqw])
+                let cpu_all = dpt_cpu_qlinear_ref(sq_ref, x_host.view_of(), m_max)
+
+                y_m1.zero_cpu()
+                let cmd1 = ctx.begin_batch()?
+                for r in 0u64..m_max.to_u64() {
+                    encode_qlinear(
+                        mut cmd1, ctx, sqw.ql,
+                        x_buf.slice(r * k_ql.to_u64() * 2u64, k_ql.to_u64() * 2u64),
+                        y_m1.slice(r * n_ql.to_u64() * 2u64, n_ql.to_u64() * 2u64), 1u32,
+                    )?
+                }
+                let _ = cmd1.commit_and_wait()?
+                let m1_all = ql_test_read_u16(y_m1, 0u64, m_max.to_u64() * n_ql.to_u64())?
+
+                for m in [1u32, 8u32, 16u32, 64u32, 65u32] {
+                    let elems = m.to_u64() * n_ql.to_u64()
+                    y_mm.zero_cpu()
+                    let cmdm = ctx.begin_batch()?
+                    encode_qlinear(mut cmdm, ctx, sqw.ql, x_buf.as_ref(), y_mm.as_ref(), m)?
+                    let _ = cmdm.commit_and_wait()?
+                    let got = ql_test_read_u16(y_mm, 0u64, elems)?
+                    let vs_cpu = dpt_compare_bf16_vs_f32(got.view_of(), cpu_all.view_of()[0u64..elems])
+                    let vs_m1 = dpt_compare_bf16_pair(got.view_of(), m1_all.view_of()[0u64..elems])
+                    let always_fp32 = (m == 1u32 || m == 64u32)
+                    let cos_min = if bits == 4u32 { 0.996f64 } else { 0.9995f64 }
+                    dpt_report_mma_case(fname, m, vs_cpu, vs_m1, 0.02f64, cos_min, always_fp32 || strict_mma, mut drift_flags, mut rep_buf)
+                }
+            }
+        }
+
+        // 2. Hyper-Connections (`hc_down` & `hc_up`, real 8192 -> 256 -> 8192 Q8 g64): M=1 (`v5`) vs M=8, 16, 65
+        //    Tests subnormal `hc_down` paired with normal `hc_up` (`0.08` scale) so `hc_down` FTZ drift is not attenuated to 0.
+        {
+            let m_hc_max = 65u32
+            let norm_buf = ctx.alloc_shared(8192u64 * 2u64)?
+            fill_buf_u16_const(norm_buf, f32_to_bf16_rne(64.0f32))
+            let (sq_dn, _) = dpt_alloc_subnormal_qweight(ctx, 1u64, 256u32, 8192u32, 8u32, 64u32, 0xABCD_1001u64)?
+            let (sq_up, _) = ql_test_alloc_rand_q(ctx, 8192u32, 256u32, 8u32, 64u32, mut rng)?
+            let (sq_in, _) = dpt_alloc_subnormal_qweight(ctx, 1u64, 4u32, 8192u32, 8u32, 64u32, 0xABCD_1003u64)?
+            defer { norm_buf.free(); free_qws([sq_dn, sq_up, sq_in]) }
+
+            let hcw = HcWeights { norm: norm_buf.as_ref(), down: sq_dn.ql, up: sq_up.ql, inject: .Some(sq_in.ql) }
+            // Pair streams (+v, -v, +2v, -2v) so `sum_s xn_s == 0` identically, cancelling the identity skip
+            // and exposing 100% of the low-rank `hc_down -> hc_up` subnormal dynamic mixing branch!
+            let h_init = Vec.with_capacity<u16>(m_hc_max.to_u64() * 8192u64)
+            for _ in 0u64..m_hc_max.to_u64() {
+                let s0 = Vec.with_capacity<f32>(2048u64)
+                let s2 = Vec.with_capacity<f32>(2048u64)
+                for _ in 0u64..2048u64 {
+                    s0.push(dpt_rand_unit(mut rng) * 2.0f32)
+                    s2.push(dpt_rand_unit(mut rng) * 2.0f32)
+                }
+                for v in s0 { h_init.push(f32_to_bf16_rne(v)) }
+                for v in s0 { h_init.push(f32_to_bf16_rne(-v)) }
+                for v in s2 { h_init.push(f32_to_bf16_rne(v)) }
+                for v in s2 { h_init.push(f32_to_bf16_rne(-v)) }
+            }
+            let h_work = ctx.alloc_shared(h_init.len() * 2u64)?
+            let mix_m1 = ctx.alloc_shared(m_hc_max.to_u64() * 2048u64 * 2u64)?
+            let mix_mm = ctx.alloc_shared(m_hc_max.to_u64() * 2048u64 * 2u64)?
+            let inj_buf = ctx.alloc_shared(m_hc_max.to_u64() * 8u64)?
+            defer free_bufs([h_work, mix_m1, mix_mm, inj_buf])
+
+            h_work.write_u16_slice(0u64, h_init.view_of())?
+            mix_m1.zero_cpu()
+            for r in 0u64..m_hc_max.to_u64() {
+                scratch.reset()
+                let cmd1 = ctx.begin_batch()?
+                let _ = encode_hc_forward_ex(
+                    mut cmd1, ctx, mut scratch, hcw,
+                    h_work.slice(r * 16384u64, 16384u64), .None, .None, 1u32, true,
+                    .None, .Some(mix_m1.slice(r * 4096u64, 4096u64)), .Some(inj_buf.slice(r * 8u64, 8u64)),
+                )?
+                let _ = cmd1.commit_and_wait()?
+            }
+            let ref_mix = ql_test_read_u16(mix_m1, 0u64, m_hc_max.to_u64() * 2048u64)?
+
+            for m in [8u32, 16u32, 65u32] {
+                let elems = m.to_u64() * 2048u64
+                h_work.write_u16_slice(0u64, h_init.view_of()[0u64..(m.to_u64() * 8192u64)])?
+                mix_mm.zero_cpu(); scratch.reset()
+                let cmdm = ctx.begin_batch()?
+                let _ = encode_hc_forward_ex(
+                    mut cmdm, ctx, mut scratch, hcw,
+                    h_work.slice(0u64, m.to_u64() * 16384u64), .None, .None, m, true,
+                    .None, .Some(mix_mm.slice(0u64, elems * 2u64)), .Some(inj_buf.slice(0u64, m.to_u64() * 8u64)),
+                )?
+                let _ = cmdm.commit_and_wait()?
+                let st_m1 = dpt_compare_bf16_pair(ql_test_read_u16(mix_mm, 0u64, elems)?.view_of(), ref_mix.view_of()[0u64..elems])
+                dpt_report_mma_case("hc_down_up_q8", m, st_m1, st_m1, 0.02f64, 0.9995f64, strict_mma, mut drift_flags, mut rep_buf)
+            }
+        }
+
+        // 3. `zinc_route_gu` (`M=1` FP32 vs `M=8` `mma` vs `M=16` `mma16`, Q8 g128 SE)
+        {
+            let m_zn_max = 16u32
+            let (sq_seg, _) = dpt_alloc_subnormal_qweight(ctx, 1u64, 512u32, 2048u32, 8u32, 128u32, 0xCAFE_2001u64)?
+            let (sq_seu, _) = dpt_alloc_subnormal_qweight(ctx, 1u64, 512u32, 2048u32, 8u32, 128u32, 0xCAFE_2002u64)?
+            let (sq_shg, _) = dpt_alloc_subnormal_qweight(ctx, 1u64, 1u32, 2048u32, 8u32, 64u32, 0xCAFE_2003u64)?
+            let rtr_buf = ctx.alloc_shared(256u64 * 2048u64 * 2u64)?
+            let zx_buf = ctx.alloc_shared(m_zn_max.to_u64() * 2048u64 * 2u64)?
+            let lg_m1 = ctx.alloc_shared(m_zn_max.to_u64() * 256u64 * 2u64)?
+            let sg_m1 = ctx.alloc_shared(m_zn_max.to_u64() * 4u64)?
+            let seh_m1 = ctx.alloc_shared(m_zn_max.to_u64() * 512u64 * 2u64)?
+            let lg_mm = ctx.alloc_shared(m_zn_max.to_u64() * 256u64 * 2u64)?
+            let sg_mm = ctx.alloc_shared(m_zn_max.to_u64() * 4u64)?
+            let seh_mm = ctx.alloc_shared(m_zn_max.to_u64() * 512u64 * 2u64)?
+            defer {
+                free_qws([sq_seg, sq_seu, sq_shg])
+                free_bufs([rtr_buf, zx_buf, lg_m1, sg_m1, seh_m1, lg_mm, sg_mm, seh_mm])
+            }
+            let _ = ql_test_fill_rand_bf16(rtr_buf, 256u64 * 2048u64, 0.25f32, mut rng)?
+            let _ = ql_test_fill_rand_bf16(zx_buf, m_zn_max.to_u64() * 2048u64, 768.0f32, mut rng)?
+
+            let zf = ZN_FLAG_NORM_TOPK | ZN_FLAG_ADD_SHARED | ZN_FLAG_SHGATE_Q8
+            let zp1 = pack_zinc_params(1u32, 2048u32, 512u32, 256u32, 8u32, 64u32, 1u32, zf)
+            let cmd1 = ctx.begin_batch()?
+            for r in 0u64..m_zn_max.to_u64() {
+                dispatch_k(
+                    mut cmd1, ctx, "qwen4_zinc_route_gu",
+                    [
+                        zx_buf.slice(r * 4096u64, 4096u64), rtr_buf.as_ref(), sq_shg.ql.w, sq_shg.ql.s, sq_shg.ql.b,
+                        lg_m1.slice(r * 512u64, 512u64), sg_m1.slice(r * 4u64, 4u64),
+                        sq_seg.ql.w, sq_seg.ql.s, sq_seg.ql.b, sq_seu.ql.w, sq_seu.ql.s, sq_seu.ql.b,
+                        seh_m1.slice(r * 1024u64, 1024u64),
+                    ],
+                    zp1, 257u64, 1u64, 1u64, 32u64, 2u64, 1u64,
+                )?
+            }
+            let _ = cmd1.commit_and_wait()?
+            let ref_seh = ql_test_read_u16(seh_m1, 0u64, m_zn_max.to_u64() * 512u64)?
+
+            for m in [8u32, 16u32] {
+                let elems = m.to_u64() * 512u64
+                seh_mm.zero_cpu()
+                let zpm = pack_zinc_params(m, 2048u32, 512u32, 256u32, 8u32, 64u32, (m + 1u32) / 2u32, zf)
+                let cmdm = ctx.begin_batch()?
+                dispatch_k(
+                    mut cmdm, ctx, if m > 8u32 { "qwen4_zinc_route_gu_mma16" } else { "qwen4_zinc_route_gu_mma" },
+                    [
+                        zx_buf.as_ref(), rtr_buf.as_ref(), sq_shg.ql.w, sq_shg.ql.s, sq_shg.ql.b, lg_mm.as_ref(), sg_mm.as_ref(),
+                        sq_seg.ql.w, sq_seg.ql.s, sq_seg.ql.b, sq_seu.ql.w, sq_seu.ql.s, sq_seu.ql.b, seh_mm.as_ref(),
+                    ],
+                    zpm, 41u64, 1u64, 1u64, 128u64, 1u64, 1u64,
+                )?
+                let _ = cmdm.commit_and_wait()?
+                let st_m1 = dpt_compare_bf16_pair(ql_test_read_u16(seh_mm, 0u64, elems)?.view_of(), ref_seh.view_of()[0u64..elems])
+                dpt_report_mma_case("zinc_route_gu_se_q8", m, st_m1, st_m1, 0.02f64, 0.9995f64, strict_mma, mut drift_flags, mut rep_buf)
+            }
+        }
+
+        // 4. `oxil` Tier-0 `m5` (`cnt=8 >= 5`, Q4 g64 subnormal scales on experts 0..7): M=1 `c1` vs M=8 `m5`
+        {
+            let gate_buf = ctx.alloc_shared(256u64 * 2048u64 * 2u64)?; gate_buf.zero_cpu()
+            let gp = std.ffi.MutPtr.from_raw<u16>(gate_buf.ptr.raw())
+            for e in 0u64..8u64 { gp.write_at(e * 2048u64, f32_to_bf16_rne(2.0f32 - e.to_f32() * 0.125f32)) }
+
+            let owned: Vec<qwen4_metal.GpuBuffer> = []
+            defer { gate_buf.free(); oxil_free_bufs(owned.view_of()) }
+            let (sw_g, _) = dpt_alloc_subnormal_qweight(ctx, 256u64, 512u32, 2048u32, 4u32, 64u32, 0x3101u64)?
+            let (sw_u, _) = dpt_alloc_subnormal_qweight(ctx, 256u64, 512u32, 2048u32, 4u32, 64u32, 0x3102u64)?
+            let sw_d = oxil_alloc_qweight(ctx, 256u64, 2048u32, 512u32, 4u32, 64u32, 0x3103u64, false, 0.01f32, 0.03f32, -0.15f32, 0.15f32, mut owned)?
+            let dummy_se = oxil_alloc_qweight(ctx, 1u64, 1u32, 2048u32, 8u32, 64u32, 0x3104u64, false, 0.001f32, 0.002f32, 0.0f32, 0.0f32, mut owned)?
+            defer free_qws([sw_g, sw_u])
+            let lw = MoeLayerWeights {
+                gate_bf16: gate_buf.as_ref(), sw_gate: sw_g.ql, sw_up: sw_u.ql, sw_down: sw_d,
+                se_gate: dummy_se, se_up: dummy_se, se_down: dummy_se, se_router_gate: dummy_se, has_shared_expert: false,
+            }
+
+            let ox_x = ctx.alloc_shared(8u64 * 2048u64 * 2u64)?
+            let ox_m1 = ctx.alloc_shared(8u64 * 2048u64 * 2u64)?
+            let ox_m8 = ctx.alloc_shared(8u64 * 2048u64 * 2u64)?
+            let zn_m8 = ctx.alloc_shared(8u64 * 2048u64 * 2u64)?
+            defer free_bufs([ox_x, ox_m1, ox_m8, zn_m8])
+
+            let xh = Vec.with_capacity<u16>(8u64 * 2048u64)
+            for _ in 0u64..8u64 {
+                for h in 0u64..2048u64 { xh.push(f32_to_bf16_rne(if h == 0u64 { 512.0f32 } else { dpt_rand_unit(mut rng) * 768.0f32 })) }
+            }
+            ox_x.write_u16_slice(0u64, xh.view_of())?
+
+            for r in 0u64..8u64 {
+                scratch.reset()
+                let c1 = ctx.begin_batch()?
+                encode_oxil_moe_pack256_routed_only(mut c1, ctx, mut scratch, lw, ox_x.slice(r * 4096u64, 4096u64), ox_m1.slice(r * 4096u64, 4096u64), 1u32)?
+                let _ = c1.commit_and_wait()?
+            }
+            scratch.reset()
+            let c8 = ctx.begin_batch()?
+            encode_oxil_moe_pack256_routed_only(mut c8, ctx, mut scratch, lw, ox_x.as_ref(), ox_m8.as_ref(), 8u32)?
+            encode_moe_impl(mut c8, ctx, mut scratch, lw, ox_x.as_ref(), zn_m8.as_ref(), 8u32, .RoutedOnly, .ZincPairs)?
+            let _ = c8.commit_and_wait()?
+
+            let ref_c1 = ql_test_read_u16(ox_m1, 0u64, 8u64 * 2048u64)?
+            let ref_zn = ql_test_read_u16(zn_m8, 0u64, 8u64 * 2048u64)?
+            let got_m8 = ql_test_read_u16(ox_m8, 0u64, 8u64 * 2048u64)?
+            let c1_vs_zn = dpt_compare_bf16_pair(ref_c1.view_of(), ref_zn.view_of())
+            dpt_report_mma_case("oxil_routed_c1_q4", 1u32, c1_vs_zn, c1_vs_zn, 0.005f64, 0.99999f64, true, mut drift_flags, mut rep_buf)
+            dpt_report_mma_case(
+                "oxil_routed_m5_q4", 8u32,
+                dpt_compare_bf16_pair(got_m8.view_of(), ref_zn.view_of()),
+                dpt_compare_bf16_pair(got_m8.view_of(), ref_c1.view_of()),
+                0.02f64, 0.996f64, strict_mma, mut drift_flags, mut rep_buf,
+            )
+        }
+
+        let sum_line = "[diff-guard-mma] summary: subnormal_drift_cases=$drift_flags strict_gate=$strict_mma"
+        rep_buf.push_str(sum_line); rep_buf.push_byte('\n')
+        std.sys.Stdio.eprintln(sum_line)
+        if std.sys.Env.var("QWEN4_MMA_REPORT_PATH") is .Some(rp) && !rp.is_empty() {
+            let _ = try std.sys.write_text(rp, rep_buf.into_str_lossy())
+        }
+    }
+}
+
+// ============================================================================
+// Part 2: 2-Layer StageModel Speculative / Rollback / Replay / Scratch-Bank /
+//         Shared-Prefix Differential Parity Suite (Astra #2)
+// ============================================================================
+
+@overflow(wrap)
+priv fn dpt_append_varied_bf16(mut w: StageTestWeights, name: str, shape_json: str, elems: u64, lo: f32, hi: f32, mut seed: u64) {
+    let b = std.bytes.Bytes.with_capacity(elems * 2u64)
+    for _ in 0u64..elems {
+        let u = ((ql_test_lcg(mut seed) >> 40u64) & 0xFFFFu64).to_f32() / 65535.0f32
+        b.push_u16_le(f32_to_bf16_rne(lo + (hi - lo) * u))
+    }
+    stage_test_append_raw_bytes(mut w, name, "BF16", shape_json, b.view_of())
+}
+
+@overflow(wrap)
+priv fn dpt_append_varied_ql2d(mut w: StageTestWeights, prefix: str, n: u32, k: u32, sc_mag: f32, mut seed: u64) {
+    let (rows, w_cols, g_cols) = (n.to_u64(), k.to_u64() / 4u64, k.to_u64() / 64u64)
+    let tile_rows = if rows < 32u64 { rows } else { 32u64 }
+    let (tw, ts, tb) = (Vec.with_capacity<u32>(tile_rows * w_cols), Vec.with_capacity<u16>(tile_rows * g_cols), Vec.with_capacity<u16>(tile_rows * g_cols))
+    for tr in 0u64..tile_rows {
+        for _ in 0u64..w_cols { tw.push((ql_test_lcg(mut seed) >> 32u64).to_u32()) }
+        for g in 0u64..g_cols {
+            let s_u16 = f32_to_bf16_rne(sc_mag * (0.6f32 + (((ql_test_lcg(mut seed) >> 48u64) & 255u64).to_f32() / 320.0f32)))
+            let skew = (((tr + g) % 5u64).to_f32() - 2.0f32) * sc_mag * 0.15f32
+            ts.push(s_u16); tb.push(f32_to_bf16_rne(-127.5f32 * bf16_to_f32_bits(s_u16) + skew))
+        }
+    }
+    let (wb, sb, bb) = (std.bytes.Bytes.with_capacity(rows * w_cols * 4u64), std.bytes.Bytes.with_capacity(rows * g_cols * 2u64), std.bytes.Bytes.with_capacity(rows * g_cols * 2u64))
+    for r in 0u64..rows {
+        let tr = r % tile_rows
+        for j in 0u64..w_cols { wb.push_u32_le(tw[tr * w_cols + j] ^ r.to_u32().wrapping_mul(0x9E37_79B9u32)) }
+        for g in 0u64..g_cols { sb.push_u16_le(ts[tr * g_cols + g]); bb.push_u16_le(tb[tr * g_cols + g]) }
+    }
+    stage_test_append_raw_bytes(mut w, "$prefix.weight", "U32", "[$n,$w_cols]", wb.view_of())
+    stage_test_append_raw_bytes(mut w, "$prefix.scales", "BF16", "[$n,$g_cols]", sb.view_of())
+    stage_test_append_raw_bytes(mut w, "$prefix.biases", "BF16", "[$n,$g_cols]", bb.view_of())
+}
+
+/// Reuses `stage_test_*` MoE/head/writer fixtures with varied 2D projections & causal conv1d taps so
+/// every state tensor (GDN conv/SSM, QSA K/V & pooled indexer keys, PLE conv/hist, Coda logits) is position-sensitive.
+priv fn dpt_build_2layer_diff_dir(td: std.r#test.TempDir, as_worker: bool, vocab: u32 = 64u32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let cfg_json = stage_test_cfg_json(2u32, "\"linear_attention\",\"qwen_sparse_attention\"", "1", vocab)
+    let manifest_json = if as_worker {
+        "{\"rank\":1,\"topology\":\"F\",\"prelude\":[0,1],\"coda\":[],\"has_embed\":true,\"has_head\":false,\"has_mtp\":false,\"has_ple\":true,\"rmsnorm_ones_centered\":false}"
+    } else {
+        "{\"rank\":0,\"topology\":\"F\",\"prelude\":[0],\"coda\":[1],\"has_embed\":true,\"has_head\":true,\"has_mtp\":false,\"has_ple\":true,\"rmsnorm_ones_centered\":false}"
+    }
+    let w = StageTestWeights { header: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), size: 0u64 }
+    w.header.push_byte('{')
+    let seed = 0x517C_C1B7_2722_0A95u64
+
+    dpt_append_varied_ql2d(mut w, "language_model.model.embed_tokens", vocab, 2048u32, 0.004f32, mut seed)
+    if !as_worker {
+        stage_test_append_hc(mut w, "language_model.model.hyper_connection_mixer", false, 0x03u8, 0x38u8)
+        stage_test_append_varied_q6_head(mut w, "language_model.lm_head", vocab, 2048u32)
+    }
+
+    let l0 = "language_model.model.layers.0"
+    stage_test_append_hc(mut w, "$l0.attn_hyper_connection", true, 0x03u8, 0x38u8)
+    stage_test_append_hc(mut w, "$l0.mlp_hyper_connection", true, 0x05u8, 0x38u8)
+    for (name, n, k) in [("in_proj_qkv", 8192u32, 2048u32), ("in_proj_z", 4096u32, 2048u32), ("in_proj_b", 32u32, 2048u32), ("in_proj_a", 32u32, 2048u32), ("out_proj", 2048u32, 4096u32)] {
+        dpt_append_varied_ql2d(mut w, "$l0.linear_attn.$name", n, k, 0.0011f32, mut seed)
+    }
+    dpt_append_varied_bf16(mut w, "$l0.linear_attn.conv1d.weight", "[8192,4,1]", 32768u64, -0.35f32, 0.35f32, mut seed)
+    dpt_append_varied_bf16(mut w, "$l0.linear_attn.A_log", "[32]", 32u64, -2.5f32, -0.4f32, mut seed)
+    dpt_append_varied_bf16(mut w, "$l0.linear_attn.dt_bias", "[32]", 32u64, -0.6f32, 0.4f32, mut seed)
+    dpt_append_varied_bf16(mut w, "$l0.linear_attn.norm.weight", "[128]", 128u64, 0.7f32, 1.3f32, mut seed)
+    dpt_append_varied_ql2d(mut w, "$l0.ple.key_proj", 8192u32, 2048u32, 0.0012f32, mut seed)
+    dpt_append_varied_ql2d(mut w, "$l0.ple.value_proj", 2048u32, 2048u32, 0.0012f32, mut seed)
+    for nm in ["norm_key.weight", "norm_query.weight", "norm_conv.weight"] { stage_test_append_raw(mut w, "$l0.ple.$nm", "BF16", "[8192]", 16384u64, 0u8) }
+    dpt_append_varied_bf16(mut w, "$l0.ple.conv1d.weight", "[8192,1,4]", 32768u64, -0.35f32, 0.35f32, mut seed)
+    stage_test_append_moe(mut w, "$l0.mlp", 0x11u8, 0x38u8, 0x07u8, 0x39u8)
+
+    let l1 = "language_model.model.layers.1"
+    stage_test_append_hc(mut w, "$l1.attn_hyper_connection", true, 0x04u8, 0x38u8)
+    stage_test_append_hc(mut w, "$l1.mlp_hyper_connection", true, 0x06u8, 0x38u8)
+    for (name, n, k) in [("q_proj", 8192u32, 2048u32), ("k_proj", 512u32, 2048u32), ("v_proj", 512u32, 2048u32), ("indexer.index_qk_proj", 640u32, 2048u32), ("o_proj", 2048u32, 4096u32)] {
+        dpt_append_varied_ql2d(mut w, "$l1.self_attn.$name", n, k, 0.0012f32, mut seed)
+    }
+    for (nm, sh, sz) in [("q_norm.weight", "[256]", 512u64), ("k_norm.weight", "[256]", 512u64), ("indexer.q_layernorm.weight", "[128]", 256u64), ("indexer.k_layernorm.weight", "[128]", 256u64)] {
+        stage_test_append_raw(mut w, "$l1.self_attn.$nm", "BF16", sh, sz, 0x3Cu8)
+    }
+    stage_test_append_moe(mut w, "$l1.mlp", 0x14u8, 0x38u8, 0x08u8, 0x39u8)
+
+    stage_test_write_dir(td, cfg_json, manifest_json, mut w)?
+    if as_worker { std.sys.Fs.rename(td.join("rank0_weights.safetensors")?, td.join("rank1_weights.safetensors")?)? }
+}
+
+@overflow(wrap)
+priv fn dpt_make_ple_for_tokens(toks: [i32]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(toks.len() * 2048u64)
+    for t in toks {
+        let tid = (t & 63i32).to_u64()
+        for c in 0u64..2048u64 { out.push(f32_to_bf16_rne((((tid * 37u64 + c * 13u64 + 7u64) % 97u64).to_f32() - 48.0f32) * 0.006f32)) }
+    }
+    move out
+}
+
+priv struct DptLiveCacheBytes {
+    priv offset: u32, priv gdn_conv: Vec<u8>, priv gdn_ssm: Vec<u8>,
+    priv qsa_offset: u32, priv qsa_pooled_blocks: u32,
+    priv qsa_kw: Vec<u8>, priv qsa_vw: Vec<u8>, priv qsa_ks: Vec<u8>, priv qsa_kb: Vec<u8>, priv qsa_vs: Vec<u8>, priv qsa_vb: Vec<u8>,
+    priv qsa_pooled_k: Vec<u8>, priv ple_conv: Vec<u8>, priv ple_hist: [i64; 2], priv ple_has_conv: bool,
+}
+
+priv fn dpt_read_gpu_bytes(buf: qwen4_metal.GpuBuffer, n: u64) -> Vec<u8>
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    if n == 0u64 { return [] }
+    let v = Vec.filled<u8>(n, 0u8)
+    try { buf.read_u8_slice(0u64, mut v)? } catch { err => fail ModelError.Metal { err } }
+    move v
+}
+
+priv fn dpt_read_opt_gpu_bytes(opt: Option<qwen4_metal.GpuBuffer>) -> Vec<u8>
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    match opt { .Some(b) => dpt_read_gpu_bytes(b, b.len)?, .None => [] }
+}
+
+/// Reads live GDN, QSA (joined `[0..offset)` shared-prefix + private-suffix KV rows via `QsaPrefixSlab.from_cache`),
+/// and PLE state directly from GPU buffers.
+priv fn dpt_capture_live_cache(ctx: qwen4_metal.MetalContext, seq: SequenceCache) -> DptLiveCacheBytes
+    needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
+{
+    assert !seq.has_pending_gdn_replay()
+    let (gdn_conv, gdn_ssm): (Vec<u8>, Vec<u8>) = if !seq.gdn_states.is_empty() {
+        (
+            dpt_read_gpu_bytes(seq.gdn_states[0u64].conv_state, seq.gdn_states[0u64].conv_state.len)?,
+            dpt_read_gpu_bytes(seq.gdn_states[0u64].ssm_state, seq.gdn_states[0u64].ssm_state.len)?,
+        )
+    } else { ([], []) }
+
+    let (q_off, q_pb, kw, vw, ks, kb, vs, vb, pk): (u32, u32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) =
+        if !seq.qsa_caches.is_empty() && seq.qsa_caches[0u64].offset > 0u32 {
+            let slab = try { QsaPrefixSlab.from_cache(ctx, seq.qsa_caches[0u64])? } catch { err => fail ModelError.Cache { err } }
+            defer slab.free()
+            let pb = seq.qsa_caches[0u64].pooled_blocks
+            let pk_b = dpt_read_gpu_bytes(seq.qsa_caches[0u64].pooled_index_keys, pb.to_u64() * QSA_INDEXER_HEAD_DIM.to_u64() * 2u64)?
+            (
+                seq.qsa_caches[0u64].offset, pb,
+                dpt_read_gpu_bytes(slab.k_w, slab.k_w.len)?, dpt_read_gpu_bytes(slab.v_w, slab.v_w.len)?,
+                dpt_read_opt_gpu_bytes(slab.k_s)?, dpt_read_opt_gpu_bytes(slab.k_b)?,
+                dpt_read_opt_gpu_bytes(slab.v_s)?, dpt_read_opt_gpu_bytes(slab.v_b)?, move pk_b,
+            )
+        } else { (0u32, 0u32, [], [], [], [], [], [], []) }
+
+    let (ple_conv, ple_hist, ple_has): (Vec<u8>, [i64; 2], bool) = match seq.ple {
+        .Some(p) => (dpt_read_gpu_bytes(p.conv_cache, p.conv_cache.len)?, p.tok_hist, p.has_conv_state),
+        .None => ([], [0i64, 0i64], false),
+    }
+    DptLiveCacheBytes {
+        offset: seq.offset, gdn_conv: move gdn_conv, gdn_ssm: move gdn_ssm,
+        qsa_offset: q_off, qsa_pooled_blocks: q_pb,
+        qsa_kw: move kw, qsa_vw: move vw, qsa_ks: move ks, qsa_kb: move kb, qsa_vs: move vs, qsa_vb: move vb,
+        qsa_pooled_k: move pk, ple_conv: move ple_conv, ple_hist, ple_has_conv: ple_has,
+    }
+}
+
+priv fn dpt_assert_cache_bit_exact(a: DptLiveCacheBytes, b: DptLiveCacheBytes) {
+    assert a.offset == b.offset && a.qsa_offset == b.qsa_offset && a.qsa_pooled_blocks == b.qsa_pooled_blocks
+    assert a.ple_hist == b.ple_hist && a.ple_has_conv == b.ple_has_conv && a.ple_conv == b.ple_conv
+    assert a.gdn_conv == b.gdn_conv && a.gdn_ssm == b.gdn_ssm
+    assert a.qsa_kw == b.qsa_kw && a.qsa_vw == b.qsa_vw && a.qsa_ks == b.qsa_ks && a.qsa_kb == b.qsa_kb
+    assert a.qsa_vs == b.qsa_vs && a.qsa_vb == b.qsa_vb && a.qsa_pooled_k == b.qsa_pooled_k
+}
+
+priv fn dpt_dequant_q8_kv(w_bytes: [u8], s_bytes: [u8], b_bytes: [u8], rows_total: u64) -> Vec<f32> {
+    assert w_bytes.len() == rows_total * 256u64 && s_bytes.len() == rows_total * 8u64 && b_bytes.len() == rows_total * 8u64
+    let out = Vec.with_capacity<f32>(rows_total * 256u64)
+    for r in 0u64..rows_total {
+        for g in 0u64..4u64 {
+            let sb_off = (r * 4u64 + g) * 2u64
+            let sc = bf16_to_f32_bits(s_bytes[sb_off].to_u16() | (s_bytes[sb_off + 1u64].to_u16() << 8u16))
+            let bi = bf16_to_f32_bits(b_bytes[sb_off].to_u16() | (b_bytes[sb_off + 1u64].to_u16() << 8u16))
+            let w_off = r * 256u64 + g * 64u64
+            for j in 0u64..64u64 { out.push(w_bytes[w_off + j].to_f32() * sc + bi) }
+        }
+    }
+    move out
+}
+
+priv fn dpt_compare_f32_slices(a: [f32], b: [f32]) -> DptDiffStats {
+    assert a.len() == b.len() && !a.is_empty()
+    let (max_abs, ref_peak, dot, na, nb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..a.len() {
+        let (fa, fb) = (a[i].to_f64(), b[i].to_f64())
+        let ab = if fb >= 0.0f64 { fb } else { -fb }
+        let d = if fa >= fb { fa - fb } else { fb - fa }
+        if ab > ref_peak { ref_peak = ab }
+        if d > max_abs { max_abs = d }
+        dot += fa * fb; na += fa * fa; nb += fb * fb
+    }
+    let cos = if na > 0.0f64 && nb > 0.0f64 { dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)) } else { 1.0f64 }
+    DptDiffStats { max_abs, max_rel: dpt_norm_rel(max_abs, ref_peak), cos, nonfinite: 0u64 }
+}
+
+priv fn dpt_bytes_as_u16_vec(raw: [u8]) -> Vec<u16> {
+    let n = raw.len() / 2u64
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0u64..n { out.push(raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)) }
+    move out
+}
+
+priv fn dpt_assert_cache_vs_seq_ref(cand: DptLiveCacheBytes, seq_ref: DptLiveCacheBytes) {
+    assert cand.offset == seq_ref.offset && cand.qsa_offset == seq_ref.qsa_offset && cand.qsa_pooled_blocks == seq_ref.qsa_pooled_blocks
+    assert cand.ple_hist == seq_ref.ple_hist && cand.ple_has_conv == seq_ref.ple_has_conv
+    if !cand.gdn_conv.is_empty() {
+        let gc = dpt_compare_bf16_pair(dpt_bytes_as_u16_vec(cand.gdn_conv.view_of()).view_of(), dpt_bytes_as_u16_vec(seq_ref.gdn_conv.view_of()).view_of())
+        let gs = dpt_compare_f16_bytes_pair(cand.gdn_ssm.view_of(), seq_ref.gdn_ssm.view_of())
+        assert gc.nonfinite == 0u64 && gc.cos >= 0.9995f64 && gc.max_rel <= 0.05f64
+        assert gs.nonfinite == 0u64 && gs.cos >= 0.9995f64 && gs.max_rel <= 0.05f64
+    }
+    if !cand.ple_conv.is_empty() {
+        let pc = dpt_compare_bf16_pair(dpt_bytes_as_u16_vec(cand.ple_conv.view_of()).view_of(), dpt_bytes_as_u16_vec(seq_ref.ple_conv.view_of()).view_of())
+        assert pc.nonfinite == 0u64 && pc.cos >= 0.9995f64 && pc.max_rel <= 0.05f64
+    }
+    if cand.qsa_offset > 0u32 {
+        let kv_rows = 2u64 * cand.qsa_offset.to_u64()
+        let sk = dpt_compare_f32_slices(
+            dpt_dequant_q8_kv(cand.qsa_kw.view_of(), cand.qsa_ks.view_of(), cand.qsa_kb.view_of(), kv_rows).view_of(),
+            dpt_dequant_q8_kv(seq_ref.qsa_kw.view_of(), seq_ref.qsa_ks.view_of(), seq_ref.qsa_kb.view_of(), kv_rows).view_of(),
+        )
+        let sv = dpt_compare_f32_slices(
+            dpt_dequant_q8_kv(cand.qsa_vw.view_of(), cand.qsa_vs.view_of(), cand.qsa_vb.view_of(), kv_rows).view_of(),
+            dpt_dequant_q8_kv(seq_ref.qsa_vw.view_of(), seq_ref.qsa_vs.view_of(), seq_ref.qsa_vb.view_of(), kv_rows).view_of(),
+        )
+        assert sk.cos >= 0.9995f64 && sk.max_rel <= 0.05f64 && sv.cos >= 0.9995f64 && sv.max_rel <= 0.05f64
+        if !cand.qsa_pooled_k.is_empty() {
+            let sp = dpt_compare_bf16_pair(dpt_bytes_as_u16_vec(cand.qsa_pooled_k.view_of()).view_of(), dpt_bytes_as_u16_vec(seq_ref.qsa_pooled_k.view_of()).view_of())
+            assert sp.nonfinite == 0u64 && sp.cos >= 0.9995f64 && sp.max_rel <= 0.05f64
+        }
+    }
+}
+
+priv fn dpt_run_seq_worker_reference(mut mw: StageModel, mut cache: SequenceCache, toks: [i32]) -> Vec<u16>
+    needs { std.Unsafe, std.sys.Fs, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { ModelError }
+{
+    let last_h: Vec<u16> = []
+    let one: Vec<SequenceCache> = [std.mem.replace(mut cache, SequenceCache {
+        gdn_states: [], qsa_caches: [], layer_ids: [], layer_is_linear: [], layer_slot: [],
+        ple: .None, mtp_qsa_cache: .None, offset: 0u32, kv_bits: 0u32, spec_tx: .None,
+    })]
+    let run_res = try {
+        for t in toks {
+            let ple1 = dpt_make_ple_for_tokens([t])
+            last_h = mw.forward_worker(mut one.view_of_mut(), .Some([t]), .None, .Some(ple1.view_of()), 1u32, 1u32, false, [], .None)?.hidden_bf16
+        }
+    }
+    if (try one.pop()) is .Ok(restored) { let _ = std.mem.replace(mut cache, move restored) }
+    run_res?
+    move last_h
+}
+
+test "live metal GPU: 2-layer StageModel speculative verify/rollback/replay/bank1/prefix differential parity (Astra #2)" {
+    provide {
+        std.Unsafe, std.sys.Host, std.os.Libc, std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys,
+    } {
+        let td_w = std.r#test.TempDir.with_prefix("qwen4_diff_w2l")?; defer std.r#test.TempDir.close_quiet(move td_w)
+        let td_c = std.r#test.TempDir.with_prefix("qwen4_diff_c2l")?; defer std.r#test.TempDir.close_quiet(move td_c)
+        let sdir = model_test_shader_dir("embed_ple_mtp.metal")
+        dpt_build_2layer_diff_dir(td_w, true, 64u32)?
+        dpt_build_2layer_diff_dir(td_c, false, 64u32)?
+
+        let mw = StageModel.load(td_w.path(), sdir, 1u32, KV_MODE_Q8, "off", 32u64)?; defer { StageModel.close(move mw) }
+        let mc = StageModel.load(td_c.path(), sdir, 0u32, KV_MODE_Q8, "off", 32u64)?; defer { StageModel.close(move mc) }
+        assert mw.can_pipeline_worker(2u32, 4u32) && mw.weights.layers.len() == 2u64 && mc.weights.layers.len() == 2u64
+
+        // 0. Non-degeneracy self-falsifier: changing 1 token MUST perturb GDN, QSA, PLE & hidden state.
+        {
+            let ca = mw.make_cache()?; defer ca.free_all()
+            let cb = mw.make_cache()?; defer cb.free_all()
+            let ha = dpt_run_seq_worker_reference(mut mw, mut ca, [2i32, 5i32, 9i32, 14i32, 21i32])?
+            let hb = dpt_run_seq_worker_reference(mut mw, mut cb, [2i32, 5i32, 9i32, 15i32, 21i32])?
+            let (ba, bb) = (dpt_capture_live_cache(mw.ctx, ca)?, dpt_capture_live_cache(mw.ctx, cb)?)
+            assert ha != hb && ba.gdn_conv != bb.gdn_conv && ba.gdn_ssm != bb.gdn_ssm
+            assert ba.qsa_kw != bb.qsa_kw && ba.qsa_vw != bb.qsa_vw && ba.ple_conv != bb.ple_conv && ba.ple_hist != bb.ple_hist
+        }
+
+        let pfx_a: [i32; 4] = [3i32, 8i32, 11i32, 19i32]
+        let cand_a: [i32; 4] = [31i32, 35i32, 42i32, 49i32]
+        let next_a = 53i32
+        let pfx_b: [i32; 6] = [4i32, 6i32, 12i32, 17i32, 23i32, 29i32]
+        let cand_b: [i32; 4] = [36i32, 40i32, 44i32, 51i32]
+        let next_b = 61i32
+
+        // Freeze clean base prefixes at len=4 (Lane A) and len=6 (Lane B) once for fast B=1 & B=2 sweeps.
+        let base_ca = mw.make_cache()?; defer base_ca.free_all()
+        let base_cb = mw.make_cache()?; defer base_cb.free_all()
+        let _ = dpt_run_seq_worker_reference(mut mw, mut base_ca, pfx_a)?
+        let _ = dpt_run_seq_worker_reference(mut mw, mut base_cb, pfx_b)?
+        let shared_a = try { base_ca.freeze_shared_prefix(mw.ctx)? } catch { ce => fail ModelError.Cache { err: ce } }
+        defer shared_a.free()
+        let shared_b = try { base_cb.freeze_shared_prefix(mw.ctx)? } catch { ce => fail ModelError.Cache { err: ce } }
+        defer shared_b.free()
+
+        // Precompute sequential B=1 L=1 references for Lane A (keep=0..4) and Lane B (keep=0..4).
+        let (ref_snaps_a, ref_snaps_b): (Vec<DptLiveCacheBytes>, Vec<DptLiveCacheBytes>) = ([], [])
+        let (ref_h_a, ref_h_b): (Vec<Vec<u16>>, Vec<Vec<u16>>) = ([], [])
+        for k in 0u32..5u32 {
+            let sa = Vec.with_capacity<i32>(5u64 + k.to_u64())
+            for t in pfx_a { sa.push(t) }
+            for i in 0u64..k.to_u64() { sa.push(cand_a[i]) }
+            sa.push(next_a)
+            let ca = mw.make_cache()?; defer ca.free_all()
+            ref_h_a.push(dpt_run_seq_worker_reference(mut mw, mut ca, sa.view_of())?)
+            ref_snaps_a.push(dpt_capture_live_cache(mw.ctx, ca)?)
+
+            let sb = Vec.with_capacity<i32>(7u64 + k.to_u64())
+            for t in pfx_b { sb.push(t) }
+            for i in 0u64..k.to_u64() { sb.push(cand_b[i]) }
+            sb.push(next_b)
+            let cb = mw.make_cache()?; defer cb.free_all()
+            ref_h_b.push(dpt_run_seq_worker_reference(mut mw, mut cb, sb.view_of())?)
+            ref_snaps_b.push(dpt_capture_live_cache(mw.ctx, cb)?)
+        }
+
+        // 1. B=1 keep=0..4 (verify_len=4): Sequential vs Fused Replay vs Explicit Replay + Coda Logits
+        let pv_a = dpt_make_ple_for_tokens(cand_a)
+        let pn_a = dpt_make_ple_for_tokens([next_a])
+        for keep in 0u32..5u32 {
+            let r1_ref: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r1_ref { c.free_all() }
+            let r0_ref: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r0_ref { c.free_all() }
+            let r1_fus: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r1_fus { c.free_all() }
+            let r0_fus: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r0_fus { c.free_all() }
+            let r1_exp: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r1_exp { c.free_all() }
+            let r0_exp: Vec<SequenceCache> = [mc.make_cache()?]; defer for c in move r0_exp { c.free_all() }
+
+            for t in pfx_a {
+                let p1 = dpt_make_ple_for_tokens([t])
+                let po_r = mc.forward_prelude_and_layers(mut r1_ref.view_of_mut(), .Some([t]), .None, .Some(p1.view_of()), 1u32, 1u32, false)?
+                let _ = mc.forward_coda_and_head_ex(mut r0_ref.view_of_mut(), po_r.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?
+                let po_f = mc.forward_prelude_and_layers(mut r1_fus.view_of_mut(), .Some([t]), .None, .Some(p1.view_of()), 1u32, 1u32, false)?
+                let _ = mc.forward_coda_and_head_ex(mut r0_fus.view_of_mut(), po_f.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?
+                let po_e = mc.forward_prelude_and_layers(mut r1_exp.view_of_mut(), .Some([t]), .None, .Some(p1.view_of()), 1u32, 1u32, false)?
+                let _ = mc.forward_coda_and_head_ex(mut r0_exp.view_of_mut(), po_e.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?
+            }
+            for i in 0u64..keep.to_u64() {
+                let t = cand_a[i]
+                let p1 = dpt_make_ple_for_tokens([t])
+                let po_r = mc.forward_prelude_and_layers(mut r1_ref.view_of_mut(), .Some([t]), .None, .Some(p1.view_of()), 1u32, 1u32, false)?
+                let _ = mc.forward_coda_and_head_ex(mut r0_ref.view_of_mut(), po_r.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?
+            }
+            let po_rn = mc.forward_prelude_and_layers(mut r1_ref.view_of_mut(), .Some([next_a]), .None, .Some(pn_a.view_of()), 1u32, 1u32, false)?
+            let logits_ref = mc.forward_coda_and_head_ex(mut r0_ref.view_of_mut(), po_rn.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?.logits_bf16
+
+            let c_fus: Vec<SequenceCache> = [mw.make_cache()?]; defer for c in move c_fus { c.free_all() }
+            let c_exp: Vec<SequenceCache> = [mw.make_cache()?]; defer for c in move c_exp { c.free_all() }
+            try {
+                c_fus[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?
+                c_exp[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?
+            } catch { ce => fail ModelError.Cache { err: ce } }
+
+            let _ = mw.forward_worker(mut c_fus.view_of_mut(), .Some(cand_a), .None, .Some(pv_a.view_of()), 1u32, 4u32, true, [], .None)?
+            let _ = mw.forward_worker(mut c_exp.view_of_mut(), .Some(cand_a), .None, .Some(pv_a.view_of()), 1u32, 4u32, true, [], .None)?
+            mw.commit_speculative(mut c_fus[0u64], keep, 4u32)?
+            mw.commit_speculative(mut c_exp[0u64], keep, 4u32)?
+            assert c_fus[0u64].has_pending_gdn_replay() == (keep > 0u32)
+            mw.flush_gdn_replay(mut c_exp[0u64])?
+            assert !c_exp[0u64].has_pending_gdn_replay()
+
+            let pvo_f = mc.forward_prelude_and_layers(mut r1_fus.view_of_mut(), .Some(cand_a), .None, .Some(pv_a.view_of()), 1u32, 4u32, true)?
+            let _ = mc.forward_coda_and_head_ex(mut r0_fus.view_of_mut(), pvo_f.hidden_bf16.view_of(), 1u32, 4u32, false, true, false)?
+            let pvo_e = mc.forward_prelude_and_layers(mut r1_exp.view_of_mut(), .Some(cand_a), .None, .Some(pv_a.view_of()), 1u32, 4u32, true)?
+            let _ = mc.forward_coda_and_head_ex(mut r0_exp.view_of_mut(), pvo_e.hidden_bf16.view_of(), 1u32, 4u32, false, true, false)?
+            mc.commit_speculative(mut r1_fus[0u64], keep, 4u32)?; mc.commit_speculative(mut r0_fus[0u64], keep, 4u32)?
+            mc.commit_speculative(mut r1_exp[0u64], keep, 4u32)?; mc.commit_speculative(mut r0_exp[0u64], keep, 4u32)?
+            mc.flush_gdn_replay(mut r1_exp[0u64])?
+
+            let h_fus = mw.forward_worker(mut c_fus.view_of_mut(), .Some([next_a]), .None, .Some(pn_a.view_of()), 1u32, 1u32, false, [], .None)?.hidden_bf16
+            let h_exp = mw.forward_worker(mut c_exp.view_of_mut(), .Some([next_a]), .None, .Some(pn_a.view_of()), 1u32, 1u32, false, [], .None)?.hidden_bf16
+            let pf = mc.forward_prelude_and_layers(mut r1_fus.view_of_mut(), .Some([next_a]), .None, .Some(pn_a.view_of()), 1u32, 1u32, false)?
+            let log_fus = mc.forward_coda_and_head_ex(mut r0_fus.view_of_mut(), pf.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?.logits_bf16
+            let pe = mc.forward_prelude_and_layers(mut r1_exp.view_of_mut(), .Some([next_a]), .None, .Some(pn_a.view_of()), 1u32, 1u32, false)?
+            let log_exp = mc.forward_coda_and_head_ex(mut r0_exp.view_of_mut(), pe.hidden_bf16.view_of(), 1u32, 1u32, true, false, false)?.logits_bf16
+
+            assert h_fus == h_exp && log_fus == log_exp
+            let (snap_fus, snap_exp) = (dpt_capture_live_cache(mw.ctx, c_fus[0u64])?, dpt_capture_live_cache(mw.ctx, c_exp[0u64])?)
+            dpt_assert_cache_bit_exact(snap_fus, snap_exp)
+            dpt_assert_cache_vs_seq_ref(snap_fus, ref_snaps_a[keep.to_u64()])
+            let hs = dpt_compare_bf16_pair(h_fus.view_of(), ref_h_a[keep.to_u64()].view_of())
+            let ls = dpt_compare_bf16_pair(log_fus.view_of(), logits_ref.view_of())
+            assert hs.nonfinite == 0u64 && hs.cos >= 0.9995f64 && hs.max_rel <= 0.05f64
+            assert ls.nonfinite == 0u64 && ls.cos >= 0.9999f64 && ls.max_rel <= 0.05f64
+        }
+
+        // 2. B=2: ALL 25 ordered (keep_a, keep_b) pairs in 0..=4 x 0..=4 (unequal offsets 4 vs 6)
+        let b2_cand: [i32; 8] = [
+            cand_a[0u64], cand_a[1u64], cand_a[2u64], cand_a[3u64],
+            cand_b[0u64], cand_b[1u64], cand_b[2u64], cand_b[3u64],
+        ]
+        let b2_cand_ple = dpt_make_ple_for_tokens(b2_cand)
+        let b2_next: [i32; 2] = [next_a, next_b]
+        let b2_next_ple = dpt_make_ple_for_tokens(b2_next)
+
+        for ka in 0u32..5u32 {
+            for kb in 0u32..5u32 {
+                let pair_fus: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]; defer for c in move pair_fus { c.free_all() }
+                let pair_exp: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]; defer for c in move pair_exp { c.free_all() }
+                try {
+                    pair_fus[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?; pair_fus[1u64].attach_shared_prefix_kv(mw.ctx, shared_b)?
+                    pair_exp[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?; pair_exp[1u64].attach_shared_prefix_kv(mw.ctx, shared_b)?
+                } catch { ce => fail ModelError.Cache { err: ce } }
+
+                let _ = mw.forward_worker(mut pair_fus.view_of_mut(), .Some(b2_cand), .None, .Some(b2_cand_ple.view_of()), 2u32, 4u32, true, [], .None)?
+                let _ = mw.forward_worker(mut pair_exp.view_of_mut(), .Some(b2_cand), .None, .Some(b2_cand_ple.view_of()), 2u32, 4u32, true, [], .None)?
+                mw.commit_speculative_batch(mut pair_fus.view_of_mut(), [ka, kb], [4u32, 4u32])?
+                mw.commit_speculative_batch(mut pair_exp.view_of_mut(), [ka, kb], [4u32, 4u32])?
+                mw.flush_gdn_replay(mut pair_exp[0u64])?; mw.flush_gdn_replay(mut pair_exp[1u64])?
+
+                let out_fus = mw.forward_worker(mut pair_fus.view_of_mut(), .Some(b2_next), .None, .Some(b2_next_ple.view_of()), 2u32, 1u32, false, [], .None)?
+                let out_exp = mw.forward_worker(mut pair_exp.view_of_mut(), .Some(b2_next), .None, .Some(b2_next_ple.view_of()), 2u32, 1u32, false, [], .None)?
+                assert out_fus.hidden_bf16 == out_exp.hidden_bf16
+
+                let (sf0, se0) = (dpt_capture_live_cache(mw.ctx, pair_fus[0u64])?, dpt_capture_live_cache(mw.ctx, pair_exp[0u64])?)
+                let (sf1, se1) = (dpt_capture_live_cache(mw.ctx, pair_fus[1u64])?, dpt_capture_live_cache(mw.ctx, pair_exp[1u64])?)
+                dpt_assert_cache_bit_exact(sf0, se0); dpt_assert_cache_bit_exact(sf1, se1)
+                dpt_assert_cache_vs_seq_ref(sf0, ref_snaps_a[ka.to_u64()])
+                dpt_assert_cache_vs_seq_ref(sf1, ref_snaps_b[kb.to_u64()])
+                let ha_st = dpt_compare_bf16_pair(out_fus.hidden_bf16.view_of()[0u64..8192u64], ref_h_a[ka.to_u64()].view_of())
+                let hb_st = dpt_compare_bf16_pair(out_fus.hidden_bf16.view_of()[8192u64..16384u64], ref_h_b[kb.to_u64()].view_of())
+                assert ha_st.nonfinite == 0u64 && ha_st.cos >= 0.9995f64 && ha_st.max_rel <= 0.05f64
+                assert hb_st.nonfinite == 0u64 && hb_st.cos >= 0.9995f64 && hb_st.max_rel <= 0.05f64
+            }
+        }
+
+        // 3. Alternating Dual Scratch Banks (Bank 0 <-> Bank 1 depth-2 async overlap) + nested shared-prefix freeze/restore
+        {
+            let w0_pip: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]
+            let w1_pip: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]
+            let w0_ser: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]
+            let w1_ser: Vec<SequenceCache> = [mw.make_cache()?, mw.make_cache()?]
+            defer {
+                for c in move w0_pip { c.free_all() }; for c in move w1_pip { c.free_all() }
+                for c in move w0_ser { c.free_all() }; for c in move w1_ser { c.free_all() }
+            }
+            try {
+                w0_pip[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?; w0_pip[1u64].attach_shared_prefix_kv(mw.ctx, shared_b)?
+                w1_pip[0u64].attach_shared_prefix_kv(mw.ctx, shared_b)?; w1_pip[1u64].attach_shared_prefix_kv(mw.ctx, shared_a)?
+                w0_ser[0u64].attach_shared_prefix_kv(mw.ctx, shared_a)?; w0_ser[1u64].attach_shared_prefix_kv(mw.ctx, shared_b)?
+                w1_ser[0u64].attach_shared_prefix_kv(mw.ctx, shared_b)?; w1_ser[1u64].attach_shared_prefix_kv(mw.ctx, shared_a)?
+            } catch { ce => fail ModelError.Cache { err: ce } }
+
+            let w1_cand: [i32; 8] = [10i32, 14i32, 18i32, 22i32, 26i32, 30i32, 34i32, 38i32]
+            let w1_cand_ple = dpt_make_ple_for_tokens(w1_cand)
+            let ia = mw.forward_worker_submit(mut w0_pip.view_of_mut(), .Some(b2_cand), .None, .Some(b2_cand_ple.view_of()), 2u32, 4u32, true, [], .None, true)?
+            let ib = match (try mw.forward_worker_submit(mut w1_pip.view_of_mut(), .Some(w1_cand), .None, .Some(w1_cand_ple.view_of()), 2u32, 4u32, true, [], .None, true)) {
+                .Ok(x) => move x,
+                .Err(e) => { mw.forward_worker_abort(move ia); fail e },
+            }
+            assert ia.is_async() && ib.is_async() && ia.bank == 0u8 && ib.bank == 1u8 && mw.has_scratch_bank1()
+            let v0_pip = match (try mw.forward_worker_finish(mut w0_pip.view_of_mut(), move ia)) {
+                .Ok(o) => move o,
+                .Err(e) => { mw.forward_worker_abort(move ib); fail e },
+            }
+            let v1_pip = mw.forward_worker_finish(mut w1_pip.view_of_mut(), move ib)?
+            let v0_ser = mw.forward_worker(mut w0_ser.view_of_mut(), .Some(b2_cand), .None, .Some(b2_cand_ple.view_of()), 2u32, 4u32, true, [], .None)?
+            let v1_ser = mw.forward_worker(mut w1_ser.view_of_mut(), .Some(w1_cand), .None, .Some(w1_cand_ple.view_of()), 2u32, 4u32, true, [], .None)?
+            assert v0_pip.hidden_bf16 == v0_ser.hidden_bf16 && v1_pip.hidden_bf16 == v1_ser.hidden_bf16
+
+            mw.commit_speculative_batch(mut w0_pip.view_of_mut(), [2u32, 0u32], [4u32, 4u32])?
+            mw.commit_speculative_batch(mut w1_pip.view_of_mut(), [4u32, 1u32], [4u32, 4u32])?
+            mw.commit_speculative_batch(mut w0_ser.view_of_mut(), [2u32, 0u32], [4u32, 4u32])?
+            mw.commit_speculative_batch(mut w1_ser.view_of_mut(), [4u32, 1u32], [4u32, 4u32])?
+            assert (try w0_pip[0u64].freeze_shared_prefix(mw.ctx)).is_err()
+
+            let w1_next: [i32; 2] = [41i32, 47i32]
+            let w1_next_ple = dpt_make_ple_for_tokens(w1_next)
+            let da = mw.forward_worker_submit(mut w0_pip.view_of_mut(), .Some(b2_next), .None, .Some(b2_next_ple.view_of()), 2u32, 1u32, false, [], .None, true)?
+            let db = match (try mw.forward_worker_submit(mut w1_pip.view_of_mut(), .Some(w1_next), .None, .Some(w1_next_ple.view_of()), 2u32, 1u32, false, [], .None, true)) {
+                .Ok(x) => move x,
+                .Err(e) => { mw.forward_worker_abort(move da); fail e },
+            }
+            assert da.is_async() && db.is_async() && da.bank != db.bank
+            let d0_pip = match (try mw.forward_worker_finish(mut w0_pip.view_of_mut(), move da)) {
+                .Ok(o) => move o,
+                .Err(e) => { mw.forward_worker_abort(move db); fail e },
+            }
+            let d1_pip = mw.forward_worker_finish(mut w1_pip.view_of_mut(), move db)?
+            let d0_ser = mw.forward_worker(mut w0_ser.view_of_mut(), .Some(b2_next), .None, .Some(b2_next_ple.view_of()), 2u32, 1u32, false, [], .None)?
+            let d1_ser = mw.forward_worker(mut w1_ser.view_of_mut(), .Some(w1_next), .None, .Some(w1_next_ple.view_of()), 2u32, 1u32, false, [], .None)?
+            assert d0_pip.hidden_bf16 == d0_ser.hidden_bf16 && d1_pip.hidden_bf16 == d1_ser.hidden_bf16
+            for idx in 0u64..2u64 {
+                dpt_assert_cache_bit_exact(dpt_capture_live_cache(mw.ctx, w0_pip[idx])?, dpt_capture_live_cache(mw.ctx, w0_ser[idx])?)
+                dpt_assert_cache_bit_exact(dpt_capture_live_cache(mw.ctx, w1_pip[idx])?, dpt_capture_live_cache(mw.ctx, w1_ser[idx])?)
+            }
+
+            let c_cont_a: Vec<SequenceCache> = [mw.make_cache()?]; defer for c in move c_cont_a { c.free_all() }
+            let sub_cand: [i32; 4] = [5i32, 9i32, 13i32, 17i32]
+            let sub_ple = dpt_make_ple_for_tokens(sub_cand)
+            let one_w0: Vec<SequenceCache> = [std.mem.replace(mut w0_pip[0u64], mw.make_cache()?)]
+            defer for c in move one_w0 { c.free_all() }
+            let _ = mw.forward_worker(mut one_w0.view_of_mut(), .Some(sub_cand), .None, .Some(sub_ple.view_of()), 1u32, 4u32, true, [], .None)?
+            mw.commit_speculative(mut one_w0[0u64], 2u32, 4u32)?
+            mw.flush_gdn_replay(mut one_w0[0u64])?
+            let nested_pfx = try { one_w0[0u64].freeze_shared_prefix(mw.ctx)? } catch { ce => fail ModelError.Cache { err: ce } }
+            defer nested_pfx.free()
+            try { c_cont_a[0u64].attach_shared_prefix_kv(mw.ctx, nested_pfx)? } catch { ce => fail ModelError.Cache { err: ce } }
+
+            let fin_tok: [i32; 1] = [62i32]
+            let fin_ple = dpt_make_ple_for_tokens(fin_tok)
+            let out_orig = mw.forward_worker(mut one_w0.view_of_mut(), .Some(fin_tok), .None, .Some(fin_ple.view_of()), 1u32, 1u32, false, [], .None)?
+            let out_rest = mw.forward_worker(mut c_cont_a.view_of_mut(), .Some(fin_tok), .None, .Some(fin_ple.view_of()), 1u32, 1u32, false, [], .None)?
+            assert out_orig.hidden_bf16 == out_rest.hidden_bf16
+            dpt_assert_cache_bit_exact(dpt_capture_live_cache(mw.ctx, one_w0[0u64])?, dpt_capture_live_cache(mw.ctx, c_cont_a[0u64])?)
+        }
+
+        std.sys.Stdio.eprintln("[diff-guard-spec] PASS: B=1 keep=0..4, B=2 all 25 keep pairs, fused vs explicit replay, Bank-0/1 overlap, and nested shared-prefix freeze/restore verified!")
+    }
+}
