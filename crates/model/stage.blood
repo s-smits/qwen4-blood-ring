@@ -3139,11 +3139,9 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
 
         // Phase 3 (optional d2): GPU-chained MTP_1207 Step-1 on `d1a` (M=B) -> r16 OR calibrated Z-union!
         if do_d2 {
-            let embed_step = stage_alloc_scratch(mut m.priv_scratch, np_u64 * h_dim * 2u64)?
             let branch_step = stage_alloc_scratch(mut m.priv_scratch, np_u64 * h_dim * 2u64)?
             let (mixed_ak, inj_ak) = try {
-                encode_embed(mut cmd, m.ctx, embed_w, d1_next_toks, embed_step, emit_b, false)?
-                encode_mtp_fuse_inputs_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w, embed_step, h_buf_a, h_buf_b, emit_b, ones_centered, rms_eps)?
+                encode_mtp_embed_and_fuse_inputs(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, d1_next_toks, h_buf_a, h_buf_b, emit_b, ones_centered, rms_eps)?
                 encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.attn_hc, h_buf_b, .None, .None, emit_b, ones_centered)?
             } catch { err => fail ModelError.Metal { err } }
             encode_mtp_qsa_slice_last_seqs(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.qsa, mut seq_caches, mixed_ak, pos_ids1, branch_step, 1u32, qsa_cfg)?
@@ -3178,11 +3176,9 @@ pub fn StageModel.commit_and_propose_joint_tree_with_mtp_rescore(
 
         // Phase 4 (optional d3): GPU-chained MTP_1207 Step-2 on `d2a` (M=B) -> r16 OR calibrated Z-union!
         if do_d3 {
-            let embed_step = stage_alloc_scratch(mut m.priv_scratch, np_u64 * h_dim * 2u64)?
             let branch_step = stage_alloc_scratch(mut m.priv_scratch, np_u64 * h_dim * 2u64)?
             let (mixed_ak, inj_ak) = try {
-                encode_embed(mut cmd, m.ctx, embed_w, d2_next_toks, embed_step, emit_b, false)?
-                encode_mtp_fuse_inputs_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w, embed_step, h_buf_b, h_buf_a, emit_b, ones_centered, rms_eps)?
+                encode_mtp_embed_and_fuse_inputs(mut cmd, m.ctx, mut m.priv_scratch, embed_w, mtp_w, d2_next_toks, h_buf_b, h_buf_a, emit_b, ones_centered, rms_eps)?
                 encode_hc_forward_ex(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.attn_hc, h_buf_a, .None, .None, emit_b, ones_centered)?
             } catch { err => fail ModelError.Metal { err } }
             encode_mtp_qsa_slice_last_seqs(mut cmd, m.ctx, mut m.priv_scratch, mtp_w.qsa, mut seq_caches, mixed_ak, pos_ids2, branch_step, 1u32, qsa_cfg)?
@@ -3383,7 +3379,9 @@ priv fn split_head_load_common(
          "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy"],
         ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2",
          "qwen4_head_pack_msb4_v2", "qwen4_head_prep_x_msb4_m8", "qwen4_head_msb4_bp_qmv_m1", "qwen4_head_msb4_bp_qmv_m2", "qwen4_head_msb4_bp_qmv_m3",
-         "qwen4_head_msb4_block_prune_m8", "qwen4_head_msb4_block_prune_m16", "qwen4_head_msb4_block_prune_legacy_m8", "qwen4_head_filter_blocks_m8",
+         "qwen4_head_msb4_block_prune_m8", "qwen4_head_msb4_block_prune_m16", "qwen4_head_msb4_block_prune_legacy_m8",
+         "qwen4_head_filter_blocks_m8", "qwen4_head_filter_rows_m8",
+         "qwen4_head_refine_rows_m8", "qwen4_head_refine_rows_m16",
          "qwen4_head_refine_blocks_m8", "qwen4_head_refine_blocks_m16"],
         ["dflash2_msb4_subset_proj_m8", "dflash2_msb4_subset_proj_legacy_m8", "dflash2_msb4_subset_proj_m16",
          "dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_msb4_m16",
@@ -3630,6 +3628,8 @@ pub fn StageModel.forward_mtp_ex(
 }
 
 /// Shared MTP post-QSA body (`mlp_hc -> moe -> final_mixer`) returning `[emit_rows, h_dim]` for head.
+/// Uses zero-copy deferred OXIL -> `qwen4_hc_oxil_norm` inside `final_mixer` when OXIL is loaded,
+/// eliminating `qwen4_oxil_reduce_bf16` + 1 barrier + `branch_m` DRAM round-trip per MTP step (0-ULP).
 priv fn stage_encode_mtp_post_qsa(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut priv_scratch: qwen4_metal.ScratchArena,
     mtp_w: MtpWeights, h_active: qwen4_metal.BufferRef, branch_a: qwen4_metal.BufferRef,
@@ -3637,6 +3637,19 @@ priv fn stage_encode_mtp_post_qsa(
     emit_rows: u32, ones_centered: bool, out_dst: Option<qwen4_metal.BufferRef> = .None,
 ) -> qwen4_metal.BufferRef needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let (mixed_m, inj_m) = encode_hc_forward_ex(mut cmd, ctx, mut priv_scratch, mtp_w.mlp_hc, h_active, .Some(branch_a), inj_a, emit_rows, ones_centered)?
+    let can_defer_oxil = emit_rows >= 1u32 && emit_rows <= OXIL_MOE_MAX_TOKENS && inj_m.is_some()
+        && mtp_w.moe.sw_gate.bits == 4u32 && mtp_w.moe.sw_gate.gs == 64u32
+        && mtp_w.moe.sw_up.bits == 4u32 && mtp_w.moe.sw_up.gs == 64u32
+        && mtp_w.moe.sw_down.bits == 4u32 && mtp_w.moe.sw_down.gs == 64u32
+        && (try ctx.get_pso("qwen4_oxil_route_pack_256")).is_ok()
+    if can_defer_oxil {
+        let mo_dst = match out_dst { .Some(d) => d, .None => priv_scratch.alloc(emit_rows.to_u64() * 4096u64)? }
+        let saved_ox = priv_scratch.offset
+        defer { priv_scratch.offset = saved_ox }
+        let ox = encode_oxil_moe_gpu_pre_reduce(mut cmd, ctx, mut priv_scratch, mtp_w.moe, mixed_m, emit_rows)?
+        let (mo, _) = encode_hc_forward_ex(mut cmd, ctx, mut priv_scratch, mtp_w.final_mixer, h_active, .None, inj_m, emit_rows, ones_centered, .None, .Some(mo_dst), .None, .None, .Some(ox))?
+        return mo
+    }
     encode_moe_forward(mut cmd, ctx, mut priv_scratch, mtp_w.moe, mixed_m, branch_m, emit_rows, .None)?
     let (mo, _) = encode_hc_forward_ex(mut cmd, ctx, mut priv_scratch, mtp_w.final_mixer, h_active, .Some(branch_m), inj_m, emit_rows, ones_centered, .None, out_dst)?
     mo
@@ -3723,10 +3736,8 @@ priv fn stage_encode_mtp_step0_qsa(
         (.None, .Some(src_offs)) => stage_bind_coda_hidden_for_mtp(mut cmd, ctx, mut priv_scratch, coda_buf_opt, src_offs, ragged, row_offs, seq_lens, seq_len, total_rows_u64, stream_w, gather_pso)?,
         (.None, .None) => fail ModelError.MissingComponent { what: "coda_src_offs" },
     }
-    let embed_buf = stage_alloc_scratch(mut priv_scratch, total_rows_u64 * h_dim * 2u64)?
     let (mixed_a, inj_a) = try {
-        encode_embed(mut cmd, ctx, embed_w, tok_buf, embed_buf, total_rows, false)?
-        encode_mtp_fuse_inputs_ex(mut cmd, ctx, mut priv_scratch, mtp_w, embed_buf, raw_h_buf, h_mtp, total_rows, ones_centered, rms_eps)?
+        encode_mtp_embed_and_fuse_inputs(mut cmd, ctx, mut priv_scratch, embed_w, mtp_w, tok_buf, raw_h_buf, h_mtp, total_rows, ones_centered, rms_eps)?
         encode_hc_forward_ex(mut cmd, ctx, mut priv_scratch, mtp_w.attn_hc, h_mtp, .None, .None, total_rows, ones_centered)?
     } catch { err => fail ModelError.Metal { err } }
     let branch_a = stage_alloc_scratch(mut priv_scratch, qsa_out_rows * h_dim * 2u64)?
@@ -3899,8 +3910,8 @@ priv fn stage_encode_mtp_chain_step(
     emit_b: u32, qsa_cfg: QsaConfig, ones_centered: bool, rms_eps: f32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let (mixed_ak, inj_ak) = try {
-        encode_embed(mut cmd, ctx, embed_w, prev_ids, embed_step, emit_b, false)?
-        encode_mtp_fuse_inputs_ex(mut cmd, ctx, mut scratch, mtp_w, embed_step, h_cur, h_next, emit_b, ones_centered, rms_eps)?
+        let _ = embed_step
+        encode_mtp_embed_and_fuse_inputs(mut cmd, ctx, mut scratch, embed_w, mtp_w, prev_ids, h_cur, h_next, emit_b, ones_centered, rms_eps)?
         encode_hc_forward_ex(mut cmd, ctx, mut scratch, mtp_w.attn_hc, h_next, .None, .None, emit_b, ones_centered)?
     } catch { err => fail ModelError.Metal { err } }
     encode_mtp_qsa_slice_last_seqs(mut cmd, ctx, mut scratch, mtp_w.qsa, mut caches, mixed_ak, pos_k, branch_step, 1u32, qsa_cfg)?

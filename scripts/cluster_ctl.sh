@@ -167,6 +167,8 @@ case "$cmd" in
 
     if [ "$DRAFTER_OVR" = "dflash2" ] && [ "$HAS_TAPS_OVR" -eq 0 ] && [ -z "${CFG_DFLASH_TAPS:-}" ]; then
       WORKER_OVR="$WORKER_OVR --dflash-taps 20,24,28,32,36"
+    elif [ "$DRAFTER_OVR" = "mtp" ] && [ "$HAS_TAPS_OVR" -eq 0 ]; then
+      WORKER_OVR="$WORKER_OVR --dflash-taps none"
     fi
 
     R0_RING="${R0_RING_IP:-$R0_IP}"; R1_RING="${R1_RING_IP:-$R1_IP}"

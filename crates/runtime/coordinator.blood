@@ -452,7 +452,7 @@ priv fn coord_downstream_accept_loop(move st: CoordDownstreamAcceptStart) needs 
 // ============================================================================
 
 priv struct CoordMockCache { priv offset: u32 = 0u32, priv mtp_offset: u32 = 0u32, priv spec_start_offset: u32 = 0u32, priv spec_active: bool = false }
-priv struct CoordMockStage { priv cfg: MockR0Config, priv mtp_calls: u64 = 0u64, priv mtp_head_lanes_total: u64 = 0u64, priv mtp_primed_lanes_total: u64 = 0u64 }
+priv struct CoordMockStage { priv cfg: MockR0Config, priv mtp_calls: u64 = 0u64, priv mtp_head_lanes_total: u64 = 0u64, priv mtp_primed_lanes_total: u64 = 0u64, priv last_mtp_min_cum_prob: f32 = -1.0f32 }
 priv enum CoordPrefixSnap { Live(qwen4_model.SequenceSharedPrefix), Mock { offset: u32, mtp_offset: u32 } }
 priv fn coord_prefix_snap_free(move snap: CoordPrefixSnap) needs { qwen4_metal.MetalSys } { if move snap is .Live(sp) { sp.free() } }
 priv fn coord_prefix_snap_free_opt(move opt: Option<CoordPrefixSnap>) needs { qwen4_metal.MetalSys } { if move opt is .Some(snap) { coord_prefix_snap_free(move snap) } }
@@ -1046,6 +1046,12 @@ priv fn coord_stage_mtp(mut stage: CoordStage, mut vocab_job: Option<qwen4_ane.A
         },
     }
 }
+priv fn coord_stage_last_mtp_min_prob(mut stage: CoordStage) -> f32 {
+    match move stage {
+        .Mock(ms) => { let v = ms.last_mtp_min_cum_prob; stage = .Mock(move ms); v },
+        .Live(m) => { stage = .Live(move m); -1.0f32 },
+    }
+}
 priv fn coord_stage_mtp_chain(mut stage: CoordStage, mut live_c: [qwen4_model.SequenceCache], mut mock_c: [CoordMockCache], next_tokens: [i32], raw_hidden: [u16], row_offs: [u32], seq_lens: [u32], batch: u32, seq_len: u32, steps: u32, head_lanes: u32, gen_offsets: [u64], coda_src_offs: Option<[u32]> = .None, min_cum_prob: f32 = 0.0f32) -> Result<qwen4_model.MtpChainOutput, RuntimeError> needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let ragged = !row_offs.is_empty()
     match move stage {
@@ -1056,6 +1062,7 @@ priv fn coord_stage_mtp_chain(mut stage: CoordStage, mut live_c: [qwen4_model.Se
         .Mock(ms) => {
             let (b_u64, steps_u64) = (mock_c.len(), steps.to_u64())
             let emit_b = if head_lanes > 0u32 && head_lanes.to_u64() < b_u64 { head_lanes.to_u64() } else { b_u64 }
+            ms.last_mtp_min_cum_prob = min_cum_prob
             ms.mtp_head_lanes_total += emit_b * steps_u64; ms.mtp_primed_lanes_total += b_u64
             let (draft_toks, draft_probs) = (Vec.filled<i32>(emit_b * steps_u64, 0i32), Vec.filled<f32>(emit_b * steps_u64, 0.72f32))
             let (draft_alt_toks, draft_alt_probs) = (Vec.filled<i32>(emit_b * steps_u64, 0i32), Vec.filled<f32>(emit_b * steps_u64, 0.18f32))
@@ -1863,7 +1870,7 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
     if !skip_all { coord_sync_mtp_shortlist(mut eng, ais, toks) }
     let eff_min_prob = 0.0f32
     for mi in 0u64..p_cnt { if eng.active[ais[mi]].min_cum_prob > eff_min_prob { eff_min_prob = eng.active[ais[mi]].min_cum_prob } }
-    if target_k == 1u32 && coord_fixed_b4_mtp(eng, b_n) { eff_min_prob = 0.0f32 }
+    if (target_k == 1u32 && coord_fixed_b4_mtp(eng, b_n)) || coord_tree_mode_active(eng) { eff_min_prob = 0.0f32 }
     let use_ane = !skip_all && target_k == 1u32 && eff_min_prob <= 0.0f32 && !coord_tree_mode_active(eng) && coord_use_vocab(mut eng, has_other_q)
     if target_k >= 1u32 && !skip_all && !use_ane {
         let res = coord_stage_mtp_chain(mut eng.stage, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), toks, hs, offs, lens, b_n, uniform_len, target_k, p_cnt.to_u32(), goffs, coda_src_offs, eff_min_prob)
@@ -5221,6 +5228,7 @@ test "coordinator standalone MTP FLAG_TREE_VERIFY JointTree + cohort LagBias + r
         let wcfg = CoordinatorConfig.standalone_r0("", "")
         wcfg.micro_batch_max = 2u32; wcfg.drafter_mode = .Mtp; wcfg.load_mtp = true; wcfg.wire_mode = "raw"
         wcfg.default_draft_k = 3u32; wcfg.batch_draft_k = 2u32; wcfg.tree_budget = 7u32; wcfg.tree_lag_bias = 1.5f32
+        wcfg.default_min_cum_prob = 0.75f32
         wcfg.validate()?
         let sc = coord_test_mock_coord(wcfg, mcfg)?; defer sc.shutdown()
         sc.engine.info.has_mtp = true
@@ -5233,19 +5241,21 @@ test "coordinator standalone MTP FLAG_TREE_VERIFY JointTree + cohort LagBias + r
         // Lane 0 ahead (rem=20), Lane 1 lagging straggler (rem=40) in same cohort -> LagBias gives Lane 1 extra tree node!
         let r0 = coord_test_make_affinity_req(301u64, [1i32, 2i32, 3i32, 4i32], [40i32], 40i32, [])
         std.mem.replace(mut r0.delta_sink, ch0.sink()).release()
-        r0.prefill_done = true; r0.use_mtp = true; r0.use_dflash2 = false; r0.fast_verify = true; r0.draft_k = 3u32; r0.max_tokens = 21u32; r0.t_start_ns = 10_000_000_000u64
+        r0.prefill_done = true; r0.use_mtp = true; r0.use_dflash2 = false; r0.fast_verify = true; r0.draft_k = 3u32; r0.min_cum_prob = 0.75f32; r0.max_tokens = 21u32; r0.t_start_ns = 10_000_000_000u64
         r0.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r0.sample }
         r0.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 }); r0.mtp_hist_offset = 4u32
         let r1 = coord_test_make_affinity_req(302u64, [1i32, 2i32, 3i32, 4i32], [40i32], 40i32, [])
         std.mem.replace(mut r1.delta_sink, ch1.sink()).release()
-        r1.prefill_done = true; r1.use_mtp = true; r1.use_dflash2 = false; r1.fast_verify = true; r1.draft_k = 3u32; r1.max_tokens = 41u32; r1.t_start_ns = 10_050_000_000u64
+        r1.prefill_done = true; r1.use_mtp = true; r1.use_dflash2 = false; r1.fast_verify = true; r1.draft_k = 3u32; r1.min_cum_prob = 0.75f32; r1.max_tokens = 41u32; r1.t_start_ns = 10_050_000_000u64
         r1.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r1.sample }
         r1.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 }); r1.mtp_hist_offset = 4u32
         sc.engine.active.push_linear(move r0); sc.engine.active.push_linear(move r1)
 
-        // 1) Batched MTP draft MUST build B=2 M=7 JointTrees with Free Top-2 sibling on the lagging lane!
+        // 1) Batched MTP draft MUST zero eff_min_prob (overriding default_min_cum_prob=0.75) in tree mode and build B=2 M=7 JointTrees!
         let mtp_lanes = [CoordMtpLane { rid: 301u64, off: 0u32, len: 1u32, coda_off: 0u32 }, CoordMtpLane { rid: 302u64, off: 1u32, len: 1u32, coda_off: 1u32 }]
         coord_run_batched_mtp(mut sc.engine, mtp_lanes, [40i32, 40i32], false)
+        let got_min_p = coord_stage_last_mtp_min_prob(mut sc.engine.stage)
+        assert got_min_p == 0.0f32
         let n0 = match sc.engine.active[0u64].pending_tree_lane { .Some(l) => l.tokens.len(), .None => 0u64 }
         let n1 = match sc.engine.active[1u64].pending_tree_lane { .Some(l) => l.tokens.len(), .None => 0u64 }
         assert n0 + n1 == 7u64 && n1 >= n0 && n0 >= 3u64 && sc.engine.active[0u64].pending_drafts.is_empty()
