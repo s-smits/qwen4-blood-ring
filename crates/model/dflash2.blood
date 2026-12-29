@@ -926,13 +926,13 @@ priv fn df2_encode_qk_rope_fused(
     df2_encode_qk_rope_ex(mut cmd, ctx, q_buf, q_norm, pos_ids, q_buf, k_buf, k_norm, n_rows, hq, head_dim, 0u32, hkv, rms_eps, rope_theta)?
 }
 
-priv fn df2_encode_blk_sdpa(
+priv fn df2_encode_blk_sdpa_p1(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     q: qwen4_metal.BufferRef, kvs: [DFlash2KvCache], layer_idx: u64,
     k_blk: qwen4_metal.BufferRef, v_blk: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
     batch: u32, block_size: u32, past_lens: [u32; 4], window_size: u32,
     force_splits: u32 = 0u32, valid_starts_opt: Option<[u32; 4]> = .None,
-) needs { qwen4_metal.MetalSys } fails { ModelError } {
+) -> ([u8; 80], qwen4_metal.BufferRef, qwen4_metal.BufferRef, u32, u64) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let (k0, v0) = (kvs[0u64].k_rings[layer_idx].as_ref(), kvs[0u64].v_rings[layer_idx].as_ref())
     let (k1, v1) = if kvs.len() > 1u64 { (kvs[1u64].k_rings[layer_idx].as_ref(), kvs[1u64].v_rings[layer_idx].as_ref()) } else { (k0, v0) }
     let (k2, v2) = if kvs.len() > 2u64 { (kvs[2u64].k_rings[layer_idx].as_ref(), kvs[2u64].v_rings[layer_idx].as_ref()) } else { (k0, v0) }
@@ -947,7 +947,7 @@ priv fn df2_encode_blk_sdpa(
     let base_tgs = (DFLASH2_HKV.to_u64() * batch.to_u64() * n_tok_tiles).to_u32()
     let n_splits = if force_splits > 0u32 { force_splits } else if max_past < 64u32 { 1u32 } else if base_tgs <= 4u32 || max_past >= 512u32 { 4u32 } else { 2u32 }
 
-    let saved_mark = scratch.offset; defer { scratch.offset = saved_mark }
+    let saved_mark = scratch.offset
     let (partial_o, partial_ml) = if n_splits > 1u32 {
         let total_qh = batch.to_u64() * block_size.to_u64() * DFLASH2_HQ.to_u64() * n_splits.to_u64()
         (df2_alloc(mut scratch, total_qh * DFLASH2_HEAD_DIM.to_u64() * 4u64)?, df2_alloc(mut scratch, total_qh * 8u64)?)
@@ -959,9 +959,29 @@ priv fn df2_encode_blk_sdpa(
         vs[0u64], vs[1u64], vs[2u64], vs[3u64], 0u32, 0u32, 0u32,
     ])
     df2_dk(mut cmd, ctx, "dflash_attn_128_blk_split", [q, k0, v0, k1, v1, k2, v2, k3, v3, k_blk, v_blk, out, partial_o, partial_ml], p, DFLASH2_HKV.to_u64(), n_splits.to_u64(), batch.to_u64() * n_tok_tiles, 128u64)?
+    (p, partial_o, partial_ml, n_splits, saved_mark)
+}
+
+priv fn df2_encode_blk_sdpa_p2(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    p: [u8; 80], partial_o: qwen4_metal.BufferRef, partial_ml: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+    batch: u32, block_size: u32, n_splits: u32, saved_mark: u64,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    defer { scratch.offset = saved_mark }
     if n_splits > 1u32 {
         df2_dk(mut cmd, ctx, "dflash_attn_128_blk_reduce", [partial_o, partial_ml, out], p, ceil_div_u64(DFLASH2_HQ.to_u64(), 4u64), block_size.to_u64(), batch.to_u64(), 128u64)?
     }
+}
+
+priv fn df2_encode_blk_sdpa(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    q: qwen4_metal.BufferRef, kvs: [DFlash2KvCache], layer_idx: u64,
+    k_blk: qwen4_metal.BufferRef, v_blk: qwen4_metal.BufferRef, out: qwen4_metal.BufferRef,
+    batch: u32, block_size: u32, past_lens: [u32; 4], window_size: u32,
+    force_splits: u32 = 0u32, valid_starts_opt: Option<[u32; 4]> = .None,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let (p, partial_o, partial_ml, n_splits, saved_mark) = df2_encode_blk_sdpa_p1(mut cmd, ctx, mut scratch, q, kvs, layer_idx, k_blk, v_blk, out, batch, block_size, past_lens, window_size, force_splits, valid_starts_opt)?
+    df2_encode_blk_sdpa_p2(mut cmd, ctx, mut scratch, p, partial_o, partial_ml, out, batch, block_size, n_splits, saved_mark)?
 }
 
 // ============================================================================
@@ -1188,9 +1208,10 @@ pub fn df2_encode_mtp_union_head(
     if b_mtp == 0u32 || b_mtp > 8u32 { fail ModelError.InvalidInput { msg: "df2_encode_mtp_union_head invalid b_mtp=$b_mtp" } }
     let (w_ref, stats_ref, w_stride, is_v2_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
     let active_n = df2_active_vocab_n(lm_head.n, subset_prefix, subset_tail_start, band_start, band_end)
-    let h16_k = if b_mtp == 1u32 { "dflash2_mtp_union_stage1_msb4_h16_m1" } else if b_mtp == 2u32 { "dflash2_mtp_union_stage1_msb4_h16_m2" } else { "dflash2_mtp_union_stage1_msb4_h16_m4" }
-    let use_h16 = (b_mtp == 1u32 || b_mtp == 2u32 || b_mtp == 4u32) && is_v2_safe && (try ctx.get_pso(h16_k)).is_ok()
-    let nb = if use_h16 { if b_mtp == 4u32 { 28u32 } else { 24u32 } } else { 32u32 }
+    let h16_k = "dflash2_mtp_union_stage1_msb4_h16_m1"
+    // Empirically on Apple M1, h16 wins at M=1 (-0.13 ms) while MMA proj_m8 + z_from_logits wins at M>=2 (-0.10 ms at M=2, -0.68 ms EN / -0.8+ ms CJK at M=4).
+    let use_h16 = (b_mtp == 1u32) && is_v2_safe && (try ctx.get_pso(h16_k)).is_ok()
+    let nb = if use_h16 { 24u32 } else { 32u32 }
     let (dyn_ref, n_dyn) = df2_resolve_staged_dyn(mut scratch, dyn_ids_opt, staged_dyn_opt, out_ids, true)?
     let tmp_mark = scratch.offset
     let (p_vals, p_ids, p_z) = df2_alloc_top16_parts(mut scratch, b_mtp, nb, true)?

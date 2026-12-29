@@ -1891,92 +1891,264 @@ priv fn stage_encode_df2_mtp0_interleaved(
     let (h_ctx, k_all, v_all, fc_part) = (df2_alloc(mut scratch, total_keep.to_u64() * h_dim * 2u64)?, df2_alloc(mut scratch, DFLASH2_NUM_LAYERS * slice_b)?, df2_alloc(mut scratch, DFLASH2_NUM_LAYERS * slice_b)?, df2_alloc(mut scratch, fc_sk.to_u64() * total_keep.to_u64() * h_dim * 4u64)?)
     try { scratch.buf.write_i32_slice(tok_buf.offset, block_ids.view_of())?; scratch.buf.write_i32_slice(pos_buf.offset, pos_ids.view_of())?; scratch.buf.write_i32_slice(ctx_pos_buf.offset, plan.pos_host.view_of())? } catch { err => fail ModelError.Metal { err } }
 
+    let (norm_e, norm_h, proj_e) = (stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * h_dim * 2u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * stream_w * 2u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * h_dim * 2u64)?)
+    let (attn_xn, attn_act, attn_mix, attn_inj) = (stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 8u64)?)
+    let (attn_use_v5, lw0, lp0, hc_flags, z, kvs) = (mtp_total_u32 <= 2u32, df2.weights.layers[0u64], pv2.layers[0u64], if ones_centered { 0u32 } else { HC_FLAG_ZERO_CENTERED }, null_buf(), df2_kvs[0u64..np_u64])
+    let (attn_part, cg_open) = (if !attn_use_v5 { stage_alloc_scratch(mut priv_scratch, 16u64 * 8u64 * 260u64 * 4u64)? } else { attn_act }, false)
+    let branch0 = stage_alloc_scratch(mut priv_scratch, np_u64 * h_dim * 2u64)?
+
+    // Check full DF2 L0..L2 || MTP0 (QSA dense + OXIL join_shared) eligibility before opening command groups
+    prepare_mtp_qsa_seqs_ragged(ctx, mut seq_caches, mtp_seq_lens)?
+    let qsa_views: Vec<QsaCacheView> = Vec.with_capacity<QsaCacheView>(np_u64)
+    for bi in 0u64..np_u64 {
+        let .Some(mc) = seq_caches[bi].mtp_qsa_cache else { fail ModelError.MissingComponent { what: "SequenceCache[$bi].mtp_qsa_cache" } }
+        qsa_views.push(qsa_cache_view(qsa_cfg, mc)?)
+    }
+    let (qsa_all_ones, qsa_mode0, qsa_same_mode, qsa_any_pfx, qsa_all_dense) = (mtp_total_u64 == np_u64, qsa_views[0u64].kv_mode, true, false, true)
+    let qsa_first_sp = qsa_select_direct_splits(1u32, qsa_views[0u64].offset + mtp_seq_lens[0u64], qsa_mode0 == KV_MODE_BF16)
+    let (qsa_ro4, qsa_ll4, pos_last_host) = ([0u32; 4], [0u32; 4], [0i32; 4])
+    for bi in 0u64..np_u64 {
+        let sl = mtp_seq_lens[bi]
+        qsa_ro4[bi] = mtp_row_offs[bi]; qsa_ll4[bi] = sl
+        pos_last_host[bi] = (qsa_views[bi].offset + sl - 1u32).to_i32()
+        if qsa_views[bi].kv_mode != qsa_mode0 { qsa_same_mode = false }
+        if qsa_views[bi].shared_prefix_len > 0u32 { qsa_any_pfx = true }
+        let tot_i = qsa_views[bi].offset + sl
+        if tot_i > qsa_cfg.max_sel() || qsa_select_direct_splits(1u32, tot_i, qsa_mode0 == KV_MODE_BF16) != qsa_first_sp { qsa_all_dense = false }
+        if qsa_all_ones && mtp_row_offs[bi] != bi.to_u32() { qsa_all_dense = false }
+    }
+    let moe = mtp_w.moe; let se_n = moe.se_gate.n
+    let can_full_interleave = qsa_same_mode && !qsa_any_pfx && qsa_all_dense
+        && moe.has_shared_expert && moe.expert_lo < moe.expert_hi && moe.expert_hi <= 256u32
+        && (se_n == 512u32 || se_n == 256u32)
+        && qlinear_matches(moe.se_router_gate, 1u32, 2048u32, 8u32, 64u32)
+        && qlinear_matches(moe.se_gate, se_n, 2048u32, 8u32, 128u32)
+        && qlinear_matches(moe.se_up, se_n, 2048u32, 8u32, 128u32)
+        && qlinear_matches(moe.se_down, 2048u32, se_n, 8u32, 128u32)
+    let pos_last_buf = if can_full_interleave && !qsa_all_ones {
+        let pb = df2_alloc(mut scratch, np_u64 * 4u64)?
+        try { scratch.buf.write_i32_slice(pb.offset, pos_last_host[0u64..np_u64])? } catch { err => fail ModelError.Metal { err } }
+        pb
+    } else { pos_ids0 }
+    let (lw1, lp1, lw2, lp2) = (df2.weights.layers[1u64], pv2.layers[1u64], df2.weights.layers[2u64], pv2.layers[2u64])
+    let mtp_dst = h_joint.slice(m_prop.to_u64() * h_dim * 2u64, np_u64 * h_dim * 2u64)
+    errdefer { if cg_open { cmd.end_concurrent_group() } }
+
+    // Waves 0-7: [DF2 ctx+L0_attn || MTP bind_coda+embed+fc+attn_hc]
+    stage_cg_open(mut cmd, mut cg_open)?
     let raw_h_buf = match (cpu_raw_h0_opt, mtp_coda_src_offs) {
         (.Some(rb), _) => rb,
         (.None, .Some(so)) => stage_bind_coda_hidden_for_mtp(mut cmd, ctx, mut priv_scratch, coda_buf_opt, so, true, mtp_row_offs, mtp_seq_lens, 1u32, mtp_total_u64, stream_w, gather_pso)?,
         (.None, .None) => fail ModelError.MissingComponent { what: "coda_src_offs" },
     }
-    let (norm_e, norm_h, proj_e) = (stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * h_dim * 2u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * stream_w * 2u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * h_dim * 2u64)?)
-    let (attn_xn, attn_act, attn_mix, attn_inj) = (stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * 8u64)?)
-    let (attn_use_v5, lw0, lp0, hc_flags, z, kvs) = (mtp_total_u32 <= 2u32, df2.weights.layers[0u64], pv2.layers[0u64], if ones_centered { 0u32 } else { HC_FLAG_ZERO_CENTERED }, null_buf(), df2_kvs[0u64..np_u64])
-    let (attn_part, cg_open) = (if !attn_use_v5 { stage_alloc_scratch(mut priv_scratch, 16u64 * 8u64 * 260u64 * 4u64)? } else { attn_act }, false)
-    errdefer { if cg_open { cmd.end_concurrent_group() } }
-
-    // Waves 1-5: [DF2 ctx+L0_qkv || MTP embed+fc+attn_hc]
-    stage_cg_open(mut cmd, mut cg_open)?
     try {
         if !plan.contiguous { dispatch_k(mut cmd, ctx, "dflash2_gather_taps_batch", [tbuf, ctx_taps], params_80(plan.g_words), 1u64, total_keep.to_u64(), 1u64, 256u64, 1u64, 1u64)? }
         encode_embed(mut cmd, ctx, embed_w, tok_buf, x_buf, total_rows, false)?
-        dispatch_k(mut cmd, ctx, "qwen4_mtp_embed_and_norm", [tok_buf0, embed_w.w, embed_w.s, embed_w.b, raw_h_buf, mtp_w.pre_fc_norm_embed, mtp_w.pre_fc_norm_hidden, norm_e, norm_h], params_32([mtp_total_u32, embed_w.n, 2048u32, 4u32, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(rms_eps), 0u32, 0u32]), 2u64, mtp_total_u64, 1u64, 256u64, 1u64, 1u64)?
     } catch { err => fail ModelError.Metal { err } }
     stage_cg_swap(mut cmd, mut cg_open)?
     df2_encode_v2_bn64(mut cmd, ctx, pv2.fc, ctx_taps, fc_part, h_ctx, h_ctx, h_ctx, total_keep, h, tap_cols, 1600u32, fc_sk, 5u32, 0u32)?
-    try { encode_rmsnorm_bf16(mut cmd, ctx, x_buf, lw0.input_ln, norm_buf, total_rows, h, 1u32, true, cfg.rms_norm_eps)?; encode_qlinear(mut cmd, ctx, mtp_w.fc_embed, norm_e, proj_e, mtp_total_u32)?; encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp0, mtp_total_u32 * 4u32)? } catch { err => fail ModelError.Metal { err } }
+    try {
+        encode_rmsnorm_bf16(mut cmd, ctx, x_buf, lw0.input_ln, norm_buf, total_rows, h, 1u32, true, cfg.rms_norm_eps)?
+        dispatch_k(mut cmd, ctx, "qwen4_mtp_embed_and_norm", [tok_buf0, embed_w.w, embed_w.s, embed_w.b, raw_h_buf, mtp_w.pre_fc_norm_embed, mtp_w.pre_fc_norm_hidden, norm_e, norm_h], params_32([mtp_total_u32, embed_w.n, 2048u32, 4u32, if ones_centered { 1u32 } else { 0u32 }, std.f32.to_bits(rms_eps), 0u32, 0u32]), 2u64, mtp_total_u64, 1u64, 256u64, 1u64, 1u64)?
+    } catch { err => fail ModelError.Metal { err } }
     stage_cg_swap(mut cmd, mut cg_open)?
     df2_encode_splitk_rmsnorm(mut cmd, ctx, fc_part, df2.weights.hidden_norm, h_ctx, total_keep, h, fc_sk, cfg.rms_norm_eps)?
     df2_encode_v2_kproj_conv(mut cmd, ctx, lp0.attn_kproj, norm_buf, lw0.attn_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
-    try { cmd.set_pso(ctx, "qwen4_mtp_fuse_add")?; cmd.set_bufs(0u64, [proj_e, h_mtp0, h_mtp0])?; cmd.set_bytes(3u64, params_16([mtp_total_u32, 2048u32, 4u32, 0u32]))?; cmd.dispatch_threads(256u64, mtp_total_u64, 1u64, 256u64, 1u64, 1u64)? } catch { err => fail ModelError.Metal { err } }
+    try { encode_qlinear(mut cmd, ctx, mtp_w.fc_embed, norm_e, proj_e, mtp_total_u32)?; encode_qlinear(mut cmd, ctx, mtp_w.fc_hidden, norm_h, h_mtp0, mtp_total_u32 * 4u32)? } catch { err => fail ModelError.Metal { err } }
     stage_cg_swap(mut cmd, mut cg_open)?
     df2_encode_v2_bn64(mut cmd, ctx, pv2.ctx_kv5l, h_ctx, fc_part, k_all, v_all, v_all, total_keep, 2560u32, h, 320u32, 1u32, 5u32, 1u32)?
     df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp0.qkv, u_buf, lw0.q_norm, lw0.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
-    stage_hc_disp64(mut cmd, ctx, "qwen4_hc_norm", [h_mtp0, attn_xn, z, z, z, mtp_w.attn_hc.norm], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 4u64, mtp_total_u64, 256u64, 1u64)?
+    try { cmd.set_pso(ctx, "qwen4_mtp_fuse_add")?; cmd.set_bufs(0u64, [proj_e, h_mtp0, h_mtp0])?; cmd.set_bytes(3u64, params_16([mtp_total_u32, 2048u32, 4u32, 0u32]))?; cmd.dispatch_threads(256u64, mtp_total_u64, 1u64, 256u64, 1u64, 1u64)? } catch { err => fail ModelError.Metal { err } }
     stage_cg_swap(mut cmd, mut cg_open)?
     df2_encode_ctx_ring_writes(df2, mut cmd, ctx, k_all, v_all, ctx_pos_buf, df2_kvs, plan.lane_offs, keep_lens, total_keep)?
+    stage_hc_disp64(mut cmd, ctx, "qwen4_hc_norm", [h_mtp0, attn_xn, z, z, z, mtp_w.attn_hc.norm], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 4u64, mtp_total_u64, 256u64, 1u64)?
+    stage_cg_swap(mut cmd, mut cg_open)?
+    let (l0_sp, l0_po, l0_pml, l0_ns, l0_mk) = df2_encode_blk_sdpa_p1(mut cmd, ctx, mut scratch, q_buf, kvs, 0u64, k_blk, v_blk, sdpa_buf, emit_b, l, past_lens, cfg.sliding_window, 0u32, .Some(valid_starts))?
     if attn_use_v5 { stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [attn_xn, mtp_w.attn_hc.down.s, mtp_w.attn_hc.down.b, aiw.s, aiw.b, mtp_w.attn_hc.down.w, aiw.w, attn_act, attn_inj], [mtp_total_u32, 1u32], 1u64, 65u64, 1u64, 32u64, 8u64)? }
     else { stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_mma_q8", [attn_xn, mtp_w.attn_hc.down.s, mtp_w.attn_hc.down.b, aiw.s, aiw.b, mtp_w.attn_hc.down.w, aiw.w, attn_part, z], [mtp_total_u32, 1u32], 16u64, 9u64, 1u64, 32u64, 4u64)? }
-    stage_cg_close(mut cmd, mut cg_open)
-
-    df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, 0u64, k_blk, v_blk, sdpa_buf, emit_b, l, past_lens, cfg.sliding_window, 0u32, .Some(valid_starts))?
-    let ia0 = attn_inj
-    stage_cg_open(mut cmd, mut cg_open)?
+    if l0_ns > 1u32 || !attn_use_v5 {
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_blk_sdpa_p2(mut cmd, ctx, mut scratch, l0_sp, l0_po, l0_pml, sdpa_buf, emit_b, l, l0_ns, l0_mk)?
+        if !attn_use_v5 {
+            let a_aux = [0u8; 48]; pack_ptrs_u32(cmd, mut a_aux, [attn_part, attn_act, attn_inj], [0u32, mtp_total_u32, 1u32, 8u32, 0u32, 0u32])
+            try { dispatch_args(mut cmd, ctx, "qwen4_hc_aux", a_aux, 2u64, 1u64, mtp_total_u64, 33u64, 1u64, 1u64)? } catch { err => fail ModelError.Metal { err } }
+        }
+    } else { scratch.offset = l0_mk }
+    stage_cg_swap(mut cmd, mut cg_open)?
     df2_encode_v2_bn64(mut cmd, ctx, lp0.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 2u32, 5u32, 0u32)?
-    if attn_use_v5 {
-        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [attn_xn, attn_act, mtp_w.attn_hc.up.s, mtp_w.attn_hc.up.b, mtp_w.attn_hc.up.w, attn_mix, z, z], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
-        ia0 = try { stage_interleave_gather_last(mut cmd, ctx, mut priv_scratch, h_mtp0, h_buf_a, attn_inj, mtp_total_u64, np_u64, stream_w, mtp_row_offs, mtp_seq_lens, gather_pso)? } catch { err => fail ModelError.Metal { err } }
-        stage_cg_close(mut cmd, mut cg_open)
-        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.attn_base_kernel, x_buf, lw0.post_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
-    } else {
-        let a_aux = [0u8; 48]; pack_ptrs_u32(cmd, mut a_aux, [attn_part, attn_act, attn_inj], [0u32, mtp_total_u32, 1u32, 8u32, 0u32, 0u32])
-        try { dispatch_args(mut cmd, ctx, "qwen4_hc_aux", a_aux, 2u64, 1u64, mtp_total_u64, 33u64, 1u64, 1u64)? } catch { err => fail ModelError.Metal { err } }
+    if attn_use_v5 { stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [attn_xn, attn_act, mtp_w.attn_hc.up.s, mtp_w.attn_hc.up.b, mtp_w.attn_hc.up.w, attn_mix, z, z], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)? }
+    else { stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_mma_q8", [attn_xn, attn_act, mtp_w.attn_hc.up.s, mtp_w.attn_hc.up.b, mtp_w.attn_hc.up.w, attn_mix, z, z], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 256u64, 1u64, 32u64, 4u64)? }
+    let ia0 = try { stage_interleave_gather_last(mut cmd, ctx, mut priv_scratch, h_mtp0, h_buf_a, attn_inj, mtp_total_u64, np_u64, stream_w, mtp_row_offs, mtp_seq_lens, gather_pso)? } catch { err => fail ModelError.Metal { err } }
+
+    if can_full_interleave {
+        // Full lockstep DF2 L0-MLP + L1 + L2-attn || MTP0 QSA + mlp_hc + OXIL + final_mixer
+        qsa_validate_io(qsa_cfg, mtp_w.qsa, attn_mix, pos_ids0, branch0, mtp_total_u64, np_u64, "MTP QSA")?
+        let proj_w = qsa_maybe_key_only_weights(mtp_w.qsa, qsa_cfg, mtp_total_u32, false)?
+        let (kb, vb, ib, qb, ab) = (proj_w.k_proj.n.to_u64() * 2u64, proj_w.v_proj.n.to_u64() * 2u64, proj_w.index_qk_proj.n.to_u64() * 2u64, proj_w.q_proj.n.to_u64() * 2u64, qsa_cfg.hq.to_u64() * qsa_cfg.head_dim.to_u64() * 2u64)
+        let (k_raw, v_raw, idx_qk, q_last, q_out_last, a_last) = (stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * kb)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * vb)?, stage_alloc_scratch(mut priv_scratch, mtp_total_u64 * ib)?, stage_alloc_scratch(mut priv_scratch, np_u64 * qb)?, stage_alloc_scratch(mut priv_scratch, np_u64 * ab)?, stage_alloc_scratch(mut priv_scratch, np_u64 * ab)?)
+        let (o_part, m_part, l_part) = qsa_alloc_split_parts(mut priv_scratch, np_u64, qsa_cfg, qsa_first_sp)?
+
+        // W8: DF2 L0 attn conv_res_norm || MTP QSA last_x gather (if ragged B>1)
         stage_cg_swap(mut cmd, mut cg_open)?
         df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.attn_base_kernel, x_buf, lw0.post_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
-        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_mma_q8", [attn_xn, attn_act, mtp_w.attn_hc.up.s, mtp_w.attn_hc.up.b, mtp_w.attn_hc.up.w, attn_mix, z, z], [mtp_total_u32, hc_flags, 0u32, 0u32], 1u64, 256u64, 1u64, 32u64, 4u64)?
-        ia0 = try { stage_interleave_gather_last(mut cmd, ctx, mut priv_scratch, h_mtp0, h_buf_a, attn_inj, mtp_total_u64, np_u64, stream_w, mtp_row_offs, mtp_seq_lens, gather_pso)? } catch { err => fail ModelError.Metal { err } }
+        let last_x = if qsa_all_ones { attn_mix } else if np_u64 == 1u64 { attn_mix.slice((mtp_total_u64 - 1u64) * 4096u64, 4096u64) } else {
+            try { stage_gather_last_rows_blit(mut cmd, ctx, mut priv_scratch, attn_mix, 4096u64, np_u64, true, mtp_row_offs, mtp_seq_lens, 1u64, .None, gather_pso)? } catch { err => fail ModelError.Metal { err } }
+        }
+        // W9: DF2 L0 mlp_kproj_conv || MTP QSA projections (qkvi fused4 if all_ones, else kvi || q_last)
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp0.mlp_kproj, norm_buf, lw0.mlp_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        if qsa_all_ones && qsa_is_fused4_g64(proj_w.q_proj) && qsa_is_fused4_g64(proj_w.k_proj) && qsa_is_fused4_g64(proj_w.v_proj) && qsa_is_fused4_g64(proj_w.index_qk_proj) {
+            qsa_qlinear_fused4(mut cmd, ctx, proj_w.q_proj, proj_w.k_proj, proj_w.v_proj, proj_w.index_qk_proj, last_x, q_last, k_raw, v_raw, idx_qk, emit_b)?
+        } else {
+            qsa_encode_kvi_projections(mut cmd, ctx, proj_w, attn_mix, k_raw, v_raw, idx_qk, mtp_total_u32)?
+            qsa_qlinear(mut cmd, ctx, proj_w.q_proj, last_x, q_last, emit_b)?
+        }
+        // W10: DF2 L0 mlp_swiglu || MTP QSA fused ragged prep (K+KV+idx_k) + Q prep
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_swiglu(mut cmd, ctx, lp0.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
+        let idx_pk_f = if proj_w.index_qk_proj.n != qsa_cfg.idx_head_dim { QSA_FLAG_IDX_PACKED_QK } else { 0u32 }
+        if qsa_all_ones {
+            let pf = qsa_norm_flag(qsa_cfg) | QSA_FLAG_Q_INTERLEAVED_GATE | QSA_FLAG_TREE_RAGGED | QSA_PREP_Q | QSA_PREP_K | QSA_PREP_IDX_K | QSA_PREP_FUSE_KV | idx_pk_f
+            qsa_dispatch_prep(mut cmd, ctx, qsa_views.view_of(), q_last, k_raw, v_raw, proj_w.q_norm, proj_w.k_norm, z, pos_ids0, q_out_last, z, idx_qk, z, emit_b, 1u32, pf, qsa_cfg, qsa_ro4, qsa_ll4)?
+        } else {
+            let kf = qsa_norm_flag(qsa_cfg) | QSA_FLAG_TREE_RAGGED | QSA_PREP_K | QSA_PREP_IDX_K | QSA_PREP_FUSE_KV | idx_pk_f
+            qsa_dispatch_prep(mut cmd, ctx, qsa_views.view_of(), z, k_raw, v_raw, proj_w.q_norm, proj_w.k_norm, z, pos_ids0, z, z, idx_qk, z, mtp_total_u32, mtp_total_u32, kf, qsa_cfg, qsa_ro4, qsa_ll4)?
+            qsa_dispatch_prep(mut cmd, ctx, [], q_last, z, z, proj_w.q_norm, proj_w.k_norm, z, pos_last_buf, q_out_last, z, z, z, emit_b, emit_b, qsa_norm_flag(qsa_cfg) | QSA_FLAG_Q_INTERLEAVED_GATE | QSA_PREP_Q, qsa_cfg)?
+        }
+        // W11: DF2 L0 mlp_down_proj || MTP QSA sdpa_direct P1 || batched pool_idx_k
+        let (p_meta, pn0, pd0, pr0, pc0, p_max, qsa_blks, qsa_pbs) = ([0u8; 64], 0u32, 0u32, 0u32, 0u32, 0u32, [0u32; 2], [0u32; 2])
+        let v_last: Vec<QsaCacheView> = Vec.with_capacity<QsaCacheView>(np_u64)
+        for bi in 0u64..np_u64 {
+            let vi = qsa_views[bi]; let tot_b = (vi.index_offset + mtp_seq_lens[bi]) / qsa_cfg.compress_ratio; qsa_blks[bi] = tot_b
+            if tot_b > vi.pooled_blocks {
+                let n = tot_b - vi.pooled_blocks; let rs = vi.pooled_blocks * qsa_cfg.compress_ratio
+                qsa_store_pool_lane(mut p_meta, bi, n, vi.pooled_blocks, rs, vi.raw_cap)
+                if bi == 0u64 { pn0 = n; pd0 = vi.pooled_blocks; pr0 = rs; pc0 = vi.raw_cap }; if n > p_max { p_max = n }
+            }
+            let vl = vi; vl.offset = vi.offset + mtp_seq_lens[bi] - 1u32; v_last.push(vl)
+        }
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_bn64(mut cmd, ctx, lp0.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
+        let sdpa_bm = qsa_pack_views_meta(v_last.view_of(), 1u32, false, 0u32, QSA_SDPA_MODE_DIRECT)
+        let sdpa_p1 = qsa_make_params(qsa_cfg, 1u32, v_last[0u64].offset, qsa_cfg.hq, 0u32, v_last[0u64].kv_capacity, qsa_first_sp, qsa_mode0, QSA_FLAG_CAUSAL | (if np_u64 > 1u64 { QSA_FLAG_BATCH_MULTI } else { 0u32 }))
+        qsa_dispatch_sdpa(mut cmd, ctx, qsa_direct_pso(qsa_mode0), v_last.view_of(), q_out_last, z, z, z, z, o_part, m_part, l_part, sdpa_bm, sdpa_p1, QSA_DIRECT_SRAM_BYTES, qsa_first_sp.to_u64(), qsa_cfg.hkv.to_u64(), np_u64)?
+        qsa_dispatch_pool_kernel(mut cmd, ctx, proj_w.idx_k_norm, qsa_views.view_of(), false, pn0, pd0, pr0, pc0, p_max, p_meta, qsa_cfg)?
+        // W12: DF2 L0 mlp conv_res_norm || MTP QSA sdpa_p2_gated || sync_page_bounds
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.mlp_base_kernel, x_buf, lw1.input_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+        qsa_encode_sdpa_p2_gated(mut cmd, ctx, o_part, m_part, l_part, q_last, a_last, emit_b, 1u32, qsa_first_sp, qsa_mode0, qsa_cfg)?
+        qsa_encode_sync_page_bounds_views(mut cmd, ctx, mut qsa_views.view_of_mut(), qsa_blks[0u64..np_u64], qsa_cfg, mut qsa_pbs[0u64..np_u64])?
+        // W13: DF2 L1 attn_kproj_conv || MTP QSA o_proj
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp1.attn_kproj, norm_buf, lw1.attn_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        qsa_qlinear(mut cmd, ctx, proj_w.o_proj, a_last, branch0, emit_b)?
+
+        // W14-W16: DF2 L1 qkv + blk_sdpa || MTP mlp_hc (norm, down_v5, up_v5)
+        let (mlp_xn, mlp_act, mlp_mix, mlp_inj) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 8u64)?)
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp1.qkv, u_buf, lw1.q_norm, lw1.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
+        stage_hc_disp64(mut cmd, ctx, "qwen4_hc_norm", [h_buf_a, mlp_xn, branch0, z, ia0, mtp_w.mlp_hc.norm], [emit_b, hc_flags, 1u32, 0u32], 1u64, 4u64, np_u64, 256u64, 1u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        let (l1_sp, l1_po, l1_pml, l1_ns, l1_mk) = df2_encode_blk_sdpa_p1(mut cmd, ctx, mut scratch, q_buf, kvs, 1u64, k_blk, v_blk, sdpa_buf, emit_b, l, past_lens, cfg.sliding_window, 0u32, .Some(valid_starts))?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [mlp_xn, mtp_w.mlp_hc.down.s, mtp_w.mlp_hc.down.b, miw.s, miw.b, mtp_w.mlp_hc.down.w, miw.w, mlp_act, mlp_inj], [emit_b, 1u32], 1u64, 65u64, 1u64, 32u64, 8u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_blk_sdpa_p2(mut cmd, ctx, mut scratch, l1_sp, l1_po, l1_pml, sdpa_buf, emit_b, l, l1_ns, l1_mk)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [mlp_xn, mlp_act, mtp_w.mlp_hc.up.s, mtp_w.mlp_hc.up.b, mtp_w.mlp_hc.up.w, mlp_mix, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
+
+        // W17-W20: DF2 L1 o_proj + conv_res_norm + mlp_kproj_conv + mlp_swiglu || MTP OXIL Stages 1-4
+        let range_bits = (if moe.expert_lo != 0u32 || moe.expert_hi != 256u32 { 0x8000u32 | (moe.expert_lo << 16u32) | ((moe.expert_hi - 1u32) << 24u32) } else { 0u32 }) | (if se_n == 256u32 { ZN_FLAG_SE_HALF } else { 0u32 })
+        let ox_zp = moe_params(moe, .GpuFused, emit_b, cmd.independent_rows, range_bits)
+        let (ox_d_part, ox_scores, ox_shared_y, ox_shgate) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 32768u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 32u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 4u64)?)
+        let (ox_logits, ox_inds, ox_h_mid, ox_se_h) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 32u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 8192u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * se_n.to_u64() * 2u64)?)
+        let (ox_active, ox_offsets, ox_num_active, ox_indirect) = (stage_alloc_scratch(mut priv_scratch, 1024u64)?, stage_alloc_scratch(mut priv_scratch, 1028u64)?, stage_alloc_scratch(mut priv_scratch, 16u64)?, stage_alloc_scratch(mut priv_scratch, 72u64)?)
+        let sg_r = moe.se_router_gate
+        let (shw, shs, shb) = (if sg_r.w.handle.is_null() { moe.gate_bf16 } else { sg_r.w }, if sg_r.s.handle.is_null() { moe.gate_bf16 } else { sg_r.s }, if sg_r.b.handle.is_null() { moe.gate_bf16 } else { sg_r.b })
+        let (gw, dw) = (moe.sw_gate.w, moe.sw_down.w)
+        let (gs, gb, uw, us, ub) = if moe.gu_packed { (gw, gw, gw, gw, gw) } else { (moe.sw_gate.s, moe.sw_gate.b, moe.sw_up.w, moe.sw_up.s, moe.sw_up.b) }
+        let (ds, db) = if moe.down_packed { (dw, dw) } else { (moe.sw_down.s, moe.sw_down.b) }
+
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_bn64(mut cmd, ctx, lp1.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 2u32, 5u32, 0u32)?
+        try { dispatch_k(mut cmd, ctx, "qwen4_zinc_route_gu", [mlp_mix, moe.gate_bf16, shw, shs, shb, ox_logits, ox_shgate, moe.se_gate.w, moe.se_gate.s, moe.se_gate.b, moe.se_up.w, moe.se_up.s, moe.se_up.b, ox_se_h], ox_zp, 129u64 + (se_n.to_u64() / 4u64), 1u64, 1u64, 32u64, 2u64, 1u64)? } catch { err => fail ModelError.Metal { err } }
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw1.attn_base_kernel, x_buf, lw1.post_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+        try {
+            dispatch_k(mut cmd, ctx, "qwen4_oxil_route_pack_256", [ox_logits, ox_active, ox_offsets, ox_inds, ox_scores, ox_num_active, ox_indirect], ox_zp, 1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            encode_qlinear(mut cmd, ctx, moe.se_down, ox_se_h, ox_shared_y, emit_b)?
+        } catch { err => fail ModelError.Metal { err } }
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp1.mlp_kproj, norm_buf, lw1.mlp_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        try {
+            let gu_bufs = [mlp_mix, ox_active, ox_offsets, ox_inds, ox_num_active, gw, gs, gb, uw, us, ub, ox_h_mid]
+            if emit_b >= 2u32 { cmd.set_pso(ctx, "qwen4_oxil_gu_pack256_c2")?; cmd.set_bufs(0u64, gu_bufs)?; cmd.set_bytes(12u64, ox_zp)?; cmd.dispatch_indirect(ox_indirect.try_slice(24u64, 12u64)?, 32u64, 4u64, 1u64)? }
+            cmd.set_pso(ctx, "qwen4_oxil_gu_pack256_c1")?; cmd.set_bufs(0u64, gu_bufs)?; cmd.set_bytes(12u64, ox_zp)?; cmd.dispatch_indirect(ox_indirect.try_slice(48u64, 12u64)?, 32u64, 2u64, 1u64)?
+        } catch { err => fail ModelError.Metal { err } }
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_swiglu(mut cmd, ctx, lp1.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
+        try {
+            let dn_bufs = [ox_h_mid, ox_active, ox_offsets, ox_inds, ox_num_active, dw, ds, db, ox_d_part]
+            if emit_b >= 2u32 { cmd.set_pso(ctx, "qwen4_oxil_down_pack256_c2")?; cmd.set_bufs(0u64, dn_bufs)?; cmd.set_bytes(9u64, ox_zp)?; cmd.dispatch_indirect(ox_indirect.try_slice(36u64, 12u64)?, 32u64, 4u64, 1u64)? }
+            cmd.set_pso(ctx, "qwen4_oxil_down_pack256_c1")?; cmd.set_bufs(0u64, dn_bufs)?; cmd.set_bytes(9u64, ox_zp)?; cmd.dispatch_indirect(ox_indirect.try_slice(60u64, 12u64)?, 32u64, 8u64, 1u64)?
+        } catch { err => fail ModelError.Metal { err } }
+
+        // W21-W23: DF2 L1 mlp_down_proj + conv_res_norm + L2 attn_kproj_conv || MTP final_mixer (oxil_norm, down_v5, up_v5)
+        let (fm_xn, fm_act) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 512u64)?)
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_bn64(mut cmd, ctx, lp1.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_oxil_norm", [h_buf_a, fm_xn, ox_d_part, ox_shared_y, mlp_inj, mtp_w.final_mixer.norm, ox_scores, ox_shgate], [emit_b, hc_flags, ZN_FLAG_ADD_SHARED, 3u32 | (1u32 << 8u32)], 1u64, 4u64, np_u64, 256u64, 1u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw1.mlp_base_kernel, x_buf, lw2.input_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [fm_xn, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.w, mtp_w.final_mixer.down.w, fm_act, fm_act], [emit_b, 0u32], 1u64, 64u64, 1u64, 32u64, 8u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp2.attn_kproj, norm_buf, lw2.attn_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [fm_xn, fm_act, mtp_w.final_mixer.up.s, mtp_w.final_mixer.up.b, mtp_w.final_mixer.up.w, mtp_dst, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
         stage_cg_close(mut cmd, mut cg_open)
+
+        // Advance MTP QSA caches identically to encode_mtp_qsa_slice_last_ragged
+        for bi in 0u64..np_u64 {
+            let .Some(mc) = std.mem.replace(mut seq_caches[bi].mtp_qsa_cache, .None) else { fail ModelError.MissingComponent { what: "mtp_qsa_cache" } }
+            qsa_advance_cache(mut mc, mtp_seq_lens[bi], qsa_blks[bi], qsa_pbs[bi]); seq_caches[bi].mtp_qsa_cache = .Some(move mc)
+        }
+
+        // Finish DF2 L2 (qkv..tail) + L3 + L4
+        df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp2.qkv, u_buf, lw2.q_norm, lw2.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
+        df2_encode_v2_layer(df2, mut cmd, ctx, mut scratch, pv2, kvs, 2u64, pos_buf, past_lens, x_buf, norm_buf, dyn_buf, u_buf, q_buf, k_blk, v_blk, sdpa_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows, true, .Some(valid_starts))?
+        for li in 3u64..DFLASH2_NUM_LAYERS { df2_encode_v2_layer(df2, mut cmd, ctx, mut scratch, pv2, kvs, li, pos_buf, past_lens, x_buf, norm_buf, dyn_buf, u_buf, q_buf, k_blk, v_blk, sdpa_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows, false, .Some(valid_starts))? }
+    } else {
+        // Fallback for sparse QSA (>2048 ctx), shared prefix cache, or non-standard MoE
+        stage_cg_close(mut cmd, mut cg_open)
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.attn_base_kernel, x_buf, lw0.post_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+        encode_mtp_qsa_slice_last_ragged(mut cmd, ctx, mut priv_scratch, mtp_w.qsa, mut seq_caches, attn_mix, pos_ids0, branch0, mtp_row_offs, mtp_seq_lens, qsa_cfg)?
+        let (mlp_xn, mlp_act, mlp_mix, mlp_inj) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 8u64)?)
+        stage_cg_open(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp0.mlp_kproj, norm_buf, lw0.mlp_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        stage_hc_disp64(mut cmd, ctx, "qwen4_hc_norm", [h_buf_a, mlp_xn, branch0, z, ia0, mtp_w.mlp_hc.norm], [emit_b, hc_flags, 1u32, 0u32], 1u64, 4u64, np_u64, 256u64, 1u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_swiglu(mut cmd, ctx, lp0.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [mlp_xn, mtp_w.mlp_hc.down.s, mtp_w.mlp_hc.down.b, miw.s, miw.b, mtp_w.mlp_hc.down.w, miw.w, mlp_act, mlp_inj], [emit_b, 1u32], 1u64, 65u64, 1u64, 32u64, 8u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_bn64(mut cmd, ctx, lp0.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [mlp_xn, mlp_act, mtp_w.mlp_hc.up.s, mtp_w.mlp_hc.up.b, mtp_w.mlp_hc.up.w, mlp_mix, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
+        stage_cg_close(mut cmd, mut cg_open)
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.mlp_base_kernel, x_buf, lw1.input_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+
+        let (ox, fm_xn, fm_act) = try { (encode_oxil_moe_gpu_pre_reduce(mut cmd, ctx, mut priv_scratch, mtp_w.moe, mlp_mix, emit_b)?, priv_scratch.alloc(np_u64 * 16384u64)?, priv_scratch.alloc(np_u64 * 512u64)?) } catch { err => fail ModelError.Metal { err } }
+        stage_cg_open(mut cmd, mut cg_open)?
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp1.attn_kproj, norm_buf, lw1.attn_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_oxil_norm", [h_buf_a, fm_xn, ox.d_part, ox.shared_y, mlp_inj, mtp_w.final_mixer.norm, ox.scores, ox.shgate], [emit_b, hc_flags, ox.ox_flags, 3u32 | (1u32 << 8u32)], 1u64, 4u64, np_u64, 256u64, 1u64)?
+        stage_cg_swap(mut cmd, mut cg_open)?
+        df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp1.qkv, u_buf, lw1.q_norm, lw1.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [fm_xn, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.w, mtp_w.final_mixer.down.w, fm_act, fm_act], [emit_b, 0u32], 1u64, 64u64, 1u64, 32u64, 8u64)?
+        stage_cg_close(mut cmd, mut cg_open)
+        df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, 1u64, k_blk, v_blk, sdpa_buf, emit_b, l, past_lens, cfg.sliding_window, 0u32, .Some(valid_starts))?
+        stage_cg_open(mut cmd, mut cg_open)?
+        df2_encode_v2_bn64(mut cmd, ctx, lp1.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 2u32, 5u32, 0u32)?
+        stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [fm_xn, fm_act, mtp_w.final_mixer.up.s, mtp_w.final_mixer.up.b, mtp_w.final_mixer.up.w, mtp_dst, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
+        stage_cg_close(mut cmd, mut cg_open)
+
+        df2_encode_v2_layer_tail(df2, mut cmd, ctx, pv2, 1u64, x_buf, norm_buf, dyn_buf, u_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows)?
+        for li in 2u64..DFLASH2_NUM_LAYERS { df2_encode_v2_layer(df2, mut cmd, ctx, mut scratch, pv2, kvs, li, pos_buf, past_lens, x_buf, norm_buf, dyn_buf, u_buf, q_buf, k_blk, v_blk, sdpa_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows, false, .Some(valid_starts))? }
     }
-
-    let branch0 = stage_alloc_scratch(mut priv_scratch, np_u64 * h_dim * 2u64)?
-    encode_mtp_qsa_slice_last_ragged(mut cmd, ctx, mut priv_scratch, mtp_w.qsa, mut seq_caches, attn_mix, pos_ids0, branch0, mtp_row_offs, mtp_seq_lens, qsa_cfg)?
-    let (mlp_xn, mlp_act, mlp_mix, mlp_inj) = (stage_alloc_scratch(mut priv_scratch, np_u64 * 16384u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 512u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 4096u64)?, stage_alloc_scratch(mut priv_scratch, np_u64 * 8u64)?)
-    stage_cg_open(mut cmd, mut cg_open)?
-    df2_encode_v2_kproj_conv(mut cmd, ctx, lp0.mlp_kproj, norm_buf, lw0.mlp_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
-    stage_hc_disp64(mut cmd, ctx, "qwen4_hc_norm", [h_buf_a, mlp_xn, branch0, z, ia0, mtp_w.mlp_hc.norm], [emit_b, hc_flags, 1u32, 0u32], 1u64, 4u64, np_u64, 256u64, 1u64)?
-    stage_cg_swap(mut cmd, mut cg_open)?
-    df2_encode_v2_swiglu(mut cmd, ctx, lp0.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
-    stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [mlp_xn, mtp_w.mlp_hc.down.s, mtp_w.mlp_hc.down.b, miw.s, miw.b, mtp_w.mlp_hc.down.w, miw.w, mlp_act, mlp_inj], [emit_b, 1u32], 1u64, 65u64, 1u64, 32u64, 8u64)?
-    stage_cg_swap(mut cmd, mut cg_open)?
-    df2_encode_v2_bn64(mut cmd, ctx, lp0.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
-    stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [mlp_xn, mlp_act, mtp_w.mlp_hc.up.s, mtp_w.mlp_hc.up.b, mtp_w.mlp_hc.up.w, mlp_mix, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
-    stage_cg_close(mut cmd, mut cg_open)
-    df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw0.mlp_base_kernel, x_buf, df2.weights.layers[1u64].input_ln, norm_buf, emit_b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
-
-    let (ox, fm_xn, fm_act) = try { (encode_oxil_moe_gpu_pre_reduce(mut cmd, ctx, mut priv_scratch, mtp_w.moe, mlp_mix, emit_b)?, priv_scratch.alloc(np_u64 * 16384u64)?, priv_scratch.alloc(np_u64 * 512u64)?) } catch { err => fail ModelError.Metal { err } }
-    let (mtp_dst, lw1, lp1) = (h_joint.slice(m_prop.to_u64() * h_dim * 2u64, np_u64 * h_dim * 2u64), df2.weights.layers[1u64], pv2.layers[1u64])
-    stage_cg_open(mut cmd, mut cg_open)?
-    df2_encode_v2_kproj_conv(mut cmd, ctx, lp1.attn_kproj, norm_buf, lw1.attn_base_kernel, dyn_buf, u_buf, emit_b, l, h)?
-    stage_hc_disp80(mut cmd, ctx, "qwen4_hc_oxil_norm", [h_buf_a, fm_xn, ox.d_part, ox.shared_y, mlp_inj, mtp_w.final_mixer.norm, ox.scores, ox.shgate], [emit_b, hc_flags, ox.ox_flags, 3u32 | (1u32 << 8u32)], 1u64, 4u64, np_u64, 256u64, 1u64)?
-    stage_cg_swap(mut cmd, mut cg_open)?
-    df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp1.qkv, u_buf, lw1.q_norm, lw1.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
-    stage_hc_disp80(mut cmd, ctx, "qwen4_hc_down_v5_q8", [fm_xn, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.s, mtp_w.final_mixer.down.b, mtp_w.final_mixer.down.w, mtp_w.final_mixer.down.w, fm_act, fm_act], [emit_b, 0u32], 1u64, 64u64, 1u64, 32u64, 8u64)?
-    stage_cg_close(mut cmd, mut cg_open)
-    df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, 1u64, k_blk, v_blk, sdpa_buf, emit_b, l, past_lens, cfg.sliding_window, 0u32, .Some(valid_starts))?
-    stage_cg_open(mut cmd, mut cg_open)?
-    df2_encode_v2_bn64(mut cmd, ctx, lp1.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 2u32, 5u32, 0u32)?
-    stage_hc_disp80(mut cmd, ctx, "qwen4_hc_up_v5_q8", [fm_xn, fm_act, mtp_w.final_mixer.up.s, mtp_w.final_mixer.up.b, mtp_w.final_mixer.up.w, mtp_dst, z, z], [emit_b, hc_flags, 0u32, 0u32], 1u64, 128u64, 1u64, 32u64, 4u64)?
-    stage_cg_close(mut cmd, mut cg_open)
-
-    df2_encode_v2_layer_tail(df2, mut cmd, ctx, pv2, 1u64, x_buf, norm_buf, dyn_buf, u_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows)?
-    for li in 2u64..DFLASH2_NUM_LAYERS { df2_encode_v2_layer(df2, mut cmd, ctx, mut scratch, pv2, kvs, li, pos_buf, past_lens, x_buf, norm_buf, dyn_buf, u_buf, q_buf, k_blk, v_blk, sdpa_buf, mlp_h_buf, sk_part, h_joint, emit_b, l, total_rows, false, .Some(valid_starts))? }
     scratch.offset = layer_mark; (h_joint, hp_b)
 }
 
