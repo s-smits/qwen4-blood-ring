@@ -83,8 +83,8 @@ static inline float hc_inv_rms(float tot, uint rows, uint flags) {
     return precise::rsqrt(denom);
 }
 
-// Overflow-safe & subnormal-safe FP32 FMA with packed half4 clamp (exact on Apple7, 2x fewer ALU ops).
-static inline half4 hc_clamp_h4(float4 v) { return clamp(half4(v), half(-65504.0h), half(65504.0h)); }
+// Overflow-safe & subnormal-safe FP32 FMA with FP32-first clamp before half4 conversion (prevents inf/NaN under MTL_MATH_MODE_FAST).
+static inline half4 hc_clamp_h4(float4 v) { return q4_clamp_h4(v); }
 static inline half4 hc_dq4_reg(uint w, float sc, float bi) {
     return hc_clamp_h4(fma(q4_q8_unpack_swar(w), sc, bi));
 }

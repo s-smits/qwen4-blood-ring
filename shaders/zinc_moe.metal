@@ -339,7 +339,7 @@ static inline void zn_route_gu_mma_impl(
             #pragma unroll
             for (uint c = 0u; c < 4u; ++c) {
                 float4 w0f, w1f; q4_uint4_to_f32x2(wr8[k8 + c], w0f, w1f);
-                const half4 wh0 = half4(w0f), wh1 = half4(w1f);
+                const half4 wh0 = q4_clamp_h4(w0f), wh1 = q4_clamp_h4(w1f);
                 zn_mma_h2_tm<NM>(wh0.xy, Xs + c * 32u + 0u,  BK_PAD, acc);
                 zn_mma_h2_tm<NM>(wh0.zw, Xs + c * 32u + 8u,  BK_PAD, acc);
                 zn_mma_h2_tm<NM>(wh1.xy, Xs + c * 32u + 16u, BK_PAD, acc);
