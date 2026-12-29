@@ -230,14 +230,35 @@ priv fn gdn_dispatch_step(
     cmd.dispatch_tg(1u64, 1u64, d.hv * batch.to_u64(), 32u64, gdn_step_sgs(batch, steps), 1u64)?
 }
 
-priv fn gdn_opt_aliases(a: Option<qwen4_metal.BufferRef>, b: Option<qwen4_metal.BufferRef>) -> bool {
-    match (a, b) { (.Some(x), .Some(y)) => gdn_buf_aliases(x, y), _ => false }
+priv fn gdn_lane_bufs(v: GdnStateView) -> [Option<qwen4_metal.BufferRef>; 5] {
+    [.Some(v.conv_state), .Some(v.ssm_state), v.snap_conv, v.last_proj, v.last_proj_alt]
 }
 
 priv fn gdn_lanes_alias(a: GdnStateView, b: GdnStateView) -> bool {
-    gdn_buf_aliases(a.conv_state, b.conv_state) || gdn_buf_aliases(a.ssm_state, b.ssm_state)
-        || gdn_opt_aliases(a.snap_conv, b.snap_conv)
-        || gdn_opt_aliases(a.last_proj, b.last_proj) || gdn_opt_aliases(a.last_proj_alt, b.last_proj_alt)
+    let ba = gdn_lane_bufs(a)
+    let bb = gdn_lane_bufs(b)
+    for i in 0u64..5u64 {
+        let .Some(ra) = ba[i] else { continue }
+        for j in 0u64..5u64 {
+            if bb[j] is .Some(rb) && gdn_buf_aliases(ra, rb) { return true }
+        }
+    }
+    false
+}
+
+priv fn gdn_lane_self_aliases(v: GdnStateView) -> bool {
+    // `conv_state` / `snap_conv` and `last_proj` / `last_proj_alt` may legitimately differ only by mode,
+    // so check all other intra-lane cross-role overlaps (`conv_state` vs `ssm_state`, `ssm_state` vs `snap_conv`,
+    // and `conv_state`/`ssm_state`/`snap_conv` vs `last_proj`/`last_proj_alt`).
+    let bs = gdn_lane_bufs(v)
+    for i in 0u64..5u64 {
+        let .Some(ri) = bs[i] else { continue }
+        for j in (i + 1u64)..5u64 {
+            if (i == 0u64 && j == 2u64) || (i == 3u64 && j == 4u64) { continue }
+            if bs[j] is .Some(rj) && gdn_buf_aliases(ri, rj) { return true }
+        }
+    }
+    false
 }
 
 // ============================================================================
@@ -274,6 +295,9 @@ priv fn gdn_run_step(
     }
 
     for i in 0u64..b_u64 {
+        if gdn_lane_self_aliases(states[i]) {
+            fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN batch lane $i aliases mutable state buffers internally" }
+        }
         for j in 0u64..i {
             if gdn_lanes_alias(states[j], states[i]) {
                 fail qwen4_metal.MetalError.InvalidArgument { detail: "GDN batch lanes $j and $i alias mutable state buffers" }
@@ -988,12 +1012,20 @@ test "live metal GPU: GDN B=4 in-place fused vs eager vs sequential 0-ULP parity
         let x_rows: [u64; 5] = [8u64, 16u64, 16u64, 4u64, 4u64]
         for i in 0u64..5u64 { gdn_fill_test_tokens(xs[i], x_rows[i], seeds[i]) }
 
-        // Astra #2 #13: duplicate/aliasing mutable lanes AND spec_tx_active with exchange=false MUST fail closed!
+        // Astra #2 #13 + cross-role alias check: duplicate/aliasing/cross-role/partial-slice mutable lanes
+        // AND spec_tx_active with exchange=false MUST fail closed!
         let st_dup = gdn_new_test_state(ctx, GDN_SSM_MODE_FP16, true)?
-        defer st_dup.free()
+        let st_other = gdn_new_test_state(ctx, GDN_SSM_MODE_FP16, true)?
+        defer { st_dup.free(); st_other.free() }
         let v_dup = GdnStateView.from_state(st_dup)
+        let v_xrole = GdnStateView.from_state(st_other)
+        v_xrole.snap_conv = .Some(v_dup.conv_state)
+        let v_part = GdnStateView.from_state(st_other)
+        v_part.conv_state = v_dup.ssm_state.slice(4096u64, v_dup.conv_state.len)
         let c_dup = ctx.begin_batch()?
         assert (try encode_gdn_decode_batch(mut c_dup, ctx, mut env.scratch, lw, [v_dup, v_dup], xs[3u64].slice(0u64, 2u64 * 4096u64), o_ip[1u64].slice(0u64, 2u64 * 4096u64))) is .Err(qwen4_metal.MetalError.InvalidArgument { .. })
+        assert (try encode_gdn_decode_batch(mut c_dup, ctx, mut env.scratch, lw, [v_dup, v_xrole], xs[3u64].slice(0u64, 2u64 * 4096u64), o_ip[1u64].slice(0u64, 2u64 * 4096u64))) is .Err(qwen4_metal.MetalError.InvalidArgument { .. })
+        assert (try encode_gdn_decode_batch(mut c_dup, ctx, mut env.scratch, lw, [v_dup, v_part], xs[3u64].slice(0u64, 2u64 * 4096u64), o_ip[1u64].slice(0u64, 2u64 * 4096u64))) is .Err(qwen4_metal.MetalError.InvalidArgument { .. })
         assert (try encode_gdn_verify_batch_with_replay(mut c_dup, ctx, mut env.scratch, lw, [v_dup], [0u32], xs[1u64].slice(0u64, 4u64 * 4096u64), o_ip[0u64].slice(0u64, 4u64 * 4096u64), 4u32, true, false)) is .Err(qwen4_metal.MetalError.InvalidArgument { .. })
         let _ = c_dup.commit_and_wait()?
 
