@@ -1281,9 +1281,11 @@ kernel void dflash2_lm_head_top16_stage2(
 // 4b. Shared-Head DF2 + MTP_1207 Calibrated Z-Union Kernels (maxThr=1024)
 // ============================================================================
 
-static inline void df2_union_push_cand(int id, uint vocab_n, threadgroup int* tg_cand, thread uint& n_c) {
-    if (id < 0 || uint(id) >= vocab_n || n_c >= 96u) return;
-    for (uint j = 0u; j < n_c; ++j) if (tg_cand[j] == id) return;
+static inline void df2_union_push_cand(int id, uint vocab_n, threadgroup int* tg_cand, threadgroup uchar* tg_ext, thread uint& n_c, uchar mark_ext) {
+    if (id < 0 || uint(id) >= vocab_n) return;
+    for (uint j = 0u; j < n_c; ++j) if (tg_cand[j] == id) { if (mark_ext != 0u) tg_ext[j] = 1u; return; }
+    if (n_c >= 96u) return;
+    tg_ext[n_c] = mark_ext;
     tg_cand[n_c++] = id;
 }
 
@@ -1302,6 +1304,7 @@ kernel void dflash2_mtp_union_q6_stage2(
     if (row >= p.M || nb == 0u) return;
 
     threadgroup int   tg_i[16], tg_cand[96];
+    threadgroup uchar tg_ext[96];
     threadgroup float tg_approx[16], tg_q6[96], tg_z[2];
     threadgroup uint  tg_cnt[2];
 
@@ -1318,13 +1321,13 @@ kernel void dflash2_mtp_union_q6_stage2(
         uint n_c = 0u;
         for (uint k = 0u; k < 16u; ++k) {
             const uint prev_n = n_c;
-            df2_union_push_cand(tg_i[k], p.N, tg_cand, n_c);
+            df2_union_push_cand(tg_i[k], p.N, tg_cand, tg_ext, n_c, 0u);
             if (n_c > prev_n) tg_approx[prev_n] = tg_approx[k];
         }
         tg_cnt[1] = n_c;
         const ulong eb = ulong(row) * ulong(p.extra_stride) + ulong(p.extra_off);
-        for (uint k = 0u; k < min(p.n_extra, 16u); ++k) df2_union_push_cand(extra_ids[eb + k], p.N, tg_cand, n_c);
-        for (uint k = 0u; k < min(p.n_dyn, 64u); ++k)   df2_union_push_cand(dyn_ids[k], p.N, tg_cand, n_c);
+        for (uint k = 0u; k < min(p.n_extra, 16u); ++k) df2_union_push_cand(extra_ids[eb + k], p.N, tg_cand, tg_ext, n_c, 1u);
+        for (uint k = 0u; k < min(p.n_dyn, 64u); ++k)   df2_union_push_cand(dyn_ids[k], p.N, tg_cand, tg_ext, n_c, 0u);
         tg_cnt[0] = n_c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1368,14 +1371,22 @@ kernel void dflash2_mtp_union_q6_stage2(
         const float z_tot = max(max(0.0f, z_sub - z_mtp_old) + simd_sum(z_c_add), simd_sum(z_c_all));
         const float inv_z = (z_tot > 0.0f) ? (1.0f / z_tot) : 0.0f;
 
-        float tv = -INFINITY; int ti = -1;
+        float ev = -INFINITY, mv = -INFINITY; int ei = -1, mi = -1;
+        uint k_ext = 0u, k_non = 0u;
         for (uint c = 0u; c < n_cand; ++c) {
             const float qv = tg_q6[c];
             if (qv > -INFINITY) {
                 const float pr = fin_m ? (df2_is_finite(qv) ? (metal::fast::exp(qv - m_final) * inv_z) : 0.0f) : ((qv == m_final) ? inv_z : 0.0f);
-                df2_reg_topk_insert<24u>(tv, ti, pr, tg_cand[c], lane);
+                if (tg_ext[c] != 0u) { df2_reg_topk_insert<16u>(ev, ei, pr, tg_cand[c], lane); ++k_ext; }
+                else                 { df2_reg_topk_insert<24u>(mv, mi, pr, tg_cand[c], lane); ++k_non; }
             }
         }
+        const uint keep_ext = min(k_ext, 16u), keep_non = min(k_non, 24u - keep_ext);
+        if (lane < keep_ext) { tg_cand[lane] = ei; tg_q6[lane] = ev; }
+        if (lane < keep_non) { tg_cand[keep_ext + lane] = mi; tg_q6[keep_ext + lane] = mv; }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float tv = -INFINITY; int ti = -1;
+        for (uint j = 0u; j < keep_ext + keep_non; ++j) df2_reg_topk_insert<24u>(tv, ti, tg_q6[j], tg_cand[j], lane);
         if (lane < 24u) { out_ids[ob + lane] = ti; out_probs[ob + lane] = (ti >= 0) ? tv : 0.0f; }
         if (lane == 0u) out_top1[row] = (ti >= 0) ? ti : 0;
     }
