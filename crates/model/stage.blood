@@ -103,10 +103,13 @@ pub struct MtpOutput {
 }
 
 /// Output of single-command-buffer GPU-chained `K`-step `StageModel.forward_mtp_chain`.
-/// `draft_tokens` and `draft_probs` are lane-major `[batch * steps]` (`lane * steps + step`).
+/// `draft_tokens`, `draft_probs`, and optional free Top-2 siblings `draft_alt_tokens` / `draft_alt_probs`
+/// are lane-major `[batch * steps]` (`lane * steps + step`).
 pub struct MtpChainOutput {
     pub draft_tokens: Vec<i32>,
     pub draft_probs: Vec<f32> = [],
+    pub draft_alt_tokens: Vec<i32> = [],
+    pub draft_alt_probs: Vec<f32> = [],
     pub batch: u32,
     pub steps: u32,
     pub gpu_ms: f64,
@@ -136,7 +139,24 @@ pub linear struct StageModel {
     pub head_msb: Option<qwen4_metal.GpuBuffer> = .None,
     pub disable_head_msb: bool = false,
     pub gdn_ssm_mode: u32 = GDN_SSM_MODE_FP16,
+    pub shortlist_dyn_buf: Option<qwen4_metal.GpuBuffer> = .None,
+    pub shortlist_static_len: u32 = 0u32,
+    pub shortlist_fast_len: u32 = 0u32,
+    pub shortlist_full_len: u32 = 0u32,
+    pub shortlist_dyn_len: u32 = 0u32,
+    pub shortlist_pinned: bool = false,
+    pub shortlist_rescore_q6: bool = true,
+    pub shortlist_promotions: u64 = 0u64,
+    pub shortlist_cooldowns: u64 = 0u64,
     pub use_full_mtp_vocab: bool = false,
+    priv shortlist_ht_key: Vec<u32> = [],
+    priv shortlist_ht_gen: Vec<u32> = [],
+    priv shortlist_gen: u32 = 0u32,
+    priv shortlist_clean_epochs: u32 = 0u32,
+    priv shortlist_win_toks: u32 = 0u32,
+    priv shortlist_win_misses: u32 = 0u32,
+    priv shortlist_win_fast_misses: u32 = 0u32,
+    priv shortlist_win_high_misses: u32 = 0u32,
     priv scratch_bank1: Option<qwen4_metal.ScratchArena> = .None,
     priv priv_scratch_bank1: Option<qwen4_metal.ScratchArena> = .None,
     priv active_bank: u8 = 0u8,
@@ -189,6 +209,25 @@ priv fn stage_env_bool(key: str) -> bool needs { std.sys.Env } {
 }
 pub fn mtp_full_vocab_from_env() -> bool needs { std.sys.Env } { stage_env_bool("QWEN4_MTP_FULL_VOCAB") }
 pub fn head_msb_disabled_from_env() -> bool needs { std.sys.Env } { stage_env_bool("QWEN4_HEAD_MSB_DISABLE") }
+
+/// Parses `QWEN4_MTP_SHORTLIST_STATIC` (e.g. `24576`, `32768`, `49152`, `65536`, or `0` for full 248k vocab).
+pub fn mtp_shortlist_static_from_env() -> Option<u32> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("QWEN4_MTP_SHORTLIST_STATIC") else { return .None }
+    let s = v.trim()
+    if s.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    match parsed {
+        .Some(n) => if n <= 4_294_967_295u64 { .Some(n.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Parses `QWEN4_MTP_SHORTLIST_RESCORE` (`0`/`false`/`off` disables fused Top-8 Q6 rescore; default `true`).
+pub fn mtp_shortlist_rescore_from_env() -> bool needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("QWEN4_MTP_SHORTLIST_RESCORE") else { return true }
+    let s = v.trim().lower()
+    !(s == "0" || s == "false" || s == "no" || s == "off")
+}
 
 priv fn stage_head_msb_ref(m: StageModel) -> Option<qwen4_metal.BufferRef> {
     if m.disable_head_msb { return .None }
@@ -997,8 +1036,224 @@ priv fn stage_init_ple(weights: StageWeights, weights_dir: str, rank: u32, ple_c
     }
 }
 
+priv const SHORTLIST_HT_SIZE: u64 = 8_192u64
+priv const SHORTLIST_HT_MASK: u32 = 8_191u32
+
+@inline(always)
+priv fn stage_shortlist_in_spec(u: u32, vocab: u32) -> bool {
+    let sp_end = if MTP_SHORTLIST_SPEC_START + MTP_SHORTLIST_SPEC_COUNT < vocab { MTP_SHORTLIST_SPEC_START + MTP_SHORTLIST_SPEC_COUNT } else { vocab }
+    u >= MTP_SHORTLIST_SPEC_START && u < sp_end
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_ht_bump(mut ht_gen: Vec<u32>, mut gen: u32) {
+    if ht_gen.len() != SHORTLIST_HT_SIZE { return }
+    gen += 1u32
+    if gen == 0u32 { for i in 0u64..SHORTLIST_HT_SIZE { ht_gen[i] = 0u32 }; gen = 1u32 }
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_ht_contains(ht_key: [u32], ht_gen: [u32], gen: u32, u: u32) -> bool {
+    if gen == 0u32 || ht_key.len() != SHORTLIST_HT_SIZE || ht_gen.len() != SHORTLIST_HT_SIZE { return false }
+    let slot = ((u.wrapping_mul(2_654_435_761u32)) >> 19u32) & SHORTLIST_HT_MASK
+    let probes = 0u32
+    while ht_gen[slot.to_u64()] == gen && probes < SHORTLIST_HT_SIZE.to_u32() {
+        if ht_key[slot.to_u64()] == u { return true }
+        slot = (slot + 1u32) & SHORTLIST_HT_MASK
+        probes += 1u32
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn stage_shortlist_ht_insert(mut ht_key: Vec<u32>, mut ht_gen: Vec<u32>, gen: u32, u: u32) -> bool {
+    if gen == 0u32 || ht_key.len() != SHORTLIST_HT_SIZE || ht_gen.len() != SHORTLIST_HT_SIZE { return false }
+    let slot = ((u.wrapping_mul(2_654_435_761u32)) >> 19u32) & SHORTLIST_HT_MASK
+    let probes = 0u32
+    while ht_gen[slot.to_u64()] == gen && probes < SHORTLIST_HT_SIZE.to_u32() {
+        if ht_key[slot.to_u64()] == u { return false }
+        slot = (slot + 1u32) & SHORTLIST_HT_MASK
+        probes += 1u32
+    }
+    if probes >= SHORTLIST_HT_SIZE.to_u32() { return false }
+    ht_key[slot.to_u64()] = u; ht_gen[slot.to_u64()] = gen
+    true
+}
+
+priv fn stage_shortlist_seed_spec(dst: std.ffi.MutPtr<u32>, static_len: u32, vocab: u32, cap: u32) -> u32
+    needs { std.Unsafe }
+{
+    let n = 0u32
+    let sp_end = if MTP_SHORTLIST_SPEC_START + MTP_SHORTLIST_SPEC_COUNT < vocab { MTP_SHORTLIST_SPEC_START + MTP_SHORTLIST_SPEC_COUNT } else { vocab }
+    if MTP_SHORTLIST_SPEC_START < sp_end {
+        for tok in MTP_SHORTLIST_SPEC_START..sp_end {
+            if tok < static_len || n >= cap { continue }
+            dst.write_at(n.to_u64(), tok)
+            n += 1u32
+        }
+    }
+    n
+}
+
+priv fn stage_init_shortlist_dyn(ctx: qwen4_metal.MetalContext, weights: StageWeights) -> (Option<qwen4_metal.GpuBuffer>, u32, u32, u32, u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if !weights.manifest.has_mtp { return (.None, 0u32, 0u32, 0u32, 0u32) }
+    let .Some(head) = weights.lm_head else { return (.None, 0u32, 0u32, 0u32, 0u32) }
+    if head.bits != 6u32 || head.gs != 64u32 || (head.k & 63u32) != 0u32 || head.n <= MTP_SHORTLIST_FULL_STATIC_LEN {
+        return (.None, 0u32, 0u32, 0u32, 0u32)
+    }
+    let .Ok(buf) = try ctx.alloc_shared(MTP_SHORTLIST_DYN_MAX.to_u64() * 4u64) else { return (.None, 0u32, 0u32, 0u32, 0u32) }
+    let fast_len = if MTP_SHORTLIST_FAST_STATIC_LEN < head.n { MTP_SHORTLIST_FAST_STATIC_LEN } else { head.n }
+    let full_len = if MTP_SHORTLIST_FULL_STATIC_LEN < head.n { MTP_SHORTLIST_FULL_STATIC_LEN } else { head.n }
+    let dyn_len = stage_shortlist_seed_spec(std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw()), fast_len, head.n, MTP_SHORTLIST_DYN_MAX)
+    (.Some(move buf), fast_len, fast_len, full_len, dyn_len)
+}
+
+/// Pins the static MTP shortlist tier to `static_len` (`24576`, `32768`, `49152`, `65536`,
+/// or `0` to disable shortlist and scan the full 248,320 vocabulary).
+pub fn StageModel.set_mtp_shortlist_static(mut m: StageModel, static_len: u32)
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if static_len == 0u32 {
+        m.shortlist_static_len = 0u32
+        m.use_full_mtp_vocab = true
+        m.shortlist_pinned = true
+        return
+    }
+    let .Some(buf) = m.shortlist_dyn_buf else { return }
+    let vocab = match m.weights.lm_head { .Some(h) => h.n, .None => return }
+    let eff = if static_len >= vocab { vocab } else { static_len }
+    m.shortlist_static_len = eff
+    m.shortlist_pinned = true
+    m.shortlist_clean_epochs = 0u32
+    m.shortlist_win_toks = 0u32
+    m.shortlist_win_misses = 0u32
+    m.shortlist_win_fast_misses = 0u32
+    m.shortlist_win_high_misses = 0u32
+    m.use_full_mtp_vocab = eff >= vocab
+    let cap = (buf.len / 4u64).to_u32()
+    m.shortlist_dyn_len = stage_shortlist_seed_spec(std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw()), eff, vocab, cap)
+    stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+}
+
+/// Replaces the dynamic MTP shortlist supplement (keeping `[248044..248076)` special tokens at front)
+/// with deduplicated prompt/recent token IDs `>= shortlist_static_len` directly in shared memory.
+pub fn StageModel.update_mtp_shortlist_dynamic(mut m: StageModel, tokens: [i32])
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if m.use_full_mtp_vocab || m.shortlist_static_len == 0u32 { return }
+    let .Some(buf) = m.shortlist_dyn_buf else { return }
+    let vocab = match m.weights.lm_head { .Some(h) => h.n, .None => return }
+    if m.shortlist_ht_key.len() != SHORTLIST_HT_SIZE {
+        m.shortlist_ht_key = Vec.filled<u32>(SHORTLIST_HT_SIZE, 0u32)
+        m.shortlist_ht_gen = Vec.filled<u32>(SHORTLIST_HT_SIZE, 0u32)
+        m.shortlist_gen = 0u32
+    }
+    stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+    let dst = std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw())
+    let cap = (buf.len / 4u64).to_u32()
+    let n = stage_shortlist_seed_spec(dst, m.shortlist_static_len, vocab, cap)
+    for tok in tokens {
+        if n >= cap { break }
+        if tok < 0i32 { continue }
+        let u = tok.to_u32()
+        if u < m.shortlist_static_len || u >= vocab || stage_shortlist_in_spec(u, vocab) { continue }
+        if stage_shortlist_ht_insert(mut m.shortlist_ht_key, mut m.shortlist_ht_gen, m.shortlist_gen, u) {
+            dst.write_at(n.to_u64(), u)
+            n += 1u32
+        }
+    }
+    m.shortlist_dyn_len = n
+}
+
+/// Pure window-gated tier transition decision for self-tuning MTP shortlist.
+/// Prevents single stray rare/Unicode tokens in English/code from spuriously triggering `131k`,
+/// while promoting immediately on genuine CJK (`>= 6` high misses `>= 98,304`) or heavy OOV (`>= 12.5%`),
+/// and cooling back down to `fast_len` after 2 consecutive clean 32-token windows (`<= 3.1%` misses).
+priv fn stage_shortlist_eval_window(
+    cur_len: u32, fast_len: u32, full_len: u32, vocab: u32,
+    mut win_toks: u32, mut win_misses: u32, mut win_fast_misses: u32, mut win_high_misses: u32, mut clean_epochs: u32,
+) -> (u32, bool, bool) {
+    let early_trigger = win_high_misses >= 6u32 || win_misses >= 6u32
+    if !early_trigger && win_toks < 32u32 { return (cur_len, false, false) }
+    let (next_len, promoted, cooled) = (cur_len, false, false)
+    if win_high_misses >= 6u32 {
+        clean_epochs = 0u32
+        let cjk_tier = if 131_072u32 < vocab { 131_072u32 } else { vocab }
+        if cjk_tier > cur_len { next_len = cjk_tier; promoted = true }
+    } else if win_misses >= 4u32 {
+        clean_epochs = 0u32
+        let step_up = if cur_len < full_len { full_len }
+            else if cur_len < MTP_SHORTLIST_WIDE_STATIC_LEN && MTP_SHORTLIST_WIDE_STATIC_LEN < vocab { MTP_SHORTLIST_WIDE_STATIC_LEN }
+            else { cur_len }
+        if step_up > cur_len { next_len = step_up; promoted = true }
+    } else if win_fast_misses <= 1u32 && cur_len > fast_len {
+        clean_epochs += 1u32
+        if clean_epochs >= 2u32 {
+            next_len = fast_len
+            clean_epochs = 0u32
+            cooled = true
+        }
+    } else {
+        clean_epochs = 0u32
+    }
+    win_toks = 0u32; win_misses = 0u32; win_fast_misses = 0u32; win_high_misses = 0u32
+    (next_len, promoted, cooled)
+}
+
+/// Self-tuning window-gated MTP shortlist feedback hook called on accepted target tokens.
+/// Auto-promotes `fast (32k) -> full (49k) -> wide (65k)` on sustained `>= 12.5%` OOV bursts
+/// against the active tier (or `131k` on genuine CJK/high-Unicode bursts `>= 6` misses `>= 98,304`),
+/// ignores single stray rare tokens (absorbed at ~0 µs by `update_mtp_shortlist_dynamic`), and cools
+/// back to `fast` after 2 consecutive clean 32-token windows. Exact full-248k target verify is untouched.
+pub fn StageModel.observe_mtp_shortlist_tokens(mut m: StageModel, accepted_tokens: [i32]) -> bool
+    needs { std.Unsafe, qwen4_metal.MetalSys }
+{
+    if accepted_tokens.is_empty() || m.use_full_mtp_vocab || m.shortlist_pinned
+        || m.shortlist_fast_len == 0u32 || m.shortlist_full_len <= m.shortlist_fast_len
+    { return false }
+    let .Some(buf) = m.shortlist_dyn_buf else { return false }
+    let vocab = match m.weights.lm_head { .Some(h) => h.n, .None => return false }
+    let changed = false
+    for tok in accepted_tokens {
+        if tok < 0i32 { continue }
+        let u = tok.to_u32()
+        if u >= vocab { continue }
+        m.shortlist_win_toks += 1u32
+        if !stage_shortlist_in_spec(u, vocab)
+            && !stage_shortlist_ht_contains(m.shortlist_ht_key.view_of(), m.shortlist_ht_gen.view_of(), m.shortlist_gen, u)
+        {
+            if u >= m.shortlist_fast_len { m.shortlist_win_fast_misses += 1u32 }
+            if u >= m.shortlist_static_len { m.shortlist_win_misses += 1u32 }
+            if u >= 98_304u32 { m.shortlist_win_high_misses += 1u32 }
+        }
+        let (next_len, promoted, cooled) = stage_shortlist_eval_window(
+            m.shortlist_static_len, m.shortlist_fast_len, m.shortlist_full_len, vocab,
+            mut m.shortlist_win_toks, mut m.shortlist_win_misses, mut m.shortlist_win_fast_misses, mut m.shortlist_win_high_misses, mut m.shortlist_clean_epochs,
+        )
+        if promoted || cooled {
+            m.shortlist_static_len = next_len
+            if promoted { m.shortlist_promotions += 1u64 } else { m.shortlist_cooldowns += 1u64 }
+            let cap = (buf.len / 4u64).to_u32()
+            m.shortlist_dyn_len = stage_shortlist_seed_spec(std.ffi.MutPtr.from_raw<u32>(buf.ptr.raw()), next_len, vocab, cap)
+            stage_shortlist_ht_bump(mut m.shortlist_ht_gen, mut m.shortlist_gen)
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn stage_mtp_shortlist_info(m: StageModel) -> Option<(u32, qwen4_metal.BufferRef, u32)> {
+    if m.use_full_mtp_vocab || m.shortlist_static_len == 0u32 { return .None }
+    match m.shortlist_dyn_buf {
+        .Some(b) => .Some((m.shortlist_static_len, b.as_ref(), m.shortlist_dyn_len)),
+        .None => .None,
+    }
+}
+
 priv fn stage_mtp_head_msb_ref(m: StageModel) -> Option<qwen4_metal.BufferRef> {
-    // Full-248,320 vocab MSB-4 midpoint by default (-31% DRAM vs Q6, 0% acc loss across all languages);
+    // Full-248,320 or shortlisted MSB-4 midpoint by default (-31% to -87% DRAM vs Q6);
     // `QWEN4_MTP_FULL_VOCAB=1` or `QWEN4_HEAD_MSB_DISABLE=1` falls back to exact full-vocab Q6.
     if m.use_full_mtp_vocab || m.disable_head_msb { return .None }
     match m.head_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
@@ -1097,14 +1352,19 @@ pub fn StageModel.load(
     let head_msb: Option<qwen4_metal.GpuBuffer> = if rank == 0u32 && !is_8gb_host && !disable_head_msb {
         stage_head_msb(ctx, weights.lm_head, stage_pso_handle(pso_table, STAGE_PSO_HEAD_PACK_MSB4))
     } else { .None }
+    let (shortlist_dyn_buf, shortlist_static_len, shortlist_fast_len, shortlist_full_len, shortlist_dyn_len) =
+        stage_init_shortlist_dyn(ctx, weights)
 
-    StageModel {
-        head_msb: move head_msb, disable_head_msb, ctx: move ctx, weights: move weights,
+    let model = StageModel {
+        head_msb: move head_msb, disable_head_msb,
+        shortlist_dyn_buf: move shortlist_dyn_buf, shortlist_static_len, shortlist_fast_len, shortlist_full_len, shortlist_dyn_len,
+        ctx: move ctx, weights: move weights,
         scratch: move scratch, priv_scratch: move priv_scratch, pso_table: move pso_table,
         ple_store: move ple_store, ane: move ane, rank, topology: move topology, kv_bits,
         ane_mode: ane_mode.clone(), weights_dir: weights_dir.clone(), is_8gb_host, scratch_bytes,
         initial_scratch_bytes: initial_bytes, priv_scratch_bytes, initial_priv_scratch_bytes: initial_priv_bytes,
     }
+    move model
 }
 
 priv fn stage_resize_arena(ctx: qwen4_metal.MetalContext, mut arena: qwen4_metal.ScratchArena, cap: u64, is_priv: bool)
@@ -1149,7 +1409,8 @@ pub fn StageModel.make_cache(m: StageModel) -> SequenceCache needs { std.Unsafe,
 pub fn StageModel.close(move m: StageModel)
     needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
-    let StageModel { ctx, weights, scratch, priv_scratch, scratch_bank1, priv_scratch_bank1, coda_hidden_buf, coda_taps_buf, ple_store, ane, head_msb, .. } = move m
+    let StageModel { ctx, weights, scratch, priv_scratch, scratch_bank1, priv_scratch_bank1, coda_hidden_buf, coda_taps_buf, ple_store, ane, head_msb, shortlist_dyn_buf, .. } = move m
+    if shortlist_dyn_buf is .Some(b) { b.free() }
     if coda_taps_buf is .Some(b) { b.free() }
     if coda_hidden_buf is .Some(b) { b.free() }
     if head_msb is .Some(b) { b.free() }
@@ -3081,6 +3342,23 @@ priv fn stage_launch_mtp_core(
         if std.mem.replace(mut job, .Some(move next)) is .Some(old2) { let _ = try old2.wait() }
         return MtpOutput { logits_bf16: [], draft_tokens: [], mtp_hidden_bf16: if return_hidden { stage_read_u16(m.scratch.buf, h_active.offset, emit_u64 * stream_w)? } else { [] }, batch: out_batch, seq_len, out_rows: emit_rows, used_ane_vocab: true, gpu_ms }
     }
+    if !read_logits {
+        if stage_mtp_shortlist_info(m) is .Some((st_len, dyn_ref, dyn_len)) {
+            let msb_opt = stage_mtp_head_msb_ref(m)
+            let rescore_q6 = m.shortlist_rescore_q6
+            let ids_res = try {
+                let ids = m.scratch.alloc(emit_u64 * 4u64)?
+                cmd.phase("head")
+                encode_shortlist_top2_head_prob(mut cmd, m.ctx, mut m.priv_scratch, lm_head, mtp_out, st_len, dyn_ref, dyn_len, ids, .None, .None, .None, emit_rows, msb_opt, rescore_q6)?
+                ids
+            }
+            let ids = match ids_res { .Ok(r) => r, .Err(err) => { cmd.discard(); fail ModelError.Metal { err } } }
+            let gpu_ms = stage_complete(move cmd, m.trace_ops, mut m.timings)?
+            let draft_toks = Vec.filled<i32>(emit_u64, 0i32)
+            try { m.scratch.buf.read_i32_slice(ids.offset, mut draft_toks)? } catch { err => fail ModelError.Metal { err } }
+            return MtpOutput { logits_bf16: [], draft_tokens: move draft_toks, mtp_hidden_bf16: if return_hidden { stage_read_u16(m.scratch.buf, h_active.offset, emit_u64 * stream_w)? } else { [] }, batch: out_batch, seq_len, out_rows: emit_rows, used_ane_vocab: false, gpu_ms }
+        }
+    }
     let (logits_out, draft_toks, gpu_ms) = stage_head_with_ane(move cmd, m.ctx, mut m.scratch, mut m.priv_scratch, m.trace_ops, mut m.timings, lm_head, mtp_out, emit_rows, true, read_logits, stage_mtp_head_msb_ref(m), mut m.ane, stage_ane_chain_empty(), !read_logits)?
     MtpOutput { logits_bf16: move logits_out, draft_tokens: move draft_toks, mtp_hidden_bf16: if return_hidden { stage_read_u16(m.scratch.buf, h_active.offset, emit_u64 * stream_w)? } else { [] }, batch: out_batch, seq_len, out_rows: emit_rows, used_ane_vocab: false, gpu_ms }
 }
@@ -3128,11 +3406,28 @@ priv fn stage_transpose_mtp_chain(
     (move lane_major, move prob_major)
 }
 
+priv fn stage_encode_mtp_chain_head_into(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    lm_head: QLinearWeights, x: qwen4_metal.BufferRef, next_ids: qwen4_metal.BufferRef,
+    next_probs: Option<qwen4_metal.BufferRef>, next_alt_ids: Option<qwen4_metal.BufferRef>, next_alt_probs: Option<qwen4_metal.BufferRef>,
+    emit_b: u32, msb_opt: Option<qwen4_metal.BufferRef>, shortlist_opt: Option<(u32, qwen4_metal.BufferRef, u32)>, rescore_q6: bool,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    match shortlist_opt {
+        .Some((st_len, dyn_ref, dyn_len)) => {
+            cmd.phase("head")
+            encode_shortlist_top2_head_prob(mut cmd, ctx, mut scratch, lm_head, x, st_len, dyn_ref, dyn_len, next_ids, next_probs, next_alt_ids, next_alt_probs, emit_b, msb_opt, rescore_q6)?
+        },
+        .None => stage_encode_greedy_head_into(mut cmd, ctx, mut scratch, lm_head, x, next_ids, emit_b, msb_opt, next_probs, true)?,
+    }
+}
+
 priv fn stage_encode_mtp_chain_step(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     mut caches: [SequenceCache], embed_w: QLinearWeights, mtp_w: MtpWeights, lm_head: QLinearWeights,
-    msb_opt: Option<qwen4_metal.BufferRef>, prev_ids: qwen4_metal.BufferRef, next_ids: qwen4_metal.BufferRef,
-    next_probs: Option<qwen4_metal.BufferRef>, pos_k: qwen4_metal.BufferRef, h_cur: qwen4_metal.BufferRef, h_next: qwen4_metal.BufferRef,
+    msb_opt: Option<qwen4_metal.BufferRef>, shortlist_opt: Option<(u32, qwen4_metal.BufferRef, u32)>, rescore_q6: bool,
+    prev_ids: qwen4_metal.BufferRef, next_ids: qwen4_metal.BufferRef,
+    next_probs: Option<qwen4_metal.BufferRef>, next_alt_ids: Option<qwen4_metal.BufferRef>, next_alt_probs: Option<qwen4_metal.BufferRef>,
+    pos_k: qwen4_metal.BufferRef, h_cur: qwen4_metal.BufferRef, h_next: qwen4_metal.BufferRef,
     embed_step: qwen4_metal.BufferRef, branch_step: qwen4_metal.BufferRef, branch_m_step: qwen4_metal.BufferRef,
     emit_b: u32, qsa_cfg: QsaConfig, ones_centered: bool, rms_eps: f32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
@@ -3144,8 +3439,95 @@ priv fn stage_encode_mtp_chain_step(
     encode_mtp_qsa_slice_last_seqs(mut cmd, ctx, mut scratch, mtp_w.qsa, mut caches, mixed_ak, pos_k, branch_step, 1u32, qsa_cfg)?
     try {
         let mok = stage_encode_mtp_post_qsa(mut cmd, ctx, mut scratch, mtp_w, h_next, branch_step, inj_ak, branch_m_step, emit_b, ones_centered)?
-        stage_encode_greedy_head_into(mut cmd, ctx, mut scratch, lm_head, mok, next_ids, emit_b, msb_opt, next_probs, true)?
+        stage_encode_mtp_chain_head_into(mut cmd, ctx, mut scratch, lm_head, mok, next_ids, next_probs, next_alt_ids, next_alt_probs, emit_b, msb_opt, shortlist_opt, rescore_q6)?
     } catch { err => fail ModelError.Metal { err } }
+}
+
+/// Builds a **Joint Cross-Sequence Free-Sibling Native MTP Tree** (`Vec<SpecTreeLane>`)
+/// directly from `MtpChainOutput` (top-1 trunk + zero-cost top-2 leaf siblings at every step),
+/// ready for `StageModel.forward_worker_tree` / `forward_coda_tree` / `commit_speculative_tree_batch`.
+pub fn build_mtp_joint_trees(
+    anchors: [i32], chain: MtpChainOutput, total_budget: u32, max_per_lane: u32 = 8u32,
+    lane_weights: [f32] = [],
+) -> Vec<SpecTreeLane> fails { ModelError } {
+    let b_u64 = chain.batch.to_u64(); let steps_u64 = chain.steps.to_u64()
+    if b_u64 == 0u64 || b_u64 > 4u64 || anchors.len() < b_u64 {
+        fail ModelError.InvalidInput { msg: "build_mtp_joint_trees invalid batch=$b_u64 anchors=${anchors.len()}" }
+    }
+    let max_lane = if max_per_lane > 8u32 { 8u32 } else if max_per_lane < 1u32 { 1u32 } else { max_per_lane }
+    let tot_m = if total_budget < chain.batch { chain.batch } else if total_budget > chain.batch * max_lane { chain.batch * max_lane } else { total_budget }
+    let drafts_to_add = (tot_m - chain.batch).to_u64()
+    let has_alt = chain.draft_alt_tokens.len() >= b_u64 * steps_u64 && chain.draft_alt_probs.len() >= b_u64 * steps_u64
+    let has_probs = chain.draft_probs.len() >= b_u64 * steps_u64
+
+    let lane_toks: Vec<Vec<i32>> = Vec.with_capacity<Vec<i32>>(b_u64)
+    let lane_pars: Vec<Vec<i8>> = Vec.with_capacity<Vec<i8>>(b_u64)
+    let lane_exp: [f32; 4] = [1.0f32; 4]
+    let lw4: [f32; 4] = [1.0f32; 4]
+    for bi in 0u64..b_u64 {
+        if bi < lane_weights.len() && lane_weights[bi] > 0.0f32 { lw4[bi] = lane_weights[bi] }
+        let vt = Vec.with_capacity<i32>(max_lane.to_u64()); vt.push(anchors[bi])
+        let vp = Vec.with_capacity<i8>(max_lane.to_u64()); vp.push(-1i8)
+        lane_toks.push(move vt); lane_pars.push(move vp)
+    }
+
+    // Frontier: (w_prob, raw_prob, lane, step_idx, is_trunk, tok_id, parent_node, used)
+    let f_wprob: Vec<f32> = []; let f_prob: Vec<f32> = []; let f_lane: Vec<u64> = []
+    let f_step: Vec<u64> = []; let f_trunk: Vec<bool> = []; let f_tid: Vec<i32> = []; let f_par: Vec<i8> = []; let f_used: Vec<bool> = []
+
+    if steps_u64 > 0u64 {
+        for bi in 0u64..b_u64 {
+            let idx0 = bi * steps_u64
+            let t1 = chain.draft_tokens[idx0]
+            let p1 = if has_probs { chain.draft_probs[idx0] } else { 0.80f32 }
+            if t1 >= 0i32 {
+                f_wprob.push(p1 * lw4[bi]); f_prob.push(p1); f_lane.push(bi); f_step.push(0u64); f_trunk.push(true); f_tid.push(t1); f_par.push(0i8); f_used.push(false)
+            }
+            if has_alt {
+                let t2 = chain.draft_alt_tokens[idx0]; let p2 = chain.draft_alt_probs[idx0]
+                if t2 >= 0i32 && t2 != t1 && p2 > 1.0e-5f32 {
+                    f_wprob.push(p2 * lw4[bi]); f_prob.push(p2); f_lane.push(bi); f_step.push(0u64); f_trunk.push(false); f_tid.push(t2); f_par.push(0i8); f_used.push(false)
+                }
+            }
+        }
+    }
+
+    for _ in 0u64..drafts_to_add {
+        let best_i = f_tid.len(); let best_wp = -1.0f32
+        for fi in 0u64..f_tid.len() {
+            if f_used[fi] { continue }
+            let ln = f_lane[fi]
+            if lane_toks[ln].len() >= max_lane.to_u64() { continue }
+            if f_wprob[fi] > best_wp { best_wp = f_wprob[fi]; best_i = fi }
+        }
+        if best_i >= f_tid.len() { break }
+        f_used[best_i] = true
+        let ln = f_lane[best_i]; let st = f_step[best_i]; let is_tr = f_trunk[best_i]; let tid = f_tid[best_i]; let pr = f_prob[best_i]
+        let new_nid = lane_toks[ln].len().to_i8()
+        lane_toks[ln].push(tid); lane_pars[ln].push(f_par[best_i])
+        lane_exp[ln] += pr
+        // Only the trunk node at `st` has autoregressive children at `st + 1`!
+        if is_tr && st + 1u64 < steps_u64 && lane_toks[ln].len() < max_lane.to_u64() {
+            let nidx = ln * steps_u64 + (st + 1u64)
+            let nt1 = chain.draft_tokens[nidx]
+            let np1 = pr * (if has_probs { chain.draft_probs[nidx] } else { 0.70f32 })
+            if nt1 >= 0i32 && np1 > 1.0e-5f32 {
+                f_wprob.push(np1 * lw4[ln]); f_prob.push(np1); f_lane.push(ln); f_step.push(st + 1u64); f_trunk.push(true); f_tid.push(nt1); f_par.push(new_nid); f_used.push(false)
+            }
+            if has_alt {
+                let nt2 = chain.draft_alt_tokens[nidx]; let np2 = pr * chain.draft_alt_probs[nidx]
+                if nt2 >= 0i32 && nt2 != nt1 && np2 > 1.0e-5f32 {
+                    f_wprob.push(np2 * lw4[ln]); f_prob.push(np2); f_lane.push(ln); f_step.push(st + 1u64); f_trunk.push(false); f_tid.push(nt2); f_par.push(new_nid); f_used.push(false)
+                }
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<SpecTreeLane>(b_u64)
+    for bi in 0u64..b_u64 {
+        out.push(spec_tree_pack_dfs(lane_toks[bi].view_of(), lane_pars[bi].view_of(), lane_exp[bi])?)
+    }
+    out
 }
 
 pub fn StageModel.forward_mtp_chain(
@@ -3182,6 +3564,8 @@ pub fn StageModel.forward_mtp_chain(
     let steps_u64 = steps.to_u64()
     let draft_ids_all = stage_alloc_scratch(mut m.scratch, steps_u64 * emit_u64 * 4u64)?
     let draft_probs_all = stage_alloc_scratch(mut m.scratch, steps_u64 * emit_u64 * 4u64)?
+    let draft_alt_ids_all = stage_alloc_scratch(mut m.scratch, steps_u64 * emit_u64 * 4u64)?
+    let draft_alt_probs_all = stage_alloc_scratch(mut m.scratch, steps_u64 * emit_u64 * 4u64)?
     let pos_ids0 = stage_build_pos_ids_buf(mut m.scratch, caches, seq_len, seq_lens, total_rows_u64, true)?
     let pos_steps_buf = if steps > 1u32 {
         let buf = stage_alloc_scratch(mut m.scratch, (steps_u64 - 1u64) * emit_u64 * 4u64)?
@@ -3209,8 +3593,12 @@ pub fn StageModel.forward_mtp_chain(
     let branch_m_step = stage_alloc_scratch(mut m.priv_scratch, emit_u64 * h_dim * 2u64)?
     let step_mark = m.priv_scratch.offset
 
-    let (msb_opt, gather_pso) = (stage_mtp_head_msb_ref(m), stage_pso_handle(m.pso_table, STAGE_PSO_GATHER_ROWS))
-    let (early_exit, want_probs) = (min_cum_prob > 0.0f32, min_cum_prob > 0.0f32 || emit_b == 1u32)
+    let (msb_opt, shortlist_opt, rescore_q6, gather_pso) = (
+        stage_mtp_head_msb_ref(m), stage_mtp_shortlist_info(m), m.shortlist_rescore_q6,
+        stage_pso_handle(m.pso_table, STAGE_PSO_GATHER_ROWS),
+    )
+    let want_alt = shortlist_opt.is_some()
+    let (early_exit, want_probs) = (min_cum_prob > 0.0f32, min_cum_prob > 0.0f32 || emit_b == 1u32 || want_alt)
     let cmd = stage_begin_batch(m.ctx, stage_wants_concurrent(total_rows))?
     let early_cbs: Vec<qwen4_metal.ObjcHandle> = []
     defer stage_drain_early_cbs_quiet(early_cbs.view_of(), m.ctx.shared_event, 0u64)
@@ -3231,7 +3619,9 @@ pub fn StageModel.forward_mtp_chain(
             } else { inj_a0 }
             let mo0 = stage_encode_mtp_post_qsa(mut cmd, m.ctx, mut m.priv_scratch, mtp_w, h_buf_a, branch0.slice(0u64, emit_u64 * h_dim * 2u64), ia0, branch_m_step, emit_b, ones_centered)?
             let p0_opt: Option<qwen4_metal.BufferRef> = if want_probs { .Some(draft_probs_all.slice(0u64, emit_u64 * 4u64)) } else { .None }
-            stage_encode_greedy_head_into(mut cmd, m.ctx, mut m.priv_scratch, lm_head, mo0, draft_ids_all.slice(0u64, emit_u64 * 4u64), emit_b, msb_opt, p0_opt, true)?
+            let ai0_opt: Option<qwen4_metal.BufferRef> = if want_alt { .Some(draft_alt_ids_all.slice(0u64, emit_u64 * 4u64)) } else { .None }
+            let ap0_opt: Option<qwen4_metal.BufferRef> = if want_alt { .Some(draft_alt_probs_all.slice(0u64, emit_u64 * 4u64)) } else { .None }
+            stage_encode_mtp_chain_head_into(mut cmd, m.ctx, mut m.priv_scratch, lm_head, mo0, draft_ids_all.slice(0u64, emit_u64 * 4u64), p0_opt, ai0_opt, ap0_opt, emit_b, msb_opt, shortlist_opt, rescore_q6)?
         } catch { err => fail ModelError.Metal { err } }
         m.priv_scratch.offset = step_mark
     }
@@ -3244,12 +3634,22 @@ pub fn StageModel.forward_mtp_chain(
         defer { if !committed { stage_rollback_mtp_offsets(mut caches, init_offs.view_of()) } }
         let gpu_ms = stage_complete(move cmd, m.trace_ops, mut m.timings)?
         let (step_ids, step_probs, cum_probs) = (Vec.filled<i32>(emit_u64, 0i32), Vec.filled<f32>(emit_u64, 0.0f32), Vec.filled<f32>(emit_u64, 1.0f32))
-        let (kept_ids_sm, kept_probs_sm, kept_steps) = (Vec.with_capacity<i32>(steps_u64 * emit_u64), Vec.with_capacity<f32>(steps_u64 * emit_u64), 0u64)
+        let (step_aids, step_aprobs) = (Vec.filled<i32>(emit_u64, 0i32), Vec.filled<f32>(emit_u64, 0.0f32))
+        let (kept_ids_sm, kept_probs_sm, kept_aids_sm, kept_aprobs_sm, kept_steps) = (
+            Vec.with_capacity<i32>(steps_u64 * emit_u64), Vec.with_capacity<f32>(steps_u64 * emit_u64),
+            Vec.with_capacity<i32>(steps_u64 * emit_u64), Vec.with_capacity<f32>(steps_u64 * emit_u64), 0u64,
+        )
 
-        try { m.scratch.buf.read_i32_slice(draft_ids_all.offset, mut step_ids)?; m.scratch.buf.read_f32_slice(draft_probs_all.offset, mut step_probs)? } catch { err => fail ModelError.Metal { err } }
+        try {
+            m.scratch.buf.read_i32_slice(draft_ids_all.offset, mut step_ids)?; m.scratch.buf.read_f32_slice(draft_probs_all.offset, mut step_probs)?
+            if want_alt { m.scratch.buf.read_i32_slice(draft_alt_ids_all.offset, mut step_aids)?; m.scratch.buf.read_f32_slice(draft_alt_probs_all.offset, mut step_aprobs)? }
+        } catch { err => fail ModelError.Metal { err } }
         let score = stage_geo_mean_prob(mut cum_probs.view_of_mut(), step_probs.view_of())
         if score >= min_cum_prob {
-            for b in 0u64..emit_u64 { kept_ids_sm.push(step_ids[b]); kept_probs_sm.push(step_probs[b]) }
+            for b in 0u64..emit_u64 {
+                kept_ids_sm.push(step_ids[b]); kept_probs_sm.push(step_probs[b])
+                if want_alt { kept_aids_sm.push(step_aids[b]); kept_aprobs_sm.push(step_aprobs[b]) }
+            }
             kept_steps = 1u64
             let (h_cur, h_next) = (h_buf_a, h_buf_b)
             for s in 1u64..steps_u64 {
@@ -3258,15 +3658,24 @@ pub fn StageModel.forward_mtp_chain(
                     draft_ids_all.slice((s - 1u64) * emit_u64 * 4u64, emit_u64 * 4u64), draft_ids_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64),
                     draft_probs_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64), pos_steps_buf.slice((s - 1u64) * emit_u64 * 4u64, emit_u64 * 4u64),
                 )
+                let next_aids = draft_alt_ids_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)
+                let next_aprobs = draft_alt_probs_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)
                 let scmd = stage_begin_batch(m.ctx, stage_wants_concurrent(emit_b))?
                 if m.trace_ops { scmd.start_trace(m.ctx); scmd.phase("mtp_chain") }
                 let s_res = try {
-                    stage_encode_mtp_chain_step(mut scmd, m.ctx, mut m.priv_scratch, mut caches[0u64..emit_u64], embed_w, mtp_w, lm_head, msb_opt, prev_ids, next_ids, .Some(next_probs), pos_k, h_cur, h_next, embed_step, branch_step, branch_m_step, emit_b, qsa_cfg, ones_centered, rms_eps)?
+                    stage_encode_mtp_chain_step(
+                        mut scmd, m.ctx, mut m.priv_scratch, mut caches[0u64..emit_u64], embed_w, mtp_w, lm_head, msb_opt, shortlist_opt, rescore_q6,
+                        prev_ids, next_ids, .Some(next_probs), if want_alt { .Some(next_aids) } else { .None }, if want_alt { .Some(next_aprobs) } else { .None },
+                        pos_k, h_cur, h_next, embed_step, branch_step, branch_m_step, emit_b, qsa_cfg, ones_centered, rms_eps,
+                    )?
                     m.priv_scratch.offset = step_mark
                 }
                 if s_res is .Err(e) { scmd.discard(); fail e }
                 gpu_ms += stage_complete(move scmd, m.trace_ops, mut m.timings)?
-                try { m.scratch.buf.read_i32_slice(next_ids.offset, mut step_ids)?; m.scratch.buf.read_f32_slice(next_probs.offset, mut step_probs)? } catch { err => fail ModelError.Metal { err } }
+                try {
+                    m.scratch.buf.read_i32_slice(next_ids.offset, mut step_ids)?; m.scratch.buf.read_f32_slice(next_probs.offset, mut step_probs)?
+                    if want_alt { m.scratch.buf.read_i32_slice(next_aids.offset, mut step_aids)?; m.scratch.buf.read_f32_slice(next_aprobs.offset, mut step_aprobs)? }
+                } catch { err => fail ModelError.Metal { err } }
                 score = stage_geo_mean_prob(mut cum_probs.view_of_mut(), step_probs.view_of())
                 if score < min_cum_prob {
                     for b in 0u64..emit_u64 {
@@ -3274,14 +3683,20 @@ pub fn StageModel.forward_mtp_chain(
                     }
                     break
                 }
-                for b in 0u64..emit_u64 { kept_ids_sm.push(step_ids[b]); kept_probs_sm.push(step_probs[b]) }
+                for b in 0u64..emit_u64 {
+                    kept_ids_sm.push(step_ids[b]); kept_probs_sm.push(step_probs[b])
+                    if want_alt { kept_aids_sm.push(step_aids[b]); kept_aprobs_sm.push(step_aprobs[b]) }
+                }
                 kept_steps = s + 1u64
                 let tmp_h = h_cur; h_cur = h_next; h_next = tmp_h
             }
         }
         let (lane_major, prob_major) = stage_transpose_mtp_chain(kept_ids_sm.view_of(), kept_probs_sm.view_of(), emit_u64, kept_steps)
+        let (alt_lane, alt_prob): (Vec<i32>, Vec<f32>) = if want_alt && kept_steps > 0u64 {
+            stage_transpose_mtp_chain(kept_aids_sm.view_of(), kept_aprobs_sm.view_of(), emit_u64, kept_steps)
+        } else { ([], []) }
         committed = true
-        return MtpChainOutput { draft_tokens: move lane_major, draft_probs: move prob_major, batch: emit_b, steps: kept_steps.to_u32(), gpu_ms }
+        return MtpChainOutput { draft_tokens: move lane_major, draft_probs: move prob_major, draft_alt_tokens: move alt_lane, draft_alt_probs: move alt_prob, batch: emit_b, steps: kept_steps.to_u32(), gpu_ms }
     }
 
     if steps > 1u32 && !m.trace_ops {
@@ -3296,8 +3711,10 @@ pub fn StageModel.forward_mtp_chain(
             let prev_ids = draft_ids_all.slice((s - 1u64) * emit_u64 * 4u64, emit_u64 * 4u64)
             let next_ids = draft_ids_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)
             let next_probs: Option<qwen4_metal.BufferRef> = if want_probs { .Some(draft_probs_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)) } else { .None }
+            let next_aids: Option<qwen4_metal.BufferRef> = if want_alt { .Some(draft_alt_ids_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)) } else { .None }
+            let next_aprobs: Option<qwen4_metal.BufferRef> = if want_alt { .Some(draft_alt_probs_all.slice(s * emit_u64 * 4u64, emit_u64 * 4u64)) } else { .None }
             let pos_k = pos_steps_buf.slice((s - 1u64) * emit_u64 * 4u64, emit_u64 * 4u64)
-            stage_encode_mtp_chain_step(mut cmd, m.ctx, mut m.priv_scratch, mut caches[0u64..emit_u64], embed_w, mtp_w, lm_head, msb_opt, prev_ids, next_ids, next_probs, pos_k, h_cur, h_next, embed_step, branch_step, branch_m_step, emit_b, qsa_cfg, ones_centered, rms_eps)?
+            stage_encode_mtp_chain_step(mut cmd, m.ctx, mut m.priv_scratch, mut caches[0u64..emit_u64], embed_w, mtp_w, lm_head, msb_opt, shortlist_opt, rescore_q6, prev_ids, next_ids, next_probs, next_aids, next_aprobs, pos_k, h_cur, h_next, embed_step, branch_step, branch_m_step, emit_b, qsa_cfg, ones_centered, rms_eps)?
             let tmp_h = h_cur; h_cur = h_next; h_next = tmp_h
             m.priv_scratch.offset = step_mark
         }
@@ -3312,13 +3729,22 @@ pub fn StageModel.forward_mtp_chain(
     let gpu_ms = early_ms + tail_ms
     let step_major = Vec.filled<i32>(steps_u64 * emit_u64, 0i32)
     let prob_step_major = Vec.filled<f32>(steps_u64 * emit_u64, 1.0f32)
+    let alt_id_sm = if want_alt { Vec.filled<i32>(steps_u64 * emit_u64, 0i32) } else { [] }
+    let alt_pr_sm = if want_alt { Vec.filled<f32>(steps_u64 * emit_u64, 0.0f32) } else { [] }
     try {
         m.scratch.buf.read_i32_slice(draft_ids_all.offset, mut step_major)?
         if want_probs { m.scratch.buf.read_f32_slice(draft_probs_all.offset, mut prob_step_major)? }
+        if want_alt {
+            m.scratch.buf.read_i32_slice(draft_alt_ids_all.offset, mut alt_id_sm)?
+            m.scratch.buf.read_f32_slice(draft_alt_probs_all.offset, mut alt_pr_sm)?
+        }
     } catch { err => fail ModelError.Metal { err } }
     let (lane_major, prob_major) = stage_transpose_mtp_chain(step_major.view_of(), prob_step_major.view_of(), emit_u64, steps_u64)
+    let (alt_lane, alt_prob): (Vec<i32>, Vec<f32>) = if want_alt {
+        stage_transpose_mtp_chain(alt_id_sm.view_of(), alt_pr_sm.view_of(), emit_u64, steps_u64)
+    } else { ([], []) }
     committed = true
-    MtpChainOutput { draft_tokens: move lane_major, draft_probs: move prob_major, batch: emit_b, steps, gpu_ms }
+    MtpChainOutput { draft_tokens: move lane_major, draft_probs: move prob_major, draft_alt_tokens: move alt_lane, draft_alt_probs: move alt_prob, batch: emit_b, steps, gpu_ms }
 }
 
 pub fn StageModel.launch_mtp(
@@ -4324,5 +4750,84 @@ test "live metal GPU: split lm_head bit-exact parity (Q6 greedy M=1..16 + MSB-4 
                 let _ = fq_ids[base]
             }
         }
+    }
+}
+
+test "unit: build_mtp_joint_trees free Top-2 sibling allocation, DFS preorder & straggler bias" {
+    // Lane 0: strong trunk (p1=0.90, p2=0.80, alt1=0.05, alt2=0.10)
+    // Lane 1: uncertain depth-1 (p1=0.55, alt1=0.35, p2=0.50, alt2=0.10)
+    let chain = MtpChainOutput {
+        draft_tokens: [101i32, 102i32, 201i32, 202i32],
+        draft_probs: [0.90f32, 0.80f32, 0.55f32, 0.50f32],
+        draft_alt_tokens: [111i32, 112i32, 211i32, 212i32],
+        draft_alt_probs: [0.05f32, 0.10f32, 0.35f32, 0.10f32],
+        batch: 2u32, steps: 2u32, gpu_ms: 5.2f64,
+    }
+    // Budget M=6 (4 drafts total): top-4 expected yields are:
+    //   L0 d1a (0.90), L0 d2a (0.72), L1 d1a (0.55), L1 d1b (0.35 > L1 d2a 0.275)!
+    // So Lane 0 gets linear [10, 101, 102] (3 nodes), Lane 1 gets branching [20, 201, 211] (3 nodes)!
+    let t6 = build_mtp_joint_trees([10i32, 20i32], chain, 6u32, 4u32)?
+    assert t6.len() == 2u64
+    assert t6[0u64].tokens.len() == 3u64 && t6[1u64].tokens.len() == 3u64
+    assert t6[0u64].tokens[0u64] == 10i32 && t6[0u64].tokens[1u64] == 101i32 && t6[0u64].tokens[2u64] == 102i32
+    assert t6[0u64].parents[0u64] == -1i8 && t6[0u64].parents[1u64] == 0i8 && t6[0u64].parents[2u64] == 1i8
+    assert t6[1u64].tokens[0u64] == 20i32 && t6[1u64].tokens[1u64] == 201i32 && t6[1u64].tokens[2u64] == 211i32
+    assert t6[1u64].parents[0u64] == -1i8 && t6[1u64].parents[1u64] == 0i8 && t6[1u64].parents[2u64] == 0i8
+
+    // Budget M=7 (5 drafts total): adds L1 d2a (0.275) under 201 -> Lane 1 has 4 nodes in DFS preorder!
+    let t7 = build_mtp_joint_trees([10i32, 20i32], chain, 7u32, 4u32)?
+    assert t7[0u64].tokens.len() == 3u64 && t7[1u64].tokens.len() == 4u64
+    // DFS preorder for Lane 1: root(20) -> child 201(par=0) -> grandchild 202(par=1) -> sibling 211(par=0)
+    assert t7[1u64].tokens[0u64] == 20i32 && t7[1u64].tokens[1u64] == 201i32 && t7[1u64].tokens[2u64] == 202i32 && t7[1u64].tokens[3u64] == 211i32
+    assert t7[1u64].parents[0u64] == -1i8 && t7[1u64].parents[1u64] == 0i8 && t7[1u64].parents[2u64] == 1i8 && t7[1u64].parents[3u64] == 0i8
+
+    // Straggler lag bias (lane_weights=[1.0, 3.0]) at M=6 shifts budget toward lagging Lane 1 (3 drafts vs 1 draft).
+    let t6_lag = build_mtp_joint_trees([10i32, 20i32], chain, 6u32, 4u32, [1.0f32, 3.0f32])?
+    assert t6_lag[0u64].tokens.len() == 2u64 && t6_lag[1u64].tokens.len() == 4u64
+}
+
+test "live metal GPU: StageModel adaptive two-tier MTP shortlist promote, cooldown & dynamic spec32 dedup" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        let dyn_buf = ctx.alloc_shared(MTP_SHORTLIST_DYN_MAX.to_u64() * 4u64)?
+        let vocab = 248_320u32
+        let dst = std.ffi.MutPtr.from_raw<u32>(dyn_buf.ptr.raw())
+        let spec_n = stage_shortlist_seed_spec(dst, MTP_SHORTLIST_FAST_STATIC_LEN, vocab, MTP_SHORTLIST_DYN_MAX)
+        assert spec_n == MTP_SHORTLIST_SPEC_COUNT
+
+        // Verify hash-table dedup + spec32 preservation via direct helpers.
+        let ht_k = Vec.filled<u32>(SHORTLIST_HT_SIZE, 0u32)
+        let ht_g = Vec.filled<u32>(SHORTLIST_HT_SIZE, 0u32)
+        let gen = 0u32
+        stage_shortlist_ht_bump(mut ht_g, mut gen)
+        assert stage_shortlist_ht_insert(mut ht_k, mut ht_g, gen, 40_000u32)
+        assert !stage_shortlist_ht_insert(mut ht_k, mut ht_g, gen, 40_000u32)
+        assert stage_shortlist_ht_contains(ht_k.view_of(), ht_g.view_of(), gen, 40_000u32)
+        assert !stage_shortlist_ht_contains(ht_k.view_of(), ht_g.view_of(), gen, 40_001u32)
+        assert stage_shortlist_in_spec(248_045u32, vocab) && !stage_shortlist_in_spec(50_000u32, vocab)
+
+        // Verify window-gated auto-promotion: 2 stray rare misses in 32 tokens stay at 32k;
+        // 4 active-tier misses promote 32k -> 49k; 6 high misses promote to 131k; 2 clean windows cool back to 32k.
+        let (wt, wm, wfm, wh, ce) = (32u32, 2u32, 2u32, 1u32, 0u32)
+        let (l0, p0, c0) = stage_shortlist_eval_window(32_768u32, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l0 == 32_768u32 && !p0 && !c0
+        wt = 32u32; wm = 4u32; wfm = 4u32; wh = 0u32
+        let (l1, p1, c1) = stage_shortlist_eval_window(32_768u32, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l1 == 49_152u32 && p1 && !c1
+        // Already at 49k: 5 misses vs 32k that are covered by 49k (wm=1, wfm=5) must NOT bump to 65k!
+        wt = 32u32; wm = 1u32; wfm = 5u32; wh = 0u32
+        let (l1b, p1b, c1b) = stage_shortlist_eval_window(l1, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l1b == 49_152u32 && !p1b && !c1b
+        wt = 8u32; wm = 6u32; wfm = 6u32; wh = 6u32
+        let (l2, p2, c2) = stage_shortlist_eval_window(l1, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l2 == 131_072u32 && p2 && !c2
+        wt = 32u32; wm = 0u32; wfm = 1u32; wh = 0u32
+        let (l3, p3, c3) = stage_shortlist_eval_window(l2, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l3 == 131_072u32 && !p3 && !c3 && ce == 1u32
+        wt = 32u32; wm = 0u32; wfm = 0u32; wh = 0u32
+        let (l4, p4, c4) = stage_shortlist_eval_window(l3, 32_768u32, 49_152u32, vocab, mut wt, mut wm, mut wfm, mut wh, mut ce)
+        assert l4 == 32_768u32 && !p4 && c4 && ce == 0u32
+        dyn_buf.free()
     }
 }

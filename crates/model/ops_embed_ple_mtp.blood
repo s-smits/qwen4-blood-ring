@@ -12,7 +12,17 @@ pub const HEAD_MSB4_TOTAL_ROW_BYTES: u64 = 1160u64
 /// Trailing 16-byte buffer-length certificate indicating load-time `bad_count == 0` across all `N` rows.
 pub const HEAD_MSB4_V2_SAFE_TAIL_BYTES: u64 = 16u64
 
-/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (29 kernels).
+/// Split Contiguous + Dynamic MTP shortlist constants (`[0..static_len)` contiguous in `head_msb`
+/// + `<= 4,096` dynamic prompt/recent/special IDs in a 16 KiB shared buffer; exact full-248k target verify).
+pub const MTP_SHORTLIST_FAST_STATIC_LEN: u32 = 32_768u32
+pub const MTP_SHORTLIST_FULL_STATIC_LEN: u32 = 49_152u32
+pub const MTP_SHORTLIST_WIDE_STATIC_LEN: u32 = 65_536u32
+pub const MTP_SHORTLIST_SPEC_START: u32 = 248_044u32
+pub const MTP_SHORTLIST_SPEC_COUNT: u32 = 32u32
+pub const MTP_SHORTLIST_DYN_MAX: u32 = 4_096u32
+pub const MTP_SHORTLIST_COOLDOWN_EPOCHS: u32 = 64u32
+
+/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (39 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
     [
         "qwen4_ane_layout",
@@ -34,6 +44,15 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_msb4_vocab_greedy_prob_m2",
         "qwen4_msb4_vocab_greedy_prob_m3",
         "qwen4_msb4_vocab_greedy_prob_m4",
+        "qwen4_q6_shortlist_top2_prob_m1",
+        "qwen4_q6_shortlist_top2_prob_m2",
+        "qwen4_q6_shortlist_top2_prob_m3",
+        "qwen4_q6_shortlist_top2_prob_m4",
+        "qwen4_msb4_shortlist_top2_prob_m1",
+        "qwen4_msb4_shortlist_top2_prob_m2",
+        "qwen4_msb4_shortlist_top2_prob_m3",
+        "qwen4_msb4_shortlist_top2_prob_m4",
+        "qwen4_shortlist_top2_stage2",
         "qwen4_head_pack_msb4_v2",
         "qwen4_head_prep_x_msb4_m8",
         "qwen4_head_msb4_bp_qmv_m1",
@@ -729,6 +748,108 @@ pub fn encode_vocab_greedy_head_prob(
     }
     let stage2_p = params_16([batch, head.n, num_blocks, write_probs])
     epm_tg(mut cmd, ctx, "qwen4_argmax_prob_stage2", [partial_vals, partial_idxs, partial_sums, out_idxs_buf, out_probs_ref], stage2_p, 1u64, b_u64, 256u64, 1u64)?
+}
+
+/// Split Contiguous `[0..static_len)` + Dynamic `dyn_ids[0..dyn_len)` MTP shortlist greedy Top-2
+/// with online-softmax probabilities and optional fused Top-8 exact FP32 Q6 rescore in Stage 2.
+/// Uses inline `PACKED_V2` `half2(4*s, 1.5*s + b)` when `msb` carries the safe-tail certificate
+/// (`len >= N * 1160 + 16`), falling back to separate `scales`/`biases` or exact Q6 otherwise.
+pub fn encode_shortlist_top2_head_prob(
+    mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
+    head: QLinearWeights, x_buf: qwen4_metal.BufferRef,
+    static_len: u32, dyn_buf: qwen4_metal.BufferRef, dyn_len: u32,
+    out_i1_buf: qwen4_metal.BufferRef, out_p1_opt: Option<qwen4_metal.BufferRef>,
+    out_i2_opt: Option<qwen4_metal.BufferRef>, out_p2_opt: Option<qwen4_metal.BufferRef>,
+    batch: u32, msb: Option<qwen4_metal.BufferRef> = .None, rescore_q6: bool = true,
+) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
+    if batch == 0u32 || head.n == 0u32 { return }
+    if head.bits != 6u32 || head.gs != 64u32 || head.k == 0u32 || (head.k & 63u32) != 0u32 {
+        fail qwen4_metal.MetalError.InvalidArgument {
+            detail: "encode_shortlist_top2_head_prob requires Q6_g64 head with K%64==0 (got bits=${head.bits}, gs=${head.gs}, k=${head.k})",
+        }
+    }
+    let eff_static = if static_len > head.n { head.n } else { static_len }
+    let tot_len = eff_static + dyn_len
+    if tot_len == 0u32 {
+        encode_vocab_greedy_head_prob(mut cmd, ctx, mut scratch, head, x_buf, out_i1_buf, out_p1_opt, batch, msb)?
+        return
+    }
+    if dyn_len > 0u32 && dyn_buf.len < dyn_len.to_u64() * 4u64 {
+        fail qwen4_metal.MetalError.OutOfBounds { offset: dyn_buf.offset, len: dyn_len.to_u64() * 4u64, capacity: dyn_buf.len }
+    }
+    let b_u64 = batch.to_u64()
+    let n_u64 = head.n.to_u64()
+    let use_msb4 = match msb { .Some(b) => b.len >= n_u64 * (head.k.to_u64() / 2u64), .None => false }
+    let is_packed_v2 = use_msb4 && head.k == 2048u32 && match msb { .Some(b) => b.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES, .None => false }
+    let v2_safe = is_packed_v2 && match msb { .Some(b) => b.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES, .None => false }
+    let w_buf = if use_msb4 { match msb { .Some(b) => b, .None => head.w } } else { head.w }
+    let w_stride = if use_msb4 { if is_packed_v2 { 288u32 } else { head.k / 8u32 } } else { head.w_stride() }
+    let g_stride = head.g_stride()
+    let rows_per_block = if use_msb4 { 8u32 } else { 16u32 }
+    let num_blocks = (tot_len + rows_per_block - 1u32) / rows_per_block
+    let nb_u64 = num_blocks.to_u64()
+
+    let want_aux = out_p1_opt.is_some() || out_i2_opt.is_some() || out_p2_opt.is_some()
+    let flags: u32 = (if v2_safe { 1u32 } else { 0u32 })
+        | (if use_msb4 && rescore_q6 { 2u32 } else { 0u32 })
+        | (if want_aux { 4u32 } else { 0u32 })
+
+    let saved_off = scratch.offset
+    defer { scratch.offset = saved_off }
+    let p_bytes = b_u64 * nb_u64 * 4u64
+    let part_v1 = scratch.alloc(p_bytes)?
+    let part_i1 = scratch.alloc(p_bytes)?
+    let part_v2 = scratch.alloc(p_bytes)?
+    let part_i2 = scratch.alloc(p_bytes)?
+    let part_sum = scratch.alloc(p_bytes)?
+
+    let out_p1_ref = match out_p1_opt { .Some(r) => r, .None => if want_aux { scratch.alloc(b_u64 * 4u64)? } else { out_i1_buf } }
+    let out_i2_ref = match out_i2_opt { .Some(r) => r, .None => if want_aux { scratch.alloc(b_u64 * 4u64)? } else { out_i1_buf } }
+    let out_p2_ref = match out_p2_opt { .Some(r) => r, .None => if want_aux { scratch.alloc(b_u64 * 4u64)? } else { out_i1_buf } }
+    let dyn_ref = if dyn_len > 0u32 { dyn_buf } else { out_i1_buf }
+
+    let x_rb = head.k.to_u64() * 2u64
+    let p_rb = nb_u64 * 4u64
+    let done = 0u32
+    while done < batch {
+        let rem = batch - done
+        let chunk = if rem >= 4u32 { 4u32 } else { rem }
+        let pso = if use_msb4 {
+            match chunk {
+                1u32 => "qwen4_msb4_shortlist_top2_prob_m1",
+                2u32 => "qwen4_msb4_shortlist_top2_prob_m2",
+                3u32 => "qwen4_msb4_shortlist_top2_prob_m3",
+                _ => "qwen4_msb4_shortlist_top2_prob_m4",
+            }
+        } else {
+            match chunk {
+                1u32 => "qwen4_q6_shortlist_top2_prob_m1",
+                2u32 => "qwen4_q6_shortlist_top2_prob_m2",
+                3u32 => "qwen4_q6_shortlist_top2_prob_m3",
+                _ => "qwen4_q6_shortlist_top2_prob_m4",
+            }
+        }
+        let d_u64 = done.to_u64()
+        let c_u64 = chunk.to_u64()
+        let sp = params_48([chunk, head.n, head.k, w_stride, g_stride, eff_static, dyn_len, num_blocks, flags, head.w_stride(), 0u32, 0u32])
+        epm_tg(
+            mut cmd, ctx, pso,
+            [
+                x_buf.slice(d_u64 * x_rb, c_u64 * x_rb), w_buf, head.s, head.b, dyn_ref,
+                part_v1.slice(d_u64 * p_rb, c_u64 * p_rb), part_i1.slice(d_u64 * p_rb, c_u64 * p_rb),
+                part_v2.slice(d_u64 * p_rb, c_u64 * p_rb), part_i2.slice(d_u64 * p_rb, c_u64 * p_rb),
+                part_sum.slice(d_u64 * p_rb, c_u64 * p_rb),
+            ],
+            sp, nb_u64, 1u64, 32u64, 4u64,
+        )?
+        done += chunk
+    }
+    let s2p = params_48([batch, head.n, head.k, w_stride, g_stride, eff_static, dyn_len, num_blocks, flags, head.w_stride(), 0u32, 0u32])
+    epm_tg(
+        mut cmd, ctx, "qwen4_shortlist_top2_stage2",
+        [part_v1, part_i1, part_v2, part_i2, part_sum, x_buf, head.w, head.s, head.b, out_i1_buf, out_p1_ref, out_i2_ref, out_p2_ref],
+        s2p, 1u64, b_u64, 256u64, 1u64,
+    )?
 }
 
 // ============================================================================
@@ -1712,6 +1833,109 @@ test "live metal GPU: surv_count 127 vs 128 vs 129 canonical FP32 invariance (As
                     assert ia[r] == 100i32 && ib[r] == 100i32 && va[r] == vb[r]
                 }
             }
+        }
+    }
+}
+
+test "live metal GPU: split contiguous+dynamic shortlist top2_prob (PACKED_V2 inline, Top-8 Q6 rescore, tie/OOB parity)" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?
+        defer ctx.destroy()
+        ctx.load_shader_dir("shaders", ["embed_ple_mtp.metal"], [embed_ple_mtp_kernel_names()])?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8u64 * 1_048_576u64)?
+        defer scratch.free()
+
+        let vocab = 128u32
+        let k_dim = 2048u32
+        let kw = (k_dim / 16u32 * 3u32).to_u64()
+        let kg = (k_dim / 64u32).to_u64()
+        let w_buf = ctx.alloc_shared(vocab.to_u64() * kw * 4u64)?
+        let s_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let b_buf = ctx.alloc_shared(vocab.to_u64() * kg * 2u64)?
+        let pack_buf = ctx.alloc_shared(vocab.to_u64() * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES)?
+        let bad_buf = ctx.alloc_shared(16u64)?
+        let x_buf = ctx.alloc_shared(4u64 * k_dim.to_u64() * 2u64)?
+        let dyn_buf = ctx.alloc_shared(8u64 * 4u64)?
+        let oi1 = ctx.alloc_shared(16u64)?; let op1 = ctx.alloc_shared(16u64)?
+        let oi2 = ctx.alloc_shared(16u64)?; let op2 = ctx.alloc_shared(16u64)?
+        defer {
+            w_buf.free(); s_buf.free(); b_buf.free(); pack_buf.free(); bad_buf.free()
+            x_buf.free(); dyn_buf.free(); oi1.free(); op1.free(); oi2.free(); op2.free()
+        }
+        w_buf.zero_cpu(); s_buf.zero_cpu(); b_buf.zero_cpu(); pack_buf.zero_cpu(); bad_buf.zero_cpu(); x_buf.zero_cpu()
+
+        // Plant known Q6 values across static [0..64) and dynamic {90, 110, 999(OOB)}:
+        // For every row, group 0 has scale = 1.0, bias = 0.0; x[r][0] = 1.0 (bf16), rest 0.
+        // Row 10: q6=42 (msb4=10 -> mid=41.5); Row 20: q6=43 (msb4=10 -> mid=41.5, TIE in MSB-4, Row 20 wins exact Q6!);
+        // Row 90 (dynamic!): q6=46 (msb4=11 -> mid=45.5, global #1 for row 0..3 when in dyn_ids!);
+        // Row 110 (dynamic!): q6=41 (msb4=10 -> mid=41.5).
+        let bf_one = f32_to_bf16_rne(1.0f32)
+        for r in 0u64..vocab.to_u64() {
+            s_buf.write_u16_slice(r * kg * 2u64, [bf_one])?
+        }
+        for (row_u, q6v) in [(10u64, 42u32), (20u64, 43u32), (90u64, 46u32), (110u64, 41u32), (5u64, 38u32)] {
+            w_buf.write_i32_slice(row_u * kw * 4u64, [q6v.to_i32()])?
+        }
+        for m in 0u64..4u64 { x_buf.write_u16_slice(m * k_dim.to_u64() * 2u64, [bf_one])? }
+        // Dynamic IDs include 90, 110, and OOB 999 (which must be ignored safely).
+        dyn_buf.write_i32_slice(0u64, [90i32, 110i32, 999i32])?
+
+        let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs: 64u32 }
+        let c_pk = ctx.begin_batch()?
+        epm_tg(
+            mut c_pk, ctx, "qwen4_head_pack_msb4_v2",
+            [ql.w, ql.s, ql.b, pack_buf.as_ref().slice(0u64, vocab.to_u64() * HEAD_MSB4_PACK_ROW_BYTES), pack_buf.as_ref().slice(vocab.to_u64() * HEAD_MSB4_PACK_ROW_BYTES, vocab.to_u64() * HEAD_MSB4_STATS_ROW_BYTES), bad_buf.as_ref()],
+            params_16([vocab, k_dim, ql.w_stride(), ql.g_stride()]),
+            ceil_div_u64(vocab.to_u64(), 4u64), 1u64, 128u64, 1u64,
+        )?
+        let _ = c_pk.commit_and_wait()?
+
+        for m_u32 in [1u32, 2u32, 3u32, 4u32] {
+            let m_u64 = m_u32.to_u64()
+            // Case 1: static [0..64) + dyn {90, 110, 999} with PACKED_V2 inline + fused Top-8 Q6 rescore!
+            // Exact Q6 top1 = 90 (46.0), top2 = 20 (43.0 — beats Row 10's 42.0 even though MSB-4 tied at 41.5!).
+            scratch.reset()
+            let cmd = ctx.begin_batch()?
+            encode_shortlist_top2_head_prob(
+                mut cmd, ctx, mut scratch, ql, x_buf.as_ref(), 64u32, dyn_buf.as_ref(), 3u32,
+                oi1.as_ref(), .Some(op1.as_ref()), .Some(oi2.as_ref()), .Some(op2.as_ref()),
+                m_u32, .Some(pack_buf.as_ref()), true,
+            )?
+            let _ = cmd.commit_and_wait()?
+            let i1 = Vec.filled<i32>(m_u64, -1i32); let p1 = Vec.filled<f32>(m_u64, 0.0f32)
+            let i2 = Vec.filled<i32>(m_u64, -1i32); let p2 = Vec.filled<f32>(m_u64, 0.0f32)
+            oi1.read_i32_slice(0u64, mut i1)?; op1.read_f32_slice(0u64, mut p1)?
+            oi2.read_i32_slice(0u64, mut i2)?; op2.read_f32_slice(0u64, mut p2)?
+            for r in 0u64..m_u64 {
+                assert i1[r] == 90i32
+                assert i2[r] == 20i32
+                assert p1[r] > 0.90f32 && p1[r] <= 1.0f32
+                assert p2[r] > 0.01f32 && p2[r] < p1[r] && p1[r] + p2[r] <= 1.001f32
+            }
+
+            // Case 2: static [0..64) ONLY (dyn_len=0) -> exact Q6 rescore MUST break MSB-4 tie in favor of Row 20 (43) over Row 10 (42)!
+            scratch.reset()
+            let cmd2 = ctx.begin_batch()?
+            encode_shortlist_top2_head_prob(
+                mut cmd2, ctx, mut scratch, ql, x_buf.as_ref(), 64u32, dyn_buf.as_ref(), 0u32,
+                oi1.as_ref(), .Some(op1.as_ref()), .Some(oi2.as_ref()), .Some(op2.as_ref()),
+                m_u32, .Some(pack_buf.as_ref()), true,
+            )?
+            let _ = cmd2.commit_and_wait()?
+            oi1.read_i32_slice(0u64, mut i1)?; oi2.read_i32_slice(0u64, mut i2)?
+            for r in 0u64..m_u64 { assert i1[r] == 20i32 && i2[r] == 10i32 }
+
+            // Case 3: MSB-4 WITHOUT Q6 rescore on static [0..64) -> tie at 41.5 breaks by smaller ID (Row 10 < Row 20)!
+            scratch.reset()
+            let cmd3 = ctx.begin_batch()?
+            encode_shortlist_top2_head_prob(
+                mut cmd3, ctx, mut scratch, ql, x_buf.as_ref(), 64u32, dyn_buf.as_ref(), 0u32,
+                oi1.as_ref(), .Some(op1.as_ref()), .Some(oi2.as_ref()), .Some(op2.as_ref()),
+                m_u32, .Some(pack_buf.as_ref()), false,
+            )?
+            let _ = cmd3.commit_and_wait()?
+            oi1.read_i32_slice(0u64, mut i1)?; oi2.read_i32_slice(0u64, mut i2)?
+            for r in 0u64..m_u64 { assert i1[r] == 10i32 && i2[r] == 20i32 }
         }
     }
 }

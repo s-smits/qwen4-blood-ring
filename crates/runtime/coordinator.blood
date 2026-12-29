@@ -1698,10 +1698,37 @@ priv fn coord_cpu_probe_extend(mut eng: CoordEngine, ai: u64, need: u64) -> Vec<
 }
 @derive(Copy) priv struct CoordMtpLane { priv rid: u64, priv off: u32, priv len: u32, priv coda_off: u32 }
 priv struct CoordFallbackLane { priv rid: u64, priv anchor: i32, priv off: u32, priv len: u32, priv coda_off: u32 }
+priv fn coord_stage_sync_mtp_shortlist(mut stage: CoordStage, accepted_toks: [i32], dyn_toks: [i32]) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => {
+            let _ = m.observe_mtp_shortlist_tokens(accepted_toks)
+            m.update_mtp_shortlist_dynamic(dyn_toks)
+            stage = .Live(move m)
+        },
+        .Mock(ms) => { stage = .Mock(move ms) },
+    }
+}
+priv fn coord_sync_mtp_shortlist(mut eng: CoordEngine, ais: [u64], accepted_toks: [i32]) needs { std.Unsafe, qwen4_metal.MetalSys } {
+    if !eng.info.is_live { return }
+    let sl = std.mem.replace(mut eng.scratch_flat_toks, []); sl.clear()
+    for t in accepted_toks { sl.push(t) }
+    for ai in ais {
+        if ai >= eng.active.len() { continue }
+        let pt = eng.active[ai].prompt_tokens.view_of()
+        let p_start = if pt.len() > 1024u64 { pt.len() - 1024u64 } else { 0u64 }
+        for i in p_start..pt.len() { sl.push(pt[i]) }
+        let gt = eng.active[ai].generated.view_of()
+        let g_start = if gt.len() > 1024u64 { gt.len() - 1024u64 } else { 0u64 }
+        for i in g_start..gt.len() { sl.push(gt[i]) }
+    }
+    coord_stage_sync_mtp_shortlist(mut eng.stage, accepted_toks, sl.view_of())
+    eng.scratch_flat_toks = move sl
+}
 priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut live_c: Vec<qwen4_model.SequenceCache>, mut mock_c: Vec<CoordMockCache>, toks: [i32], hs: [u16], offs: [u32], lens: [u32], goffs: [u64], p_cnt: u64, target_k: u32, td0: u64, has_other_q: bool, coda_src_offs: Option<[u32]> = .None) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let n_c = if eng.info.is_live { live_c.len() } else { mock_c.len() }
     if n_c == 0u64 { return }
     let (skip_all, b_n, ragged) = (p_cnt == 0u64, n_c.to_u32(), !offs.is_empty()); let uniform_len = if ragged { 0u32 } else { toks.len().to_u32() }
+    if !skip_all { coord_sync_mtp_shortlist(mut eng, ais, toks) }
     let eff_min_prob = 0.0f32
     for mi in 0u64..p_cnt { if eng.active[ais[mi]].min_cum_prob > eff_min_prob { eff_min_prob = eng.active[ais[mi]].min_cum_prob } }
     if target_k == 1u32 && coord_fixed_b4_mtp(eng, b_n) { eff_min_prob = 0.0f32 }
@@ -3584,14 +3611,15 @@ priv fn coord_engine_teardown(move eng: CoordEngine) needs { std.Unsafe, std.os.
 
 priv enum CoordInitMode { Live, Mock { cfg: MockR0Config, tokenizer: qwen4_tokenizer.Tokenizer } }
 
-priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordInitMode, stop_flag: Shared<Atomic<bool>>, use_full_mtp_vocab: bool = false, disable_head_msb: bool = false) -> (CoordStage, Option<PairEngine>, Option<qwen4_model.DFlash2Model>, CoordBackendInfo, qwen4_tokenizer.Tokenizer, Vec<i32>)
+priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordInitMode, stop_flag: Shared<Atomic<bool>>, use_full_mtp_vocab: bool = false, disable_head_msb: bool = false, shortlist_static_opt: Option<u32> = .None, shortlist_rescore_q6: bool = true) -> (CoordStage, Option<PairEngine>, Option<qwen4_model.DFlash2Model>, CoordBackendInfo, qwen4_tokenizer.Tokenizer, Vec<i32>)
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError }
 {
     match move init_mode {
         .Live => {
             let tok = try { qwen4_tokenizer.Tokenizer.load_from_dir(if cfg.tokenizer_dir.is_empty() { cfg.stage_dir.clone() } else { cfg.tokenizer_dir.clone() })? } catch { te => fail RuntimeError.Tokenizer { err: te } }
             let model = try { qwen4_model.StageModel.load(cfg.stage_dir, cfg.shaders_dir, 0u32, cfg.kv_bits, cfg.ane_mode, cfg.scratch_mb, disable_head_msb, cfg.ane_decode_mode, cfg.profile.ane.prefill_min_tokens, cfg.profile.model.ple_cache_rows)? } catch { me => fail RuntimeError.Model { err: me } }
-            model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.use_full_mtp_vocab = use_full_mtp_vocab
+            model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.use_full_mtp_vocab = use_full_mtp_vocab; model.shortlist_rescore_q6 = shortlist_rescore_q6
+            if shortlist_static_opt is .Some(pin_len) { model.set_mtp_shortlist_static(pin_len) }
             std.sys.Stdio.eprintln("[coordinator] Loaded StageModel (tp=${model.weights.manifest.tp_size}, rank_part=${model.weights.manifest.rank_part}, mtl4=${model.ctx.is_mtl4()})")
             let pair_eng_opt: Option<PairEngine> = if model.weights.manifest.is_tp() && model.weights.manifest.rank_part == 0u32 {
                 if cfg.pair_host.is_empty() || cfg.pair_port == 0u16 { model.close(); fail RuntimeError.InvalidConfig { msg: "TP=2 Stage 1 Leader requires --pair-host and --pair-port" } }
@@ -3709,12 +3737,12 @@ priv fn coord_spawn_ring_threads(cfg: CoordinatorConfig, down_fd_tx: std.sync.Si
     CoordRingThreads { return_thread: .Some(move ret_th), downstream_accept_thread: move down_th, bound_return_port: ret_port, bound_downstream_port: down_port }
 }
 
-priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, use_full_mtp_vocab: bool = false, disable_head_msb: bool = false, thermal_gov_enabled: bool = true) -> Coordinator
+priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, use_full_mtp_vocab: bool = false, disable_head_msb: bool = false, thermal_gov_enabled: bool = true, shortlist_static_opt: Option<u32> = .None, shortlist_rescore_q6: bool = true) -> Coordinator
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError }
 {
     cfg.validate()?
     let stop_flag = Shared.new_atomic<bool>(false); errdefer Shared.release_atomic<bool>(move stop_flag)
-    let (stage, pair_eng, dflash2, info, tokenizer, eos_ids) = coord_load_stage_and_tok(cfg, move init_mode, stop_flag, use_full_mtp_vocab, disable_head_msb)?
+    let (stage, pair_eng, dflash2, info, tokenizer, eos_ids) = coord_load_stage_and_tok(cfg, move init_mode, stop_flag, use_full_mtp_vocab, disable_head_msb, shortlist_static_opt, shortlist_rescore_q6)?
     errdefer { if move pair_eng is .Some(pe) { pe.send_shutdown(); pe.close() }; coord_stage_close(move stage, .None, move dflash2) }
     let next_req_id = Shared.new_atomic<u64>(1u64); errdefer Shared.release_atomic<u64>(move next_req_id)
     let event_ch = std.sync.Channel.unbounded<CoordEngineEvent>(); errdefer event_ch.close_drain { move ev => coord_drop_engine_event(move ev) }
@@ -3735,7 +3763,7 @@ priv fn coord_start_impl(cfg: CoordinatorConfig, move init_mode: CoordInitMode, 
 }
 
 pub fn Coordinator.drain_swap_warnings(mut coord: Coordinator) -> Vec<str> { std.mem.replace(mut coord.engine.pending_swap_warns, []) }
-pub fn Coordinator.start(cfg: CoordinatorConfig) -> Coordinator needs { std.Unsafe, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } { coord_start_impl(cfg, .Live, qwen4_model.mtp_full_vocab_from_env(), qwen4_model.head_msb_disabled_from_env(), thermal_gov_env_enabled())? }
+pub fn Coordinator.start(cfg: CoordinatorConfig) -> Coordinator needs { std.Unsafe, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } { coord_start_impl(cfg, .Live, qwen4_model.mtp_full_vocab_from_env(), qwen4_model.head_msb_disabled_from_env(), thermal_gov_env_enabled(), qwen4_model.mtp_shortlist_static_from_env(), qwen4_model.mtp_shortlist_rescore_from_env())? }
 pub fn Coordinator.start_with_mock(cfg: CoordinatorConfig, move mock_cfg: MockR0Config, move tokenizer: qwen4_tokenizer.Tokenizer) -> Coordinator needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } { coord_start_impl(cfg, .Mock { cfg: move mock_cfg, tokenizer: move tokenizer }, false)? }
 pub fn Coordinator.step_once(mut coord: Coordinator, wait_timeout_ns: u64) -> bool needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys } { coord_engine_step_once(mut coord.engine, wait_timeout_ns) }
 pub fn Coordinator.has_queued_returns(mut coord: Coordinator) -> bool {
