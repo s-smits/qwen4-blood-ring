@@ -2176,10 +2176,12 @@ priv fn split_head_load_common(
     let files: Vec<str> = ["qlinear.metal", "embed_ple_mtp.metal", "dflash2.metal"]
     let klists: Vec<Vec<str>> = [
         ["qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy", "qwen4_q6_greedy", "qwen4_q6_greedy_pair", "qwen4_q6_greedy_3",
-         "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy", "qwen4_qmm_skinny8_msb4_proj", "qwen4_qmm_skinny16_msb4_proj",
-         "qwen4_head_prep_x_msb4", "qwen4_head_coarse_msb4_qmv_m1", "qwen4_head_seed", "qwen4_head_filter", "qwen4_head_refine"],
-        ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2"],
-        ["dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_msb4_m16",
+         "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy"],
+        ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2",
+         "qwen4_head_prep_x_msb4_m8", "qwen4_head_msb4_bp_qmv_m1", "qwen4_head_msb4_bp_qmv_m2", "qwen4_head_msb4_bp_qmv_m3",
+         "qwen4_head_msb4_block_prune_m8", "qwen4_head_filter_blocks_m8", "qwen4_head_refine_blocks_m8"],
+        ["dflash2_msb4_subset_proj_m8", "dflash2_msb4_subset_proj_m16",
+         "dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_msb4_m16",
          "dflash2_lm_head_top16_stage1_q6_m8", "dflash2_lm_head_top16_stage1_q6_m16",
          "dflash2_lm_head_top16_from_logits", "dflash2_lm_head_top16_stage2"],
     ]
@@ -2307,15 +2309,20 @@ pub fn eval_head_greedy_scored(
 }
 
 /// Evaluates sorted Top-16 (`[rows, 16]`) over `head` (`[rows, K]` BF16 -> `(ids[rows*16], scores[rows*16], gpu_ms)`).
+/// When `use_msb4` and `rescore_q6` are true, fuses exact FP32 Q6 rescore into `stage2` (~0.03 ms) for full-Q6 acceptance parity.
 pub fn eval_head_top16_scored(
     ctx: qwen4_metal.MetalContext, mut scratch: qwen4_metal.ScratchArena,
     head: QLinearWeights, x_raw_bf16: [u8], rows: u32,
     msb: Option<qwen4_metal.BufferRef>, use_msb4: bool,
     x_buf_opt: Option<qwen4_metal.BufferRef> = .None,
+    rescore_q6: bool = true,
 ) -> (Vec<i32>, Vec<f32>, f64) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let x_ref = stage_head_stage_input(mut scratch, head.k, x_raw_bf16, rows, x_buf_opt, "eval_head_top16_scored")?
     let cmd = stage_begin_batch(ctx)?
-    let (out_ids, out_vals) = match (try df2_encode_lm_head_top16(mut cmd, ctx, mut scratch, x_ref, head, msb, rows, use_msb4)) {
+    let (out_ids, out_vals) = match (try df2_encode_lm_head_top16(
+        mut cmd, ctx, mut scratch, x_ref, head, msb, rows, use_msb4,
+        .None, 0u32, 0u32, rescore_q6 && use_msb4 && msb.is_some(),
+    )) {
         .Ok(pair) => pair, .Err(err) => { cmd.discard(); fail err },
     }
     let gpu_ms = try { cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
@@ -3787,25 +3794,43 @@ test "live metal GPU: split lm_head bit-exact parity (Q6 greedy M=1..16 + MSB-4 
             }
         }
 
-        // 2. MSB-4 Top-16 parity across M = 1, 4, 6, 8 (0 mismatches across all M * 16 sorted IDs & scores!)
+        // 2. MSB-4 Top-16 parity across M = 1, 4, 6, 8:
+        //    (a) rescore_q6=false: exact 16/16 associative split parity across all M*16 sorted IDs & scores.
+        //    (b) rescore_q6=true: exact Q6 rescore on each half (32-candidate pool >= 16-candidate pool -> m_sc[k] >= f_sc[k]!).
         let f_msb_r: Option<qwen4_metal.BufferRef> = match full_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
         let l_msb_r: Option<qwen4_metal.BufferRef> = match lo_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
         let h_msb_r: Option<qwen4_metal.BufferRef> = match hi_msb { .Some(b) => .Some(b.as_ref()), .None => .None }
         let t16_rows: [u32; 4] = [1u32, 4u32, 6u32, 8u32]
         for rows in t16_rows {
-            let (f_ids, f_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, full_h, x_raw.view_of(), rows, f_msb_r, true)?
-            let (l_ids, l_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, lo_h, x_raw.view_of(), rows, l_msb_r, true)?
-            let (u_ids, u_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, hi_h, x_raw.view_of(), rows, h_msb_r, true)?
+            let (f_ids, f_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, full_h, x_raw.view_of(), rows, f_msb_r, true, .None, false)?
+            let (l_ids, l_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, lo_h, x_raw.view_of(), rows, l_msb_r, true, .None, false)?
+            let (u_ids, u_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, hi_h, x_raw.view_of(), rows, h_msb_r, true, .None, false)?
             for r in 0u64..rows.to_u64() {
                 let base = r * 16u64
                 let li = 0u64; let ri = 0u64
                 for k in 0u64..16u64 {
                     let take_hi = ri < 16u64 && (li >= 16u64 || u_sc[base + ri] > l_sc[base + li]
                         || (u_sc[base + ri] == l_sc[base + li] && (u_ids[base + ri] + 128i32) < l_ids[base + li]))
-                    let mid = if take_hi { let v = u_ids[base + ri] + 128i32; ri += 1u64; v }
-                        else { let v = l_ids[base + li]; li += 1u64; v }
-                    assert mid == f_ids[base + k]
+                    let (mid, msc) = if take_hi { let v = (u_ids[base + ri] + 128i32, u_sc[base + ri]); ri += 1u64; v }
+                        else { let v = (l_ids[base + li], l_sc[base + li]); li += 1u64; v }
+                    assert mid == f_ids[base + k] && msc.to_bits() == f_sc[base + k].to_bits()
                 }
+            }
+            let (fq_ids, fq_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, full_h, x_raw.view_of(), rows, f_msb_r, true, .None, true)?
+            let (lq_ids, lq_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, lo_h, x_raw.view_of(), rows, l_msb_r, true, .None, true)?
+            let (uq_ids, uq_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, hi_h, x_raw.view_of(), rows, h_msb_r, true, .None, true)?
+            let (_, q6_sc, _) = eval_head_top16_scored(m.ctx, mut m.scratch, full_h, x_raw.view_of(), rows, .None, false)?
+            for r in 0u64..rows.to_u64() {
+                let base = r * 16u64
+                let li = 0u64; let ri = 0u64
+                for k in 0u64..16u64 {
+                    let take_hi = ri < 16u64 && (li >= 16u64 || uq_sc[base + ri] > lq_sc[base + li]
+                        || (uq_sc[base + ri] == lq_sc[base + li] && (uq_ids[base + ri] + 128i32) < lq_ids[base + li]))
+                    let msc = if take_hi { let v = uq_sc[base + ri]; ri += 1u64; v }
+                        else { let v = lq_sc[base + li]; li += 1u64; v }
+                    assert msc >= fq_sc[base + k] && msc <= q6_sc[base] + 1e-3f32
+                }
+                let _ = fq_ids[base]
             }
         }
     }

@@ -4,7 +4,7 @@ namespace qwen4_model
 // Embed, PLE, MTP Input Fusion & 248k Argmax Dispatchers (`shaders/embed_ple_mtp.metal`)
 // ============================================================================
 
-/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (19 kernels).
+/// Canonical kernel names in `shaders/embed_ple_mtp.metal` (26 kernels).
 pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
     [
         "qwen4_ane_layout",
@@ -27,6 +27,7 @@ pub fn embed_ple_mtp_kernel_names() -> Vec<str> {
         "qwen4_msb4_vocab_greedy_prob_m3",
         "qwen4_msb4_vocab_greedy_prob_m4",
         "qwen4_head_prep_x_msb4_m8",
+        "qwen4_head_msb4_bp_qmv_m1",
         "qwen4_head_msb4_bp_qmv_m2",
         "qwen4_head_msb4_bp_qmv_m3",
         "qwen4_head_msb4_block_prune_m8",
@@ -464,30 +465,27 @@ priv fn encode_greedy_head(
         return
     }
 
-    // Exact MSB-4 + Q6-Refine:
-    //   - M == 1: FP32 QMV coarse + per-row seed/filter/refine (-31% DRAM vs Q6, 0-ULP exact)
-    //   - M in 2..16: BN=64 half8x8 MMA block-pruned MSB-4 + compact block Q6 refine (~300-550 KiB scratch, 0-ULP exact!)
+    // Unified exact MSB-4 + Q6-Refine block-pruned head for M = 1..8 (~50-350 KiB scratch, 0-ULP exact):
+    //   - M = 1..3: zero-shuffle FP16-pipe QMV MSB-4 + Cauchy-Schwarz (`bp_qmv_m{1,2,3}`)
+    //   - M = 4..8: Direct-Register BK=128 BN=64 Apple7 MMA MSB-4 + Cauchy-Schwarz (`block_prune_m8`)
     let v_u64 = vocab_size.to_u64()
     let has_msb_buf = projection.is_some()
         && match msb { .Some(b) => b.len >= v_u64 * 1024u64, .None => false }
-    let prune_m1 = batch == 1u32 && vocab_size > 0u32 && vocab_size <= 248320u32
-        && has_msb_buf && scratch.remaining() >= v_u64 * 6u64 + 16_384u64
     let n_blk64 = (vocab_size + 63u32) / 64u32
-    let bp_qmv = batch == 2u32 || batch == 3u32
-    let bp_pso = if batch == 2u32 { "qwen4_head_msb4_bp_qmv_m2" }
+    let bp_qmv = batch >= 1u32 && batch <= 3u32
+    let bp_pso = if batch == 1u32 { "qwen4_head_msb4_bp_qmv_m1" }
+        else if batch == 2u32 { "qwen4_head_msb4_bp_qmv_m2" }
         else if batch == 3u32 { "qwen4_head_msb4_bp_qmv_m3" }
         else { "qwen4_head_msb4_block_prune_m8" }
-    let bp_need = b_u64 * n_blk64.to_u64() * 12u64 + 32_768u64
-    let prune_blk = !prune_m1 && batch >= 2u32 && batch <= 8u32 && vocab_size >= 64u32 && vocab_size <= 248320u32
+    let bp_need = b_u64 * n_blk64.to_u64() * 8u64 + n_blk64.to_u64() * 4u64 + 32_768u64
+    let prune_blk = batch >= 1u32 && batch <= 8u32 && vocab_size >= 64u32 && vocab_size <= 248320u32
         && has_msb_buf && scratch.remaining() >= bp_need
         && match projection { .Some(w) => w.bits == 6u32 && w.gs == 64u32 && w.k == 2048u32, .None => false }
         && (try ctx.get_pso(bp_pso)).is_ok()
     let use_skinny8 = projection.is_some() && batch >= 4u32 && batch <= 8u32
     let use_skinny16 = projection.is_some() && batch >= 9u32 && batch <= 16u32
-    let num_blocks: u32 = if prune_m1 { 1024u32 }
-        else if prune_blk { 128u32 }
-        else if use_skinny8 { (vocab_size + 31u32) / 32u32 }
-        else if use_skinny16 { (vocab_size + 63u32) / 64u32 }
+    let num_blocks: u32 = if prune_blk { 128u32 }
+        else if use_skinny8 || use_skinny16 { (vocab_size + 63u32) / 64u32 }
         else if projection.is_some() { (vocab_size + 7u32) / 8u32 }
         else { 128u32 }
 
@@ -498,33 +496,7 @@ priv fn encode_greedy_head(
     let partial_idxs = scratch.alloc(partial_bytes)?
     let params = params_16([batch, vocab_size, num_blocks, write_vals])
 
-    if prune_m1 && projection is .Some(w) && msb is .Some(high) {
-        let sx_blk = scratch.alloc(32u64 * 4u64)?
-        let ee_blk = scratch.alloc(32u64 * 8u64)?
-        let gd_row = scratch.alloc(4u64)?
-        let ub = scratch.alloc(v_u64 * 2u64)?
-        let ids = scratch.alloc(v_u64 * 4u64)?
-        let lb = scratch.alloc(4u64)?
-        let count = scratch.alloc(4u64)?
-        let seed_keys = scratch.alloc(64u64 * 4u64)?
-        let coarse_p = params_16([1u32, vocab_size, 0u32, 0u32])
-        let filter_tgs = (v_u64 + 127u64) / 128u64
-
-        epm_tg(mut cmd, ctx, "qwen4_head_prep_x_msb4", [logits_buf, sx_blk, ee_blk, gd_row, lb, count, seed_keys], coarse_p, 1u64, 1u64, 32u64, 1u64)?
-        epm_tg(mut cmd, ctx, "qwen4_head_coarse_msb4_qmv_m1", [logits_buf, sx_blk, ee_blk, gd_row, high, w.s, w.b, ub, seed_keys], coarse_p, 256u64, 1u64, 32u64, 4u64)?
-        cmd.set_pso(ctx, "qwen4_head_seed")?
-        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, seed_keys, lb])?
-        cmd.set_bytes(9u64, coarse_p)?
-        cmd.dispatch_tg(16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_filter")?
-        cmd.set_bufs(0u64, [ub, lb, ids, count])?
-        cmd.set_bytes(9u64, coarse_p)?
-        cmd.dispatch_tg(filter_tgs, 1u64, 1u64, 128u64, 1u64, 1u64)?
-        cmd.set_pso(ctx, "qwen4_head_refine")?
-        cmd.set_bufs(0u64, [logits_buf, w.w, w.s, w.b, ids, count, partial_vals, partial_idxs])?
-        cmd.set_bytes(9u64, coarse_p)?
-        cmd.dispatch_tg(256u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
-    } else if prune_blk && projection is .Some(w) && msb is .Some(high) {
+    if prune_blk && projection is .Some(w) && msb is .Some(high) {
         let nb64_u64 = n_blk64.to_u64()
         let x_h = if bp_qmv { scratch.alloc(b_u64 * 2048u64 * 2u64)? } else { logits_buf }
         let sx_b = if bp_qmv { scratch.alloc(b_u64 * 32u64 * 4u64)? } else { logits_buf }
@@ -532,8 +504,8 @@ priv fn encode_greedy_head(
         let gd_row = scratch.alloc(b_u64 * 4u64)?
         let block_ub = scratch.alloc(b_u64 * nb64_u64 * 4u64)?
         let block_mkey = scratch.alloc(b_u64 * nb64_u64 * 4u64)?
-        let surv_blocks = scratch.alloc(b_u64 * nb64_u64 * 4u64)?
-        let surv_count = scratch.alloc(b_u64 * 4u64)?
+        let surv_blocks = scratch.alloc(nb64_u64 * 4u64)?
+        let surv_count = scratch.alloc(4u64)?
         let mode_flags: u32 = if bp_qmv { 1u32 } else { 0u32 }
         let bp = params_32([batch, vocab_size, w.k, w.w_stride(), w.g_stride(), n_blk64, 128u32, mode_flags])
 
@@ -543,8 +515,8 @@ priv fn encode_greedy_head(
         } else {
             epm_tg(mut cmd, ctx, bp_pso, [logits_buf, high, w.s, w.b, cs_l2, gd_row, block_ub, block_mkey], bp, nb64_u64, 1u64, 128u64, 1u64)?
         }
-        epm_tg(mut cmd, ctx, "qwen4_head_filter_blocks_m8", [logits_buf, w.w, w.s, w.b, block_ub, block_mkey, surv_blocks, surv_count], bp, 1u64, b_u64, 128u64, 1u64)?
-        epm_tg(mut cmd, ctx, "qwen4_head_refine_blocks_m8", [logits_buf, w.w, w.s, w.b, surv_blocks, surv_count, partial_vals, partial_idxs], bp, 128u64, b_u64, 128u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_filter_blocks_m8", [logits_buf, w.w, w.s, w.b, block_ub, block_mkey, surv_blocks, surv_count], bp, 1u64, 1u64, 256u64, 1u64)?
+        epm_tg(mut cmd, ctx, "qwen4_head_refine_blocks_m8", [logits_buf, w.w, w.s, w.b, surv_blocks, surv_count, partial_vals, partial_idxs], bp, 128u64, 1u64, 128u64, 1u64)?
     } else if projection is .Some(w) {
         if use_skinny8 || use_skinny16 || batch <= 3u32 {
             let pso = if use_skinny8 { "qwen4_qmm_skinny8_q6_greedy" }
@@ -1405,20 +1377,118 @@ test "live metal GPU: MSB-4 block-pruned head_msb exact 0-ULP parity (M=2,3,4,8,
         x_buf.write_u16_slice(0u64, xh.view_of())?
 
         let ql = QLinearWeights { w: w_buf.as_ref(), s: s_buf.as_ref(), b: b_buf.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs }
-        for m_u32 in [2u32, 3u32, 4u32, 8u32] {
+        // Exhaustive same-arithmetic oracle verification (#63):
+        // Verify BOTH (a) block_ub[r, b] >= max refine logit in EVERY block b (zero false pruning),
+        // and (b) pruned encode_greedy_head matches exhaustive refine (surv_blocks = ALL blocks) 0-ULP!
+        let nb_ex = (vocab + 63u32) / 64u32
+        let surv_all = ctx.alloc_shared(nb_ex.to_u64() * 4u64)?
+        let cnt_all = ctx.alloc_shared(4u64)?
+        let ex_pv = ctx.alloc_shared(8u64 * 128u64 * 4u64)?
+        let ex_pi = ctx.alloc_shared(8u64 * 128u64 * 4u64)?
+        let ex_ids = ctx.alloc_shared(32u64)?
+        let ex_vals = ctx.alloc_shared(32u64)?
+        let ub_chk = ctx.alloc_shared(8u64 * nb_ex.to_u64() * 4u64)?
+        let mk_chk = ctx.alloc_shared(8u64 * nb_ex.to_u64() * 4u64)?
+        defer { surv_all.free(); cnt_all.free(); ex_pv.free(); ex_pi.free(); ex_ids.free(); ex_vals.free(); ub_chk.free(); mk_chk.free() }
+        cnt_all.write_i32_slice(0u64, [nb_ex.to_i32()])?
+
+        for m_u32 in [1u32, 2u32, 3u32, 4u32, 8u32] {
+            let m_u64 = m_u32.to_u64()
+            let rmask_all = ((1u32 << m_u32) - 1u32) << 16u32
+            let sa_h = Vec.with_capacity<i32>(nb_ex.to_u64())
+            for b in 0u32..nb_ex { sa_h.push((b | rmask_all).to_i32()) }
+            surv_all.write_i32_slice(0u64, sa_h.view_of())?
+
             scratch.reset()
             let cmd = ctx.begin_batch()?
-            encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), q6_ids.as_ref(), .Some(q6_vals.as_ref()), m_u32, vocab, .Some(ql))?
+            let bp = params_32([m_u32, vocab, k_dim, ql.w_stride(), ql.g_stride(), nb_ex, 128u32, if m_u32 <= 3u32 { 1u32 } else { 0u32 }])
+            // 1) Exhaustive same-arithmetic refine over ALL blocks -> exact reference (ex_ids, ex_vals)
+            epm_tg(mut cmd, ctx, "qwen4_head_refine_blocks_m8", [x_buf.as_ref(), ql.w, ql.s, ql.b, surv_all.as_ref(), cnt_all.as_ref(), ex_pv.as_ref(), ex_pi.as_ref()], bp, 128u64, 1u64, 128u64, 1u64)?
+            epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [ex_pv.as_ref(), ex_pi.as_ref(), ex_ids.as_ref(), ex_vals.as_ref()], params_16([m_u32, vocab, 128u32, 1u32]), 1u64, m_u64, 256u64, 1u64)?
+            // 2) Full block-pruned encode_greedy_head
             encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), bp_ids.as_ref(), .Some(bp_vals.as_ref()), m_u32, vocab, .Some(ql), .Some(msb_buf.as_ref()))?
+            // 3) Check coarse Stage 1 ub_chk >= exact block max (ex_pv[r, b] since nb_ex == 21 < 128!)
+            let x_h = scratch.alloc(m_u64 * 2048u64 * 2u64)?
+            let sx_b = scratch.alloc(m_u64 * 32u64 * 4u64)?
+            let cs_l2 = scratch.alloc(m_u64 * 8u64)?
+            let gd_row = scratch.alloc(m_u64 * 4u64)?
+            let dummy_cnt = scratch.alloc(4u64)?
+            epm_tg(mut cmd, ctx, "qwen4_head_prep_x_msb4_m8", [x_buf.as_ref(), x_h, sx_b, cs_l2, gd_row, dummy_cnt], bp, 1u64, m_u64, 32u64, 1u64)?
+            if m_u32 <= 3u32 {
+                let pso = if m_u32 == 1u32 { "qwen4_head_msb4_bp_qmv_m1" } else if m_u32 == 2u32 { "qwen4_head_msb4_bp_qmv_m2" } else { "qwen4_head_msb4_bp_qmv_m3" }
+                epm_tg(mut cmd, ctx, pso, [x_h, sx_b, cs_l2, gd_row, msb_buf.as_ref(), ql.s, ql.b, ub_chk.as_ref(), mk_chk.as_ref()], bp, nb_ex.to_u64(), 1u64, 128u64, 1u64)?
+            } else {
+                epm_tg(mut cmd, ctx, "qwen4_head_msb4_block_prune_m8", [x_buf.as_ref(), msb_buf.as_ref(), ql.s, ql.b, cs_l2, gd_row, ub_chk.as_ref(), mk_chk.as_ref()], bp, nb_ex.to_u64(), 1u64, 128u64, 1u64)?
+            }
             let _ = cmd.commit_and_wait()?
 
-            let qi = Vec.filled<i32>(m_u32.to_u64(), -1i32); let bi = Vec.filled<i32>(m_u32.to_u64(), -2i32)
-            let qv = Vec.filled<f32>(m_u32.to_u64(), 0.0f32); let bv = Vec.filled<f32>(m_u32.to_u64(), 0.0f32)
-            q6_ids.read_i32_slice(0u64, mut qi)?; bp_ids.read_i32_slice(0u64, mut bi)?
-            q6_vals.read_f32_slice(0u64, mut qv)?; bp_vals.read_f32_slice(0u64, mut bv)?
-            assert qi == bi
-            for r in 0u64..m_u32.to_u64() {
-                if !qv[r].is_nan() { assert qv[r] == bv[r] }
+            let ei = Vec.filled<i32>(m_u64, -1i32); let bi = Vec.filled<i32>(m_u64, -2i32)
+            let ev = Vec.filled<f32>(m_u64, 0.0f32); let bv = Vec.filled<f32>(m_u64, 0.0f32)
+            let pv_h = Vec.filled<f32>(m_u64 * 128u64, 0.0f32)
+            let ub_h = Vec.filled<f32>(m_u64 * nb_ex.to_u64(), 0.0f32)
+            ex_ids.read_i32_slice(0u64, mut ei)?; bp_ids.read_i32_slice(0u64, mut bi)?
+            ex_vals.read_f32_slice(0u64, mut ev)?; bp_vals.read_f32_slice(0u64, mut bv)?
+            ex_pv.read_f32_slice(0u64, mut pv_h)?; ub_chk.read_f32_slice(0u64, mut ub_h)?
+            assert ei == bi
+            for r in 0u64..m_u64 {
+                if !ev[r].is_nan() { assert ev[r] == bv[r] }
+                for b in 0u64..nb_ex.to_u64() {
+                    let bmax = pv_h[r * 128u64 + b]
+                    let u = ub_h[r * nb_ex.to_u64() + b]
+                    if !bmax.is_nan() && bmax > -1e30f32 {
+                        assert u.is_nan() || u.is_infinite() || u >= bmax
+                    }
+                }
+            }
+        }
+
+        // Dense Path B test: vocab = 8400 (NB = 132 > 128) with flat activations + overflow/NaN rows
+        // forces cnt = 132 > 128 so qwen4_head_refine_blocks_m8 runs BM=8 BN=64 MMA + FP32 overflow fallback!
+        let dv = 8400u32
+        let dw = ctx.alloc_shared(dv.to_u64() * kw * 4u64)?
+        let ds = ctx.alloc_shared(dv.to_u64() * kg * 2u64)?
+        let db = ctx.alloc_shared(dv.to_u64() * kg * 2u64)?
+        let dm = ctx.alloc_shared(dv.to_u64() * (k_dim / 2u32).to_u64())?
+        defer { dw.free(); ds.free(); db.free(); dm.free() }
+        // Tile the first 1280 random rows into 8400 rows via GPU blit + repack MSB-4 cleanly.
+        let src_rows = 1280u64
+        let c_tile = ctx.begin_batch()?
+        for blk_i in 0u64..7u64 {
+            let take = min_u64(src_rows, dv.to_u64() - blk_i * src_rows)
+            if take == 0u64 { break }
+            c_tile.blit_copy(w_buf.as_ref().slice(0u64, take * kw * 4u64), dw.as_ref().slice(blk_i * src_rows * kw * 4u64, take * kw * 4u64), take * kw * 4u64)?
+            c_tile.blit_copy(s_buf.as_ref().slice(0u64, take * kg * 2u64), ds.as_ref().slice(blk_i * src_rows * kg * 2u64, take * kg * 2u64), take * kg * 2u64)?
+            c_tile.blit_copy(b_buf.as_ref().slice(0u64, take * kg * 2u64), db.as_ref().slice(blk_i * src_rows * kg * 2u64, take * kg * 2u64), take * kg * 2u64)?
+            c_tile.blit_copy(msb_buf.as_ref().slice(0u64, take * 1024u64), dm.as_ref().slice(blk_i * src_rows * 1024u64, take * 1024u64), take * 1024u64)?
+        }
+        let _ = c_tile.commit_and_wait()?
+        let ql_d = QLinearWeights { w: dw.as_ref(), s: ds.as_ref(), b: db.as_ref(), n: dv, k: k_dim, bits: 6u32, gs }
+        let nb_d = (dv + 63u32) / 64u32
+        let surv_d = ctx.alloc_shared(nb_d.to_u64() * 4u64)?
+        let cnt_d = ctx.alloc_shared(4u64)?
+        defer { surv_d.free(); cnt_d.free() }
+        cnt_d.write_i32_slice(0u64, [nb_d.to_i32()])?
+        for m_u32 in [4u32, 8u32] {
+            let m_u64 = m_u32.to_u64()
+            let rmask_d = ((1u32 << m_u32) - 1u32) << 16u32
+            let sd_h = Vec.with_capacity<i32>(nb_d.to_u64())
+            for b in 0u32..nb_d { sd_h.push((b | rmask_d).to_i32()) }
+            surv_d.write_i32_slice(0u64, sd_h.view_of())?
+            scratch.reset()
+            let cmd = ctx.begin_batch()?
+            let bp_d = params_32([m_u32, dv, k_dim, ql_d.w_stride(), ql_d.g_stride(), nb_d, 128u32, 0u32])
+            // Exhaustive same-arithmetic Path B oracle (surv_blocks = ALL 132 blocks -> cnt = 132 > 128!)
+            epm_tg(mut cmd, ctx, "qwen4_head_refine_blocks_m8", [x_buf.as_ref(), ql_d.w, ql_d.s, ql_d.b, surv_d.as_ref(), cnt_d.as_ref(), ex_pv.as_ref(), ex_pi.as_ref()], bp_d, 128u64, 1u64, 128u64, 1u64)?
+            epm_tg(mut cmd, ctx, "qwen4_argmax_bf16_248k_stage2", [ex_pv.as_ref(), ex_pi.as_ref(), ex_ids.as_ref(), ex_vals.as_ref()], params_16([m_u32, dv, 128u32, 1u32]), 1u64, m_u64, 256u64, 1u64)?
+            encode_greedy_head(mut cmd, ctx, mut scratch, x_buf.as_ref(), bp_ids.as_ref(), .Some(bp_vals.as_ref()), m_u32, dv, .Some(ql_d), .Some(dm.as_ref()))?
+            let _ = cmd.commit_and_wait()?
+            let ei = Vec.filled<i32>(m_u64, -1i32); let bi = Vec.filled<i32>(m_u64, -2i32)
+            let ev = Vec.filled<f32>(m_u64, 0.0f32); let bv = Vec.filled<f32>(m_u64, 0.0f32)
+            ex_ids.read_i32_slice(0u64, mut ei)?; bp_ids.read_i32_slice(0u64, mut bi)?
+            ex_vals.read_f32_slice(0u64, mut ev)?; bp_vals.read_f32_slice(0u64, mut bv)?
+            assert ei == bi
+            for r in 0u64..m_u64 {
+                if !ev[r].is_nan() { assert ev[r] == bv[r] }
             }
         }
     }
