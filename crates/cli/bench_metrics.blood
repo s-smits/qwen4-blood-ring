@@ -1,0 +1,165 @@
+namespace qwen4_cli
+
+// Honest HTTP/SSE wave & continuous-batching (`--replenish`) throughput diagnostics.
+// Headline `agg_tps = total_tokens / wall_s` stays 100% unchanged and apples-to-apples
+// (tail drain remains included in headline `agg_tps`); these diagnostics decompose
+// full-occupancy `steady_tps`, drain `tail_s`, and per-request straggler latency.
+
+@derive(Show)
+pub struct WaveDiagnostics {
+    pub conc: u32 = 0u32,
+    pub total_requests: u32 = 0u32,
+    pub ok_requests: u32 = 0u32,
+    pub full_requests: u32 = 0u32,
+    pub total_tokens: u64 = 0u64,
+    pub wall_s: f64 = 0.0,
+    pub agg_tps: f64 = 0.0,
+    pub steady_s: f64 = 0.0,
+    pub steady_tokens: f64 = 0.0,
+    pub steady_tps: f64 = 0.0,
+    pub tail_s: f64 = 0.0,
+    pub finish_min_s: f64 = 0.0,
+    pub finish_med_s: f64 = 0.0,
+    pub finish_max_s: f64 = 0.0,
+    pub req_tps_min: f64 = 0.0,
+    pub req_tps_med: f64 = 0.0,
+    pub req_tps_max: f64 = 0.0,
+    pub straggler_idx: u32 = 0u32,
+    pub straggler_finish_s: f64 = 0.0,
+    pub straggler_tokens: u64 = 0u64,
+    pub straggler_tps: f64 = 0.0,
+    pub straggler_prompt: str = "",
+}
+
+priv fn sort_u64_copy(xs: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(xs.len())
+    for v in xs { out.push(v) }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    move out
+}
+
+priv fn sample_tokens_in_window(sp: HttpStreamSample, t_lo: u64, t_hi: u64) -> f64 {
+    if !sp.ok || sp.completion_tokens == 0u64 || t_hi <= t_lo { return 0.0 }
+    let d_len = sp.delta_ts_ns.len()
+    let toks = sp.completion_tokens.to_f64()
+    if d_len >= 2u64 {
+        let sum = 0.0f64
+        let ts0 = sp.delta_ts_ns[0u64]
+        if ts0 > t_lo && ts0 <= t_hi { sum += 1.0f64 }
+        let rem_toks = if sp.completion_tokens > 1u64 { (sp.completion_tokens - 1u64).to_f64() } else { 0.0f64 }
+        let per_delta = rem_toks / (d_len - 1u64).to_f64()
+        for j in 1u64..d_len {
+            let tj = sp.delta_ts_ns[j]
+            if tj > t_lo && tj <= t_hi { sum += per_delta }
+        }
+        return sum
+    }
+    // Single-chunk or synthetic fallback without per-delta timestamps: prorate across decode span.
+    let s0 = if sp.first_tok_ns > 0u64 { sp.first_tok_ns } else { sp.submit_ns }
+    let s1 = sp.finish_ns
+    if s1 > s0 {
+        let lo = if s0 > t_lo { s0 } else { t_lo }
+        let hi = if s1 < t_hi { s1 } else { t_hi }
+        if hi > lo {
+            let frac = (hi - lo).to_f64() / (s1 - s0).to_f64()
+            return toks * frac
+        }
+        return 0.0
+    }
+    if s1 > t_lo && s1 <= t_hi { toks } else { 0.0 }
+}
+
+/// Computes `steady_tps` (full-occupancy window), `tail_s` (drain window), and per-request
+/// finish / rate summary + straggler identification, while preserving `agg_tps = total_tokens / wall_s`.
+pub fn compute_wave_diagnostics(
+    samples: [HttpStreamSample], conc: u32, wall_s: f64, max_tokens: u32,
+) -> WaveDiagnostics {
+    let total_req = samples.len().to_u32()
+    let (ok_cnt, full_cnt, total_toks) = (0u32, 0u32, 0u64)
+    let first_toks = Vec.with_capacity<u64>(samples.len())
+    let finishes = Vec.with_capacity<u64>(samples.len())
+    let finish_secs = Vec.with_capacity<f64>(samples.len())
+    let req_rates = Vec.with_capacity<f64>(samples.len())
+
+    let has_straggler = false
+    let strag_score = -1.0f64
+    let strag_idx = 0u32
+    let strag_fin_s = 0.0f64
+    let strag_toks = 0u64
+    let strag_tps = 0.0f64
+    let strag_prompt = ""
+    let is_replenish = total_req > conc
+
+    for i in 0u64..samples.len() {
+        let sp = samples[i]
+        if http_full_sample(sp, max_tokens) { full_cnt += 1u32 }
+        if !sp.ok { continue }
+        ok_cnt += 1u32
+        total_toks += sp.completion_tokens
+        let ft = if sp.first_tok_ns > 0u64 { sp.first_tok_ns } else { sp.submit_ns }
+        first_toks.push(ft)
+        finishes.push(sp.finish_ns)
+        let req_s = if sp.total_ms > 0.0 { sp.total_ms / 1000.0 }
+            else if sp.finish_ns > sp.submit_ns { (sp.finish_ns - sp.submit_ns).to_f64() / 1_000_000_000.0 }
+            else { 0.0 }
+        let req_tps = if req_s > 0.0 { sp.completion_tokens.to_f64() / req_s } else { 0.0 }
+        finish_secs.push(req_s)
+        req_rates.push(req_tps)
+        // Closed wave: latest wall finisher dictates `tail_s`. Replenished: slowest request latency.
+        let score = if !is_replenish && sp.finish_ns > 0u64 { sp.finish_ns.to_f64() } else { req_s }
+        if !has_straggler || score > strag_score {
+            has_straggler = true
+            strag_score = score
+            strag_idx = sp.prompt_idx
+            strag_fin_s = req_s
+            strag_toks = sp.completion_tokens
+            strag_tps = req_tps
+            strag_prompt = sp.prompt_preview.clone()
+        }
+    }
+
+    let agg_tps = if wall_s > 0.0 { total_toks.to_f64() / wall_s } else { 0.0 }
+    if ok_cnt == 0u32 {
+        return WaveDiagnostics { conc, total_requests: total_req, wall_s, agg_tps, ..WaveDiagnostics {} }
+    }
+
+    let s_ft = sort_u64_copy(first_toks.view_of())
+    let s_fin = sort_u64_copy(finishes.view_of())
+    let eff_conc = if conc == 0u32 { 1u32 } else if conc < ok_cnt { conc } else { ok_cnt }
+    let eff_u64 = eff_conc.to_u64()
+    // Full occupancy starts when all `eff_conc` initial slots have emitted their first token,
+    // and ends when the queue can no longer replenish (`ok_cnt - eff_conc`-th completion; index 0 for closed waves).
+    let t_full_start = s_ft[eff_u64 - 1u64]
+    let drain_idx = ok_cnt.to_u64() - eff_u64
+    let t_steady_end = s_fin[drain_idx]
+    let t_last_finish = s_fin[ok_cnt.to_u64() - 1u64]
+
+    let tail_s = if t_last_finish > t_steady_end { (t_last_finish - t_steady_end).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let (steady_s, steady_tokens, steady_tps): (f64, f64, f64) = if t_steady_end > t_full_start {
+        let ss = (t_steady_end - t_full_start).to_f64() / 1_000_000_000.0
+        let st = 0.0f64
+        for sp in samples { st += sample_tokens_in_window(sp, t_full_start, t_steady_end) }
+        (ss, st, if ss > 0.0 { st / ss } else { 0.0f64 })
+    } else {
+        (0.0f64, 0.0f64, 0.0f64)
+    }
+
+    let sf = sort_f64_copy(finish_secs.view_of())
+    let sr = sort_f64_copy(req_rates.view_of())
+    WaveDiagnostics {
+        conc, total_requests: total_req, ok_requests: ok_cnt, full_requests: full_cnt,
+        total_tokens: total_toks, wall_s, agg_tps, steady_s, steady_tokens, steady_tps, tail_s,
+        finish_min_s: sf[0u64], finish_med_s: median_of_sorted(sf.view_of()), finish_max_s: sf[sf.len() - 1u64],
+        req_tps_min: sr[0u64], req_tps_med: median_of_sorted(sr.view_of()), req_tps_max: sr[sr.len() - 1u64],
+        straggler_idx: strag_idx, straggler_finish_s: strag_fin_s, straggler_tokens: strag_toks,
+        straggler_tps: strag_tps, straggler_prompt: move strag_prompt,
+    }
+}
+
+pub fn format_wave_diag_line(d: WaveDiagnostics) -> str {
+    "  diag steady_tps=${fmt_f64(d.steady_tps, 1u32)} (win=${fmt_f64(d.steady_s, 3u32)}s, tok=${fmt_f64(d.steady_tokens, 0u32)}) | tail_s=${fmt_f64(d.tail_s, 3u32)}s | finish(s) min/med/max=${fmt_f64(d.finish_min_s, 3u32)}/${fmt_f64(d.finish_med_s, 3u32)}/${fmt_f64(d.finish_max_s, 3u32)} | req_tps min/med/max=${fmt_f64(d.req_tps_min, 1u32)}/${fmt_f64(d.req_tps_med, 1u32)}/${fmt_f64(d.req_tps_max, 1u32)}"
+}
+
+pub fn format_straggler_line(d: WaveDiagnostics) -> str {
+    "  straggler req=#${d.straggler_idx} finish=${fmt_f64(d.straggler_finish_s, 3u32)}s tokens=${d.straggler_tokens} rate=${fmt_f64(d.straggler_tps, 1u32)} tok/s prompt=\"${d.straggler_prompt}\""
+}

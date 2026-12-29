@@ -10,6 +10,9 @@ priv const SHARD_NUM_LAYERS: u32 = 40u32
 pub struct ShardOpts {
     pub src: str = "", pub out: str = "", pub profile: str = "", pub config_path: str = "",
     pub topology: str = "", pub custom_split: str = "", pub ranks: str = "0,1,2,3", pub skip_ple: bool = false,
+    pub split_head_rows: u32 = 0u32, pub split_head_pct: u32 = 0u32,
+    pub split_head_offset: u32 = 0u32, pub split_head_offset_set: bool = false,
+    pub split_head_rank: u32 = 3u32, pub split_head_only: bool = false,
 }
 
 priv struct StageSpec {
@@ -450,11 +453,54 @@ pub fn parse_shard_args(args: [str]) -> ShardOpts fails { CliError } {
         else if fl == "--custom-split" { opts.custom_split = next_arg(args, mut i, fl)? }
         else if fl == "--ranks" { opts.ranks = next_arg(args, mut i, fl)? }
         else if fl == "--skip-ple" { opts.skip_ple = true }
+        else if fl == "--split-head-rows" { opts.split_head_rows = next_u32(args, mut i, fl)? }
+        else if fl == "--split-head-pct" { opts.split_head_pct = next_u32(args, mut i, fl)? }
+        else if fl == "--split-head-offset" { opts.split_head_offset = next_u32(args, mut i, fl)?; opts.split_head_offset_set = true }
+        else if fl == "--split-head-rank" { opts.split_head_rank = next_u32(args, mut i, fl)? }
+        else if fl == "--split-head-only" { opts.split_head_only = true }
         else { fail CliError.UnknownFlag { flag: fl.clone() } }
         i += 1u64
     }
     if opts.src.is_empty() || opts.out.is_empty() { fail CliError.InvalidValue { flag: "args", detail: "usage: qwen4-blood shard --src <hf-or-stages-dir> --out <shards-dir> [--config <cfg.json>]" } }
     move opts
+}
+
+/// Resolves optional 64-row-aligned fractional `lm_head` split `(target_rank, vocab_offset, remote_rows)`.
+/// Supports arbitrary 64-aligned row counts (e.g. 15% = 37,248, 18% = 44,672, 20% = 49,664,
+/// 50% = 124,160, or DFlash 2 `sub98k` 49,152 rows at offset 49,152) on any worker rank `1..=3`.
+pub fn resolve_shard_split_head(opts: ShardOpts, vocab_size: u32, profile_wants_split: bool) -> Option<(u32, u32, u32)> fails { CliError } {
+    let explicit = opts.split_head_rows > 0u32 || opts.split_head_pct > 0u32 || opts.split_head_offset_set || opts.split_head_only
+    if !explicit && !profile_wants_split { return .None }
+    if opts.split_head_rank == 0u32 || opts.split_head_rank > 3u32 {
+        fail CliError.InvalidValue { flag: "--split-head-rank", detail: "split-head rank must be in 1..=3, got ${opts.split_head_rank}" }
+    }
+    if opts.split_head_rows > 0u32 && opts.split_head_pct > 0u32 {
+        fail CliError.InvalidValue { flag: "--split-head-pct", detail: "specify at most one of --split-head-rows and --split-head-pct" }
+    }
+    let remote_rows: u32 = if opts.split_head_rows > 0u32 {
+        opts.split_head_rows
+    } else if opts.split_head_pct > 0u32 {
+        if opts.split_head_pct >= 100u32 {
+            fail CliError.InvalidValue { flag: "--split-head-pct", detail: "percentage must be in 1..=99, got ${opts.split_head_pct}" }
+        }
+        let r = qwen4_runtime.split_head_remote_rows_for_pct(vocab_size, opts.split_head_pct)
+        if r == 0u32 { fail CliError.InvalidValue { flag: "--split-head-pct", detail: "vocab_size=$vocab_size is not 64-row aligned" } }
+        r
+    } else {
+        qwen4_runtime.align_split_head_rows_down(vocab_size / 2u32)
+    }
+    let slice_opt: Option<qwen4_runtime.SplitHeadSlice> = if opts.split_head_offset_set {
+        qwen4_runtime.split_head_custom_slice(vocab_size, opts.split_head_offset, remote_rows)
+    } else {
+        qwen4_runtime.split_head_upper_slice(vocab_size, remote_rows)
+    }
+    let .Some(sl) = slice_opt else {
+        fail CliError.InvalidValue {
+            flag: "--split-head-rows",
+            detail: "invalid 64-row-aligned split (vocab=$vocab_size offset=${opts.split_head_offset} rows=$remote_rows)",
+        }
+    }
+    .Some((opts.split_head_rank, sl.vocab_offset, sl.remote_rows))
 }
 
 pub fn run_shard_cmd(opts: ShardOpts) -> u8
@@ -482,11 +528,14 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
         sh_build_stage_specs(topo, split)?
     }
 
-    // Buckets: 0..3 = rank0..rank3, 4 = ple_ngram, 5 = lm_head_upper (for R3 split head)
+    // Buckets: 0..3 = rank0..rank3, 4 = ple_ngram, 5 = lm_head_upper (arbitrary 64-aligned fractional slice)
+    let split_plan = resolve_shard_split_head(opts, mc.vocab_size, emit_upper_head)?
+    let (sh_rank, sh_offset, sh_rows): (u64, u64, u64) = match split_plan {
+        .Some((rk, off, rows)) => { emit_upper_head = true; (rk.to_u64(), off.to_u64(), rows.to_u64()) },
+        .None => (3u64, mc.vocab_size.to_u64() / 2u64, mc.vocab_size.to_u64() - mc.vocab_size.to_u64() / 2u64),
+    }
     let buckets: Vec<Vec<ShardEntry>> = [[], [], [], [], [], []]
     let seen_keys = Set.new<str>(); let hc_means: Vec<f64> = []; let skipped_vision = 0u64
-    let vocab_half = mc.vocab_size.to_u64() / 2u64
-    let vocab_upper = mc.vocab_size.to_u64() - vocab_half
 
     for spath in src_paths {
         let sf = st_open_sf(spath.clone())?; defer qwen4_safetensors.close_safetensors(sf)
@@ -494,7 +543,7 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
             if seen_keys.contains(key) { continue }
             let .Some(ti) = sf.tensors.get_view(key) else { continue }
             let _ = seen_keys.insert(key.clone())
-            if key.ends_with(".attn_hyper_connection.hc_norm.weight") {
+            if !opts.split_head_only && key.ends_with(".attn_hyper_connection.hc_norm.weight") {
                 let n = match ti.dtype { .BF16 | .F16 => ti.byte_len / 2u64, .F32 => ti.byte_len / 4u64, _ => 0u64 }
                 if n > 0u64 {
                     let sum = 0.0; let base = sf.mmap_ptr + ti.data_offset
@@ -506,9 +555,10 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
             if emit_upper_head && key.starts_with("language_model.lm_head.") {
                 buckets[5u64].push(sh_make_entry(
                     key.clone(), spath.clone(), ti.data_offset, ti.byte_len, ti.dtype, ti.ndim, ti.shape,
-                    .RowSlice { start_row: vocab_half, count_rows: vocab_upper },
+                    .RowSlice { start_row: sh_offset, count_rows: sh_rows },
                 )?)
             }
+            if opts.split_head_only { continue }
             let targets = sh_classify_tensor(key, specs.view_of())?
             if targets.is_empty() { skipped_vision += 1u64; continue }
             let is_layer = !key.starts_with("mtp.") && sh_extract_layer_idx(key).is_some()
@@ -522,6 +572,21 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
                 }
             }
         }
+    }
+
+    if opts.split_head_only {
+        if buckets[5u64].is_empty() {
+            fail CliError.IoFailed { path: opts.src.clone(), detail: "no language_model.lm_head.* tensors found in source" }
+        }
+        let target_dir = if path_exists(std.path.join(opts.out, "stage_manifest.json")) { opts.out.clone() }
+            else { std.path.join(opts.out, if sh_rank == (if specs[0u64].has_ple { 0u64 } else { 1u64 }) { "weights" } else { "stage-$sh_rank" }) }
+        st_mkdir(target_dir.clone())?
+        let out_uh = std.path.join(target_dir, "lm_head_upper.safetensors")
+        let meta_uh = "{\"vocab_offset\":\"$sh_offset\",\"vocab_size\":\"$sh_rows\",\"full_vocab_size\":\"${mc.vocab_size}\",\"split_head_rank\":\"$sh_rank\"}"
+        out_line("Writing Rank $sh_rank fractional lm_head -> $out_uh (${buckets[5u64].len()} tensors, offset=$sh_offset rows=$sh_rows/${mc.vocab_size}) ...")
+        let sz_uh = sh_write_safetensors_stream(out_uh, buckets[5u64].view_of(), meta_uh)?
+        out_line("  wrote ${fmt_f64(sz_uh.to_f64() / 1_048_576.0, 2u32)} MiB (zero stage weight duplication)")
+        return 0u8
     }
 
     let ones_centered = false; let hc_med = 0.0
@@ -552,10 +617,10 @@ pub fn run_shard_cmd(opts: ShardOpts) -> u8
         let sz = sh_write_safetensors_stream(out_w, buckets[rank].view_of())?
         out_line("  wrote ${fmt_f64(sz.to_f64() / 1_073_741_824.0, 3u32)} GiB")
 
-        if rank == 3u64 && emit_upper_head && !buckets[5u64].is_empty() {
+        if rank == sh_rank && emit_upper_head && !buckets[5u64].is_empty() {
             let out_uh = std.path.join(sdir, "lm_head_upper.safetensors")
-            let meta_uh = "{\"vocab_offset\":\"$vocab_half\",\"vocab_size\":\"$vocab_upper\"}"
-            out_line("Writing Rank 3 upper lm_head -> $out_uh (${buckets[5u64].len()} tensors, offset=$vocab_half rows=$vocab_upper) ...")
+            let meta_uh = "{\"vocab_offset\":\"$sh_offset\",\"vocab_size\":\"$sh_rows\",\"full_vocab_size\":\"${mc.vocab_size}\",\"split_head_rank\":\"$sh_rank\"}"
+            out_line("Writing Rank $sh_rank fractional lm_head -> $out_uh (${buckets[5u64].len()} tensors, offset=$sh_offset rows=$sh_rows/${mc.vocab_size}) ...")
             let sz_uh = sh_write_safetensors_stream(out_uh, buckets[5u64].view_of(), meta_uh)?
             out_line("  wrote ${fmt_f64(sz_uh.to_f64() / 1_048_576.0, 2u32)} MiB")
         }
@@ -831,5 +896,58 @@ test "TP=2 auto-sharding reconstructs every GDN/QSA/MoE/affine24 tensor byte-for
                 ctx.destroy()
             }
         }
+    }
+}
+
+test "fractional 64-row-aligned split_head sharding (15%, 18%, 20%, sub98k 49k, R1/R3) extracts exact bytes without duplicating stage weights" {
+    provide { std.Unsafe, std.sys.Host, qwen4_safetensors.SafetensorsSys } {
+        let v = 248_320u32
+        assert resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-pct", "15"])?, v, false)? == .Some((3u32, 211_072u32, 37_248u32))
+        assert resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-pct", "18", "--split-head-rank", "1"])?, v, false)? == .Some((1u32, 203_648u32, 44_672u32))
+        assert resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-pct", "20"])?, v, false)? == .Some((3u32, 198_656u32, 49_664u32))
+        assert resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-offset", "49152", "--split-head-rows", "49152"])?, v, false)? == .Some((3u32, 49_152u32, 49_152u32))
+        assert resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o"])?, v, true)? == .Some((3u32, 124_160u32, 124_160u32))
+        assert (try resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-rows", "37249"])?, v, false)).is_err()
+        assert (try resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-rows", "37248", "--split-head-pct", "15"])?, v, false)).is_err()
+        assert (try resolve_shard_split_head(parse_shard_args(["--src", "/s", "--out", "/o", "--split-head-pct", "15", "--split-head-rank", "0"])?, v, false)).is_err()
+
+        // End-to-end --split-head-only extraction on synthetic 640-row Q6 head (15% -> 64 rows, offset 576, and 20% -> 128 rows, offset 512)
+        let td = std.r#test.TempDir.with_prefix("qwen4_frac_head_shard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src_dir = td.join("src")?; st_mkdir(src_dir.clone())?
+        let out_dir = td.join("existing_stage")?; st_mkdir(out_dir.clone())?
+        st_write_atomic(std.path.join(out_dir.clone(), "stage_manifest.json"), "{\"rank\":3}\n")?
+
+        let cfg_json = r#"{"text_config":{"vocab_size":640,"hidden_size":128,"num_hidden_layers":1,"hc_count":4,"hc_lowrank":64,"head_dim":64,"num_attention_heads":4,"num_key_value_heads":2,"linear_num_key_heads":4,"linear_num_value_heads":8,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"indexer_budget":16,"indexer_compress_ratio":4,"layer_types":["linear_attention"],"ple_layer_ids":[],"eos_token_id":[1]}}"#
+        st_write_atomic(std.path.join(src_dir.clone(), "config.json"), cfg_json)?
+        let hdr = std.bytes.Bytes.new(); let pay = std.bytes.Bytes.new(); let first = true
+        hdr.push_byte('{')
+        sh_test_push_qlinear(mut hdr, mut pay, mut first, "language_model.lm_head", 0u64, 640u64, 128u64, 6u64, 64u64, 91u64, false)
+        st_finish_hdr(mut hdr)
+        let st_all = std.bytes.Bytes.with_capacity(8u64 + hdr.len() + pay.len())
+        st_all.push_u64_le(hdr.len()); st_all.push_bytes(hdr); st_all.push_bytes(pay)
+        let src_st = std.path.join(src_dir.clone(), "rank0_weights.safetensors")
+        st_write_atomic(src_st.clone(), st_all.view_of())?
+
+        let opts = parse_shard_args(["--src", src_dir.clone(), "--out", out_dir.clone(), "--split-head-pct", "20", "--split-head-only"])?
+        assert run_shard_cmd(opts)? == 0u8
+        assert !path_exists(std.path.join(out_dir.clone(), "rank3_weights.safetensors"))
+        let uh_path = std.path.join(out_dir.clone(), "lm_head_upper.safetensors")
+        assert path_exists(uh_path.clone())
+
+        let sf_src = st_open_sf(src_st)?; defer qwen4_safetensors.close_safetensors(sf_src)
+        let sf_uh = st_open_sf(uh_path)?; defer qwen4_safetensors.close_safetensors(sf_uh)
+        let w_src = sh_test_read_tensor(sf_src, "language_model.lm_head.weight")
+        let s_src = sh_test_read_tensor(sf_src, "language_model.lm_head.scales")
+        let b_src = sh_test_read_tensor(sf_src, "language_model.lm_head.biases")
+        let w_uh = sh_test_read_tensor(sf_uh, "language_model.lm_head.weight")
+        let s_uh = sh_test_read_tensor(sf_uh, "language_model.lm_head.scales")
+        let b_uh = sh_test_read_tensor(sf_uh, "language_model.lm_head.biases")
+        let w_rb = ((128u64 * 6u64) / 32u64) * 4u64
+        let s_rb = (128u64 / 64u64) * 2u64
+        assert w_uh.len() == 128u64 * w_rb && s_uh.len() == 128u64 * s_rb && b_uh.len() == 128u64 * s_rb
+        assert w_uh.view_of() == w_src.view_of()[(512u64 * w_rb)..(640u64 * w_rb)]
+        assert s_uh.view_of() == s_src.view_of()[(512u64 * s_rb)..(640u64 * s_rb)]
+        assert b_uh.view_of() == b_src.view_of()[(512u64 * s_rb)..(640u64 * s_rb)]
     }
 }

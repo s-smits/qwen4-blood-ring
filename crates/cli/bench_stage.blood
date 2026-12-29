@@ -419,6 +419,375 @@ priv fn run_dflash2_bench_suite(mut model: qwen4_model.StageModel, opts: BenchSt
     }
 }
 
+/// Deliverable 3(a): Real M1 silicon `B=1 L=1..8` tail-lap sweep + `B=2 L=4` steady reference,
+/// detecting any dispatch/kernel cliff at `L=5..8` and measuring Attn vs MoE split times.
+priv fn run_tail_sweep_probe(mut model: qwen4_model.StageModel, opts: BenchStageOpts, stream_w: u64)
+    needs { std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
+{
+    out_line("--- Tail-Lap Silicon Sweep (B=1 L=1..8 + B=2 L=4 @ ctx=256, speculative verify) ---")
+    let prev_gpu = 0.0f64
+    for sl in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+        let st = bench_run_case(mut model, .Decode { batch: 1u32, seq_len: sl, ctx_offset: 256u32, speculative: true }, opts.warmup, opts.iters, stream_w)?
+        let delta = if prev_gpu > 0.0 { st.gpu_median_ms - prev_gpu } else { 0.0 }
+        let ms_per_tok = st.gpu_median_ms / sl.to_f64()
+        print_bench_row("B=1 L=$sl @ ctx=256", st)
+        out_line("    -> delta_gpu=${fmt_signed_f64(delta, 3u32)} ms | ${fmt_f64(ms_per_tok, 3u32)} ms/tok")
+        prev_gpu = st.gpu_median_ms
+    }
+    let st_b2l4 = bench_run_case(mut model, .Decode { batch: 2u32, seq_len: 4u32, ctx_offset: 256u32, speculative: true }, opts.warmup, opts.iters, stream_w)?
+    print_bench_row("B=2 L=4 @ ctx=256 (M=8)", st_b2l4)
+    out_line("--- Tail-Lap @ ctx=1024 (B=1 L=2,4,6,8 + B=2 L=4) ---")
+    for (cb, cl) in [(1u32, 2u32), (1u32, 4u32), (1u32, 6u32), (1u32, 8u32), (2u32, 4u32)] {
+        let st = bench_run_case(mut model, .Decode { batch: cb, seq_len: cl, ctx_offset: 1024u32, speculative: true }, opts.warmup, opts.iters, stream_w)?
+        print_bench_row("B=$cb L=$cl @ ctx=1024", st)
+    }
+    if opts.profile_ops {
+        for (lbl, cb, cl) in [("B=1 L=4 @ ctx=256", 1u32, 4u32), ("B=1 L=5 @ ctx=256", 1u32, 5u32), ("B=1 L=8 @ ctx=256", 1u32, 8u32), ("B=2 L=4 @ ctx=256", 2u32, 4u32)] {
+            out_line("--- Op profile: $lbl ---")
+            profile_stage_ops(mut model, .Decode { batch: cb, seq_len: cl, ctx_offset: 256u32, speculative: true }, 1u32, stream_w)?
+        }
+    }
+}
+
+priv fn pack_msb4_for_head(ctx: qwen4_metal.MetalContext, hw: qwen4_model.QLinearWeights) -> qwen4_metal.GpuBuffer
+    needs { qwen4_metal.MetalSys } fails { CliError }
+{
+    let n_u64 = hw.n.to_u64()
+    let msb = try { ctx.alloc_shared(n_u64 * (hw.k.to_u64() / 2u64))? } catch { e => fail CliError.RuntimeFailed { detail: "alloc msb4 failed: $e" } }
+    let cmd = try { ctx.begin_batch()? } catch { e => { msb.free(); fail CliError.RuntimeFailed { detail: "msb4 begin_batch failed: $e" } } }
+    let n_chunks = hw.n * (hw.k / 16u32)
+    let pbytes: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut pbytes, 0u64, n_chunks)
+    let enc = try {
+        cmd.set_pso(ctx, "qwen4_head_pack_msb4")?
+        cmd.set_bufs(0u64, [hw.w, msb.as_ref()])?
+        cmd.set_bytes(2u64, pbytes)?
+        cmd.dispatch_tg(n_u64 / 2u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    }
+    if enc is .Err(e) { cmd.discard(); msb.free(); fail CliError.RuntimeFailed { detail: "pack_msb4 encode failed: $e" } }
+    let _ = try { cmd.commit_and_wait()? } catch { e => { msb.free(); fail CliError.RuntimeFailed { detail: "pack_msb4 wait failed: $e" } } }
+    move msb
+}
+
+/// Deliverable 3(b): Real-weight fractional `lm_head` slices (15%, 18%, 20%, DF2 49k, 50%, 80%, 82%, 85%, 100%)
+/// on both full R0 (`248,320` rows) and R3 `lm_head_upper.safetensors` (`124,160` rows), reporting exact ms & VRAM.
+priv fn run_head_slices_probe(mut model: qwen4_model.StageModel, opts: BenchStageOpts, stage_dir: str, shaders_dir: str)
+    needs { std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { CliError }
+{
+    let k_dim = model.weights.config.hidden_size
+    let extra_sf: Option<qwen4_safetensors.SafetensorsFile> = .None
+    let extra_msb: Option<qwen4_metal.GpuBuffer> = .None
+    let base_hw: qwen4_model.QLinearWeights = match model.weights.lm_head {
+        .Some(hw) => {
+            let _ = try {
+                model.ctx.load_shader_dir(
+                    shaders_dir,
+                    ["dflash2.metal"],
+                    [["dflash2_msb4_subset_proj_m8", "dflash2_msb4_subset_proj_m16", "dflash2_lm_head_top16_from_logits",
+                      "dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_q6_m8", "dflash2_lm_head_top16_stage2"]],
+                )?
+            } catch { e => fail CliError.RuntimeFailed { detail: "load dflash2 head shaders failed: $e" } }
+            hw
+        },
+        .None => {
+            let uh_path = std.path.join(stage_dir, "lm_head_upper.safetensors")
+            if !path_exists(uh_path) {
+                fail CliError.IoFailed { path: move uh_path, detail: "head-slices probe requires rank0 lm_head or lm_head_upper.safetensors" }
+            }
+            let _ = try {
+                model.ctx.load_shader_dir(
+                    shaders_dir,
+                    ["qlinear.metal", "embed_ple_mtp.metal", "dflash2.metal"],
+                    [
+                        ["qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy", "qwen4_q6_greedy", "qwen4_q6_greedy_pair", "qwen4_q6_greedy_3", "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy"],
+                        ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2",
+                         "qwen4_head_prep_x_msb4_m8", "qwen4_head_msb4_bp_qmv_m1", "qwen4_head_msb4_bp_qmv_m2", "qwen4_head_msb4_bp_qmv_m3",
+                         "qwen4_head_msb4_block_prune_m8", "qwen4_head_filter_blocks_m8", "qwen4_head_refine_blocks_m8"],
+                        ["dflash2_msb4_subset_proj_m8", "dflash2_msb4_subset_proj_m16", "dflash2_lm_head_top16_from_logits",
+                         "dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_q6_m8", "dflash2_lm_head_top16_stage2"],
+                    ],
+                )?
+            } catch { e => fail CliError.RuntimeFailed { detail: "load head shaders failed: $e" } }
+            let (sf_u, hw_u) = try { qwen4_model.load_upper_lm_head(mut model.ctx, uh_path, k_dim)? }
+                catch { e => fail CliError.RuntimeFailed { detail: "load_upper_lm_head failed: $e" } }
+            extra_sf = .Some(move sf_u)
+            hw_u
+        },
+    }
+    defer {
+        if move extra_msb is .Some(b) { b.free() }
+        if move extra_sf is .Some(sf) { qwen4_safetensors.close_safetensors(move sf) }
+    }
+    let msb_ref_opt: Option<qwen4_metal.BufferRef> = match model.head_msb {
+        .Some(b) => .Some(b.as_ref()),
+        .None => {
+            let mb = pack_msb4_for_head(model.ctx, base_hw)?
+            let r = mb.as_ref()
+            extra_msb = .Some(move mb)
+            .Some(r)
+        },
+    }
+
+    let x_raw: Vec<u8> = []
+    if model.weights.final_mixer.is_some() && model.weights.lm_head.is_some() {
+        // Produce authentic post-final_mixer Qwen4 hidden states (real logit margin for block_prune_m8!).
+        let stream_w = model.weights.config.hc_count.to_u64() * k_dim.to_u64()
+        let used_golden = false
+        let h_in_u16: Vec<u16> = match env_nonempty("QWEN4_BENCH_GOLDEN_DIR") {
+            .Some(gdir) => {
+                let p = std.path.join(gdir, "r0_coda_prefill64.bin")
+                if path_exists(p) {
+                    let raw_g = st_read_bytes(p)?
+                    let need_b = 8u64 * stream_w * 2u64
+                    if raw_g.len() >= need_b { used_golden = true; slice_u16(raw_g.view_of(), 0u64, need_b)? }
+                    else { synth_det_bf16(8u64 * stream_w, 424242u64, 0.25f32) }
+                } else { synth_det_bf16(8u64 * stream_w, 424242u64, 0.25f32) }
+            },
+            .None => synth_det_bf16(8u64 * stream_w, 424242u64, 0.25f32),
+        }
+        let cs = alloc_cache_vec(mut model, 1u32, "head_slices_real_x")?
+        let out_res = try model.forward_coda_sampled(mut cs, h_in_u16.view_of(), 1u32, 8u32, false, true, true, true, false, false, .None, b"", 0u32, true)
+        free_cache_vec(move cs)
+        if move out_res is .Ok(co) && co.head_input_raw_bf16.len() == 8u64 * k_dim.to_u64() * 2u64 {
+            x_raw = move co.head_input_raw_bf16
+            out_line("  head_input  : authentic R0 coda+final_mixer BF16 hidden states (8 rows, source=${if used_golden { "golden_r0_prefill64" } else { "synth_coda" }})")
+        }
+    }
+    if x_raw.is_empty() {
+        let x_u16 = synth_det_bf16(8u64 * k_dim.to_u64(), 424242u64, 0.25f32)
+        x_raw = Vec.with_capacity<u8>(x_u16.len() * 2u64)
+        for v in x_u16 { x_raw.push((v & 0xFFu16).to_u8()); x_raw.push((v >> 8u16).to_u8()) }
+        out_line("  head_input  : synthetic Gaussian BF16 hidden states (8 rows; block_prune unpruned worst-case)")
+    }
+    let x_buf = try { model.ctx.alloc_shared(x_raw.len())? } catch { e => fail CliError.RuntimeFailed { detail: "x_buf alloc failed: $e" } }
+    defer x_buf.free()
+    try { x_buf.write_u8_slice(0u64, x_raw.view_of())? } catch { e => fail CliError.RuntimeFailed { detail: "x_buf write failed: $e" } }
+
+    let slices: [(str, u32); 9] = [
+        ("15% (37,248)", 37_248u32), ("18% (44,672)", 44_672u32), ("DF2 49k (49,152)", 49_152u32),
+        ("20% (49,664)", 49_664u32), ("50% (124,160)", 124_160u32), ("80% (198,656)", 198_656u32),
+        ("82% (203,648)", 203_648u32), ("85% (211,072)", 211_072u32), ("100% (248,320)", 248_320u32),
+    ]
+    out_line("--- Fractional Target lm_head & DFlash 2 Top-16 Slices (avail_rows=${base_hw.n}, bits=${base_hw.bits}, gs=${base_hw.gs}) ---")
+    for (lbl, sn) in slices {
+        if sn > base_hw.n { continue }
+        let hw_s = try { base_hw.slice_rows(0u32, sn)? } catch { e => fail CliError.RuntimeFailed { detail: "slice_rows($sn) failed: $e" } }
+        let msb_s: Option<qwen4_metal.BufferRef> = match msb_ref_opt {
+            .Some(mb) => .Some(mb.slice(0u64, sn.to_u64() * (k_dim.to_u64() / 2u64))),
+            .None => .None,
+        }
+        let (q6_b, msb_b, scr_b) = qwen4_runtime.split_head_slice_vram_bytes(sn, k_dim, true)
+        out_line("  [slice $lbl] vram: q6=${fmt_f64(q6_b.to_f64() / 1_048_576.0, 2u32)} MiB + msb4=${fmt_f64(msb_b.to_f64() / 1_048_576.0, 2u32)} MiB + scratch=${fmt_f64(scr_b.to_f64() / 1_048_576.0, 1u32)} MiB = ${fmt_f64((q6_b + msb_b + scr_b).to_f64() / 1_048_576.0, 2u32)} MiB")
+
+        for (mode_lbl, is_top16, use_msb, m_rows) in [
+            ("Greedy MSB4+Q6 M=8", false, true, 8u32),
+            ("Greedy Q6      M=8", false, false, 8u32),
+            ("Greedy MSB4+Q6 M=4", false, true, 4u32),
+            ("Top16  MSB4+Q6 M=6", true, true, 6u32),
+            ("Top16  MSB4+Q6 M=8", true, true, 8u32),
+            ("Top16  Q6      M=8", true, false, 8u32),
+        ] {
+            let wall_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+            let gpu_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+            let warm_u64 = opts.warmup.to_u64()
+            let xb_ref = x_buf.as_ref().slice(0u64, m_rows.to_u64() * k_dim.to_u64() * 2u64)
+            let msb_arg: Option<qwen4_metal.BufferRef> = if use_msb { msb_s } else { .None }
+            for it in 0u64..(opts.warmup + opts.iters).to_u64() {
+                let t0 = std.perf.now_ns()
+                let gms: f64 = if is_top16 {
+                    let (_, _, g) = try { qwen4_model.eval_head_top16_scored(model.ctx, mut model.scratch, hw_s, b"", m_rows, msb_arg, use_msb, .Some(xb_ref), true)? }
+                        catch { e => fail CliError.RuntimeFailed { detail: "head_slices $lbl $mode_lbl failed: $e" } }
+                    g
+                } else {
+                    let (_, _, g) = try { qwen4_model.eval_head_greedy_scored(model.ctx, mut model.scratch, hw_s, b"", m_rows, msb_arg, .Some(xb_ref))? }
+                        catch { e => fail CliError.RuntimeFailed { detail: "head_slices $lbl $mode_lbl failed: $e" } }
+                    g
+                }
+                let t1 = std.perf.now_ns()
+                if it >= warm_u64 { wall_ms.push((t1 - t0).to_f64() / 1_000_000.0); gpu_ms.push(gms) }
+            }
+            print_bench_row("  $mode_lbl", summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), m_rows.to_u64()))
+        }
+    }
+}
+
+/// Deliverable 3(c): Real-weight distributed partial DFlash 2 `fc` matmul (`[2048, 2048]` per tap
+/// vs 3-tap `[2048, 6144]` vs full 5-tap `[2048, 10240]`) at M=4, 6, 8 on real M1 silicon.
+priv fn run_partial_fc_probe(mut model: qwen4_model.StageModel, opts: BenchStageOpts, shaders_dir: str)
+    needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys } fails { CliError }
+{
+    let df_dir = if !opts.dflash_dir.is_empty() { opts.dflash_dir.clone() }
+        else if std.sys.Env.var("HOME") is .Some(home) { "$home/.qwen4-cluster/dflash2-radixark-mixed" }
+        else { fail CliError.InvalidValue { flag: "--dflash-dir", detail: "pass --dflash-dir for partial-fc probe" } }
+    let st_path = std.path.join(df_dir.clone(), "dflash2_weights.safetensors")
+    let sf = st_open_sf(st_path.clone())?; defer qwen4_safetensors.close_safetensors(sf)
+    let .Some(ti_w) = sf.tensors.get_view("fc.weight") else { fail CliError.IoFailed { path: move st_path, detail: "missing fc.weight" } }
+    let .Some(ti_s) = sf.tensors.get_view("fc.scales") else { fail CliError.IoFailed { path: move st_path, detail: "missing fc.scales" } }
+    let .Some(ti_b) = sf.tensors.get_view("fc.biases") else { fail CliError.IoFailed { path: move st_path, detail: "missing fc.biases" } }
+
+    let n = ti_w.shape[0u64].to_u32()
+    let w_cols = ti_w.shape[1u64]
+    let g_cols = ti_s.shape[1u64]
+    let full_k = 10_240u64
+    let bits = ((w_cols * 32u64) / full_k).to_u32()
+    let gs = (full_k / g_cols).to_u32()
+    let tap_k = 2048u64
+    out_line("--- Distributed Partial DFlash 2 `fc` Silicon Probe ($df_dir) ---")
+    out_line("  fc tensor   : n=$n full_k=$full_k (5 taps x $tap_k) bits=$bits gs=$gs")
+
+    let x_u16 = synth_det_bf16(8u64 * full_k, 919191u64, 0.25f32)
+    let x_buf = try { model.ctx.alloc_shared(8u64 * full_k * 2u64)? } catch { e => fail CliError.RuntimeFailed { detail: "fc x_buf alloc failed: $e" } }
+    defer x_buf.free()
+    try { qwen4_metal.write_u16_slice(x_buf, 0u64, x_u16.view_of())? } catch { e => fail CliError.RuntimeFailed { detail: "fc x_buf write failed: $e" } }
+    let y_buf = try { model.ctx.alloc_shared(8u64 * n.to_u64() * 2u64)? } catch { e => fail CliError.RuntimeFailed { detail: "fc y_buf alloc failed: $e" } }
+    defer y_buf.free()
+
+    let base_ptr = std.ffi.Ptr.from_raw<u8>(sf.mmap_ptr)
+    let src_w_rb = w_cols * 4u64
+    let src_s_rb = g_cols * 2u64
+    for taps in [1u64, 3u64, 5u64] {
+        let sub_k = taps * tap_k
+        let sub_wc = (sub_k * bits.to_u64()) / 32u64
+        let sub_gc = sub_k / gs.to_u64()
+        let sub_w_rb = sub_wc * 4u64
+        let sub_s_rb = sub_gc * 2u64
+        let w_bytes = Vec.filled<u8>(n.to_u64() * sub_w_rb, 0u8)
+        let s_bytes = Vec.filled<u8>(n.to_u64() * sub_s_rb, 0u8)
+        let b_bytes = Vec.filled<u8>(n.to_u64() * sub_s_rb, 0u8)
+        for r in 0u64..n.to_u64() {
+            let sw = ti_w.data_offset + r * src_w_rb
+            let ss = ti_s.data_offset + r * src_s_rb
+            let sb = ti_b.data_offset + r * src_s_rb
+            for j in 0u64..sub_w_rb { w_bytes[r * sub_w_rb + j] = base_ptr.read_at(sw + j) }
+            for j in 0u64..sub_s_rb { s_bytes[r * sub_s_rb + j] = base_ptr.read_at(ss + j) }
+            for j in 0u64..sub_s_rb { b_bytes[r * sub_s_rb + j] = base_ptr.read_at(sb + j) }
+        }
+        let gw = try { model.ctx.alloc_shared(w_bytes.len())? } catch { e => fail CliError.RuntimeFailed { detail: "fc gw alloc failed: $e" } }
+        defer gw.free()
+        let gs_b = try { model.ctx.alloc_shared(s_bytes.len())? } catch { e => fail CliError.RuntimeFailed { detail: "fc gs alloc failed: $e" } }
+        defer gs_b.free()
+        let gb_b = try { model.ctx.alloc_shared(b_bytes.len())? } catch { e => fail CliError.RuntimeFailed { detail: "fc gb alloc failed: $e" } }
+        defer gb_b.free()
+        try { gw.write_u8_slice(0u64, w_bytes.view_of())?; gs_b.write_u8_slice(0u64, s_bytes.view_of())?; gb_b.write_u8_slice(0u64, b_bytes.view_of())? }
+            catch { e => fail CliError.RuntimeFailed { detail: "fc upload failed: $e" } }
+        let ql = qwen4_model.QLinearWeights { w: gw.as_ref(), s: gs_b.as_ref(), b: gb_b.as_ref(), n, k: sub_k.to_u32(), bits, gs }
+        let wt_mib = (w_bytes.len() + s_bytes.len() + b_bytes.len()).to_f64() / 1_048_576.0
+        out_line("  [${taps}-tap fc: [$n, $sub_k] = ${fmt_f64(wt_mib, 2u32)} MiB weights]")
+        for m_rows in [4u32, 6u32, 8u32] {
+            let wall_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+            let gpu_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+            let warm_u64 = opts.warmup.to_u64()
+            let x_ref = x_buf.as_ref().slice(0u64, m_rows.to_u64() * sub_k * 2u64)
+            let y_ref = y_buf.as_ref().slice(0u64, m_rows.to_u64() * n.to_u64() * 2u64)
+            for it in 0u64..(opts.warmup + opts.iters).to_u64() {
+                let t0 = std.perf.now_ns()
+                let cmd = try { model.ctx.begin_batch()? } catch { e => fail CliError.RuntimeFailed { detail: "fc begin_batch failed: $e" } }
+                if (try qwen4_model.encode_qlinear(mut cmd, model.ctx, ql, x_ref, y_ref, m_rows)) is .Err(e) {
+                    cmd.discard(); fail CliError.RuntimeFailed { detail: "fc encode_qlinear failed: $e" }
+                }
+                let gms = try { cmd.commit_and_wait()? } catch { e => fail CliError.RuntimeFailed { detail: "fc wait failed: $e" } }
+                let t1 = std.perf.now_ns()
+                if it >= warm_u64 { wall_ms.push((t1 - t0).to_f64() / 1_000_000.0); gpu_ms.push(gms) }
+            }
+            print_bench_row("  fc ${taps}x2048 M=$m_rows", summarize_ms(wall_ms.view_of(), gpu_ms.view_of(), m_rows.to_u64()))
+        }
+    }
+    let _ = shaders_dir
+}
+
+/// Deliverable 1: Loopback TCP `SplitHeadClient <-> SplitHeadServerHandle` RTT probe (`M=1..8`).
+/// Measures raw PING RTT (µs) plus full RPC vs local GPU delta (µs) across M=1, 2, 4, 8.
+priv fn run_split_rtt_probe(mut model: qwen4_model.StageModel, opts: BenchStageOpts, stage_dir: str, shaders_dir: str)
+    needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Threads, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_runtime.SysmonSys } fails { CliError }
+{
+    let uh_path = std.path.join(stage_dir, "lm_head_upper.safetensors")
+    if !path_exists(uh_path) {
+        fail CliError.IoFailed { path: move uh_path, detail: "split-rtt probe requires lm_head_upper.safetensors in --stage-dir" }
+    }
+    let k_dim = model.weights.config.hidden_size
+    let stop = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move stop)
+    let srv_opt = try {
+        qwen4_runtime.SplitHeadServerHandle.start("127.0.0.1", 0u16, stage_dir, shaders_dir, k_dim, 0u32, true, stop.share())?
+    } catch { e => fail CliError.RuntimeFailed { detail: "SplitHeadServerHandle.start failed: ${e.message()}" } }
+    let .Some(srv) = move srv_opt else { fail CliError.RuntimeFailed { detail: "SplitHeadServerHandle.start returned None" } }
+    let port = srv.bound_port
+    let r_off = srv.vocab_offset
+    let r_rows = srv.remote_rows
+    defer srv.shutdown()
+
+    let cli = qwen4_runtime.SplitHeadClient.new_auto("127.0.0.1", port)
+    defer cli.close()
+    if !cli.handshake() { fail CliError.RuntimeFailed { detail: "SplitHeadClient loopback handshake failed" } }
+    out_line("--- SplitHead Loopback RPC RTT Probe (127.0.0.1:$port, offset=$r_off, rows=$r_rows, msb4=${cli.remote_has_msb4}) ---")
+
+    // 1) Raw PAIR_OP_PING RTT (µs) — pure framing + adaptive hot-ring spin round-trip.
+    for _ in 0u64..20u64 { let _ = cli.ping_rtt_us() }
+    let ping_us = Vec.with_capacity<f64>(200u64)
+    for _ in 0u64..200u64 {
+        if cli.ping_rtt_us() is .Some(u) { ping_us.push(u) }
+    }
+    let ps = summarize_ms(ping_us.view_of(), [], 1u64)
+    out_line("  PING 24B    : med=${fmt_f64(ps.wall_median_ms, 2u32)} us | p95=${fmt_f64(ps.wall_p95_ms, 2u32)} us | min=${fmt_f64(ps.wall_min_ms, 2u32)} us | max=${fmt_f64(ps.wall_max_ms, 2u32)} us (n=${ps.samples})")
+
+    // 2) Full RPC round-trip (M=1, 2, 4, 8) over loopback TCP with real Metal eval on server
+    //    vs local Metal eval on the exact same shard -> isolates wire+framing overhead (µs)!
+    let _ = try {
+        model.ctx.load_shader_dir(
+            shaders_dir,
+            ["qlinear.metal", "embed_ple_mtp.metal", "dflash2.metal"],
+            [
+                ["qwen4_qmm_skinny8_q6_greedy", "qwen4_qmm_skinny16_q6_greedy", "qwen4_q6_greedy", "qwen4_q6_greedy_pair", "qwen4_q6_greedy_3", "qwen4_head_pack_msb4", "qwen4_qmm_skinny8_msb4_greedy"],
+                ["qwen4_argmax_bf16_248k", "qwen4_argmax_bf16_248k_stage1", "qwen4_argmax_bf16_248k_stage2",
+                 "qwen4_head_prep_x_msb4_m8", "qwen4_head_msb4_bp_qmv_m1", "qwen4_head_msb4_bp_qmv_m2", "qwen4_head_msb4_bp_qmv_m3",
+                 "qwen4_head_msb4_block_prune_m8", "qwen4_head_filter_blocks_m8", "qwen4_head_refine_blocks_m8"],
+                ["dflash2_msb4_subset_proj_m8", "dflash2_lm_head_top16_from_logits", "dflash2_lm_head_top16_stage1_msb4_m8", "dflash2_lm_head_top16_stage1_q6_m8", "dflash2_lm_head_top16_stage2"],
+            ],
+        )?
+    } catch { e => fail CliError.RuntimeFailed { detail: "load head shaders failed: $e" } }
+    let (sf_u, hw_u) = try { qwen4_model.load_upper_lm_head(mut model.ctx, uh_path, k_dim)? }
+        catch { e => fail CliError.RuntimeFailed { detail: "load_upper_lm_head failed: $e" } }
+    defer qwen4_safetensors.close_safetensors(move sf_u)
+    let msb_u = pack_msb4_for_head(model.ctx, hw_u)?
+    defer msb_u.free()
+
+    let x_u16 = synth_det_bf16(8u64 * k_dim.to_u64(), 314159u64, 0.25f32)
+    let x_raw = Vec.with_capacity<u8>(x_u16.len() * 2u64)
+    for v in x_u16 { x_raw.push((v & 0xFFu16).to_u8()); x_raw.push((v >> 8u16).to_u8()) }
+    let out_ids = Vec.filled<i32>(16u64, 0i32)
+    let out_sc = Vec.filled<f32>(16u64, 0.0f32)
+
+    for m_rows in [1u32, 2u32, 4u32, 8u32] {
+        let nb = m_rows.to_u64() * k_dim.to_u64() * 2u64
+        let xb = x_raw.view_of()[0u64..nb]
+        let rpc_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+        let loc_w_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+        let loc_g_ms = Vec.with_capacity<f64>(opts.iters.to_u64())
+        let warm = opts.warmup.to_u64()
+        for it in 0u64..(opts.warmup + opts.iters).to_u64() {
+            let t0 = std.perf.now_ns()
+            let ok = cli.send_request(qwen4_wire.PAIR_OP_SPLIT_HEAD_GREEDY, 0u8, m_rows, xb)
+                && cli.recv_picks_into(m_rows.to_u64(), mut out_ids.view_of_mut(), mut out_sc.view_of_mut())
+            let t1 = std.perf.now_ns()
+            if !ok { fail CliError.RuntimeFailed { detail: "SplitHead loopback RPC failed at M=$m_rows" } }
+            let lt0 = std.perf.now_ns()
+            let (_, _, lg) = try { qwen4_model.eval_head_greedy_scored(model.ctx, mut model.scratch, hw_u, xb, m_rows, .None)? }
+                catch { e => fail CliError.RuntimeFailed { detail: "local ref eval failed: $e" } }
+            let lt1 = std.perf.now_ns()
+            if it >= warm {
+                rpc_ms.push((t1 - t0).to_f64() / 1_000_000.0)
+                loc_w_ms.push((lt1 - lt0).to_f64() / 1_000_000.0)
+                loc_g_ms.push(lg)
+            }
+        }
+        let rs = summarize_ms(rpc_ms.view_of(), [], m_rows.to_u64())
+        let lw = summarize_ms(loc_w_ms.view_of(), loc_g_ms.view_of(), m_rows.to_u64())
+        let ov_wall_us = (rs.wall_median_ms - lw.wall_median_ms) * 1000.0
+        let ov_gpu_us = (rs.wall_median_ms - lw.gpu_median_ms) * 1000.0
+        out_line("  RPC Q6 M=$m_rows (${nb / 1024u64} KiB): rpc_med=${fmt_f64(rs.wall_median_ms, 3u32)} ms | local_wall=${fmt_f64(lw.wall_median_ms, 3u32)} ms (gpu=${fmt_f64(lw.gpu_median_ms, 3u32)} ms) | rpc_vs_wall=${fmt_f64(ov_wall_us, 1u32)} us (vs_gpu=${fmt_f64(ov_gpu_us, 1u32)} us)")
+    }
+}
+
 priv fn is_ane_decode_off(mode: str) -> bool {
     let m = mode.trim().lower()
     m.is_empty() || m == "off" || m == "0" || m == "none" || m == "false"
@@ -437,7 +806,7 @@ priv fn resolve_bench_ane_decode(cfg_decode: str, ane_mode: str, cli_decode: str
 }
 
 pub fn run_bench_stage(opts: BenchStageOpts) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads, std.Unsafe, std.tasks.Tasks, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys, qwen4_runtime.SysmonSys }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads, std.os.Libc, std.Unsafe, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys, qwen4_runtime.SysmonSys }
     fails { CliError }
 {
     let cfg = resolve_profile(opts.common)?; let stage_dir = resolve_stage_dir(opts.common.stage_dir, cfg, opts.rank); let shaders_dir = resolve_shaders_dir(opts.common.shaders_dir)
@@ -477,8 +846,23 @@ pub fn run_bench_stage(opts: BenchStageOpts) -> u8
     out_line("  cold_load   : ${fmt_f64(cold_load_ms, 2u32)} ms | swap_post=${fmt_f64(snap1.swap.used_mb, 1u32)} MiB (load_swap_delta=${fmt_signed_f64(snap1.swap.used_mb - snap0.swap.used_mb, 1u32)} MiB) | rss=${fmt_f64(snap1.rss_mb, 1u32)} MiB")
 
     out_line("--- Stage latency (GPU ms vs Wall ms) ---")
+    let probe_mode = (env_nonempty("QWEN4_BENCH_PROBE") ?? "").trim().lower()
     let only_mtp_chain = env_bool("QWEN4_BENCH_MTP_CHAIN") ?? false
-    if !opts.dflash_dir.is_empty() {
+    if probe_mode == "tail" {
+        run_tail_sweep_probe(mut model, opts, stream_w)?
+    } else if probe_mode == "head-slices" {
+        run_head_slices_probe(mut model, opts, stage_dir, shaders_dir)?
+    } else if probe_mode == "partial-fc" {
+        run_partial_fc_probe(mut model, opts, shaders_dir)?
+    } else if probe_mode == "split-rtt" {
+        run_split_rtt_probe(mut model, opts, stage_dir, shaders_dir)?
+    } else if probe_mode == "all" {
+        run_tail_sweep_probe(mut model, opts, stream_w)?
+        if model.weights.lm_head.is_some() || path_exists(std.path.join(stage_dir, "lm_head_upper.safetensors")) {
+            run_head_slices_probe(mut model, opts, stage_dir, shaders_dir)?
+        }
+        run_partial_fc_probe(mut model, opts, shaders_dir)?
+    } else if !opts.dflash_dir.is_empty() {
         run_dflash2_bench_suite(mut model, opts, shaders_dir)?
     } else if only_mtp_chain && model.weights.manifest.has_mtp && !opts.no_mtp {
         run_mtp_bench_suite(mut model, opts, stream_w, true)?
@@ -526,6 +910,8 @@ pub struct HttpStreamSample {
     pub ok: bool = false, pub status: u16 = 0u16, pub ttft_ms: f64 = 0.0, pub total_ms: f64 = 0.0, pub decode_ms: f64 = 0.0,
     pub completion_tokens: u64 = 0u64, pub has_usage: bool = false, pub prompt_tokens: u64 = 0u64,
     pub net_ms: f64 = 0.0, pub gpu_ms: f64 = 0.0, pub reasoning: str = "", pub content: str = "", pub error: str = "",
+    pub prompt_idx: u32 = 0u32, pub prompt_preview: str = "",
+    pub submit_ns: u64 = 0u64, pub first_tok_ns: u64 = 0u64, pub finish_ns: u64 = 0u64, pub delta_ts_ns: Vec<u64> = [],
 }
 
 priv fn parse_sse_json_payload(
@@ -573,8 +959,9 @@ priv fn parse_sse_json_payload(
 
 priv fn default_bench_prompt(idx: u32) -> str { "Request #${idx}: Write a crisp technical explanation of ring pipeline parallelism on Apple Silicon." }
 
-pub fn http_stream_chat_prompt(host: str, port: u16, base_path: str, prompt: str, max_tokens: u32, ignore_eos: bool = false) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
-    let fd = match (try qwen4_wire.connect_tcp(host, port, 256u32, "be", 15_000u64)) { .Ok(f) => move f, .Err(e) => return HttpStreamSample { error: "connect failed: $e" } }
+pub fn http_stream_chat_prompt(host: str, port: u16, base_path: str, prompt: str, max_tokens: u32, ignore_eos: bool = false, prompt_idx: u32 = 0u32) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
+    let preview = http_prompt_preview(prompt)
+    let fd = match (try qwen4_wire.connect_tcp(host, port, 256u32, "be", 15_000u64)) { .Ok(f) => move f, .Err(e) => return HttpStreamSample { prompt_idx, prompt_preview: move preview, error: "connect failed: $e" } }
     defer { let _ = try std.os.close(move fd) }
 
     let body_b = std.bytes.Bytes.with_capacity(prompt.len() + 256u64)
@@ -586,22 +973,24 @@ pub fn http_stream_chat_prompt(host: str, port: u16, base_path: str, prompt: str
     let req = "POST $base_path/v1/chat/completions HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 
     let t0 = std.perf.now_ns()
-    if (try std.os.write_all(fd, req)) is .Err(std.os.Errno { code }) { return HttpStreamSample { error: "write failed errno=$code" } }
+    if (try std.os.write_all(fd, req)) is .Err(std.os.Errno { code }) { return HttpStreamSample { prompt_idx, prompt_preview: move preview, submit_ns: t0, error: "write failed errno=$code" } }
 
     let reasoning_buf = std.bytes.Bytes.with_capacity(512u64); let content_buf = std.bytes.Bytes.with_capacity(512u64)
-    let (ttft_ns, done, seen_error, err_msg) = (0u64, false, false, "")
+    let delta_ts = Vec.with_capacity<u64>(max_tokens.to_u64())
+    let (ttft_ns, first_tok_ns, done, seen_error, err_msg) = (0u64, 0u64, false, false, "")
     let (delta_count, completion_tokens, prompt_tokens, net_ms, gpu_ms): (u64, Option<u64>, u64, f64, f64) = (0u64, .None, 0u64, 0.0, 0.0)
     let status = http_stream_sse_fd(fd, { payload, now =>
         if std.bytes.eq(payload, "[DONE]") { done = true; false }
         else {
             if !payload.is_empty() && parse_sse_json_payload(payload, mut reasoning_buf, mut content_buf, mut completion_tokens, mut prompt_tokens, mut net_ms, mut gpu_ms, mut seen_error, mut err_msg) {
-                if ttft_ns == 0u64 { ttft_ns = now - t0 }; delta_count += 1u64
+                if ttft_ns == 0u64 { ttft_ns = now - t0; first_tok_ns = now }; delta_ts.push(now); delta_count += 1u64
             }
             true
         }
     })
 
-    let total_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let t1 = std.perf.now_ns()
+    let total_ms = (t1 - t0).to_f64() / 1_000_000.0
     let eff_ttft = if ttft_ns > 0u64 { ttft_ns.to_f64() / 1_000_000.0 } else { total_ms }
     let eff_toks = completion_tokens ?? delta_count; let ok = status == 200u16 && done && !seen_error && eff_toks > 0u64
     HttpStreamSample {
@@ -609,20 +998,22 @@ pub fn http_stream_chat_prompt(host: str, port: u16, base_path: str, prompt: str
         completion_tokens: eff_toks, has_usage: completion_tokens.is_some(), prompt_tokens, net_ms, gpu_ms,
         reasoning: reasoning_buf.into_str_lossy(), content: content_buf.into_str_lossy(),
         error: if ok { "" } else if seen_error { "sse error: $err_msg" } else { "http status=$status done=$done toks=$eff_toks" },
+        prompt_idx, prompt_preview: move preview, submit_ns: t0, first_tok_ns: if first_tok_ns > 0u64 { first_tok_ns } else { t1 },
+        finish_ns: t1, delta_ts_ns: move delta_ts,
     }
 }
 
 pub fn http_stream_chat_once(host: str, port: u16, base_path: str, max_tokens: u32, req_idx: u32, ignore_eos: bool = false) -> HttpStreamSample needs { std.os.Libc, qwen4_wire.WireSys } {
-    http_stream_chat_prompt(host, port, base_path, default_bench_prompt(req_idx), max_tokens, ignore_eos)
+    http_stream_chat_prompt(host, port, base_path, default_bench_prompt(req_idx), max_tokens, ignore_eos, req_idx)
 }
 
-priv struct HttpBenchRequest { priv host: str, priv port: u16, priv base_path: str, priv prompt: str, priv max_tokens: u32, priv ignore_eos: bool }
+priv struct HttpBenchRequest { priv host: str, priv port: u16, priv base_path: str, priv prompt: str, priv max_tokens: u32, priv ignore_eos: bool, priv prompt_idx: u32 }
 
 priv fn http_bench_wave_prompts(host: str, port: u16, base_path: str, prompts: [str], max_tokens: u32, ignore_eos: bool) -> Vec<HttpStreamSample> needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys } fails { CliError } {
     let threads = Vec.new_linear<std.sys.Thread<HttpStreamSample>>()
     for idx in 0u64..prompts.len() {
-        let req = HttpBenchRequest { host: host.clone(), port, base_path: base_path.clone(), prompt: prompts[idx].clone(), max_tokens, ignore_eos }
-        match std.sys.Thread.spawn(move req, std.sys.Thread.Options { name: .Some("qwen4.bench.$idx") }, { move r => http_stream_chat_prompt(r.host, r.port, r.base_path, r.prompt, r.max_tokens, r.ignore_eos) }) {
+        let req = HttpBenchRequest { host: host.clone(), port, base_path: base_path.clone(), prompt: prompts[idx].clone(), max_tokens, ignore_eos, prompt_idx: idx.to_u32() }
+        match std.sys.Thread.spawn(move req, std.sys.Thread.Options { name: .Some("qwen4.bench.$idx") }, { move r => http_stream_chat_prompt(r.host, r.port, r.base_path, r.prompt, r.max_tokens, r.ignore_eos, r.prompt_idx) }) {
             .Ok(th) => threads.push_linear(move th),
             .Err(err) => {
                 let std.sys.Thread.SpawnError { arg: _, error } = move err
@@ -633,6 +1024,55 @@ priv fn http_bench_wave_prompts(host: str, port: u16, base_path: str, prompts: [
     }
     let samples = Vec.with_capacity<HttpStreamSample>(prompts.len())
     threads.drain_with { move th => samples.push(std.sys.Thread.join(move th)) }
+    move samples
+}
+
+priv linear struct HttpReplenishWorker {
+    host: str, port: u16, base_path: str, prompts: Vec<str>,
+    max_tokens: u32, ignore_eos: bool, next_idx: Shared<Atomic<u64>>,
+}
+
+/// Continuously maintains `conc` concurrent HTTP requests by immediately submitting the next
+/// queued prompt whenever a request finishes, up to `prompts.len()` total requests.
+priv fn http_bench_replenish_prompts(
+    host: str, port: u16, base_path: str, prompts: [str], conc: u32, max_tokens: u32, ignore_eos: bool,
+) -> Vec<HttpStreamSample> needs { std.sys.Threads, std.os.Libc, qwen4_wire.WireSys } fails { CliError } {
+    let total = prompts.len()
+    let workers = if conc.to_u64() < total { conc.to_u64() } else { total }
+    let next_idx = Shared.new_atomic<u64>(0u64)
+    defer Shared.release_atomic(move next_idx)
+    let threads = Vec.new_linear<std.sys.Thread<Vec<HttpStreamSample>>>()
+    let prompt_copy = Vec.with_capacity<str>(total)
+    for p in prompts { prompt_copy.push(p.clone()) }
+    for w in 0u64..workers {
+        let arg = HttpReplenishWorker {
+            host: host.clone(), port, base_path: base_path.clone(), prompts: prompt_copy.clone(),
+            max_tokens, ignore_eos, next_idx: next_idx.share(),
+        }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("qwen4.replenish.$w") }, { move st =>
+            let HttpReplenishWorker { host: h, port: p, base_path: bp, prompts: ps, max_tokens: mt, ignore_eos: ie, next_idx: nx } = move st
+            let out: Vec<HttpStreamSample> = []
+            loop {
+                let idx = Shared.with(nx) { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                if idx >= ps.len() { break }
+                out.push(http_stream_chat_prompt(h, p, bp, ps[idx], mt, ie, idx.to_u32()))
+            }
+            Shared.release_atomic(move nx)
+            move out
+        }) {
+            .Ok(th) => threads.push_linear(move th),
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: failed_arg, error } = move err
+                let HttpReplenishWorker { next_idx: nx_fail, .. } = move failed_arg
+                Shared.release_atomic(move nx_fail)
+                threads.drain_with { move th => let _ = std.sys.Thread.join(move th) }
+                fail CliError.RuntimeFailed { detail: "failed to start replenish worker $w: $error" }
+            },
+        }
+    }
+    let samples = Vec.with_capacity<HttpStreamSample>(total)
+    threads.drain_with { move th => let part = std.sys.Thread.join(move th); for sp in move part { samples.push(move sp) } }
+    samples.sort_by { a, b => if a.prompt_idx < b.prompt_idx { .Less } else if a.prompt_idx > b.prompt_idx { .Greater } else { .Equal } }
     move samples
 }
 
@@ -670,7 +1110,8 @@ priv fn run_bench_ring_eight(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, s
             } else { first_reply.insert(pr.clone(), move key_tuple) }
         }
         total_tokens += wave_toks; elapsed_s += wall_s; let rate = if wall_s > 0.0 { wave_toks.to_f64() / wall_s } else { 0.0 }; rates.push(rate)
-        out_line("group=${grp + 1u64} tokens=$wave_toks wall=${fmt_f64(wall_s, 4u32)}s tok/s=${fmt_f64(rate, 3u32)}")
+        let diag = compute_wave_diagnostics(samples.view_of(), 8u32, wall_s, opts.max_tokens)
+        out_line("group=${grp + 1u64} tokens=$wave_toks wall=${fmt_f64(wall_s, 4u32)}s tok/s=${fmt_f64(rate, 3u32)} steady_tps=${fmt_f64(diag.steady_tps, 1u32)} tail_s=${fmt_f64(diag.tail_s, 3u32)}s straggler=#${diag.straggler_idx}(${fmt_f64(diag.straggler_finish_s, 2u32)}s)")
     }
     let pooled = if elapsed_s > 0.0 { total_tokens.to_f64() / elapsed_s } else { 0.0 }
     let median = median_of_sorted(sort_f64_copy(rates.view_of()).view_of())
@@ -690,19 +1131,31 @@ pub fn run_bench_ring_http(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, std
     if opts.eight { return run_bench_ring_eight(opts)? }
     for conc in opts.conc_list { if conc == 0u32 || conc > 32u32 { fail CliError.InvalidValue { flag: "--conc", detail: "HTTP concurrency must be in 1..=32, got $conc" } } }
     let (host, port, base_path) = parse_http_url(opts.coordinator_url)?
+    let prompt_pool: Vec<str> = if opts.prompts_file_set && !opts.standard_prompts { http_load_prompt_lines(opts.prompts_file)? } else { [] }
+    let mode_lbl = if opts.replenish > 0u32 { "replenish=${opts.replenish}" } else { "closed-wave" }
     out_line("==============================================================================\nqwen4-blood bench-ring (HTTP coordinator client) -> http://$host:$port$base_path")
-    out_line("  concurrencies : ${format_u32_slash(opts.conc_list.view_of())} | max_tokens=${opts.max_tokens} | ignore_eos=${opts.ignore_eos}")
+    out_line("  concurrencies : ${format_u32_slash(opts.conc_list.view_of())} | max_tokens=${opts.max_tokens} | ignore_eos=${opts.ignore_eos} | mode=$mode_lbl")
     let (h_status, h_body) = http_get_body(host, port, "$base_path/health")?
     if h_status != 200u16 { fail CliError.RuntimeFailed { detail: "GET /health returned status $h_status: $h_body" } }
     let wire_mode = try { std.json.Cursor.new(h_body).field("wire_mode")?.as_str()?.clone() } catch { std.json.Bad { .. } => "unknown" }
     out_line("  coordinator   : HTTP 200 OK | wire_mode=$wire_mode\n==============================================================================")
-    out_line("  conc | ok/N | TTFT med (ms) | TTFT p95 (ms) | agg tok/s | per-req tok/s | net ms | gpu ms")
-    out_line("  -----+------+---------------+---------------+-----------+---------------+--------+-------")
+    out_line("  conc | ok/N   | TTFT med (ms) | TTFT p95 (ms) | agg tok/s | steady_tps | tail_s | per-req tok/s | net ms | gpu ms")
+    out_line("  -----+--------+---------------+---------------+-----------+------------+--------+---------------+--------+-------")
 
     let any_fail = false
     for conc in opts.conc_list {
-        let prompts = Vec.with_capacity<str>(conc.to_u64()); for idx in 0u32..conc { prompts.push(default_bench_prompt(idx)) }
-        let t_wave0 = std.perf.now_ns(); let samples = http_bench_wave_prompts(host, port, base_path, prompts.view_of(), opts.max_tokens, opts.ignore_eos)?
+        let total_req: u32 = if opts.replenish > 0u32 { opts.replenish } else { conc }
+        let prompts = Vec.with_capacity<str>(total_req.to_u64())
+        for idx in 0u32..total_req {
+            if !prompt_pool.is_empty() { prompts.push(prompt_pool[idx.to_u64() % prompt_pool.len()].clone()) }
+            else { prompts.push(default_bench_prompt(idx)) }
+        }
+        let t_wave0 = std.perf.now_ns()
+        let samples = if opts.replenish > 0u32 {
+            http_bench_replenish_prompts(host, port, base_path, prompts.view_of(), conc, opts.max_tokens, opts.ignore_eos)?
+        } else {
+            http_bench_wave_prompts(host, port, base_path, prompts.view_of(), opts.max_tokens, opts.ignore_eos)?
+        }
         let wave_ns = std.perf.now_ns() - t_wave0; let wave_s = wave_ns.to_f64() / 1_000_000_000.0
         let (ok_cnt, full_cnt, sum_toks, sum_net, sum_gpu) = (0u32, 0u32, 0u64, 0.0f64, 0.0f64); let ttfts = Vec.with_capacity<f64>(samples.len())
         for s_i in 0u64..samples.len() {
@@ -712,10 +1165,13 @@ pub fn run_bench_ring_http(opts: BenchRingOpts) -> u8 needs { std.sys.Stdio, std
             if sp.ok { ok_cnt += 1u32; sum_toks += sp.completion_tokens; ttfts.push(sp.ttft_ms); sum_net += sp.net_ms; sum_gpu += sp.gpu_ms } else { any_fail = true }
         }
         let ttft_stats = summarize_ms(ttfts.view_of(), [], 1u64); let agg_tps = if wave_s > 0.0 { sum_toks.to_f64() / wave_s } else { 0.0 }
-        let ok_f = ok_cnt.to_f64(); let per_req_tps = if ok_cnt > 0u32 { agg_tps / ok_f } else { 0.0 }
+        let ok_f = ok_cnt.to_f64(); let per_req_tps = if ok_cnt > 0u32 { agg_tps / (if conc < ok_cnt { conc.to_f64() } else { ok_f }) } else { 0.0 }
         let (avg_net, avg_gpu) = if ok_cnt > 0u32 { (sum_net / ok_f, sum_gpu / ok_f) } else { (0.0f64, 0.0f64) }
-        out_line("  wave full=$full_cnt/$conc tokens=$sum_toks wall_ns=$wave_ns tok/s=$agg_tps")
-        out_line("  ${pad_left("$conc", 4u64)} | ${pad_left("$ok_cnt/$conc", 4u64)} | ${pad_left(fmt_f64(ttft_stats.wall_median_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(ttft_stats.wall_p95_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(agg_tps, 1u32), 9u64)} | ${pad_left(fmt_f64(per_req_tps, 1u32), 13u64)} | ${pad_left(fmt_f64(avg_net, 2u32), 6u64)} | ${pad_left(fmt_f64(avg_gpu, 2u32), 6u64)}")
+        let diag = compute_wave_diagnostics(samples.view_of(), conc, wave_s, opts.max_tokens)
+        out_line("  wave full=$full_cnt/$total_req tokens=$sum_toks wall_ns=$wave_ns tok/s=$agg_tps steady_tps=${fmt_f64(diag.steady_tps, 1u32)} tail_s=${fmt_f64(diag.tail_s, 3u32)}")
+        out_line("  ${pad_left("$conc", 4u64)} | ${pad_left("$ok_cnt/$total_req", 6u64)} | ${pad_left(fmt_f64(ttft_stats.wall_median_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(ttft_stats.wall_p95_ms, 2u32), 13u64)} | ${pad_left(fmt_f64(agg_tps, 1u32), 9u64)} | ${pad_left(fmt_f64(diag.steady_tps, 1u32), 10u64)} | ${pad_left(fmt_f64(diag.tail_s, 3u32), 6u64)} | ${pad_left(fmt_f64(per_req_tps, 1u32), 13u64)} | ${pad_left(fmt_f64(avg_net, 2u32), 6u64)} | ${pad_left(fmt_f64(avg_gpu, 2u32), 6u64)}")
+        out_line(format_wave_diag_line(diag))
+        if ok_cnt > 0u32 { out_line(format_straggler_line(diag)) }
     }
     if any_fail { 1u8 } else { 0u8 }
 }
