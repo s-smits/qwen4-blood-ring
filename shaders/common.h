@@ -147,6 +147,13 @@ static inline half4 q4_q8_unpack4_h4(uint word) {
     return half4(lo.x, hi.x, lo.y, hi.y);
 }
 
+// Exact 0-ULP centered Q8 SWAR unpack: q_c = q - 128 in [-128, +127] (0 extra ALU vs unsigned unpack).
+static inline half4 q4_q8_unpack4_centered_h4(uint word) {
+    const half2 lo = as_type<half2>((word & 0x00FF00FFu) | 0x64006400u) - 1152.0h;
+    const half2 hi = as_type<half2>(((word >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1152.0h;
+    return half4(lo.x, hi.x, lo.y, hi.y);
+}
+
 static inline float4 q4_q8_unpack_swar(uint word) {
     return float4(q4_q8_unpack4_h4(word));
 }
