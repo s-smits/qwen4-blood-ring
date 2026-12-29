@@ -414,26 +414,18 @@ pub fn DFlash2Weights.free(move w: DFlash2Weights, mut ctx: qwen4_metal.MetalCon
 priv const DFLASH2_RING_BUF_BYTES: u64 = 2u64 * 2048u64 * 128u64 * 2u64 // 1 MiB
 priv const DFLASH2_HEAD_STRIDE_BYTES: u64 = 2048u64 * 128u64 * 2u64
 
+@derive(Copy)
+pub struct Df2VocabState {
+    pub vocab_max: u32 = 0u32, pub vocab_second: u32 = 0u32, pub vocab_prev_max: u32 = 0u32, pub vocab_prev_second: u32 = 0u32, pub vocab_obs_cnt: u32 = 0u32,
+    pub dyn_toks: [i32; 64] = [-1i32; 64], pub dyn_len: u32 = 0u32, pub mid_toks: [i32; 16] = [-1i32; 16], pub mid_len: u32 = 0u32,
+    pub high_distinct_cur: u32 = 0u32, pub high_distinct_prev: u32 = 0u32,
+    pub cjk_hits_cur: u32 = 0u32, pub cjk_hits_prev: u32 = 0u32, pub cjk_active_epochs: u32 = 0u32,
+    pub vocab_last_tok: i32 = -1i32, pub vocab_anchor_observed: bool = false,
+}
+
 pub struct DFlash2KvCache {
-    pub k_rings: Vec<qwen4_metal.GpuBuffer>,
-    pub v_rings: Vec<qwen4_metal.GpuBuffer>,
-    pub offset: u32,
-    pub valid_start: u32 = 0u32,
-    pub vocab_max: u32 = 0u32,
-    pub vocab_second: u32 = 0u32,
-    pub vocab_prev_max: u32 = 0u32,
-    pub vocab_prev_second: u32 = 0u32,
-    pub vocab_obs_cnt: u32 = 0u32,
-    pub dyn_toks: [i32; 64] = [-1i32; 64],
-    pub dyn_len: u32 = 0u32,
-    pub dyn_write: u32 = 0u32,
-    pub high_distinct_cur: u32 = 0u32,
-    pub high_distinct_prev: u32 = 0u32,
-    pub cjk_hits_cur: u32 = 0u32,
-    pub cjk_hits_prev: u32 = 0u32,
-    pub cjk_active_epochs: u32 = 0u32,
-    pub vocab_last_tok: i32 = -1i32,
-    pub vocab_anchor_observed: bool = false,
+    pub k_rings: Vec<qwen4_metal.GpuBuffer>, pub v_rings: Vec<qwen4_metal.GpuBuffer>,
+    pub offset: u32, pub valid_start: u32 = 0u32, pub voc: Df2VocabState = Df2VocabState {},
 }
 
 pub struct DFlash2KvSnapshot {
@@ -464,47 +456,53 @@ priv fn df2_effective_seen(cur_max: u32, cur_sec: u32, prev_max: u32, prev_sec: 
     if cross > s2 { cross } else { s2 }
 }
 
+priv fn df2_lru_touch(mut buf: [i32], mut len: u32, tok: i32) -> bool {
+    let (cap, cur, pos) = (buf.len(), len.to_u64(), len.to_u64())
+    for i in 0u64..cur { if buf[i] == tok { pos = i; break } }
+    let is_new = pos == cur
+    let end = if is_new { if cur < cap { len = (cur + 1u64).to_u32(); cur } else { cap - 1u64 } } else { pos }
+    let j = end
+    while j > 0u64 { buf[j] = buf[j - 1u64]; j -= 1u64 }
+    buf[0u64] = tok
+    is_new
+}
+
 pub fn DFlash2KvCache.observe_token(
     mut kv: DFlash2KvCache, tok: i32, tail_start: u32, base_prefix: u32 = DFLASH2_DEFAULT_VOCAB_PREFIX,
 ) {
-    if kv.vocab_obs_cnt >= 64u32 {
-        kv.high_distinct_prev = kv.high_distinct_cur; kv.high_distinct_cur = 0u32
-        kv.cjk_hits_prev = kv.cjk_hits_cur; kv.cjk_hits_cur = 0u32
-        if kv.cjk_active_epochs > 0u32 { kv.cjk_active_epochs -= 1u32 }
+    if kv.voc.vocab_obs_cnt >= 64u32 {
+        kv.voc.high_distinct_prev = kv.voc.high_distinct_cur; kv.voc.high_distinct_cur = 0u32
+        kv.voc.cjk_hits_prev = kv.voc.cjk_hits_cur; kv.voc.cjk_hits_cur = 0u32
+        if kv.voc.cjk_active_epochs > 0u32 { kv.voc.cjk_active_epochs -= 1u32 }
     }
-    df2_observe_2epoch(mut kv.vocab_max, mut kv.vocab_second, mut kv.vocab_prev_max, mut kv.vocab_prev_second, mut kv.vocab_obs_cnt, tok, tail_start)
-    kv.vocab_last_tok = tok
+    df2_observe_2epoch(mut kv.voc.vocab_max, mut kv.voc.vocab_second, mut kv.voc.vocab_prev_max, mut kv.voc.vocab_prev_second, mut kv.voc.vocab_obs_cnt, tok, tail_start)
+    kv.voc.vocab_last_tok = tok
     if tok >= 0i32 && tok.to_u32() < tail_start {
         let u = tok.to_u32()
         let in_cjk = u >= DFLASH2_CJK_BAND_START && u < DFLASH2_CJK_DETECT_END
         if in_cjk {
-            kv.cjk_hits_cur += 1u32
-            if kv.cjk_hits_cur + kv.cjk_hits_prev >= DFLASH2_CJK_ACTIVATE_HITS
-                || (kv.cjk_active_epochs > 0u32 && kv.cjk_hits_cur >= 2u32)
-            {
-                kv.cjk_active_epochs = DFLASH2_CJK_STICKY_EPOCHS
-            }
+            kv.voc.cjk_hits_cur += 1u32
+            if kv.voc.cjk_hits_cur + kv.voc.cjk_hits_prev >= DFLASH2_CJK_ACTIVATE_HITS
+                || (kv.voc.cjk_active_epochs > 0u32 && kv.voc.cjk_hits_cur >= 2u32)
+            { kv.voc.cjk_active_epochs = DFLASH2_CJK_STICKY_EPOCHS }
         }
         if u >= base_prefix {
-            let covered_by_cjk = kv.cjk_active_epochs > 0u32 && in_cjk
-            let push_dyn = !covered_by_cjk || u >= DFLASH2_CJK_D2_BAND_END
-            if push_dyn {
-                for i in 0u64..kv.dyn_len.to_u64() { if kv.dyn_toks[i] == tok { return } }
-                if !covered_by_cjk { kv.high_distinct_cur += 1u32 }
-                kv.dyn_toks[kv.dyn_write.to_u64()] = tok
-                kv.dyn_write = (kv.dyn_write + 1u32) & 63u32
-                if kv.dyn_len < 64u32 { kv.dyn_len += 1u32 }
+            let covered_by_cjk = kv.voc.cjk_active_epochs > 0u32 && in_cjk
+            if !covered_by_cjk || u >= DFLASH2_CJK_D2_BAND_END {
+                if df2_lru_touch(mut kv.voc.dyn_toks, mut kv.voc.dyn_len, tok) && !covered_by_cjk { kv.voc.high_distinct_cur += 1u32 }
             }
+        } else if u >= 16_384u32 {
+            let _ = df2_lru_touch(mut kv.voc.mid_toks, mut kv.voc.mid_len, tok)
         }
     }
 }
 
 pub fn DFlash2KvCache.effective_vocab_seen(kv: DFlash2KvCache) -> u32 {
-    df2_effective_seen(kv.vocab_max, kv.vocab_second, kv.vocab_prev_max, kv.vocab_prev_second)
+    df2_effective_seen(kv.voc.vocab_max, kv.voc.vocab_second, kv.voc.vocab_prev_max, kv.voc.vocab_prev_second)
 }
 
-pub fn DFlash2KvCache.effective_high_distinct(kv: DFlash2KvCache) -> u32 { kv.high_distinct_cur + kv.high_distinct_prev }
-pub fn DFlash2KvCache.is_cjk_active(kv: DFlash2KvCache) -> bool { kv.cjk_active_epochs > 0u32 }
+pub fn DFlash2KvCache.effective_high_distinct(kv: DFlash2KvCache) -> u32 { kv.voc.high_distinct_cur + kv.voc.high_distinct_prev }
+pub fn DFlash2KvCache.is_cjk_active(kv: DFlash2KvCache) -> bool { kv.voc.cjk_active_epochs > 0u32 }
 
 pub fn DFlash2KvCache.ensure_allocated(mut kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext)
     needs { qwen4_metal.MetalSys } fails { ModelError }
@@ -535,52 +533,15 @@ pub fn DFlash2KvCache.free(move kv: DFlash2KvCache) needs { qwen4_metal.MetalSys
     for b in move kv.v_rings { b.free() }
 }
 
-priv fn df2_reset_vocab_stats(mut kv: DFlash2KvCache) {
-    kv.vocab_max = 0u32; kv.vocab_second = 0u32; kv.vocab_prev_max = 0u32; kv.vocab_prev_second = 0u32
-    kv.vocab_obs_cnt = 0u32; kv.dyn_len = 0u32; kv.dyn_write = 0u32; kv.high_distinct_cur = 0u32; kv.high_distinct_prev = 0u32
-    kv.cjk_hits_cur = 0u32; kv.cjk_hits_prev = 0u32; kv.cjk_active_epochs = 0u32
-    kv.vocab_last_tok = -1i32; kv.vocab_anchor_observed = false
-}
-
 priv fn df2_ring_head_bytes(offset: u32) -> (u64, u64) {
     let valid_slots = min_u64(offset.to_u64(), DFLASH2_RING_CAP.to_u64())
     (valid_slots, valid_slots * DFLASH2_HEAD_DIM.to_u64() * 2u64)
 }
 
-priv struct Df2VocabSnap {
-    vocab_max: u32, vocab_second: u32, vocab_prev_max: u32, vocab_prev_second: u32,
-    vocab_obs_cnt: u32, dyn_toks: [i32; 64], dyn_len: u32, dyn_write: u32,
-    high_distinct_cur: u32, high_distinct_prev: u32,
-    cjk_hits_cur: u32, cjk_hits_prev: u32, cjk_active_epochs: u32,
-    vocab_last_tok: i32, vocab_anchor_observed: bool,
-}
-
-priv fn df2_snap_vocab(kv: DFlash2KvCache) -> Df2VocabSnap {
-    Df2VocabSnap {
-        vocab_max: kv.vocab_max, vocab_second: kv.vocab_second,
-        vocab_prev_max: kv.vocab_prev_max, vocab_prev_second: kv.vocab_prev_second,
-        vocab_obs_cnt: kv.vocab_obs_cnt, dyn_toks: kv.dyn_toks, dyn_len: kv.dyn_len, dyn_write: kv.dyn_write,
-        high_distinct_cur: kv.high_distinct_cur, high_distinct_prev: kv.high_distinct_prev,
-        cjk_hits_cur: kv.cjk_hits_cur, cjk_hits_prev: kv.cjk_hits_prev, cjk_active_epochs: kv.cjk_active_epochs,
-        vocab_last_tok: kv.vocab_last_tok, vocab_anchor_observed: kv.vocab_anchor_observed,
-    }
-}
-
-priv fn df2_restore_vocab(mut kv: DFlash2KvCache, s: Df2VocabSnap) {
-    kv.vocab_max = s.vocab_max; kv.vocab_second = s.vocab_second
-    kv.vocab_prev_max = s.vocab_prev_max; kv.vocab_prev_second = s.vocab_prev_second
-    kv.vocab_obs_cnt = s.vocab_obs_cnt; kv.dyn_toks = s.dyn_toks; kv.dyn_len = s.dyn_len; kv.dyn_write = s.dyn_write
-    kv.high_distinct_cur = s.high_distinct_cur; kv.high_distinct_prev = s.high_distinct_prev
-    kv.cjk_hits_cur = s.cjk_hits_cur; kv.cjk_hits_prev = s.cjk_hits_prev; kv.cjk_active_epochs = s.cjk_active_epochs
-    kv.vocab_last_tok = s.vocab_last_tok; kv.vocab_anchor_observed = s.vocab_anchor_observed
-}
-
-priv fn df2_copy_vocab_stats(src: DFlash2KvCache, mut dst: DFlash2KvCache) { df2_restore_vocab(mut dst, df2_snap_vocab(src)) }
-
 priv fn df2_blit_copy_rings(
     ctx: qwen4_metal.MetalContext, src: DFlash2KvCache, mut dst: DFlash2KvCache, valid_offset: u32,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    if valid_offset == 0u32 { dst.offset = 0u32; dst.valid_start = 0u32; df2_reset_vocab_stats(mut dst); return }
+    if valid_offset == 0u32 { dst.offset = 0u32; dst.valid_start = 0u32; dst.voc = Df2VocabState {}; return }
     if src.k_rings.len() != DFLASH2_NUM_LAYERS || src.v_rings.len() != DFLASH2_NUM_LAYERS { fail ModelError.InvalidInput { msg: "source DFlash2KvCache unallocated for blit_copy" } }
     dst.ensure_allocated(ctx)?
     let (valid_slots, head_bytes) = df2_ring_head_bytes(valid_offset)
@@ -601,7 +562,7 @@ priv fn df2_blit_copy_rings(
     }
     if enc_res is .Err(err) { cmd.discard(); fail ModelError.Metal { err } }
     let _ = try { cmd.commit_and_wait()? } catch { err => fail ModelError.Metal { err } }
-    dst.offset = valid_offset; dst.valid_start = src.valid_start; df2_copy_vocab_stats(src, mut dst)
+    dst.offset = valid_offset; dst.valid_start = src.valid_start; dst.voc = src.voc
 }
 
 pub fn DFlash2KvCache.snapshot_cache(kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext) -> DFlash2KvCache
@@ -648,7 +609,7 @@ pub fn DFlash2KvCache.snapshot_ram(kv: DFlash2KvCache) -> DFlash2KvSnapshot
 pub fn DFlash2KvCache.restore_ram(mut kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext, snap: DFlash2KvSnapshot)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
 {
-    if snap.offset == 0u32 { kv.offset = 0u32; kv.valid_start = 0u32; df2_reset_vocab_stats(mut kv); return }
+    if snap.offset == 0u32 { kv.offset = 0u32; kv.valid_start = 0u32; kv.voc = Df2VocabState {}; return }
     let (_, hb) = df2_ring_head_bytes(snap.offset)
     if snap.k_bytes.len() != DFLASH2_NUM_LAYERS || snap.v_bytes.len() != DFLASH2_NUM_LAYERS { fail ModelError.InvalidInput { msg: "invalid DFlash2KvSnapshot layer count" } }
     for l in 0u64..DFLASH2_NUM_LAYERS { if snap.k_bytes[l].len() < 2u64 * hb || snap.v_bytes[l].len() < 2u64 * hb { fail ModelError.InvalidInput { msg: "truncated DFlash2KvSnapshot layer $l" } } }
@@ -659,7 +620,7 @@ pub fn DFlash2KvCache.restore_ram(mut kv: DFlash2KvCache, ctx: qwen4_metal.Metal
                 catch { err => fail ModelError.Metal { err } }
         }
     }
-    kv.offset = snap.offset; kv.valid_start = df2_min_req_valid(snap.offset); df2_reset_vocab_stats(mut kv)
+    kv.offset = snap.offset; kv.valid_start = df2_min_req_valid(snap.offset); kv.voc = Df2VocabState {}
 }
 
 // ============================================================================
@@ -693,7 +654,7 @@ priv fn df2_score_row_logits(
 ) -> (f32, i32, bool) needs { std.Unsafe } {
     let g_vec: [f32; 256] = [0.0f32; 256]
     let hp_off = row * 256u64
-    if prev >= 0i32 && prev.to_u32() < vocab_size && (prev.to_u64() + 1u64) * 512u64 <= pred_len {
+    if pair_w != 0.0f32 && prev >= 0i32 && prev.to_u32() < vocab_size && (prev.to_u64() + 1u64) * 512u64 <= pred_len {
         let p_row = pred_ptr + prev.to_u64() * 512u64
         let d = 0u64
         while d < 256u64 {
@@ -771,11 +732,11 @@ priv fn df2_cpu_selector_walk_ptrs(
 priv fn df2_score_row_tree(
     pred_ptr: u64, pred_len: u64, succ_ptr: u64, succ_len: u64, vocab_size: u32,
     prev: i32, cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
-    row: u64, pair_w: f32, mut out_probs: [f32],
+    row: u64, pair_w: f32, inv_tau: f32, mut out_probs: [f32],
 ) needs { std.Unsafe } {
     let (scores, valid_k) = ([std.f32.NEG_INFINITY; 16], [false; 16])
     let _ = df2_score_row_logits(pred_ptr, pred_len, succ_ptr, succ_len, vocab_size, prev, cand_ids, unary_vals, hp_bf16, row, 16u64, pair_w, mut scores, mut valid_k)
-    if !df2_softmax_scale(scores, 16u64, 1.0f32, mut out_probs) { for ki in 0u64..16u64 { out_probs[ki] = 0.0f32 } }
+    if !df2_softmax_scale(scores, 16u64, 1.0f32, mut out_probs, inv_tau) { for ki in 0u64..16u64 { out_probs[ki] = 0.0f32 } }
 }
 
 // ============================================================================
@@ -1745,7 +1706,7 @@ priv fn df2_read_batch_vocab(m: DFlash2Model, kvs: [DFlash2KvCache]) -> (u32, u3
         let s = kv.effective_vocab_seen(); if s > seen { seen = s }
         let hd = kv.effective_high_distinct(); if hd > high_d { high_d = hd }
         if kv.is_cjk_active() && bi < 32u64 { cjk_mask |= (1u32 << bi.to_u32()) }
-        if kv.vocab_obs_cnt >= 2u32 { any_warm = true }
+        if kv.voc.vocab_obs_cnt >= 2u32 { any_warm = true }
     }
     if !any_warm {
         let g = df2_effective_seen(m.seen_max_regular, m.seen_second_regular, m.prev_max_regular, m.prev_second_regular)
@@ -1756,32 +1717,38 @@ priv fn df2_read_batch_vocab(m: DFlash2Model, kvs: [DFlash2KvCache]) -> (u32, u3
 
 priv fn df2_observe_batch_vocab(m: DFlash2Model, mut kvs: [DFlash2KvCache], anchors: [i32]) -> (u32, u32, u32) {
     for bi in 0u64..anchors.len() {
-        if !(kvs[bi].vocab_anchor_observed && kvs[bi].vocab_last_tok == anchors[bi]) {
+        if !(kvs[bi].voc.vocab_anchor_observed && kvs[bi].voc.vocab_last_tok == anchors[bi]) {
             kvs[bi].observe_token(anchors[bi], m.vocab_tail_start, m.vocab_base_prefix)
         }
-        kvs[bi].vocab_anchor_observed = false
+        kvs[bi].voc.vocab_anchor_observed = false
     }
     df2_read_batch_vocab(m, kvs[0u64..anchors.len()])
 }
 
+priv fn df2_dyn_push_filt(tok: i32, sub_pfx: u32, sub_tail: u32, has_band: bool, band_start: u32, band_end: u32, cap: u64, mut out: Vec<i32>) -> bool {
+    if out.len() >= cap || tok < 0i32 || tok.to_u32() < sub_pfx || tok.to_u32() >= sub_tail { return false }
+    if has_band && tok.to_u32() >= band_start && tok.to_u32() < band_end { return false }
+    for e in out.view_of() { if e == tok { return false } }
+    out.push(tok); true
+}
+
 priv fn df2_collect_batch_dyn_ids(
-    kvs: [DFlash2KvCache], sub_pfx: u32, sub_tail: u32, band_start: u32 = 0u32, band_end: u32 = 0u32,
+    kvs: [DFlash2KvCache], sub_pfx: u32, sub_tail: u32, band_start: u32 = 0u32, band_end: u32 = 0u32, use_mid_lru: bool = false,
 ) -> Vec<i32> {
     if sub_pfx == 0u32 || sub_tail <= sub_pfx { return [] }
-    let has_band = band_end > band_start && band_start >= sub_pfx && band_end <= sub_tail
-    let out = Vec.with_capacity<i32>(DFLASH2_DYN_CAP)
-    let max_dl = 0u64
-    for kv in kvs { if kv.dyn_len.to_u64() > max_dl { max_dl = kv.dyn_len.to_u64() } }
-    // Round-robin newest-first across participating lanes so lane 0 cannot starve lane 1's dynamic ring.
-    for step in 0u64..max_dl {
-        for kv in kvs {
-            if step >= kv.dyn_len.to_u64() { continue }
-            let tok = kv.dyn_toks[(kv.dyn_write.to_u64() + 63u64 - step) & 63u64]
-            if tok < 0i32 || tok.to_u32() < sub_pfx || tok.to_u32() >= sub_tail { continue }
-            if has_band && tok.to_u32() >= band_start && tok.to_u32() < band_end { continue }
-            let dup = false
-            for e in out.view_of() { if e == tok { dup = true; break } }
-            if !dup { out.push(tok); if out.len() >= DFLASH2_DYN_CAP { return move out } }
+    let (has_band, out, max_dl, max_ml, want_mid) = (band_end > band_start && band_start >= sub_pfx && band_end <= sub_tail, Vec.with_capacity<i32>(DFLASH2_DYN_CAP), 0u64, 0u64, use_mid_lru && sub_pfx < DFLASH2_DEFAULT_VOCAB_PREFIX)
+    for kv in kvs {
+        if kv.voc.dyn_len.to_u64() > max_dl { max_dl = kv.voc.dyn_len.to_u64() }
+        if want_mid && kv.voc.mid_len.to_u64() > max_ml { max_ml = kv.voc.mid_len.to_u64() }
+    }
+    let dyn_soft = if max_ml > 0u64 { 48u64 } else { DFLASH2_DYN_CAP }
+    for (is_mid, steps, cap) in [(false, max_dl, dyn_soft), (true, max_ml, DFLASH2_DYN_CAP), (false, if dyn_soft < DFLASH2_DYN_CAP { max_dl } else { 0u64 }, DFLASH2_DYN_CAP)] {
+        for step in 0u64..steps {
+            if out.len() >= cap { break }
+            for kv in kvs {
+                if is_mid { if step < kv.voc.mid_len.to_u64() { let _ = df2_dyn_push_filt(kv.voc.mid_toks[step], sub_pfx, sub_tail, has_band, band_start, band_end, cap, mut out) } }
+                else if step < kv.voc.dyn_len.to_u64() { let _ = df2_dyn_push_filt(kv.voc.dyn_toks[step], sub_pfx, sub_tail, has_band, band_start, band_end, cap, mut out) }
+            }
         }
     }
     move out
@@ -1899,11 +1866,11 @@ priv fn df2_prep_commit_lanes(
 }
 
 priv fn df2_rollback_batch(
-    mut kvs: [DFlash2KvCache], saved_offs: [u32], saved_vs: [u32], saved_voc: [Df2VocabSnap], keep_lens: [u32], exec_failed: bool,
+    mut kvs: [DFlash2KvCache], saved_offs: [u32], saved_vs: [u32], saved_voc: [Df2VocabState], keep_lens: [u32], exec_failed: bool,
 ) {
     for bi in 0u64..kvs.len() {
         df2_rollback_kv_on_err(mut kvs[bi], saved_offs[bi], saved_vs[bi], exec_failed, keep_lens[bi] > 0u32)
-        if bi < saved_voc.len() { df2_restore_vocab(mut kvs[bi], saved_voc[bi]) }
+        if bi < saved_voc.len() { kvs[bi].voc = saved_voc[bi] }
     }
 }
 
@@ -1919,8 +1886,8 @@ priv fn df2_run_commit_propose_cb(
     let np = anchors.len()
     let (active_keeps, total_keep, saved_offs, saved_vs) = df2_prep_commit_lanes(ctx, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, np)?
     if np == 0u64 && active_keeps == 0u32 { return (.None, .None, 0.0f64) }
-    let saved_voc = Vec.with_capacity<Df2VocabSnap>(np)
-    for bi in 0u64..np { saved_voc.push(df2_snap_vocab(kvs[bi])) }
+    let saved_voc = Vec.with_capacity<Df2VocabState>(np)
+    for bi in 0u64..np { saved_voc.push(kvs[bi].voc) }
 
     scratch.reset(); let cmd = df2_begin_cb(ctx)?
     let do_overlap = taps_buf_opt.is_some() && active_keeps > 0u32 && total_keep <= 16u32 && kvs.len() <= 4u64
@@ -2175,67 +2142,43 @@ pub fn verify_tree_greedy(lane: SpecTreeLane, target_tokens: [i32]) -> (Vec<i32>
     (move emitted, move win_nodes)
 }
 
+@derive(Copy)
+pub struct Df2DraftTuning {
+    pub d2_beam2: bool = true, pub d2_prefix: u32 = DF2_MTP_D2_UNION_PREFIX,
+    pub k4_ratio: f32 = 2.0f32, pub k4_mode: u32 = 1u32, pub d3_rescue_ratio: f32 = 0.0f32,
+    pub alpha_d1: f32 = -1.0f32, pub alpha_d2: f32 = -1.0f32, pub alpha_d3: f32 = -1.0f32,
+    pub linear_blend: bool = false, pub mass_lambda_d2: f32 = 0.0f32, pub mass_lambda_d3: f32 = 0.0f32, pub mid_lru: bool = false,
+    pub tau: f32 = 1.0f32, pub beta0: f32 = 0.75f32, pub beta_deep: f32 = 0.75f32, pub gamma: f32 = 1.0f32, pub unified_mass: bool = false,
+}
+
 pub struct Df2MtpRescoreData {
-    pub d1_ids: Vec<i32> = [],
-    pub d1_vals: Vec<f32> = [],
-    pub d1_stride: u64 = 16u64,
-    pub d1_is_prob: bool = false,
-    pub d2_ids: Vec<i32> = [],
-    pub d2_vals: Vec<f32> = [],
-    pub d2_stride: u64 = 16u64,
-    pub d2_is_prob: bool = false,
-    pub d2b_ids: Vec<i32> = [],
-    pub d2b_vals: Vec<f32> = [],
-    pub d2b_stride: u64 = 24u64,
-    pub d3_ids: Vec<i32> = [],
-    pub d3_vals: Vec<f32> = [],
-    pub d3_stride: u64 = 16u64,
-    pub d3_is_prob: bool = false,
-    pub alpha_d1: f32 = 0.55f32,
-    pub alpha_d2: f32 = 0.55f32,
-    pub alpha_d2b: f32 = 0.55f32,
-    pub alpha_d3: f32 = 0.55f32,
-    pub use_linear_blend: bool = false,
-    pub cjk_lane_mask: u32 = 0u32,
-    pub d2_parent_toks: [i32; 4] = [-1i32; 4],
-    pub d4_ids: Vec<i32> = [],
-    pub d4_vals: Vec<f32> = [],
-    pub d4_stride: u64 = 24u64,
-    pub d4_parent_toks: [i32; 4] = [-1i32; 4],
+    pub d1_ids: Vec<i32> = [], pub d1_vals: Vec<f32> = [], pub d1_stride: u64 = 16u64, pub d1_is_prob: bool = false,
+    pub d2_ids: Vec<i32> = [], pub d2_vals: Vec<f32> = [], pub d2_stride: u64 = 16u64, pub d2_is_prob: bool = false,
+    pub d2b_ids: Vec<i32> = [], pub d2b_vals: Vec<f32> = [], pub d2b_stride: u64 = 24u64,
+    pub d3_ids: Vec<i32> = [], pub d3_vals: Vec<f32> = [], pub d3_stride: u64 = 16u64, pub d3_is_prob: bool = false,
+    pub alpha_d1: f32 = 0.55f32, pub alpha_d2: f32 = 0.55f32, pub alpha_d2b: f32 = 0.55f32, pub alpha_d3: f32 = 0.55f32,
+    pub use_linear_blend: bool = false, pub cjk_lane_mask: u32 = 0u32, pub d2_parent_toks: [i32; 4] = [-1i32; 4],
+    pub d4_ids: Vec<i32> = [], pub d4_vals: Vec<f32> = [], pub d4_stride: u64 = 24u64, pub d4_parent_toks: [i32; 4] = [-1i32; 4],
 }
 
 @derive(Copy)
 pub struct Df2TreeK4Hint {
-    pub valid: bool = false,
-    pub sixth_wprob: f32 = 0.0f32,
-    pub last_lane: u64 = 0u64,
-    pub last_nid: i8 = -1i8,
-    pub last_prob: f32 = 0.0f32,
-    pub best_d3_lane: u64 = 0u64,
-    pub best_d3_nid: i8 = -1i8,
-    pub best_d3_tok: i32 = -1i32,
-    pub best_d3_wprob: f32 = 0.0f32,
-    pub best_d3_prob: f32 = 0.0f32,
-    pub d2a_tok: i32 = -1i32,
-    pub max_lane: u32 = 7u32,
-    pub lane_d2_tok: [i32; 2] = [-1i32; 2],
-    pub lane_d2_wprob: [f32; 2] = [0.0f32; 2],
+    pub valid: bool = false, pub sixth_wprob: f32 = 0.0f32,
+    pub best_d3_lane: u64 = 0u64, pub best_d3_nid: i8 = -1i8, pub best_d3_tok: i32 = -1i32, pub best_d3_wprob: f32 = 0.0f32, pub d2a_tok: i32 = -1i32,
+    pub lane_d2_tok: [i32; 2] = [-1i32; 2], pub lane_d2_wprob: [f32; 2] = [0.0f32; 2],
 }
 
 pub struct Df2RawJointTree {
-    pub lane_toks: Vec<Vec<i32>>,
-    pub lane_pars: Vec<Vec<i8>>,
-    pub lane_exp: [f32; 4],
-    pub hint: Df2TreeK4Hint,
+    pub lane_toks: Vec<Vec<i32>>, pub lane_pars: Vec<Vec<i8>>, pub lane_exp: [f32; 4], pub hint: Df2TreeK4Hint,
 }
 
-priv fn df2_softmax_scale(vals: [f32], n: u64, scale: f32, mut out: [f32]) -> bool {
+priv fn df2_softmax_scale(vals: [f32], n: u64, scale: f32, mut out: [f32], inv_tau: f32 = 1.0f32) -> bool {
     let max_v = -1.0e30f32
     for i in 0u64..n { if vals[i] > -1.0e20f32 && !vals[i].is_nan() && vals[i] > max_v { max_v = vals[i] } }
     if max_v <= -1.0e20f32 { return false }
-    let (exps, sum) = ([0.0f64; 24], 0.0f64)
+    let (exps, sum, it) = ([0.0f64; 40], 0.0f64, inv_tau.to_f64())
     for i in 0u64..n {
-        if vals[i] > -1.0e20f32 && !vals[i].is_nan() { let e = std.f64.exp((vals[i] - max_v).to_f64()); exps[i] = e; sum += e }
+        if vals[i] > -1.0e20f32 && !vals[i].is_nan() { let e = std.f64.exp((vals[i] - max_v).to_f64() * it); exps[i] = e; sum += e }
     }
     if sum <= 0.0f64 { return false }
     for i in 0u64..n { out[i] = (exps[i] / sum).to_f32() * scale }
@@ -2273,11 +2216,12 @@ priv fn df2_has_id(ids: [i32], n: u64, tid: i32) -> bool {
 pub fn df2_blend_mtp_union_probs(
     df2_cids: [i32], df2_probs: [f32], mtp_ids: [i32], mtp_probs: [f32],
     alpha: f32, df2_recall: f32, use_linear: bool, mut out_ids: [i32], mut out_probs: [f32],
+    mass_lambda: f32 = 0.0f32,
 ) -> u64 {
     let a = df2_clamp_f32(alpha, 0.0f32, 1.0f32)
-    let (m_len, d_len, max_cap) = (min_u64(mtp_ids.len(), mtp_probs.len()), min_u64(16u64, min_u64(df2_cids.len(), df2_probs.len())), min_u64(min_u64(out_ids.len(), out_probs.len()), 24u64))
+    let (m_len, d_len, max_cap) = (min_u64(mtp_ids.len(), mtp_probs.len()), min_u64(16u64, min_u64(df2_cids.len(), df2_probs.len())), min_u64(min_u64(out_ids.len(), out_probs.len()), 40u64))
     if max_cap == 0u64 { return 0u64 }
-    let (n_u, m_mass, p_m_arr, p_d_arr, in_d_arr) = (0u64, 0.0f32, [0.0f32; 24], [0.0f32; 24], [false; 24])
+    let (n_u, m_mass, p_m_arr, p_d_arr, in_d_arr) = (0u64, 0.0f32, [0.0f32; 40], [0.0f32; 40], [false; 40])
     for j in 0u64..m_len {
         if n_u >= max_cap { break }
         let tid = mtp_ids[j]
@@ -2299,10 +2243,12 @@ pub fn df2_blend_mtp_union_probs(
         for u in 0u64..n_u { out_probs[u] = (1.0f32 - a) * (if in_d_arr[u] { d_rec * p_d_arr[u] } else { 0.0f32 }) + a * p_m_arr[u] }
         return n_u
     }
-    let eff_mass = df2_clamp_f32((1.0f32 - a) * d_rec + a * (if m_mass > 1.0f32 { 1.0f32 } else { m_mass }), 0.05f32, 1.0f32)
+    let (m_clamped, lam) = (if m_mass > 1.0f32 { 1.0f32 } else { m_mass }, df2_clamp_f32(mass_lambda, 0.0f32, 1.0f32))
+    let m_adj = m_clamped + lam * (1.0f32 - m_clamped)
+    let eff_mass = df2_clamp_f32((1.0f32 - a) * d_rec + a * m_adj, 0.05f32, 1.0f32)
     let fl_raw = (1.0f32 - d_rec) / 16.0f32
     let eff_fl = if fl_raw > 1.0e-4f32 { fl_raw } else { 1.0e-4f32 }
-    let lf: [f32; 24] = [-1.0e30f32; 24]
+    let lf: [f32; 40] = [-1.0e30f32; 40]
     for u in 0u64..n_u {
         let pd = if in_d_arr[u] { let v = d_rec * p_d_arr[u]; if v > 1.0e-6f32 { v } else { 1.0e-6f32 } } else { eff_fl }
         let pm = if p_m_arr[u] > 1.0e-6f32 { p_m_arr[u] } else { 1.0e-6f32 }
@@ -2316,13 +2262,13 @@ pub fn df2_blend_mtp_union_probs(
 priv fn df2_apply_mtp_blend(
     df2_cids: [i32], mut row_p: [f32], mtp_ids: [i32], mtp_vals: [f32], stride: u64, lane: u64,
     is_prob: bool, alpha: f32, df2_recall: f32, use_linear: bool, ds_prob: f32, ds_logit: f32,
-    mut u_ids: [i32], mut u_probs: [f32], mut eff_ds: f32,
+    mut u_ids: [i32], mut u_probs: [f32], mut eff_ds: f32, mass_lambda: f32 = 0.0f32,
 ) -> u64 {
     let moff = lane * stride
     if stride < 2u64 || mtp_ids.len() < moff + stride || mtp_vals.len() < moff + stride || mtp_ids[moff] < 0i32 { return 16u64 }
     if is_prob {
         eff_ds = ds_prob
-        df2_blend_mtp_union_probs(df2_cids, row_p, mtp_ids[moff..(moff + stride)], mtp_vals[moff..(moff + stride)], alpha, df2_recall, use_linear, mut u_ids, mut u_probs)
+        df2_blend_mtp_union_probs(df2_cids, row_p, mtp_ids[moff..(moff + stride)], mtp_vals[moff..(moff + stride)], alpha, df2_recall, use_linear, mut u_ids, mut u_probs, mass_lambda)
     } else if stride >= 16u64 {
         df2_blend_mtp_probs(df2_cids, mut row_p, mtp_ids[moff..(moff + 16u64)], mtp_vals[moff..(moff + 16u64)], alpha)
         for ki in 0u64..16u64 { u_probs[ki] = row_p[ki] }
@@ -2347,14 +2293,17 @@ priv fn df2_push_frontier(
 
 priv fn df2_expand_tree_node(
     m: DFlash2Model, cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
-    row: u64, prev_tok: i32, lane: u64, dep: u64, par_nid: i8, par_prob: f32, lw: f32, pair_w: f32,
-    base_ds: f32, mtp_opt: Option<Df2MtpRescoreData>, mtp_d1a: i32, mtp_d1b: i32, mtp_d2a: i32, par_is_d1a: bool,
+    row: u64, prev_tok: i32, lane: u64, dep: u64, par_nid: i8, par_prob: f32, lw: f32, tuning: Df2DraftTuning,
+    mtp_opt: Option<Df2MtpRescoreData>, mtp_d1a: i32, mtp_d1b: i32, mtp_d2a: i32, par_is_d1a: bool,
     mut f_wprob: Vec<f32>, mut f_prob: Vec<f32>, mut f_lane: Vec<u64>, mut f_depth: Vec<u64>,
     mut f_tid: Vec<i32>, mut f_par: Vec<i8>, mut f_used: Vec<bool>,
 ) needs { std.Unsafe } {
-    let (row_p, u_ids, u_probs) = ([0.0f32; 16], [-1i32; 24], [0.0f32; 24])
-    df2_score_row_tree(m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len, m.weights.config.vocab_size, prev_tok, cand_ids, unary_vals, hp_bf16, row, pair_w, mut row_p)
-    let (n_cand, eff_ds) = (16u64, base_ds)
+    let (row_p, u_ids, u_probs) = ([0.0f32; 16], [-1i32; 40], [0.0f32; 40])
+    let (pair_w, inv_tau) = (if dep == 0u64 { tuning.beta0 } else { tuning.beta_deep }, 1.0f32 / df2_clamp_f32(tuning.tau, 0.1f32, 10.0f32))
+    df2_score_row_tree(m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len, m.weights.config.vocab_size, prev_tok, cand_ids, unary_vals, hp_bf16, row, pair_w, inv_tau, mut row_p)
+    let df2_recall: [f32; 7] = [0.942f32, 0.790f32, 0.682f32, 0.62f32, 0.58f32, 0.55f32, 0.52f32]
+    let dscale_leg: [f32; 7] = [0.99f32, 0.85f32, 0.80f32, 0.78f32, 0.77f32, 0.77f32, 0.78f32]
+    let (n_cand, eff_ds) = (16u64, (if tuning.unified_mass { df2_recall[dep] } else { dscale_leg[dep] }) * tuning.gamma)
     for ki in 0u64..16u64 { u_ids[ki] = cand_ids[row * 16u64 + ki]; u_probs[ki] = row_p[ki] }
     if mtp_opt is .Some(mr) {
         let row_cids = cand_ids[(row * 16u64)..((row + 1u64) * 16u64)]
@@ -2363,15 +2312,12 @@ priv fn df2_expand_tree_node(
         let a_d2 = if is_cjk && mr.d2_is_prob && mr.alpha_d2 > 0.0f32 && mr.alpha_d2 < DFLASH2_CJK_MIN_ALPHA_D2 { DFLASH2_CJK_MIN_ALPHA_D2 } else { mr.alpha_d2 }
         let a_d2b = if is_cjk && mr.d2_is_prob && mr.alpha_d2b > 0.0f32 && mr.alpha_d2b < DFLASH2_CJK_MIN_ALPHA_D2 { DFLASH2_CJK_MIN_ALPHA_D2 } else { mr.alpha_d2b }
         let a_d3 = if is_cjk && mr.d3_is_prob && mr.alpha_d3 > 0.0f32 && mr.alpha_d3 < DFLASH2_CJK_MIN_ALPHA_D2 { DFLASH2_CJK_MIN_ALPHA_D2 } else { mr.alpha_d3 }
-        if dep == 0u64 { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d1_ids.view_of(), mr.d1_vals.view_of(), mr.d1_stride, lane, mr.d1_is_prob, a_d1, 0.942f32, mr.use_linear_blend, 0.96f32, 0.0f32, mut u_ids, mut u_probs, mut eff_ds) }
-        else if dep == 1u64 && prev_tok == mtp_d1a { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d2_ids.view_of(), mr.d2_vals.view_of(), mr.d2_stride, lane, mr.d2_is_prob, a_d2, 0.790f32, mr.use_linear_blend, 0.94f32, 0.95f32, mut u_ids, mut u_probs, mut eff_ds) }
-        else if dep == 1u64 && prev_tok == mtp_d1b && mr.d2b_stride >= 2u64 && mr.d2_is_prob {
-            let moff = lane * mr.d2b_stride
-            if mr.d2b_ids.len() >= moff + mr.d2b_stride && mr.d2b_vals.len() >= moff + mr.d2b_stride && mr.d2b_ids[moff] >= 0i32 {
-                n_cand = df2_blend_mtp_union_probs(row_cids, row_p, mr.d2b_ids.view_of()[moff..(moff + mr.d2b_stride)], mr.d2b_vals.view_of()[moff..(moff + mr.d2b_stride)], a_d2b, 0.790f32, mr.use_linear_blend, mut u_ids, mut u_probs)
-                eff_ds = 0.94f32
-            }
-        } else if dep == 2u64 && prev_tok == mtp_d2a && par_is_d1a { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d3_ids.view_of(), mr.d3_vals.view_of(), mr.d3_stride, lane, mr.d3_is_prob, a_d3, 0.682f32, mr.use_linear_blend, 0.92f32, 0.90f32, mut u_ids, mut u_probs, mut eff_ds) }
+        let ds_p = (if tuning.unified_mass { 1.0f32 } else if dep == 0u64 { 0.96f32 } else if dep == 1u64 { 0.94f32 } else { 0.92f32 }) * tuning.gamma
+        let ds_l = if tuning.unified_mass { df2_recall[dep] * tuning.gamma } else if dep == 0u64 { 0.0f32 } else if dep == 1u64 { 0.95f32 * tuning.gamma } else { 0.90f32 * tuning.gamma }
+        if dep == 0u64 { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d1_ids.view_of(), mr.d1_vals.view_of(), mr.d1_stride, lane, mr.d1_is_prob, a_d1, df2_recall[0u64], mr.use_linear_blend, ds_p, ds_l, mut u_ids, mut u_probs, mut eff_ds, 0.0f32) }
+        else if dep == 1u64 && prev_tok == mtp_d1a { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d2_ids.view_of(), mr.d2_vals.view_of(), mr.d2_stride, lane, mr.d2_is_prob, a_d2, df2_recall[1u64], mr.use_linear_blend, ds_p, ds_l, mut u_ids, mut u_probs, mut eff_ds, tuning.mass_lambda_d2) }
+        else if dep == 1u64 && prev_tok == mtp_d1b && mr.d2_is_prob { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d2b_ids.view_of(), mr.d2b_vals.view_of(), mr.d2b_stride, lane, true, a_d2b, df2_recall[1u64], mr.use_linear_blend, ds_p, ds_l, mut u_ids, mut u_probs, mut eff_ds, tuning.mass_lambda_d2) }
+        else if dep == 2u64 && prev_tok == mtp_d2a && par_is_d1a { n_cand = df2_apply_mtp_blend(row_cids, mut row_p, mr.d3_ids.view_of(), mr.d3_vals.view_of(), mr.d3_stride, lane, mr.d3_is_prob, a_d3, df2_recall[2u64], mr.use_linear_blend, ds_p, ds_l, mut u_ids, mut u_probs, mut eff_ds, tuning.mass_lambda_d3) }
     }
     df2_push_frontier(u_ids, u_probs, n_cand, par_prob, eff_ds, lw, lane, dep + 1u64, par_nid, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
 }
@@ -2383,60 +2329,44 @@ pub fn df2_pack_raw_joint_trees(raw: Df2RawJointTree) -> Vec<SpecTreeLane> fails
     out
 }
 
-pub fn df2_apply_selective_k4_and_pack(
-    mut raw: Df2RawJointTree, d4_tok: i32, d4_prob: f32, d4_scale: f32 = 0.90f32,
-) -> (Vec<SpecTreeLane>, bool) fails { ModelError } {
-    let (applied, h) = (false, raw.hint)
-    if h.valid && d4_tok >= 0i32 && !d4_prob.is_nan() && d4_prob > 0.0f32 && d4_prob <= 1.0f32
-        && h.best_d3_lane < raw.lane_toks.len() && h.last_lane < raw.lane_toks.len()
-        && h.best_d3_nid >= 0i8 && !(h.last_lane == h.best_d3_lane && h.last_nid == h.best_d3_nid)
-    {
-        let (c4_wprob, c4_prob) = (h.best_d3_wprob * d4_prob * d4_scale, h.best_d3_prob * d4_prob * d4_scale)
-        let k_len_after = raw.lane_toks[h.best_d3_lane].len() + 1u64 - (if h.last_lane == h.best_d3_lane { 1u64 } else { 0u64 })
-        if c4_wprob > h.sixth_wprob && k_len_after <= h.max_lane.to_u64() && raw.lane_toks[h.last_lane].len() > 1u64 {
-            let _ = try raw.lane_toks[h.last_lane].pop(); let _ = try raw.lane_pars[h.last_lane].pop()
-            raw.lane_exp[h.last_lane] -= h.last_prob
-            raw.lane_toks[h.best_d3_lane].push(d4_tok); raw.lane_pars[h.best_d3_lane].push(h.best_d3_nid)
-            raw.lane_exp[h.best_d3_lane] += c4_prob; applied = true
-        }
-    }
-    (df2_pack_raw_joint_trees(raw)?, applied)
-}
-
 pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     m: DFlash2Model, anchors: [i32], cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
     batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
+    lane_weights: [f32] = [], tuning: Df2DraftTuning = Df2DraftTuning {}, min_auto_budget: u32 = 0u32,
     mtp_rescore_opt: Option<Df2MtpRescoreData> = .None,
-    stage_ms_opt: Option<[f32; 9]> = .None,
+    stage_ms_opt: Option<[f32; 17]> = .None, lane_max_nodes: [u32] = [],
 ) -> Vec<SpecTreeLane> needs { std.Unsafe } fails { ModelError } {
-    df2_pack_raw_joint_trees(m.build_joint_sequoia_raw_trees_cpu(anchors, cand_ids, unary_vals, hp_bf16, batch, edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, mtp_rescore_opt, stage_ms_opt)?)?
+    df2_pack_raw_joint_trees(m.build_joint_sequoia_raw_trees_cpu(anchors, cand_ids, unary_vals, hp_bf16, batch, edges, total_budget, max_per_lane, lane_weights, tuning, min_auto_budget, mtp_rescore_opt, stage_ms_opt, lane_max_nodes)?)?
 }
 
 pub fn DFlash2Model.build_joint_sequoia_raw_trees_cpu(
     m: DFlash2Model, anchors: [i32], cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
     batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
+    lane_weights: [f32] = [], tuning: Df2DraftTuning = Df2DraftTuning {}, min_auto_budget: u32 = 0u32,
     mtp_rescore_opt: Option<Df2MtpRescoreData> = .None,
-    stage_ms_opt: Option<[f32; 9]> = .None,
+    stage_ms_opt: Option<[f32; 17]> = .None, lane_max_nodes: [u32] = [],
 ) -> Df2RawJointTree needs { std.Unsafe } fails { ModelError } {
     let (b_u64, e_u64) = (batch.to_u64(), edges.to_u64())
     if b_u64 == 0u64 || b_u64 > 4u64 || e_u64 == 0u64 || e_u64 > 7u64 {
         fail ModelError.InvalidInput { msg: "build_joint_sequoia_trees_cpu invalid batch=$batch edges=$edges" }
     }
     let max_lane = if max_per_lane > 8u32 { 8u32 } else if max_per_lane < 1u32 { 1u32 } else { max_per_lane }
-    let tot_m = if total_budget < batch { batch } else if total_budget > batch * max_lane { batch * max_lane } else { total_budget }
+    let (lane_caps, cap_sum) = ([max_lane.to_u64(); 4], 0u64)
+    for bi in 0u64..b_u64 {
+        if bi < lane_max_nodes.len() { lane_caps[bi] = min_u64(max_lane.to_u64(), if lane_max_nodes[bi] < 1u32 { 1u64 } else { lane_max_nodes[bi].to_u64() }) }
+        cap_sum += lane_caps[bi]
+    }
+    let tot_m = if total_budget < batch { batch } else if total_budget.to_u64() > cap_sum { cap_sum.to_u32() } else { total_budget }
     let drafts_to_add = (tot_m - batch).to_u64()
-    let dscale: [f32; 7] = [0.99f32, 0.85f32, 0.80f32, 0.78f32, 0.77f32, 0.77f32, 0.78f32]
-    let stage_ms = stage_ms_opt ?? [11.5f32, 11.5f32, 14.5f32, 17.5f32, 19.5f32, 20.5f32, 21.2f32, 22.2f32, 23.2f32]
+    let stage_ms = stage_ms_opt ?? [11.5f32, 11.5f32, 14.5f32, 17.5f32, 19.5f32, 20.5f32, 21.2f32, 22.2f32, 23.2f32, 24.2f32, 25.2f32, 26.2f32, 27.2f32, 28.2f32, 29.2f32, 30.2f32, 31.2f32]
 
     let (lane_toks, lane_pars) = (Vec.with_capacity<Vec<i32>>(b_u64), Vec.with_capacity<Vec<i8>>(b_u64))
     let (lane_exp, lw4, base_w_sum, mtp_d1a, mtp_d1b, mtp_d2a) = ([1.0f32; 4], [1.0f32; 4], 0.0f32, [-1i32; 4], [-1i32; 4], [-1i32; 4])
     for bi in 0u64..b_u64 {
         if bi < lane_weights.len() && lane_weights[bi] > 0.0f32 { lw4[bi] = lane_weights[bi] }
         base_w_sum += lw4[bi]
-        let vt = Vec.with_capacity<i32>(max_lane.to_u64()); vt.push(anchors[bi])
-        let vp = Vec.with_capacity<i8>(max_lane.to_u64()); vp.push(-1i8)
+        let vt = Vec.with_capacity<i32>(lane_caps[bi]); vt.push(anchors[bi])
+        let vp = Vec.with_capacity<i8>(lane_caps[bi]); vp.push(-1i8)
         lane_toks.push(move vt); lane_pars.push(move vp)
         if mtp_rescore_opt is .Some(mr) {
             if mr.d1_stride >= 2u64 && mr.d1_ids.len() >= (bi + 1u64) * mr.d1_stride && mr.d1_vals.len() >= (bi + 1u64) * mr.d1_stride {
@@ -2452,15 +2382,15 @@ pub fn DFlash2Model.build_joint_sequoia_raw_trees_cpu(
 
     let (f_wprob, f_prob, f_lane, f_depth, f_tid, f_par, f_used): (Vec<f32>, Vec<f32>, Vec<u64>, Vec<u64>, Vec<i32>, Vec<i8>, Vec<bool>) = ([], [], [], [], [], [], [])
     for bi in 0u64..b_u64 {
-        df2_expand_tree_node(m, cand_ids, unary_vals, hp_bf16, bi * e_u64, anchors[bi], bi, 0u64, 0i8, 1.0f32, lw4[bi], pair_w, dscale[0u64], mtp_rescore_opt, mtp_d1a[bi], mtp_d1b[bi], mtp_d2a[bi], false, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
+        if lane_caps[bi] > 1u64 { df2_expand_tree_node(m, cand_ids, unary_vals, hp_bf16, bi * e_u64, anchors[bi], bi, 0u64, 0i8, 1.0f32, lw4[bi], tuning, mtp_rescore_opt, mtp_d1a[bi], mtp_d1b[bi], mtp_d2a[bi], false, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used) }
     }
 
     let (pick_lane, pick_prob, pick_wprob) = (Vec.with_capacity<u64>(drafts_to_add), Vec.with_capacity<f32>(drafts_to_add), Vec.with_capacity<f32>(drafts_to_add))
-    let hint = Df2TreeK4Hint { max_lane }
+    let hint = Df2TreeK4Hint {}
     for pick_idx in 0u64..drafts_to_add {
         let (best_i, best_wp) = (f_tid.len(), -1.0f32)
         for fi in 0u64..f_tid.len() {
-            if !f_used[fi] && lane_toks[f_lane[fi]].len() < max_lane.to_u64() && f_wprob[fi] > best_wp { best_wp = f_wprob[fi]; best_i = fi }
+            if !f_used[fi] && lane_toks[f_lane[fi]].len() < lane_caps[f_lane[fi]] && f_wprob[fi] > best_wp { best_wp = f_wprob[fi]; best_i = fi }
         }
         if best_i >= f_tid.len() { break }
         f_used[best_i] = true
@@ -2475,32 +2405,33 @@ pub fn DFlash2Model.build_joint_sequoia_raw_trees_cpu(
             let par_u = par_i.to_u64(); let gpar_i = lane_pars[ln][par_u]
             if gpar_i > 0i8 && lane_toks[ln][gpar_i.to_u64()] == mtp_d1a[ln] && wp > hint.best_d3_wprob {
                 hint.best_d3_lane = ln; hint.best_d3_nid = new_nid; hint.best_d3_tok = tid
-                hint.best_d3_wprob = wp; hint.best_d3_prob = pr; hint.d2a_tok = lane_toks[ln][par_u]
+                hint.best_d3_wprob = wp; hint.d2a_tok = lane_toks[ln][par_u]
             }
         }
         if pick_idx + 1u64 == drafts_to_add { break }
-        if dep < e_u64 && lane_toks[ln].len() < max_lane.to_u64() {
+        if dep < e_u64 && lane_toks[ln].len() < lane_caps[ln] {
             let par_is_d1a = par_i >= 0i8 && lane_toks[ln][par_i.to_u64()] == mtp_d1a[ln]
-            df2_expand_tree_node(m, cand_ids, unary_vals, hp_bf16, ln * e_u64 + dep, tid, ln, dep, new_nid, pr, lw4[ln], pair_w, dscale[dep], mtp_rescore_opt, mtp_d1a[ln], mtp_d1b[ln], mtp_d2a[ln], par_is_d1a, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
-        } else if dep == 3u64 && lane_toks[ln].len() < max_lane.to_u64() && mtp_rescore_opt is .Some(mr) && mr.d4_stride >= 1u64 {
+            df2_expand_tree_node(m, cand_ids, unary_vals, hp_bf16, ln * e_u64 + dep, tid, ln, dep, new_nid, pr, lw4[ln], tuning, mtp_rescore_opt, mtp_d1a[ln], mtp_d1b[ln], mtp_d2a[ln], par_is_d1a, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
+        } else if dep == 3u64 && lane_toks[ln].len() < lane_caps[ln] && mtp_rescore_opt is .Some(mr) && mr.d4_stride >= 1u64 {
             let moff = ln * mr.d4_stride
             if par_i > 0i8 && mr.d4_parent_toks[ln] >= 0i32 && tid == mr.d4_parent_toks[ln] && lane_toks[ln][par_i.to_u64()] == mtp_d2a[ln] && mr.d4_ids.len() >= moff + mr.d4_stride && mr.d4_vals.len() >= moff + mr.d4_stride {
                 let gpar_i = lane_pars[ln][par_i.to_u64()]
                 if gpar_i > 0i8 && lane_toks[ln][gpar_i.to_u64()] == mtp_d1a[ln] && mr.d4_ids[moff] >= 0i32 {
-                    df2_push_frontier(mr.d4_ids.view_of()[moff..(moff + mr.d4_stride)], mr.d4_vals.view_of()[moff..(moff + mr.d4_stride)], mr.d4_stride, pr, 0.90f32, lw4[ln], ln, 4u64, new_nid, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
+                    let d4_ds = (if tuning.unified_mass { 1.0f32 } else { 0.90f32 }) * tuning.gamma
+                    df2_push_frontier(mr.d4_ids.view_of()[moff..(moff + mr.d4_stride)], mr.d4_vals.view_of()[moff..(moff + mr.d4_stride)], mr.d4_stride, pr, d4_ds, lw4[ln], ln, 4u64, new_nid, mut f_wprob, mut f_prob, mut f_lane, mut f_depth, mut f_tid, mut f_par, mut f_used)
                 }
             }
         }
     }
 
-    if min_auto_budget > 0u32 && tot_m <= 8u32 && !pick_lane.is_empty() {
+    if min_auto_budget > 0u32 && tot_m <= 16u32 && !pick_lane.is_empty() {
         let min_m = if min_auto_budget < batch { batch } else if min_auto_budget > tot_m { tot_m } else { min_auto_budget }
         let (min_k, max_k, cum_w) = ((min_m - batch).to_u64(), pick_lane.len(), base_w_sum)
         let (best_k, best_score) = (min_k, -1.0f32)
         for k in 0u64..(max_k + 1u64) {
             if k > 0u64 { cum_w += pick_wprob[k - 1u64] }
             if k >= min_k {
-                let sc = cum_w / stage_ms[min_u64(b_u64 + k, 8u64)]
+                let sc = cum_w / stage_ms[min_u64(b_u64 + k, 16u64)]
                 if sc > best_score { best_score = sc; best_k = k }
             }
         }
@@ -2511,11 +2442,14 @@ pub fn DFlash2Model.build_joint_sequoia_raw_trees_cpu(
             let _ = try lane_toks[ln].pop(); let _ = try lane_pars[ln].pop()
             lane_exp[ln] -= pick_prob[drop_i]
         }
-    } else if b_u64 == 2u64 && e_u64 == 3u64 && pick_lane.len() == 6u64 && hint.best_d3_nid >= 0i8 {
-        let ll = pick_lane[5u64]; let lnid = (lane_toks[ll].len() - 1u64).to_i8()
-        let k_len_after = lane_toks[hint.best_d3_lane].len() + 1u64 - (if ll == hint.best_d3_lane { 1u64 } else { 0u64 })
-        hint.sixth_wprob = pick_wprob[5u64]; hint.last_lane = ll; hint.last_nid = lnid; hint.last_prob = pick_prob[5u64]
-        hint.valid = hint.sixth_wprob > 0.0f32 && k_len_after <= max_lane.to_u64() && lane_toks[ll].len() > 1u64 && !(ll == hint.best_d3_lane && lnid == hint.best_d3_nid)
+    } else if b_u64 == 2u64 && e_u64 == 3u64 && pick_lane.len() >= 6u64 {
+        let tail_i = pick_lane.len() - 1u64
+        let ll = pick_lane[tail_i]; let lnid = (lane_toks[ll].len() - 1u64).to_i8()
+        hint.sixth_wprob = pick_wprob[tail_i]
+        if hint.best_d3_nid >= 0i8 {
+            let k_len_after = lane_toks[hint.best_d3_lane].len() + 1u64 - (if ll == hint.best_d3_lane { 1u64 } else { 0u64 })
+            hint.valid = hint.sixth_wprob > 0.0f32 && k_len_after <= lane_caps[hint.best_d3_lane] && lane_toks[ll].len() > 1u64 && !(ll == hint.best_d3_lane && lnid == hint.best_d3_nid)
+        }
     }
 
     Df2RawJointTree { lane_toks: move lane_toks, lane_pars: move lane_pars, lane_exp, hint }
@@ -2525,12 +2459,12 @@ pub fn DFlash2Model.run_joint_sequoia_trees_from_top16(
     m: DFlash2Model, scratch: qwen4_metal.ScratchArena,
     st: Df2SplitBodyState, merged_ids: [i32], merged_vals: [f32],
     total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
-    stage_ms_opt: Option<[f32; 9]> = .None,
+    lane_weights: [f32] = [], tuning: Df2DraftTuning = Df2DraftTuning {}, min_auto_budget: u32 = 0u32,
+    stage_ms_opt: Option<[f32; 17]> = .None, lane_max_nodes: [u32] = [],
 ) -> Vec<SpecTreeLane> needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let hp_u16 = Vec.filled<u16>(st.m_prop.to_u64() * m.weights.config.selector_rank.to_u64(), 0u16)
     try { scratch.buf.read_u16_slice(st.hp_off, mut hp_u16)? } catch { err => fail ModelError.Metal { err } }
-    m.build_joint_sequoia_trees_cpu(st.anchors.view_of(), merged_ids, merged_vals, hp_u16.view_of(), st.batch, st.edges, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .None, stage_ms_opt)?
+    m.build_joint_sequoia_trees_cpu(st.anchors.view_of(), merged_ids, merged_vals, hp_u16.view_of(), st.batch, st.edges, total_budget, max_per_lane, lane_weights, tuning, min_auto_budget, .None, stage_ms_opt, lane_max_nodes)?
 }
 
 pub fn DFlash2Model.commit_and_propose_joint_tree(
@@ -2539,13 +2473,13 @@ pub fn DFlash2Model.commit_and_propose_joint_tree(
     mut kvs: [DFlash2KvCache], taps_buf_opt: Option<qwen4_metal.BufferRef>,
     tap_row_offs: [u32], start_positions: [u32], keep_lens: [u32], anchors: [i32],
     block_size: u32, total_budget: u32, max_per_lane: u32 = 8u32,
-    lane_weights: [f32] = [], pair_w: f32 = 0.75f32, use_msb4: bool = true, min_auto_budget: u32 = 0u32,
-    stage_ms_opt: Option<[f32; 9]> = .None,
+    lane_weights: [f32] = [], tuning: Df2DraftTuning = Df2DraftTuning {}, use_msb4: bool = true, min_auto_budget: u32 = 0u32,
+    stage_ms_opt: Option<[f32; 17]> = .None, lane_max_nodes: [u32] = [],
 ) -> (Vec<SpecTreeLane>, f64) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     let np_u64 = anchors.len()
     if np_u64 == 0u64 || np_u64 > 4u64 || block_size < 2u32 || block_size > 8u32 || (np_u64.to_u32() * block_size) > 16u32 { fail ModelError.InvalidInput { msg: "commit_and_propose_joint_tree invalid batch=$np_u64/${kvs.len()} L=$block_size" } }
     let (cids, uvals, hp_u16, gpu_ms) = df2_run_commit_propose_top16_cb(m, ctx, mut scratch, embed_w, lm_head, head_msb_opt, mut kvs, taps_buf_opt, tap_row_offs, start_positions, keep_lens, anchors, block_size, use_msb4)?
-    let lanes = m.build_joint_sequoia_trees_cpu(anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(), np_u64.to_u32(), block_size - 1u32, total_budget, max_per_lane, lane_weights, pair_w, min_auto_budget, .None, stage_ms_opt)?
+    let lanes = m.build_joint_sequoia_trees_cpu(anchors, cids.view_of(), uvals.view_of(), hp_u16.view_of(), np_u64.to_u32(), block_size - 1u32, total_budget, max_per_lane, lane_weights, tuning, min_auto_budget, .None, stage_ms_opt, lane_max_nodes)?
     (move lanes, gpu_ms)
 }
 
@@ -2719,10 +2653,10 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, sw
         let ram_snap = kv_dst.snapshot_ram()?; assert ram_snap.offset == 4u32
         kv_dst.observe_token(120_000i32, DFLASH2_DEFAULT_TAIL_START); assert kv_dst.effective_vocab_seen() == 0u32
         kv_dst.observe_token(115_000i32, DFLASH2_DEFAULT_TAIL_START); assert kv_dst.effective_vocab_seen() == 115_000u32 && kvs[1u64].effective_vocab_seen() == 0u32
-        kv_dst.restore_ram(ctx, ram_snap)?; assert kv_dst.offset == 4u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.vocab_obs_cnt == 0u32
+        kv_dst.restore_ram(ctx, ram_snap)?; assert kv_dst.offset == 4u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.voc.vocab_obs_cnt == 0u32
         let got_k2 = epm_read_u16(kv_dst.k_rings[0u64], 512u64)?; assert got_k2[0u64] == 0x3F80u16 && got_k2[511u64] == 0x3F80u16
         kv_dst.observe_token(120_000i32, DFLASH2_DEFAULT_TAIL_START); kv_dst.observe_token(115_000i32, DFLASH2_DEFAULT_TAIL_START); kv_dst.valid_start = 3u32
-        kv_dst.restore_cache(ctx, DFlash2KvCache.new())?; assert kv_dst.offset == 0u32 && kv_dst.valid_start == 0u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.vocab_obs_cnt == 0u32
+        kv_dst.restore_cache(ctx, DFlash2KvCache.new())?; assert kv_dst.offset == 0u32 && kv_dst.valid_start == 0u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.voc.vocab_obs_cnt == 0u32
         let kv_gap = DFlash2KvCache.new(); kv_gap.ensure_allocated(ctx)?; kv_gap.valid_start = 99u32
         let tmp_kvs = [move kv_gap]; defer { for k in move tmp_kvs { k.free() } }
         df2_apply_committed_offsets(mut tmp_kvs, [0u32], [4u32]); assert tmp_kvs[0u64].offset == 4u32 && tmp_kvs[0u64].valid_start == 0u32
@@ -3010,10 +2944,10 @@ test "live metal GPU: DFlash2 PACKED_V2 fused kernels (pack_q4_v2, swiglu_v2, bn
         // 7) Per-request S_dyn tracking & auto-widen (>24)
         let kv_d = DFlash2KvCache.new()
         for _ in 0u32..20u32 { kv_d.observe_token(153_065i32, DFLASH2_DEFAULT_TAIL_START, 49_152u32) }
-        assert kv_d.dyn_len == 1u32 && kv_d.effective_high_distinct() == 1u32
+        assert kv_d.voc.dyn_len == 1u32 && kv_d.effective_high_distinct() == 1u32
         for k in 0i32..25i32 { kv_d.observe_token(150_000i32 + k, DFLASH2_DEFAULT_TAIL_START, 49_152u32) }
-        assert kv_d.effective_high_distinct() == 26u32 && kv_d.dyn_len == 26u32
-        df2_reset_vocab_stats(mut kv_d); assert kv_d.dyn_len == 0u32 && kv_d.effective_high_distinct() == 0u32
+        assert kv_d.effective_high_distinct() == 26u32 && kv_d.voc.dyn_len == 26u32
+        kv_d.voc = Df2VocabState {}; assert kv_d.voc.dyn_len == 0u32 && kv_d.effective_high_distinct() == 0u32
     }
 }
 
@@ -3045,6 +2979,19 @@ test "df2_blend_mtp_union_probs calibrated Z-union, DF2-miss rescue, dedup, and 
     assert abs_f32(o_ps1[0u64] - 0.82f32) < 1.0e-5f32 && abs_f32(o_ps1[1u64] - 0.10f32) < 1.0e-5f32 && o_ps1[4u64] == 0.0f32
     assert df2_blend_mtp_union_probs(df2_ids, df2_ps, mtp_ids, mtp_ps, 0.80f32, 0.942f32, true, mut o_ids_l, mut o_ps_l) == 18u64
     assert abs_f32(o_ps_l[0u64] - 0.80f32 * 0.82f32) < 1.0e-5f32 && abs_f32(o_ps_l[1u64] - (0.20f32 * 0.942f32 * 0.25f32 + 0.80f32 * 0.10f32)) < 1.0e-5f32
+    // >24 disjoint candidates (16 DF2 + 24 MTP = 40): zero DF2 truncation, alpha=0 keeps DF2 top-1, and mass_lambda raises branch mass monotonically.
+    let (m24_i, m24_p) = ([0i32; 24], [0.0f32; 24])
+    for j in 0u64..24u64 { m24_i[j] = 500i32 + j.to_i32(); m24_p[j] = 0.03f32 - j.to_f32() * 0.0005f32 }
+    let (o40_i, o40_p, o40_l0, o40_l5) = ([-1i32; 40], [0.0f32; 40], [0.0f32; 40], [0.0f32; 40])
+    assert df2_blend_mtp_union_probs(df2_ids, df2_ps, m24_i, m24_p, 0.0f32, 0.790f32, false, mut o40_i, mut o40_p) == 40u64
+    let (saw10, p10) = (false, 0.0f32)
+    for k in 0u64..40u64 { if o40_i[k] == 10i32 { saw10 = true; p10 = o40_p[k] } }
+    assert saw10 && p10 > 0.30f32 && p10 > o40_p[0u64] * 10.0f32
+    let _ = df2_blend_mtp_union_probs(df2_ids, [0.90f32, 0.09f32, 0.009f32, 0.001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32], m24_i, m24_p, 0.55f32, 0.682f32, false, mut o40_i, mut o40_l0, 0.0f32)
+    let _ = df2_blend_mtp_union_probs(df2_ids, [0.90f32, 0.09f32, 0.009f32, 0.001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32], m24_i, m24_p, 0.55f32, 0.682f32, false, mut o40_i, mut o40_l5, 0.50f32)
+    let (s_l0, s_l5) = (0.0f32, 0.0f32)
+    for k in 0u64..40u64 { s_l0 += o40_l0[k]; s_l5 += o40_l5[k] }
+    assert s_l5 > s_l0 + 0.04f32
 }
 
 test "live metal GPU: dflash2_lm_head_top16_z_from_logits + dflash2_mtp_union_q6_stage2 calibrated Z & Top-24 parity" {
@@ -3098,30 +3045,47 @@ test "df2_resolve_d2_union_prefix narrows base tier and preserves CJK/full auto-
     assert df2_resolve_d2_union_prefix(49_152u32, DFLASH2_DEFAULT_TAIL_START, 0u32) == (49_152u32, DFLASH2_DEFAULT_TAIL_START)
 }
 
-test "unit: df2_apply_selective_k4_and_pack competes against 6th leaf and preserves M=8" {
-    let raw_win = Df2RawJointTree {
-        lane_toks: [[10i32, 101i32, 102i32, 111i32], [20i32, 201i32, 202i32, 203i32]],
-        lane_pars: [[-1i8, 0i8, 1i8, 0i8], [-1i8, 0i8, 1i8, 2i8]],
-        lane_exp: [2.2f32, 3.1f32, 1.0f32, 1.0f32],
-        hint: Df2TreeK4Hint {
-            valid: true, sixth_wprob: 0.20f32, last_lane: 0u64, last_nid: 3i8, last_prob: 0.20f32,
-            best_d3_lane: 1u64, best_d3_nid: 3i8, best_d3_tok: 203i32, best_d3_wprob: 0.60f32, best_d3_prob: 0.60f32,
-            d2a_tok: 202i32, max_lane: 7u32,
-        },
+priv fn df2_test_stub_model(vocab_size: u32, pred_cb_ptr: u64 = 0u64, pred_cb_len: u64 = 0u64, succ_cb_ptr: u64 = 0u64, succ_cb_len: u64 = 0u64) -> DFlash2Model {
+    let z = null_buf(); let zql = QLinearWeights { w: z, s: z, b: z, n: 1u32, k: 1u32, bits: 4u32, gs: 64u32 }
+    let zsf = qwen4_safetensors.SafetensorsFile { mmap_ptr: 0u64, mmap_len: 0u64, file_len: 0u64, header_len: 0u64, data_base: 0u64, tensors: Map.new(), chunks: [] }
+    DFlash2Model {
+        weights: DFlash2Weights {
+            safetensors: move zsf, chunks: [], config: DFlash2Config { vocab_size, selector_rank: 256u32, ..DFlash2Config.default() },
+            fc: zql, hidden_norm: z, layers: [], norm: z, hidden_proj: zql, packed_v2: .None, pred_cb_ptr, pred_cb_len, succ_cb_ptr, succ_cb_len,
+        }, block_size: 4u32, use_msb4_head: true,
     }
-    let raw_lose = Df2RawJointTree {
-        lane_toks: [[10i32, 101i32, 102i32, 111i32], [20i32, 201i32, 202i32, 203i32]],
-        lane_pars: [[-1i8, 0i8, 1i8, 0i8], [-1i8, 0i8, 1i8, 2i8]],
-        lane_exp: [2.2f32, 3.1f32, 1.0f32, 1.0f32],
-        hint: raw_win.hint,
+}
+
+test "unit: Df2DraftTuning tau/beta/unified_mass, M<=16 B=2 trees, and per-lane rem_tokens reallocation" {
+    let (p1, p15) = ([0.0f32; 16], [0.0f32; 16])
+    let vals: [f32; 16] = [4.0f32, 1.0f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32]
+    assert df2_softmax_scale(vals, 16u64, 1.0f32, mut p1, 1.0f32) && df2_softmax_scale(vals, 16u64, 1.0f32, mut p15, 1.0f32 / 1.5f32)
+    assert p1[0u64] > p15[0u64] && p15[0u64] > p15[1u64] && p15[1u64] > p1[1u64]
+    provide { std.Unsafe, qwen4_metal.MetalSys } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        let (pred_cb, succ_cb) = (ctx.alloc_shared(4096u64)?, ctx.alloc_shared(4096u64)?); defer { pred_cb.free(); succ_cb.free() }
+        pred_cb.zero_cpu(); succ_cb.zero_cpu()
+        for tok in 0u64..8u64 { pred_cb.write_u16_slice(tok * 512u64, [f32_to_bf16_rne(1.0f32)])? }
+        succ_cb.write_u16_slice(2u64 * 512u64, [f32_to_bf16_rne(6.0f32)])?; succ_cb.write_u16_slice(4u64 * 512u64, [f32_to_bf16_rne(8.0f32)])?
+        let df2 = df2_test_stub_model(8u32, pred_cb.ptr.raw(), pred_cb.len, succ_cb.ptr.raw(), succ_cb.len)
+        let (cids, uvals, hp) = (Vec.filled<i32>(32u64, -1i32), Vec.filled<f32>(32u64, -30.0f32), Vec.filled<u16>(512u64, 0u16))
+        hp[0u64] = f32_to_bf16_rne(1.0f32); hp[256u64] = f32_to_bf16_rne(1.0f32)
+        cids[0u64] = 1i32; uvals[0u64] = 5.0f32; cids[1u64] = 2i32; uvals[1u64] = 0.0f32
+        cids[16u64] = 3i32; uvals[16u64] = 5.0f32; cids[17u64] = 4i32; uvals[17u64] = 0.0f32
+        let r_split = df2.build_joint_sequoia_raw_trees_cpu([0i32], cids.view_of(), uvals.view_of(), hp.view_of(), 1u32, 2u32, 3u32, 4u32, [1.0f32], Df2DraftTuning { tau: 1.5f32, beta0: 0.5f32, beta_deep: 1.0f32, unified_mass: true })?
+        let r_uni = df2.build_joint_sequoia_raw_trees_cpu([0i32], cids.view_of(), uvals.view_of(), hp.view_of(), 1u32, 2u32, 3u32, 4u32, [1.0f32], Df2DraftTuning { tau: 1.5f32, beta0: 0.5f32, beta_deep: 0.5f32, unified_mass: true })?
+        let r_leg = df2.build_joint_sequoia_raw_trees_cpu([0i32], cids.view_of(), uvals.view_of(), hp.view_of(), 1u32, 2u32, 3u32, 4u32, [1.0f32], Df2DraftTuning { tau: 1.5f32, beta0: 0.5f32, beta_deep: 1.0f32, unified_mass: false })?
+        assert r_split.lane_toks[0u64] == [0i32, 1i32, 4i32] && r_uni.lane_toks[0u64] == [0i32, 1i32, 3i32] && r_split.lane_exp[0u64] < r_leg.lane_exp[0u64]
     }
-    let (lanes_lose, app_lose) = df2_apply_selective_k4_and_pack(mut raw_lose, 204i32, 0.25f32, 0.90f32)?
-    assert !app_lose && lanes_lose[0u64].tokens.len() == 4u64 && lanes_lose[1u64].tokens.len() == 4u64
-    let (lanes_win, app_win) = df2_apply_selective_k4_and_pack(mut raw_win, 204i32, 0.80f32, 0.90f32)?
-    assert app_win && lanes_win[0u64].tokens.len() == 3u64 && lanes_win[1u64].tokens.len() == 5u64
-    assert lanes_win[0u64].tokens == [10i32, 101i32, 102i32]
-    assert lanes_win[1u64].tokens == [20i32, 201i32, 202i32, 203i32, 204i32]
-    assert lanes_win[1u64].depths[4u64] == 4u8
+    provide { std.Unsafe } {
+        let df2_m = df2_test_stub_model(256u32)
+        let (c6, u6, h6) = (Vec.filled<i32>(96u64, -1i32), Vec.filled<f32>(96u64, -30.0f32), Vec.filled<u16>(1536u64, 0u16))
+        for r in 0u64..6u64 { for k in 0u64..4u64 { c6[r * 16u64 + k] = (10u64 + r * 10u64 + k).to_i32(); u6[r * 16u64 + k] = (if r < 3u64 { 6.0f32 } else { 4.0f32 }) - k.to_f32() * 0.7f32 } }
+        let t12 = df2_m.build_joint_sequoia_trees_cpu([1i32, 2i32], c6.view_of(), u6.view_of(), h6.view_of(), 2u32, 3u32, 12u32, 8u32, [1.0f32, 1.0f32])?
+        assert t12[0u64].tokens.len() + t12[1u64].tokens.len() == 12u64 && t12[0u64].tokens.len() <= 8u64 && t12[1u64].tokens.len() <= 8u64
+        let t_rem = df2_m.build_joint_sequoia_trees_cpu([1i32, 2i32], c6.view_of(), u6.view_of(), h6.view_of(), 2u32, 3u32, 10u32, 8u32, [1.0f32, 1.0f32], Df2DraftTuning {}, 0u32, .None, .None, [3u32, 8u32])?
+        assert t_rem[0u64].tokens.len() == 3u64 && t_rem[1u64].tokens.len() == 7u64
+    }
 }
 
 test "live metal GPU: dflash2_mtp_union_stage1_msb4_h16_m1/m2/m4 zero-logits parity and |x|>256 rescaling" {
@@ -3166,7 +3130,7 @@ test "unit: CJK 2-band vocab subsetting, sticky mixed-EN/code resilience, S_dyn 
     let kv_en = DFlash2KvCache.new()
     for t in 0i32..80i32 { kv_en.observe_token(t + 100i32, tail, bp) }
     kv_en.observe_token(95_726i32, tail, bp); kv_en.observe_token(95_728i32, tail, bp); kv_en.observe_token(95_731i32, tail, bp)
-    assert !kv_en.is_cjk_active() && kv_en.dyn_len == 3u32
+    assert !kv_en.is_cjk_active() && kv_en.voc.dyn_len == 3u32
     assert df2_select_vocab_subset_bands(v_full, tail, bp, kv_en.effective_vocab_seen(), kv_en.effective_high_distinct(), kv_en.is_cjk_active()) == (bp, tail, 0u32, 0u32)
     assert df2_resolve_d2_union_subset(bp, tail, 0u32, 0u32, DF2_MTP_D2_UNION_PREFIX) == (DF2_MTP_D2_UNION_PREFIX, tail, 0u32, 0u32)
 
@@ -3189,7 +3153,7 @@ test "unit: CJK 2-band vocab subsetting, sticky mixed-EN/code resilience, S_dyn 
     assert kv_zh.is_cjk_active()
     // Repeated common Han refreshes sticky epochs without polluting dyn_toks or high_distinct
     for _ in 0i32..10i32 { kv_zh.observe_token(95_726i32, tail, bp); kv_zh.observe_token(95_728i32, tail, bp) }
-    assert kv_zh.cjk_active_epochs == DFLASH2_CJK_STICKY_EPOCHS && kv_zh.effective_high_distinct() <= 4u32
+    assert kv_zh.voc.cjk_active_epochs == DFLASH2_CJK_STICKY_EPOCHS && kv_zh.effective_high_distinct() <= 4u32
     let kv_zh_arr: [DFlash2KvCache; 1] = [move kv_zh]
     let d1_dyn = df2_collect_batch_dyn_ids(kv_zh_arr, p1, t1, bs1, be1)
     let d2_dyn = df2_collect_batch_dyn_ids(kv_zh_arr, p2, t2, bs2, be2)
@@ -3206,6 +3170,17 @@ test "unit: CJK 2-band vocab subsetting, sticky mixed-EN/code resilience, S_dyn 
     let rr_dyn = df2_collect_batch_dyn_ids(kv_pair, bp, tail)
     assert rr_dyn.len() == DFLASH2_DYN_CAP
     let found_b1 = false; for id in rr_dyn.view_of() { if id == 210_001i32 { found_b1 = true } }; assert found_b1
+
+    // 4b) [16384, 49152) mid-vocab LRU rescue with duplicate refresh: excluded from d1 (49k) and high_distinct, rescued on d2 (16k)
+    let kv_mid = DFlash2KvCache.new()
+    for k in 0i32..20i32 { kv_mid.observe_token(20_000i32 + k, tail, bp) }
+    kv_mid.observe_token(20_004i32, tail, bp) // refresh oldest survivor to MRU slot 0
+    assert kv_mid.voc.mid_len == 16u32 && kv_mid.voc.mid_toks[0u64] == 20_004i32 && kv_mid.effective_high_distinct() == 0u32
+    let kv_mid_arr: [DFlash2KvCache; 1] = [move kv_mid]
+    assert df2_collect_batch_dyn_ids(kv_mid_arr, bp, tail, 0u32, 0u32, true).is_empty()
+    assert df2_collect_batch_dyn_ids(kv_mid_arr, DF2_MTP_D2_UNION_PREFIX, tail, 0u32, 0u32, false).is_empty()
+    let d2_mid = df2_collect_batch_dyn_ids(kv_mid_arr, DF2_MTP_D2_UNION_PREFIX, tail, 0u32, 0u32, true)
+    assert d2_mid.len() == 16u64 && d2_mid[0u64] == 20_004i32
 
     // 5) Pure English continuation eventually cools CJK band cleanly back to 0 after sticky epochs
     for _ in 0i32..600i32 { kv_zh_arr[0u64].observe_token(500i32, tail, bp) }
@@ -3300,18 +3275,7 @@ test "live metal GPU: 2-band CJK vocab subset parity (proj, top16, h16, calibrat
 
 test "unit: K4 hint unlocks blended d2, respects max_lane, and native Sequoia d3+d4 frontier expands d4a/d4b" {
     provide { std.Unsafe } {
-        let z = null_buf()
-        let zql = QLinearWeights { w: z, s: z, b: z, n: 1u32, k: 1u32, bits: 4u32, gs: 64u32 }
-        let zsf = qwen4_safetensors.SafetensorsFile { mmap_ptr: 0u64, mmap_len: 0u64, file_len: 0u64, header_len: 0u64, data_base: 0u64, tensors: Map.new(), chunks: [] }
-        let df2 = DFlash2Model {
-            weights: DFlash2Weights {
-                safetensors: move zsf, chunks: [],
-                config: DFlash2Config { vocab_size: 256u32, selector_rank: 256u32, ..DFlash2Config.default() },
-                fc: zql, hidden_norm: z, layers: [], norm: z, hidden_proj: zql, packed_v2: .None,
-                pred_cb_ptr: 0u64, pred_cb_len: 0u64, succ_cb_ptr: 0u64, succ_cb_len: 0u64,
-            },
-            block_size: 4u32, use_msb4_head: true,
-        }
+        let df2 = df2_test_stub_model(256u32)
         // Build 2 lanes x 3 edges = 6 rows of DF2 top-16 candidates; lane 0 has strong trunk 10->22->30 (note 22 != mtp_d2a=20!).
         let cids = Vec.filled<i32>(6u64 * 16u64, -1i32)
         let uvals = Vec.filled<f32>(6u64 * 16u64, -30.0f32)
@@ -3339,7 +3303,7 @@ test "unit: K4 hint unlocks blended d2, respects max_lane, and native Sequoia d3
             alpha_d1: 0.55f32, alpha_d2: 0.55f32, alpha_d2b: 0.55f32, alpha_d3: 0.55f32,
         }
         // 1) Blended d2=22 != mtp_d2a=20 still unlocks K4 hint with d2a_tok=22 and lane_d2_tok=[22, 50]!
-        let raw1 = df2.build_joint_sequoia_raw_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 7u32, [1.0f32, 1.0f32], 0.75f32, 0u32, .Some(mr1))?
+        let raw1 = df2.build_joint_sequoia_raw_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 7u32, [1.0f32, 1.0f32], Df2DraftTuning {}, 0u32, .Some(mr1))?
         assert raw1.hint.valid && raw1.hint.best_d3_lane == 0u64 && raw1.hint.d2a_tok == 22i32 && raw1.hint.best_d3_tok == 30i32
         assert raw1.hint.lane_d2_tok[0u64] == 22i32 && raw1.hint.lane_d2_tok[1u64] == 50i32
 
@@ -3349,7 +3313,7 @@ test "unit: K4 hint unlocks blended d2, respects max_lane, and native Sequoia d3
             d2_ids: d2_i.clone(), d2_vals: d2_p.clone(), d2_stride: 24u64, d2_is_prob: true,
             alpha_d1: 0.55f32, alpha_d2: 0.55f32, alpha_d2b: 0.55f32, alpha_d3: 0.55f32,
         }
-        let raw_cap = df2.build_joint_sequoia_raw_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 4u32, [1.0f32, 1.0f32], 0.75f32, 0u32, .Some(mr_cap))?
+        let raw_cap = df2.build_joint_sequoia_raw_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 4u32, [1.0f32, 1.0f32], Df2DraftTuning {}, 0u32, .Some(mr_cap))?
         assert !raw_cap.hint.valid
 
         // 3) Native Sequoia d3+d4 rescoring: MTP rescues d3=35 (missed by DF2!) and expands d4=77 under (10->22->35), while lane 1 cleanly keeps DF2 d3!
@@ -3366,7 +3330,7 @@ test "unit: K4 hint unlocks blended d2, respects max_lane, and native Sequoia d3
             d4_ids: move d4_i, d4_vals: move d4_p, d4_stride: 24u64,
             d4_parent_toks: [35i32, -1i32, -1i32, -1i32],
         }
-        let trees2 = df2.build_joint_sequoia_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 7u32, [1.0f32, 1.0f32], 0.75f32, 0u32, .Some(move mr2))?
+        let trees2 = df2.build_joint_sequoia_trees_cpu([1i32, 2i32], cids.view_of(), uvals.view_of(), hp.view_of(), 2u32, 3u32, 8u32, 7u32, [1.0f32, 1.0f32], Df2DraftTuning {}, 0u32, .Some(move mr2))?
         assert trees2.len() == 2u64 && trees2[0u64].tokens.len() + trees2[1u64].tokens.len() == 8u64
         let (has_35, has_77_dep4) = (false, false)
         for ti in 0u64..trees2[0u64].tokens.len() {
