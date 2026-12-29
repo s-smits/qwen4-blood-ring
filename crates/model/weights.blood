@@ -123,6 +123,8 @@ pub struct LayerWeights {
 /// Complete zero-copy weight bank for a single pipeline-parallel rank.
 pub struct StageWeights {
     pub safetensors: qwen4_safetensors.SafetensorsFile,
+    pub ext_mtp_sf: Option<qwen4_safetensors.SafetensorsFile> = .None,
+    pub ext_mtp_chunk_start: u64 = 0u64,
     pub manifest: qwen4_safetensors.StageManifest,
     pub config: qwen4_safetensors.ModelTextConfig,
     pub embed_tokens: Option<QLinearWeights>,
@@ -152,6 +154,7 @@ pub fn StageWeights.free(move sw: StageWeights, mut ctx: qwen4_metal.MetalContex
 {
     ctx.unpin_handles(ctx.weight_chunks.view_of())
     release_chunks_from(mut ctx, 0u64)
+    if move sw.ext_mtp_sf is .Some(msf) { qwen4_safetensors.close_safetensors(move msf) }
     qwen4_safetensors.close_safetensors(move sw.safetensors)
 }
 
@@ -686,6 +689,60 @@ pub fn load_upper_lm_head(
     let TensorResolver { sf: sf_out, .. } = move resolver
     match move w_res {
         .Ok(lw) => (move sf_out, lw),
+        .Err(err) => {
+            release_chunks_from(mut ctx, prev_chunk_len)
+            qwen4_safetensors.close_safetensors(move sf_out)
+            fail err
+        },
+    }
+}
+
+/// Zero-copy maps external `mtp.*` weights from a standalone `mtp.safetensors`, a combined
+/// `rank0_weights.safetensors` directory, or an explicit `.safetensors` path using demand-paged
+/// `default_8gb` mmap options (zero prefault of non-MTP tensors on 16 GiB hosts).
+pub fn load_external_mtp_weights(
+    mut ctx: qwen4_metal.MetalContext, mtp_path: str, config: qwen4_safetensors.ModelTextConfig,
+) -> (qwen4_safetensors.SafetensorsFile, MtpWeights)
+    needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys }
+    fails { WeightsError }
+{
+    let max_chunk = min_u64(ctx.max_buffer_len, MAX_WEIGHT_CHUNK_BYTES)
+    let mmap_opts = qwen4_safetensors.MmapOptions.default_8gb()
+    let sf = if mtp_path.ends_with(".safetensors") {
+        try { qwen4_safetensors.open_safetensors_with(mtp_path, max_chunk, mmap_opts)? }
+            catch { err => fail .Safetensors { err } }
+    } else {
+        match (try qwen4_safetensors.open_safetensors_with(std.path.join(mtp_path, "mtp.safetensors"), max_chunk, mmap_opts)) {
+            .Ok(f) => move f,
+            .Err(_) => try { qwen4_safetensors.open_safetensors_with(std.path.join(mtp_path, "rank0_weights.safetensors"), max_chunk, mmap_opts)? }
+                catch { err => fail .Safetensors { err } },
+        }
+    }
+    let prev_chunk_len = ctx.weight_chunks.len()
+    let local_chunks = Vec.with_capacity<qwen4_metal.ObjcHandle>(sf.chunks.len())
+    let local_addrs = Vec.with_capacity<u64>(sf.chunks.len())
+    let reg_res = try {
+        for i in 0u64..sf.chunks.len() {
+            let .Some(base_ptr) = sf.chunk_ptr(i.to_u32()) else {
+                fail WeightsError.InvalidConfig { msg: "missing external MTP mmap chunk_ptr for chunk $i" }
+            }
+            let reg_idx = try { ctx.register_weight_chunk(base_ptr, sf.chunks[i].byte_len)? }
+                catch { err => fail WeightsError.Metal { err } }
+            let ch = ctx.weight_chunks[reg_idx]
+            local_chunks.push(ch)
+            local_addrs.push(qwen4_metal.mtl4_ensure_resident(ctx.mtl4_state, ch))
+        }
+    }
+    if reg_res is .Err(err) {
+        release_chunks_from(mut ctx, prev_chunk_len)
+        qwen4_safetensors.close_safetensors(move sf)
+        fail err
+    }
+    let resolver = TensorResolver { sf: move sf, chunks: move local_chunks, chunk_addrs: move local_addrs }
+    let w_res = try resolver.mtp(config)
+    let TensorResolver { sf: sf_out, .. } = move resolver
+    match move w_res {
+        .Ok(mw) => (move sf_out, mw),
         .Err(err) => {
             release_chunks_from(mut ctx, prev_chunk_len)
             qwen4_safetensors.close_safetensors(move sf_out)

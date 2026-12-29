@@ -2696,16 +2696,82 @@ priv fn df2_score_row_tree(
     for ki in 0u64..k_u64 { out_probs[ki] = if denom > 0.0f64 { (exps[ki] / denom).to_f32() } else { 0.0f32 } }
 }
 
+/// Optional native `MTP_1207` Q6 Top-16 rescore outputs for `edge 0` (`d1`) and optionally
+/// chained `edge 1` (`d2 | d1a`), blended in normalized log-probability space inside
+/// `build_joint_sequoia_trees_cpu` (scale-invariant, zero temperature drift).
+pub struct Df2MtpRescoreData {
+    pub d1_ids: Vec<i32> = [],
+    pub d1_vals: Vec<f32> = [],
+    pub d2_ids: Vec<i32> = [],
+    pub d2_vals: Vec<f32> = [],
+    pub alpha_d1: f32 = 0.80f32,
+    pub alpha_d2: f32 = 0.70f32,
+}
+
+/// Scale-invariant log-linear fusion of DFlash 2 `CandidateSelector` softmax probabilities with
+/// `MTP_1207` Q6 Top-16 logits (`alpha = 0` -> pure DF2, `alpha = 1` -> pure MTP over DF2 Top-16).
+pub fn df2_blend_mtp_probs(
+    row_cids: [i32], mut row_probs: [f32], mtp_ids: [i32], mtp_vals: [f32], alpha: f32,
+) {
+    if alpha <= 0.0f32 || row_cids.len() < 16u64 || row_probs.len() < 16u64 || mtp_ids.len() < 16u64 || mtp_vals.len() < 16u64 { return }
+    let a = if alpha > 1.0f32 { 1.0f32 } else { alpha }
+    let max_m = -1.0e30f32
+    for j in 0u64..16u64 {
+        if mtp_ids[j] >= 0i32 && mtp_vals[j] > -1.0e20f32 && !mtp_vals[j].is_nan() && mtp_vals[j] > max_m {
+            max_m = mtp_vals[j]
+        }
+    }
+    if max_m <= -1.0e20f32 { return }
+    let m_exps: [f64; 16] = [0.0f64; 16]
+    let m_sum = 0.0f64
+    for j in 0u64..16u64 {
+        if mtp_ids[j] >= 0i32 && mtp_vals[j] > -1.0e20f32 && !mtp_vals[j].is_nan() {
+            let e = std.f64.exp((mtp_vals[j] - max_m).to_f64())
+            m_exps[j] = e; m_sum += e
+        }
+    }
+    if m_sum <= 0.0f64 { return }
+    let m_probs: [f32; 16] = [0.0f32; 16]
+    for j in 0u64..16u64 { m_probs[j] = (m_exps[j] / m_sum).to_f32() }
+
+    let fused: [f32; 16] = [-1.0e30f32; 16]
+    let max_f = -1.0e30f32
+    for ki in 0u64..16u64 {
+        let cid = row_cids[ki]
+        if cid < 0i32 { continue }
+        let pm = 1.0e-9f32
+        for j in 0u64..16u64 {
+            if mtp_ids[j] == cid && m_probs[j] > pm { pm = m_probs[j]; break }
+        }
+        let pd = if row_probs[ki] > 1.0e-9f32 { row_probs[ki] } else { 1.0e-9f32 }
+        let lf = (1.0f32 - a) * std.f32.ln(pd) + a * std.f32.ln(pm)
+        if !lf.is_nan() { fused[ki] = lf; if lf > max_f { max_f = lf } }
+    }
+    if max_f <= -1.0e20f32 { return }
+    let f_exps: [f64; 16] = [0.0f64; 16]
+    let f_sum = 0.0f64
+    for ki in 0u64..16u64 {
+        if fused[ki] > -1.0e20f32 {
+            let e = std.f64.exp((fused[ki] - max_f).to_f64())
+            f_exps[ki] = e; f_sum += e
+        }
+    }
+    if f_sum > 0.0f64 {
+        for ki in 0u64..16u64 { row_probs[ki] = (f_exps[ki] / f_sum).to_f32() }
+    }
+}
+
 /// Builds a **Joint Cross-Sequence Sequoia Optimal Probability Tree** (`sum_b N_b == total_budget`,
 /// `1 <= N_b <= max_per_lane <= 8`) across `B <= 4` lanes directly from DFlash 2's Top-16 logits
-/// and `CandidateSelector` hidden projections, with calibrated depth scales and optional per-lane
-/// straggler lag bias `lane_weights`. When `min_auto_budget > 0`, chooses dynamic `M` in
-/// `max(batch, min_auto_budget)..=total_budget` maximizing `(sum w_i * E[emit_i]) / T_stage(M)`.
-/// Returns DFS-preordered `SpecTreeLane`s!
+/// and `CandidateSelector` hidden projections, with calibrated depth scales, optional per-lane
+/// straggler lag bias `lane_weights`, and optional `MTP_1207` Top-16 rescoring (`d1` / `d2|d1a`).
+/// When `min_auto_budget > 0`, chooses dynamic `M` in `max(batch, min_auto_budget)..=total_budget`
+/// maximizing `(sum w_i * E[emit_i]) / T_stage(M)`. Returns DFS-preordered `SpecTreeLane`s!
 pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     m: DFlash2Model, anchors: [i32], cand_ids: [i32], unary_vals: [f32], hp_bf16: [u16],
     batch: u32, edges: u32, total_budget: u32, max_per_lane: u32 = 8u32,
     lane_weights: [f32] = [], pair_w: f32 = 0.75f32, min_auto_budget: u32 = 0u32,
+    mtp_rescore_opt: Option<Df2MtpRescoreData> = .None,
 ) -> Vec<SpecTreeLane> needs { std.Unsafe } fails { ModelError } {
     let b_u64 = batch.to_u64(); let e_u64 = edges.to_u64()
     if b_u64 == 0u64 || b_u64 > 4u64 || e_u64 == 0u64 || e_u64 > 7u64 {
@@ -2741,12 +2807,21 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     let row_p: [f32; 16] = [0.0f32; 16]
 
     // Seed frontier with edge 0 (depth 1) from each lane's anchor!
+    let mtp_d1a: [i32; 4] = [-1i32; 4]
     for bi in 0u64..b_u64 {
         let row0 = bi * e_u64
         df2_score_row_tree(
             m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
             cfg.vocab_size, anchors[bi], cand_ids, unary_vals, hp_bf16, row0, pair_w, mut row_p,
         )
+        if mtp_rescore_opt is .Some(mr) && mr.d1_ids.len() >= (bi + 1u64) * 16u64 && mr.d1_vals.len() >= (bi + 1u64) * 16u64 {
+            let moff = bi * 16u64
+            mtp_d1a[bi] = mr.d1_ids[moff]
+            df2_blend_mtp_probs(
+                cand_ids[(row0 * 16u64)..((row0 + 1u64) * 16u64)], mut row_p,
+                mr.d1_ids.view_of()[moff..(moff + 16u64)], mr.d1_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d1,
+            )
+        }
         for ki in 0u64..16u64 {
             let tid = cand_ids[row0 * 16u64 + ki]
             let pr = row_p[ki] * dscale[0u64]
@@ -2788,9 +2863,20 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
                 m.weights.pred_cb_ptr, m.weights.pred_cb_len, m.weights.succ_cb_ptr, m.weights.succ_cb_len,
                 cfg.vocab_size, tid, cand_ids, unary_vals, hp_bf16, row_e, pair_w, mut row_p,
             )
+            let eff_ds = dscale[dep]
+            if dep == 1u64 && tid == mtp_d1a[ln] && mtp_rescore_opt is .Some(mr)
+                && mr.d2_ids.len() >= (ln + 1u64) * 16u64 && mr.d2_vals.len() >= (ln + 1u64) * 16u64
+            {
+                let moff = ln * 16u64
+                df2_blend_mtp_probs(
+                    cand_ids[(row_e * 16u64)..((row_e + 1u64) * 16u64)], mut row_p,
+                    mr.d2_ids.view_of()[moff..(moff + 16u64)], mr.d2_vals.view_of()[moff..(moff + 16u64)], mr.alpha_d2,
+                )
+                eff_ds = 0.95f32
+            }
             for ki in 0u64..16u64 {
                 let ctid = cand_ids[row_e * 16u64 + ki]
-                let cpr = pr * row_p[ki] * dscale[dep]
+                let cpr = pr * row_p[ki] * eff_ds
                 if ctid < 0i32 || cpr <= 1.0e-5f32 { continue }
                 let dup = false
                 for fi in 0u64..f_tid.len() {
@@ -3850,4 +3936,41 @@ test "live metal GPU: DFlash2 PACKED_V2 fused kernels (pack_q4_v2, swiglu_v2, bn
         df2_reset_vocab_stats(mut kv_d)
         assert kv_d.dyn_len == 0u32 && kv_d.effective_high_distinct() == 0u32
     }
+}
+
+test "df2_blend_mtp_probs scale-invariant log-linear fusion and edge-case safety" {
+    let cids: [i32; 16] = [10i32, 20i32, 30i32, 40i32, 50i32, 60i32, 70i32, 80i32, 90i32, 100i32, 110i32, 120i32, 130i32, 140i32, 150i32, 160i32]
+    let base_p: [f32; 16] = [0.70f32, 0.20f32, 0.05f32, 0.05f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // MTP strongly prefers candidate #1 (id=20) over DF2's Top-1 (id=10)
+    let mtp_ids: [i32; 16] = [20i32, 10i32, 30i32, 40i32, 50i32, 60i32, 70i32, 80i32, 90i32, 100i32, 110i32, 120i32, 130i32, 140i32, 150i32, 160i32]
+    let mtp_vals: [f32; 16] = [15.0f32, 10.0f32, 4.0f32, 2.0f32, 0.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32, -5.0f32, -6.0f32, -7.0f32, -8.0f32, -9.0f32, -10.0f32, -11.0f32]
+
+    // alpha = 0.0 -> identity
+    let p0 = base_p
+    df2_blend_mtp_probs(cids, mut p0, mtp_ids, mtp_vals, 0.0f32)
+    assert p0[0u64] == 0.70f32 && p0[1u64] == 0.20f32
+
+    // alpha = 0.80 -> flips Top-1 from id=10 to MTP's id=20 and sums to 1.0
+    let p80 = base_p
+    df2_blend_mtp_probs(cids, mut p80, mtp_ids, mtp_vals, 0.80f32)
+    assert p80[1u64] > p80[0u64] && p80[1u64] > 0.90f32
+    let s80 = 0.0f32
+    for j in 0u64..16u64 { s80 += p80[j] }
+    assert s80 > 0.999f32 && s80 < 1.001f32
+
+    // Scale-invariance: adding +1000.0 to all MTP logits produces identical blended distribution
+    let mtp_shifted = mtp_vals
+    for j in 0u64..16u64 { mtp_shifted[j] += 1000.0f32 }
+    let p80_s = base_p
+    df2_blend_mtp_probs(cids, mut p80_s, mtp_ids, mtp_shifted, 0.80f32)
+    for j in 0u64..16u64 {
+        let diff = if p80[j] > p80_s[j] { p80[j] - p80_s[j] } else { p80_s[j] - p80[j] }
+        assert diff < 1.0e-5f32
+    }
+
+    // All-invalid MTP outputs -> safe no-op leaving DF2 probabilities intact
+    let bad_ids: [i32; 16] = [-1i32; 16]
+    let p_bad = base_p
+    df2_blend_mtp_probs(cids, mut p_bad, bad_ids, mtp_vals, 0.80f32)
+    assert p_bad[0u64] == 0.70f32 && p_bad[1u64] == 0.20f32
 }
