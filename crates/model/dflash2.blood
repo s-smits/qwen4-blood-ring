@@ -31,6 +31,7 @@ pub const DFLASH2_SELECTOR_TOP_K: u32 = 16u32
 pub const DFLASH2_CONV_GROUP_SIZE: u32 = 16u32
 pub const DFLASH2_TOP16_BLOCKS: u32 = 112u32
 pub const DF2_MTP_UNION_TOP_K: u64 = 24u64
+pub const DF2_MTP_D2_UNION_PREFIX: u32 = 16_384u32
 pub const DFLASH2_SCALE: f32 = 0.08838834764831845f32 // 1 / sqrt(128)
 
 priv const DF2_PRED_CB_NAME: str = "candidate_selector.predecessor_codebook"
@@ -62,6 +63,8 @@ pub fn dflash2_kernel_names() -> Vec<str> {
         "dflash2_lm_head_top16_stage2",
         "dflash2_lm_head_top16_z_from_logits",
         "dflash2_mtp_union_q6_stage2",
+        "dflash2_mtp_union_stage1_msb4_h16_m1",
+        "dflash2_mtp_union_stage1_msb4_h16_m2",
         "dflash2_pack_q4_v2",
         "dflash_q4_swiglu_v2_m8",
         "dflash_q4_swiglu_v2_m16",
@@ -1556,13 +1559,14 @@ pub fn df2_encode_mtp_union_head(
     let (w_ref, stats_ref, w_stride, is_v2_all_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
     let use_subset = subset_prefix > 0u32 && subset_tail_start > subset_prefix && subset_tail_start < lm_head.n
     let active_n = if use_subset { subset_prefix + (lm_head.n - subset_tail_start) } else { lm_head.n }
-    let nb = 32u32
+    let h16_k = if b_mtp == 1u32 { "dflash2_mtp_union_stage1_msb4_h16_m1" } else { "dflash2_mtp_union_stage1_msb4_h16_m2" }
+    let use_h16_fused = (b_mtp == 1u32 || b_mtp == 2u32) && is_v2_all_safe && lm_head.k == 2048u32 && (try ctx.get_pso(h16_k)).is_ok()
+    let nb: u32 = if use_h16_fused { 16u32 } else { 32u32 }
     let n_dyn: u32 = match dyn_ids_opt {
         .Some(dids) => if dids.len() > DFLASH2_DYN_CAP { DFLASH2_DYN_CAP.to_u32() } else { dids.len().to_u32() },
         .None => 0u32,
     }
     let tmp_mark = scratch.offset
-    let logits_buf = df2_alloc(mut scratch, b_mtp.to_u64() * active_n.to_u64() * 2u64)?
     let p_vals = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
     let p_ids = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 16u64 * 4u64)?
     let p_z = df2_alloc(mut scratch, b_mtp.to_u64() * nb.to_u64() * 2u64 * 4u64)?
@@ -1576,20 +1580,25 @@ pub fn df2_encode_mtp_union_head(
         dyn_ref = db
     }
     let (ext_ref, eff_n_ext) = match extra_ids_opt { .Some(eb) => (eb, n_extra), .None => (p_ids, 0u32) }
-    let proj_k = if is_v2_all_safe { "dflash2_msb4_subset_proj_m8" } else { "dflash2_msb4_subset_proj_legacy_m8" }
     let p_proj = params_32([b_mtp, lm_head.n, lm_head.k, w_stride, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
-    let p_fl = params_32([b_mtp, lm_head.n, active_n, 0u32, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
     let p_s2 = df2_params_48([b_mtp, lm_head.n, lm_head.k, lm_head.w_stride(), lm_head.g_stride(), nb, n_dyn, extra_stride, extra_off, eff_n_ext, 0u32, 0u32])
-    let gx_proj = ceil_div_u64(active_n.to_u64(), 64u64)
 
     let enc_res: Result<(), qwen4_metal.MetalError> = try {
-        if is_v2_all_safe {
-            dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        if use_h16_fused {
+            dispatch_k(mut cmd, ctx, h16_k, [x_mtp, w_ref, p_vals, p_ids, p_z], p_proj, nb.to_u64(), 1u64, 1u64, 256u64, 1u64, 1u64)?
         } else {
-            dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            let logits_buf = scratch.alloc(b_mtp.to_u64() * active_n.to_u64() * 2u64)?
+            let proj_k = if is_v2_all_safe { "dflash2_msb4_subset_proj_m8" } else { "dflash2_msb4_subset_proj_legacy_m8" }
+            let p_fl = params_32([b_mtp, lm_head.n, active_n, 0u32, lm_head.g_stride(), nb, subset_prefix, subset_tail_start])
+            let gx_proj = ceil_div_u64(active_n.to_u64(), 64u64)
+            if is_v2_all_safe {
+                dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
+            } else {
+                dispatch_k(mut cmd, ctx, proj_k, [x_mtp, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            }
+            dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits", [logits_buf, p_vals, p_ids, p_z], p_fl,
+                ceil_div_u64(nb.to_u64(), 4u64), b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
         }
-        dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits", [logits_buf, p_vals, p_ids, p_z], p_fl,
-            ceil_div_u64(nb.to_u64(), 4u64), b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
         dispatch_k(mut cmd, ctx, "dflash2_mtp_union_q6_stage2",
             [p_vals, p_ids, p_z, ext_ref, dyn_ref, x_mtp, lm_head.w, lm_head.s, lm_head.b, out_ids, out_probs, out_top1], p_s2,
             1u64, b_mtp.to_u64(), 1u64, 128u64, 1u64, 1u64)?
@@ -1694,6 +1703,17 @@ pub fn df2_select_vocab_subset_tier_dyn(
         return (base_prefix, tail_start)
     }
     df2_select_vocab_subset_tier(vocab_n, tail_start, seen)
+}
+
+/// Resolves the active BPE prefix+tail subset for chained MTP `d2`/`d3` union heads.
+/// Narrows to `d2_union_prefix` (default 16,384) ONLY in the base Latin/code tier (`sub_pfx <= 49,152`);
+/// preserves CJK/non-Latin auto-widening (`98,304`, `147,456`, or `0` = full 248k) intact!
+pub fn df2_resolve_d2_union_prefix(sub_pfx: u32, sub_tail: u32, d2_union_prefix: u32) -> (u32, u32) {
+    if d2_union_prefix > 0u32 && sub_pfx > 0u32 && sub_pfx <= DFLASH2_DEFAULT_VOCAB_PREFIX && d2_union_prefix < sub_pfx {
+        (d2_union_prefix, if sub_tail > d2_union_prefix { sub_tail } else { DFLASH2_DEFAULT_TAIL_START })
+    } else {
+        (sub_pfx, sub_tail)
+    }
 }
 
 /// Returns `(prefix_rows, tail_start)` for draft-only Top-16 subsetting (`(0, 0)` = full vocab).
@@ -1961,6 +1981,60 @@ priv fn df2_apply_committed_offsets(mut kvs: [DFlash2KvCache], start_positions: 
     }
 }
 
+/// Encodes the post-`o_proj` tail of one PACKED_V2 DFlash 2 layer (`attn_conv_res_norm` + MLP block).
+/// Shared between `df2_encode_body_layers` and the 1-CB `DF2 || MTP_Step0` interleaved encoder.
+priv fn df2_encode_v2_layer_tail(
+    m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    pv2: DFlash2PackedV2, li: u64,
+    x_buf: qwen4_metal.BufferRef, norm_buf: qwen4_metal.BufferRef, dyn_buf: qwen4_metal.BufferRef,
+    u_buf: qwen4_metal.BufferRef, mlp_h_buf: qwen4_metal.BufferRef, sk_part: qwen4_metal.BufferRef,
+    h_prop: qwen4_metal.BufferRef, b: u32, l: u32, total_rows: u32,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let cfg = m.weights.config
+    let h = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let lw = m.weights.layers[li]
+    let lp = pv2.layers[li]
+    if total_rows <= 8u32 {
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.attn_base_kernel, x_buf, lw.post_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+    } else {
+        df2_encode_conv_res_norm(mut cmd, ctx, u_buf, dyn_buf, lw.attn_base_kernel, x_buf, lw.post_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, false, cfg.rms_norm_eps)?
+    }
+    df2_encode_v2_kproj_conv(mut cmd, ctx, lp.mlp_kproj, norm_buf, lw.mlp_base_kernel, dyn_buf, u_buf, b, l, h)?
+    df2_encode_v2_swiglu(mut cmd, ctx, lp.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
+    df2_encode_v2_bn64(mut cmd, ctx, lp.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
+    if li + 1u64 < DFLASH2_NUM_LAYERS {
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.mlp_base_kernel, x_buf, m.weights.layers[li + 1u64].input_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
+    } else {
+        df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.mlp_base_kernel, x_buf, m.weights.norm, h_prop, b, l, h, cfg.conv_group_size, 1u32, 2u32, true, cfg.rms_norm_eps)?
+    }
+}
+
+/// Encodes one full PACKED_V2 DFlash 2 layer (`attn` + `mlp`). Shared by sequential and 1-CB interleaved paths.
+priv fn df2_encode_v2_layer(
+    m: DFlash2Model, mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext,
+    mut scratch: qwen4_metal.ScratchArena, pv2: DFlash2PackedV2, kvs: [DFlash2KvCache], li: u64,
+    pos_buf: qwen4_metal.BufferRef, past_lens: [u32; 4],
+    x_buf: qwen4_metal.BufferRef, norm_buf: qwen4_metal.BufferRef, dyn_buf: qwen4_metal.BufferRef,
+    u_buf: qwen4_metal.BufferRef, q_buf: qwen4_metal.BufferRef, k_blk: qwen4_metal.BufferRef,
+    v_blk: qwen4_metal.BufferRef, sdpa_buf: qwen4_metal.BufferRef, mlp_h_buf: qwen4_metal.BufferRef,
+    sk_part: qwen4_metal.BufferRef, h_prop: qwen4_metal.BufferRef,
+    b: u32, l: u32, total_rows: u32, skip_attn_prefix: bool,
+) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    let cfg = m.weights.config
+    let h = cfg.hidden_size
+    let lw = m.weights.layers[li]
+    let lp = pv2.layers[li]
+    if !skip_attn_prefix {
+        df2_encode_v2_kproj_conv(mut cmd, ctx, lp.attn_kproj, norm_buf, lw.attn_base_kernel, dyn_buf, u_buf, b, l, h)?
+        df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp.qkv, u_buf, lw.q_norm, lw.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
+    }
+    df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, li, k_blk, v_blk, sdpa_buf, b, l, past_lens, cfg.sliding_window)?
+    let o_sk: u32 = if total_rows <= 8u32 { 2u32 } else { 1u32 }
+    df2_encode_v2_bn64(mut cmd, ctx, lp.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, o_sk, 5u32, 0u32)?
+    df2_encode_v2_layer_tail(m, mut cmd, ctx, pv2, li, x_buf, norm_buf, dyn_buf, u_buf, mlp_h_buf, sk_part, h_prop, b, l, total_rows)?
+}
+
 /// Shared 5-layer DFlash 2 forward body helper with optional 5-wave overlapped context-KV commit
 /// (`ctx_append || Layer-0 prelude`, eliminating 4 GPU barriers when committing taps <= 16 rows!).
 priv fn df2_encode_body_layers(
@@ -2173,30 +2247,11 @@ priv fn df2_encode_body_layers(
     for li in 0u64..DFLASH2_NUM_LAYERS {
         let lw = m.weights.layers[li]
         if use_v2 && m.weights.packed_v2 is .Some(pv2) {
-            let lp = pv2.layers[li]
-            // Layer 0 already ran input_ln + fused kproj_conv + fused QKV+QK-norm+RoPE above!
-            if li > 0u64 {
-                df2_encode_v2_kproj_conv(mut cmd, ctx, lp.attn_kproj, norm_buf, lw.attn_base_kernel, dyn_buf, u_buf, b, l, h)?
-                df2_encode_v2_qkv_qkrope(mut cmd, ctx, lp.qkv, u_buf, lw.q_norm, lw.k_norm, pos_buf, q_buf, k_blk, v_blk, total_rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.rms_norm_eps, cfg.rope_theta)?
-            }
-            df2_encode_blk_sdpa(mut cmd, ctx, mut scratch, q_buf, kvs, li, k_blk, v_blk, sdpa_buf, b, l, past_lens, cfg.sliding_window)?
-            if total_rows <= 8u32 {
-                df2_encode_v2_bn64(mut cmd, ctx, lp.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 2u32, 5u32, 0u32)?
-                df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.attn_base_kernel, x_buf, lw.post_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
-            } else {
-                df2_encode_v2_bn64(mut cmd, ctx, lp.o_proj, sdpa_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, h, 320u32, 1u32, 5u32, 0u32)?
-                df2_encode_conv_res_norm(mut cmd, ctx, u_buf, dyn_buf, lw.attn_base_kernel, x_buf, lw.post_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, false, cfg.rms_norm_eps)?
-            }
-
-            // 2. MLP block: fused kproj+conv + interleaved gate_up SwiGLU + PACKED_V2 down SK=2 (64/128 TGs) + fused SK2 conv/res/norm
-            df2_encode_v2_kproj_conv(mut cmd, ctx, lp.mlp_kproj, norm_buf, lw.mlp_base_kernel, dyn_buf, u_buf, b, l, h)?
-            df2_encode_v2_swiglu(mut cmd, ctx, lp.gate_up, u_buf, mlp_h_buf, total_rows, inter, h)?
-            df2_encode_v2_bn64(mut cmd, ctx, lp.down_proj, mlp_h_buf, sk_part, u_buf, u_buf, u_buf, total_rows, h, inter, 864u32, 2u32, 6u32, 0u32)?
-            if li + 1u64 < DFLASH2_NUM_LAYERS {
-                df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.mlp_base_kernel, x_buf, m.weights.layers[li + 1u64].input_ln, norm_buf, b, l, h, cfg.conv_group_size, 1u32, 2u32, false, cfg.rms_norm_eps)?
-            } else {
-                df2_encode_splitk_conv_res_norm(mut cmd, ctx, sk_part, dyn_buf, lw.mlp_base_kernel, x_buf, m.weights.norm, h_prop, b, l, h, cfg.conv_group_size, 1u32, 2u32, true, cfg.rms_norm_eps)?
-            }
+            df2_encode_v2_layer(
+                m, mut cmd, ctx, mut scratch, pv2, kvs, li, pos_buf, past_lens,
+                x_buf, norm_buf, dyn_buf, u_buf, q_buf, k_blk, v_blk, sdpa_buf, mlp_h_buf, sk_part, h_prop,
+                b, l, total_rows, li == 0u64,
+            )?
         } else {
             // Layer 0 already ran input_ln + attn_kproj + grouped_conv + QKV triple above!
             if li > 0u64 {
@@ -2888,9 +2943,9 @@ pub struct Df2MtpRescoreData {
     pub d3_vals: Vec<f32> = [],
     pub d3_stride: u64 = 16u64,
     pub d3_is_prob: bool = false,
-    pub alpha_d1: f32 = 0.80f32,
-    pub alpha_d2: f32 = 0.70f32,
-    pub alpha_d3: f32 = 0.65f32,
+    pub alpha_d1: f32 = 0.55f32,
+    pub alpha_d2: f32 = 0.55f32,
+    pub alpha_d3: f32 = 0.55f32,
     pub use_linear_blend: bool = false,
 }
 
@@ -3063,7 +3118,7 @@ pub fn DFlash2Model.build_joint_sequoia_trees_cpu(
     // Post-OXIL 7-core M1 12L stage latency curve (M = 0..8, ms), overridden live via stage_ms_opt.
     let stage_ms: [f32; 9] = match stage_ms_opt {
         .Some(s) => s,
-        .None => [12.8f32, 12.8f32, 16.0f32, 19.2f32, 22.5f32, 23.8f32, 25.2f32, 26.7f32, 28.5f32],
+        .None => [11.5f32, 11.5f32, 14.5f32, 17.5f32, 19.5f32, 20.5f32, 21.2f32, 22.2f32, 23.2f32],
     }
     let cfg = m.weights.config
 
@@ -4448,5 +4503,130 @@ test "live metal GPU: dflash2_lm_head_top16_z_from_logits + dflash2_mtp_union_q6
         z0 += 1.0f64 + std.f64.exp((128.0f32 * df2_bf16_to_f32(b_u16[45u64 * kg.to_u64()]) - 6.0f32).to_f64())
         let exp_p40 = (1.0f64 / z0).to_f32()
         assert abs_f32(g_ps[0u64] - exp_p40) < 0.01f32
+    }
+}
+
+test "df2_resolve_d2_union_prefix narrows base tier and preserves CJK/full auto-widening" {
+    // Base English/code tier (49,152) narrows cleanly to 16,384 + spec276
+    assert df2_resolve_d2_union_prefix(49_152u32, DFLASH2_DEFAULT_TAIL_START, DF2_MTP_D2_UNION_PREFIX) == (16_384u32, DFLASH2_DEFAULT_TAIL_START)
+    // CJK/non-Latin widened tiers (98,304, 147,456) and full-vocab (0) must NOT be clamped back down!
+    assert df2_resolve_d2_union_prefix(98_304u32, DFLASH2_DEFAULT_TAIL_START, DF2_MTP_D2_UNION_PREFIX) == (98_304u32, DFLASH2_DEFAULT_TAIL_START)
+    assert df2_resolve_d2_union_prefix(147_456u32, DFLASH2_DEFAULT_TAIL_START, DF2_MTP_D2_UNION_PREFIX) == (147_456u32, DFLASH2_DEFAULT_TAIL_START)
+    assert df2_resolve_d2_union_prefix(0u32, 0u32, DF2_MTP_D2_UNION_PREFIX) == (0u32, 0u32)
+    // Explicit 0 disables d2 narrowing cleanly
+    assert df2_resolve_d2_union_prefix(49_152u32, DFLASH2_DEFAULT_TAIL_START, 0u32) == (49_152u32, DFLASH2_DEFAULT_TAIL_START)
+}
+
+test "live metal GPU: dflash2_mtp_union_stage1_msb4_h16_m1/m2 zero-logits parity and |x|>256 rescaling" {
+    provide { std.Unsafe, qwen4_metal.MetalSys, std.sys.Host } {
+        let ctx = qwen4_metal.MetalContext.init()?; defer ctx.destroy()
+        ctx.load_shader_dir(
+            model_test_shader_dir("dflash2.metal"),
+            ["dflash2.metal", "embed_ple_mtp.metal"],
+            [dflash2_kernel_names(), ["qwen4_head_pack_msb4_v2"]],
+        )?
+        assert ctx.pso_max_threads("dflash2_mtp_union_stage1_msb4_h16_m1")? >= 1024u64
+        assert ctx.pso_max_threads("dflash2_mtp_union_stage1_msb4_h16_m2")? >= 832u64
+
+        let (vocab, k_dim) = (256u32, 2048u32)
+        let (sub_pfx, sub_tail) = (128u32, 224u32)
+        let active_n = sub_pfx + (vocab - sub_tail)
+        let (kw, kg) = ((k_dim / 16u32) * 3u32, k_dim / 64u32)
+        let wq6 = ctx.alloc_shared(vocab.to_u64() * kw.to_u64() * 4u64)?
+        let sq6 = ctx.alloc_shared(vocab.to_u64() * kg.to_u64() * 2u64)?
+        let bq6 = ctx.alloc_shared(vocab.to_u64() * kg.to_u64() * 2u64)?
+        let pack_b = ctx.alloc_shared(vocab.to_u64() * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES)?
+        let bad_b = ctx.alloc_shared(16u64)?
+        let x2 = ctx.alloc_shared(2u64 * k_dim.to_u64() * 2u64)?
+        let ext_b = ctx.alloc_shared(2u64 * 16u64 * 4u64)?
+        let dyn_b = ctx.alloc_shared(4u64 * 4u64)?
+        let scratch = qwen4_metal.ScratchArena.new(ctx, 8u64 * 1024u64 * 1024u64)?
+        let oi_ref = ctx.alloc_shared(2u64 * DF2_MTP_UNION_TOP_K * 4u64)?
+        let op_ref = ctx.alloc_shared(2u64 * DF2_MTP_UNION_TOP_K * 4u64)?
+        let ot_ref = ctx.alloc_shared(2u64 * 4u64)?
+        let oi_h16 = ctx.alloc_shared(2u64 * DF2_MTP_UNION_TOP_K * 4u64)?
+        let op_h16 = ctx.alloc_shared(2u64 * DF2_MTP_UNION_TOP_K * 4u64)?
+        let ot_h16 = ctx.alloc_shared(2u64 * 4u64)?
+        defer {
+            wq6.free(); sq6.free(); bq6.free(); pack_b.free(); bad_b.free(); x2.free(); ext_b.free(); dyn_b.free()
+            scratch.free(); oi_ref.free(); op_ref.free(); ot_ref.free(); oi_h16.free(); op_h16.free(); ot_h16.free()
+        }
+
+        let st = 0x9E37_79B9_7F4A_7C15u64
+        let wu = Vec.with_capacity<i32>(vocab.to_u64() * kw.to_u64())
+        for _ in 0u64..(vocab.to_u64() * kw.to_u64()) { wu.push((epm_test_lcg(mut st) >> 32u64).to_u32().to_i32()) }
+        let su = Vec.with_capacity<u16>(vocab.to_u64() * kg.to_u64())
+        let bu = Vec.with_capacity<u16>(vocab.to_u64() * kg.to_u64())
+        for _ in 0u64..(vocab.to_u64() * kg.to_u64()) {
+            let s_val = 0.002f32 + ((epm_test_lcg(mut st) >> 56u64).to_f32() * 0.00003f32)
+            let b_val = -0.02f32 - ((epm_test_lcg(mut st) >> 56u64).to_f32() * 0.0002f32)
+            su.push(f32_to_bf16_rne(s_val))
+            bu.push(f32_to_bf16_rne(b_val))
+        }
+        wq6.write_i32_slice(0u64, wu.view_of())?; sq6.write_u16_slice(0u64, su.view_of())?; bq6.write_u16_slice(0u64, bu.view_of())?
+        bad_b.zero_cpu()
+        // Row 0: normal magnitude; Row 1: scaled to |x| > 320 to exercise dynamic FP16 overflow rescaling!
+        let xu = Vec.with_capacity<u16>(2u64 * k_dim.to_u64())
+        for r in 0u64..2u64 {
+            for j in 0u64..k_dim.to_u64() {
+                let v = (((epm_test_lcg(mut st) >> 54u64).to_f32() - 512.0f32) * 0.001f32)
+                xu.push(f32_to_bf16_rne(if r == 1u64 && j == 17u64 { 320.0f32 } else if r == 1u64 { v * 0.1f32 } else { v }))
+            }
+        }
+        x2.write_u16_slice(0u64, xu.view_of())?
+        let ev = Vec.with_capacity<i32>(32u64)
+        for r in 0u64..2u64 { for k in 0u64..16u64 { ev.push((140u64 + r * 16u64 + k).to_i32()) } }
+        ext_b.write_i32_slice(0u64, ev.view_of())?
+        dyn_b.write_i32_slice(0u64, [180i32, 185i32, 190i32, 195i32])?
+
+        let ql = QLinearWeights { w: wq6.as_ref(), s: sq6.as_ref(), b: bq6.as_ref(), n: vocab, k: k_dim, bits: 6u32, gs: 64u32 }
+        let cpack = ctx.begin_batch()?
+        dispatch_k(
+            mut cpack, ctx, "qwen4_head_pack_msb4_v2",
+            [wq6.as_ref(), sq6.as_ref(), bq6.as_ref(), pack_b.slice(0u64, vocab.to_u64() * HEAD_MSB4_PACK_ROW_BYTES), pack_b.slice(vocab.to_u64() * HEAD_MSB4_PACK_ROW_BYTES, vocab.to_u64() * HEAD_MSB4_STATS_ROW_BYTES), bad_b.as_ref()],
+            params_16([vocab, k_dim, kw, kg]), ceil_div_u64(vocab.to_u64(), 4u64), 1u64, 1u64, 128u64, 1u64, 1u64,
+        )?
+        let _ = cpack.commit_and_wait()?
+        let bc = Vec.filled<i32>(1u64, 1i32); bad_b.read_i32_slice(0u64, mut bc)?; assert bc[0u64] == 0i32
+
+        let (w_ref, _, w_stride, is_v2) = df2_resolve_msb4_head(ql, pack_b.as_ref())?
+        assert is_v2
+
+        for m_test in [1u32, 2u32] {
+            let mu = m_test.to_u64()
+            scratch.reset()
+            let cmd = ctx.begin_batch()?
+            // Reference 3-dispatch path (msb4_subset_proj_m8 -> top16_z_from_logits(nb=32) -> union_q6_stage2)
+            let lg = scratch.alloc(mu * active_n.to_u64() * 2u64)?
+            let pv32 = scratch.alloc(mu * 32u64 * 16u64 * 4u64)?
+            let pi32 = scratch.alloc(mu * 32u64 * 16u64 * 4u64)?
+            let pz32 = scratch.alloc(mu * 32u64 * 2u64 * 4u64)?
+            dispatch_k(mut cmd, ctx, "dflash2_msb4_subset_proj_m8", [x2.as_ref(), w_ref, lg],
+                params_32([m_test, vocab, k_dim, w_stride, kg, 32u32, sub_pfx, sub_tail]), ceil_div_u64(active_n.to_u64(), 64u64), 1u64, 1u64, 64u64, 1u64, 1u64)?
+            dispatch_k(mut cmd, ctx, "dflash2_lm_head_top16_z_from_logits", [lg, pv32, pi32, pz32],
+                params_32([m_test, vocab, active_n, 0u32, kg, 32u32, sub_pfx, sub_tail]), 8u64, mu, 1u64, 128u64, 1u64, 1u64)?
+            dispatch_k(mut cmd, ctx, "dflash2_mtp_union_q6_stage2",
+                [pv32, pi32, pz32, ext_b.as_ref(), dyn_b.as_ref(), x2.as_ref(), wq6.as_ref(), sq6.as_ref(), bq6.as_ref(), oi_ref.as_ref(), op_ref.as_ref(), ot_ref.as_ref()],
+                df2_params_48([m_test, vocab, k_dim, kw, kg, 32u32, 4u32, 16u32, 0u32, 16u32, 0u32, 0u32]), 1u64, mu, 1u64, 128u64, 1u64, 1u64)?
+            // Fused 2-dispatch production helper (uses dflash2_mtp_union_stage1_msb4_h16_m{1,2} nb=16!)
+            df2_encode_mtp_union_head(
+                mut cmd, ctx, mut scratch, x2.as_ref(), ql, pack_b.as_ref(), m_test, sub_pfx, sub_tail,
+                .Some(ext_b.as_ref()), 16u32, 0u32, 16u32, .Some([180i32, 185i32, 190i32, 195i32]),
+                oi_h16.as_ref(), op_h16.as_ref(), ot_h16.as_ref(),
+            )?
+            let _ = cmd.commit_and_wait()?
+
+            let ir = Vec.filled<i32>(mu * DF2_MTP_UNION_TOP_K, -1i32); let ih = Vec.filled<i32>(mu * DF2_MTP_UNION_TOP_K, -1i32)
+            let pr = Vec.filled<f32>(mu * DF2_MTP_UNION_TOP_K, 0.0f32); let ph = Vec.filled<f32>(mu * DF2_MTP_UNION_TOP_K, 0.0f32)
+            let tr = Vec.filled<i32>(mu, -1i32); let th = Vec.filled<i32>(mu, -1i32)
+            oi_ref.read_i32_slice(0u64, mut ir)?; oi_h16.read_i32_slice(0u64, mut ih)?
+            op_ref.read_f32_slice(0u64, mut pr)?; op_h16.read_f32_slice(0u64, mut ph)?
+            ot_ref.read_i32_slice(0u64, mut tr)?; ot_h16.read_i32_slice(0u64, mut th)?
+            for r in 0u64..mu { assert tr[r] == th[r] && th[r] >= 0i32 }
+            for k in 0u64..(mu * DF2_MTP_UNION_TOP_K) {
+                assert ir[k] == ih[k]
+                assert !ph[k].is_nan() && abs_f32(pr[k] - ph[k]) < 5.0e-4f32
+            }
+        }
     }
 }

@@ -2342,6 +2342,227 @@ kernel void dflash2_mtp_union_q6_stage2(
     }
 }
 
+static inline void df2_q4_unpack8_noshuf(uint w, thread half4& q0, thread half4& q1) {
+    const half2 lo0 = df2_q4_lo2_h2(w);
+    const half2 hi0 = df2_q4_hi2_h2(w);
+    const uint  ws  = w >> 8u;
+    const half2 lo1 = df2_q4_lo2_h2(ws);
+    const half2 hi1 = df2_q4_hi2_h2(ws);
+    q0 = half4(lo0.x, lo0.y, hi0.x, hi0.y);
+    q1 = half4(lo1.x, lo1.y, hi1.x, hi1.y);
+}
+
+// Fused 1-Pass Zero-Logits-Buffer MSB-4 PACKED_V2 Top-16 + Z Stage 1 (M = 1..2, K = 2048).
+// Eliminates BF16 logits_buf DRAM write/read + top16_z_from_logits dispatch + 1 GPU barrier for
+// chained MTP d2/d3 union heads, emitting exact drop-in inputs for `dflash2_mtp_union_q6_stage2`.
+// Dynamic per-row rescaling handles |x| > 256 with zero FP16 overflow for any finite x.
+// Grid = (num_blocks, 1, 1) (num_blocks <= 32, default 16 -> 0 tail wave on 8-core Apple7), TG = (256, 1, 1).
+template <uint M>
+kernel void dflash2_mtp_union_stage1_msb4_h16(
+    const device bfloat*     x         [[buffer(0)]],
+    const device uint32_t*   w         [[buffer(1)]],
+    device float*            part_vals [[buffer(2)]],
+    device int*              part_ids  [[buffer(3)]],
+    device float*            part_z    [[buffer(4)]],
+    constant Df2Top16Params& p         [[buffer(5)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NSG = 8u;
+    const uint blk = gid.x;
+    if (blk >= p.num_blocks) return;
+    const uint tid = sg * 32u + lane;
+
+    const bool use_subset = (p.subset_prefix > 0u) && (p.subset_tail_start > p.subset_prefix) && (p.subset_tail_start < p.N);
+    const uint active_n   = use_subset ? (p.subset_prefix + (p.N - p.subset_tail_start)) : p.N;
+    const uint chunk = ((active_n + p.num_blocks - 1u) / p.num_blocks + 31u) & ~31u;
+    const uint c_beg = blk * chunk;
+    const uint c_end = min(active_n, c_beg + chunk);
+
+    if (c_beg >= c_end) {
+        if (sg < M) {
+            if (lane < 16u) {
+                const ulong dst = (ulong(sg) * ulong(p.num_blocks) + ulong(blk)) * 16ul;
+                part_vals[dst + lane] = -INFINITY;
+                part_ids[dst + lane]  = -1;
+            }
+            if (lane == 0u) {
+                const ulong zb = (ulong(sg) * ulong(p.num_blocks) + ulong(blk)) * 2ul;
+                part_z[zb] = -INFINITY;
+                part_z[zb + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    alignas(16) threadgroup half4 x_h[M * 512u];
+    threadgroup float sx_tg[M * 32u];
+    threadgroup float rmax_tg[M][NSG];
+    threadgroup float tg_rscale[M];
+
+    // 1-shot cooperative load + pre-permute [0..7] -> (0,4,1,5), (2,6,3,7) + group sx + dynamic |x|>256 rescaling.
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < M; ++r) {
+        float4 f0, f1;
+        q4_ld_bf16x8(x + ulong(r) * 2048ul + ulong(tid) * 8ul, f0, f1);
+        const float4 a0 = fabs(f0), a1 = fabs(f1);
+        const float4 am = max(a0, a1);
+        const uint4  u0 = as_type<uint4>(a0), u1 = as_type<uint4>(a1);
+        const bool   has_nf = (u0.x >= 0x7F800000u) || (u0.y >= 0x7F800000u) || (u0.z >= 0x7F800000u) || (u0.w >= 0x7F800000u)
+                            || (u1.x >= 0x7F800000u) || (u1.y >= 0x7F800000u) || (u1.z >= 0x7F800000u) || (u1.w >= 0x7F800000u);
+        const float lmax = simd_max(has_nf ? as_type<float>(0x7F800000u) : max(max(am.x, am.y), max(am.z, am.w)));
+        if (lane == 0u) rmax_tg[r][sg] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rmax = max(max(max(rmax_tg[r][0], rmax_tg[r][1]), max(rmax_tg[r][2], rmax_tg[r][3])),
+                               max(max(rmax_tg[r][4], rmax_tg[r][5]), max(rmax_tg[r][6], rmax_tg[r][7])));
+        const bool finite_ok = (as_type<uint>(rmax) & 0x7F800000u) < 0x7F800000u;
+        const float sc = (finite_ok && rmax > 256.0f) ? (rmax * 0.00390625f) : 1.0f;
+        const float inv_sc = finite_ok ? (1.0f / sc) : 0.0f;
+        if (tid == 0u) tg_rscale[r] = finite_ok ? sc : as_type<float>(0x7FC00000u);
+
+        const half4 h0 = half4(f0 * inv_sc), h1 = half4(f1 * inv_sc);
+        x_h[r * 512u + tid * 2u + 0u] = half4(h0.x, h1.x, h0.y, h1.y);
+        x_h[r * 512u + tid * 2u + 1u] = half4(h0.z, h1.z, h0.w, h1.w);
+        const float4 s4 = float4(h0) + float4(h1);
+        float sv = (s4.x + s4.y) + (s4.z + s4.w);
+        sv += simd_shuffle_xor(sv, ushort(1u));
+        sv += simd_shuffle_xor(sv, ushort(2u));
+        sv += simd_shuffle_xor(sv, ushort(4u));
+        if ((lane & 7u) == 0u) sx_tg[r * 32u + (tid >> 3u)] = sv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool grp_lead = (lane & 3u) == 0u;
+    const uint lk = lane << 4u;
+    const device uint2* w_u2 = reinterpret_cast<const device uint2*>(w);
+
+    float tv[M], bm[M], bl[M];
+    int   ti[M];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < M; ++r) { tv[r] = -INFINITY; ti[r] = -1; bm[r] = -INFINITY; bl[r] = 0.0f; }
+
+    for (uint base = c_beg + sg * 32u; base < c_end; base += NSG * 32u) {
+        const uint lim = min(base + 32u, c_end);
+        for (uint idx_a = base; idx_a < lim; idx_a += 2u) {
+            const uint tok_a = (use_subset && idx_a >= p.subset_prefix) ? (p.subset_tail_start + (idx_a - p.subset_prefix)) : idx_a;
+            const bool ok_a  = (tok_a < p.N);
+            const uint row_a = ok_a ? tok_a : 0u;
+            const uint idx_c = idx_a + 1u;
+            const bool has_c = (idx_c < lim);
+            const uint tok_c = has_c ? ((use_subset && idx_c >= p.subset_prefix) ? (p.subset_tail_start + (idx_c - p.subset_prefix)) : idx_c) : row_a;
+            const bool ok_c  = has_c && (tok_c < p.N);
+            const uint row_c = ok_c ? tok_c : row_a;
+
+            const device uint2* wr0 = w_u2 + ulong(row_a) * 144ul;
+            const device uint2* wr1 = w_u2 + ulong(row_c) * 144ul;
+            float a0[M] = {}, a1[M] = {};
+            for (uint k = 0u; k < 2048u; k += 512u) {
+                const uint g   = (k + lk) >> 6u;
+                const uint wbi = (k + lk) >> 4u;
+                const uint2 pw0 = wr0[wbi], pw1 = wr1[wbi];
+                const half2 hsb0 = reinterpret_cast<const device half2*>(wr0 + 128ul)[g];
+                const half2 hsb1 = reinterpret_cast<const device half2*>(wr1 + 128ul)[g];
+                const float sc0 = float(hsb0.x), bi0 = float(hsb0.y);
+                const float sc1 = float(hsb1.x), bi1_f = float(hsb1.y);
+                half4 q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
+                df2_q4_unpack8_noshuf(pw0.x, q0_0, q0_1); df2_q4_unpack8_noshuf(pw0.y, q0_2, q0_3);
+                df2_q4_unpack8_noshuf(pw1.x, q1_0, q1_1); df2_q4_unpack8_noshuf(pw1.y, q1_2, q1_3);
+                const uint xq = (k + lk) >> 2u;
+                #pragma unroll
+                for (uint r = 0u; r < M; ++r) {
+                    const threadgroup half4* xr = x_h + r * 512u + xq;
+                    const half4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
+                    const half4 h0 = fma(x0, q0_0, fma(x1, q0_1, fma(x2, q0_2, x3 * q0_3)));
+                    const half4 h1 = fma(x0, q1_0, fma(x1, q1_1, fma(x2, q1_2, x3 * q1_3)));
+                    a0[r] = fma(sc0, (float(h0.x) + float(h0.y)) + (float(h0.z) + float(h0.w)), a0[r]);
+                    a1[r] = fma(sc1, (float(h1.x) + float(h1.y)) + (float(h1.z) + float(h1.w)), a1[r]);
+                    if (grp_lead) {
+                        const float sx = sx_tg[r * 32u + g];
+                        a0[r] = fma(bi0,   sx, a0[r]);
+                        a1[r] = fma(bi1_f, sx, a1[r]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) {
+                const float rs = tg_rscale[r];
+                const float av = float(bfloat(simd_sum(a0[r]) * rs));
+                const float cv = float(bfloat(simd_sum(a1[r]) * rs));
+                if (ok_a) {
+                    if (lane == 0u) df2_z_accum_val(av, bm[r], bl[r]);
+                    if (av >= simd_broadcast(tv[r], 15u)) df2_reg_top16_insert(tv[r], ti[r], av, int(tok_a), lane);
+                }
+                if (ok_c) {
+                    if (lane == 0u) df2_z_accum_val(cv, bm[r], bl[r]);
+                    if (cv >= simd_broadcast(tv[r], 15u)) df2_reg_top16_insert(tv[r], ti[r], cv, int(tok_c), lane);
+                }
+            }
+        }
+    }
+
+    // Reuse x_h SRAM (4096*M B >= 1280*M B) for exact 8-SG merge into block Top-16 + Z.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* mg_v = reinterpret_cast<threadgroup float*>(x_h);
+    threadgroup int*   mg_i = reinterpret_cast<threadgroup int*>(mg_v + M * NSG * 16u);
+    threadgroup float* mg_z = reinterpret_cast<threadgroup float*>(mg_i + M * NSG * 16u);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < M; ++r) {
+        if (lane < 16u) {
+            mg_v[(r * NSG + sg) * 16u + lane] = tv[r];
+            mg_i[(r * NSG + sg) * 16u + lane] = ti[r];
+        }
+        if (lane == 0u) {
+            mg_z[(r * NSG + sg) * 2u + 0u] = bm[r];
+            mg_z[(r * NSG + sg) * 2u + 1u] = bl[r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < M) {
+        const uint r = sg;
+        float rv[16];
+        int   ri[16];
+        if (lane < NSG) {
+            const uint base = (r * NSG + lane) * 16u;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) { rv[k] = mg_v[base + k]; ri[k] = mg_i[base + k]; }
+        }
+        uint ptr = 0u;
+        const ulong dst = (ulong(r) * ulong(p.num_blocks) + ulong(blk)) * 16ul;
+        for (uint out_k = 0u; out_k < 16u; ++out_k) {
+            float v  = (lane < NSG && ptr < 16u) ? rv[ptr] : -INFINITY;
+            int   id = (lane < NSG && ptr < 16u) ? ri[ptr] : -1;
+            uint  wt = lane;
+            #pragma unroll
+            for (ushort off = 4u; off > 0u; off >>= 1u) {
+                const float ov  = simd_shuffle_down(v, off);
+                const int   oid = simd_shuffle_down(id, off);
+                const uint  owt = simd_shuffle_down(wt, off);
+                if (oid >= 0 && (id < 0 || ov > v || (ov == v && oid < id))) {
+                    v = ov; id = oid; wt = owt;
+                }
+            }
+            const uint winner = simd_broadcast_first(wt);
+            if (lane == 0u) { part_vals[dst + out_k] = v; part_ids[dst + out_k] = id; }
+            if (lane == winner && ptr < 16u) ++ptr;
+        }
+        const float b_m = (lane < NSG) ? mg_z[(r * NSG + lane) * 2u + 0u] : -INFINITY;
+        const float b_l = (lane < NSG) ? mg_z[(r * NSG + lane) * 2u + 1u] : 0.0f;
+        const float gm  = simd_max(b_m);
+        const float gl  = simd_sum((b_m > -INFINITY && gm > -INFINITY) ? (b_l * metal::fast::exp(b_m - gm)) : 0.0f);
+        if (lane == 0u) {
+            const ulong zb = (ulong(r) * ulong(p.num_blocks) + ulong(blk)) * 2ul;
+            part_z[zb] = gm; part_z[zb + 1u] = gl;
+        }
+    }
+}
+
+template [[host_name("dflash2_mtp_union_stage1_msb4_h16_m1")]] kernel void dflash2_mtp_union_stage1_msb4_h16<1u>(
+    const device bfloat*, const device uint32_t*, device float*, device int*, device float*, constant Df2Top16Params&, uint3, uint, uint);
+template [[host_name("dflash2_mtp_union_stage1_msb4_h16_m2")]] kernel void dflash2_mtp_union_stage1_msb4_h16<2u>(
+    const device bfloat*, const device uint32_t*, device float*, device int*, device float*, constant Df2Top16Params&, uint3, uint, uint);
+
 // ============================================================================
 // 7. PACKED_V2 Backbone & Apple7 Metal 4 Mega-Fusions (M <= 8, 128-bit uint4, FP32 acc)
 //    Row format: [0 .. K/8 u32) Q4 nibbles (uint4 aligned) + [K/8 .. K/8+K/gs u32) half2(s, b).
