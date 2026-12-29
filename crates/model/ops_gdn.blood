@@ -44,10 +44,10 @@ pub const GDN_CONV_STATE_BYTES: u64 = 3u64 * 8192u64 * 2u64
 pub const GDN_SSM_STATE_BYTES: u64 = 32u64 * 128u64 * 128u64 * 4u64
 pub const GDN_SSM_FP16_BYTES: u64 = 32u64 * 128u64 * 128u64 * 2u64
 
-/// Canonical GDN kernel names in `shaders/gdn_kernels.metal` (10 kernels total).
+/// Canonical GDN kernel names in `shaders/gdn_kernels.metal` (14 kernels total).
 pub fn gdn_kernel_names() -> Vec<str> {
-    let out = Vec.with_capacity<str>(10u64)
-    for base in ["qwen4_gdn_step_s1", "qwen4_gdn_step_s4", "qwen4_gdn_step_s8"] {
+    let out = Vec.with_capacity<str>(14u64)
+    for base in ["qwen4_gdn_step_s1", "qwen4_gdn_step_s4", "qwen4_gdn_step_s8", "qwen4_gdn_step_s8_t1", "qwen4_gdn_step_s8_t3"] {
         for sfx in ["", "_f16"] { out.push("$base$sfx") }
     }
     for k in [
@@ -122,8 +122,26 @@ priv fn gdn_ssm_suffix(mode: u32) -> str {
     if mode == GDN_SSM_MODE_FP16 { "_f16" } else { "" }
 }
 
-priv fn gdn_step_pso(steps: u32, max_k_rep: u32, mode: u32) -> str {
-    let base = if steps == 1u32 && max_k_rep == 0u32 { "qwen4_gdn_step_s1" }
+priv fn gdn_tree_branch_count(tp: u32, steps: u32) -> u32 {
+    if tp == 0u32 { return 0u32 }
+    let seen: [bool; 8] = [false; 8]
+    let n_br = 0u32
+    let non_lin = false
+    for t in 1u32..steps {
+        let par = (tp >> (t * 4u32)) & 0xFu32
+        if par != t - 1u32 { non_lin = true }
+        if par < t && t > par + 1u32 && !seen[par.to_u64()] {
+            seen[par.to_u64()] = true
+            n_br += 1u32
+        }
+    }
+    if non_lin && n_br == 0u32 { 1u32 } else { n_br }
+}
+
+priv fn gdn_step_pso(steps: u32, max_k_rep: u32, max_br: u32, mode: u32) -> str {
+    let base = if max_br >= 2u32 { "qwen4_gdn_step_s8_t3" }
+        else if max_br == 1u32 { "qwen4_gdn_step_s8_t1" }
+        else if steps == 1u32 && max_k_rep == 0u32 { "qwen4_gdn_step_s1" }
         else if steps <= 4u32 && max_k_rep <= 4u32 { "qwen4_gdn_step_s4" }
         else { "qwen4_gdn_step_s8" }
     "$base${gdn_ssm_suffix(mode)}"
@@ -209,16 +227,22 @@ priv fn gdn_replay_need_rows(k_rep: u32, rep_map: u32) -> u64 {
 }
 
 priv fn gdn_step_sgs(batch: u32, steps: u32) -> u64 {
-    // Apple7 sweet spot: 4 SGs/TG for B=1 (128 SGs across 32 heads) and S=1 decode; 2 SGs/TG for B>=2 multi-step (128+ SGs).
-    if batch <= 1u32 || steps == 1u32 { 4u64 } else { 2u64 }
+    // Dynamic SRAM unlocks 4 SGs/TG across B>=1 (parallel 4-job Stage 1 + 4-step Stage 3 + 2x FP32 SSM MLP).
+    4u64
 }
 
 priv fn gdn_dispatch_step(
     mut cmd: qwen4_metal.CmdBatch, ctx: qwen4_metal.MetalContext, lw: GdnLayerWeights,
     pso: str, proj: qwen4_metal.BufferRef, y_norm: qwen4_metal.BufferRef,
-    ch: GdnStepChunk, batch: u32, steps: u32,
+    ch_in: GdnStepChunk, batch: u32, steps: u32, max_k_rep: u32, is_s1: bool,
 ) needs { qwen4_metal.MetalSys } fails { qwen4_metal.MetalError } {
     let d = gdn_dims(lw)
+    let ch = ch_in
+    let smem_s: u32 = if steps > 0u32 { steps } else { 1u32 }
+    let smem_r: u32 = max_k_rep
+    if !is_s1 {
+        ch.lane_meta[0u64] = (ch.lane_meta[0u64] & 0xFFFFu32) | (smem_s << 16u32) | (smem_r << 24u32)
+    }
     let args: [u8; 432] = [0u8; 432]
     let shared: [u64; 6] = [
         cmd.ensure_resident_addr(proj),
@@ -248,6 +272,12 @@ priv fn gdn_dispatch_step(
     for i in 0u64..48u64 { args[384u64 + i] = vp[i] }
     cmd.set_pso(ctx, pso)?
     cmd.set_bytes(0u64, args)?
+    if !is_s1 {
+        let raw_b = (3u64 * smem_s.to_u64() + 2u64 * smem_r.to_u64()) * 256u64
+            + (2u64 * smem_s.to_u64() + 2u64 * smem_r.to_u64()) * 4u64
+        let tg_b = (raw_b + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+        cmd.set_tg_mem(0u64, tg_b)?
+    }
     cmd.dispatch_tg(1u64, 1u64, d.hv * batch.to_u64(), 32u64, gdn_step_sgs(batch, steps), 1u64)?
 }
 
@@ -335,7 +365,8 @@ priv fn gdn_run_step(
     let proj = scratch.alloc(b_u64 * proj_seq_bytes)?
     encode_qlinear_fused4(mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32)?
 
-    let pso = gdn_step_pso(steps, max_k_rep, ssm_mode)
+    let is_s1 = steps == 1u32 && max_k_rep == 0u32
+    let pso = gdn_step_pso(steps, max_k_rep, 0u32, ssm_mode)
     let post_copies: Vec<(qwen4_metal.BufferRef, qwen4_metal.BufferRef, u64)> = []
 
     let lane0 = 0u64
@@ -407,7 +438,7 @@ priv fn gdn_run_step(
             mut cmd, ctx, lw, pso,
             proj.try_slice(lane0 * proj_seq_bytes, chunk * proj_seq_bytes)?,
             y_norm.try_slice(lane0 * y_seq_bytes, chunk * y_seq_bytes)?,
-            ch, chunk.to_u32(), steps,
+            ch, chunk.to_u32(), steps, max_k_rep, is_s1,
         )?
         lane0 += chunk
     }
@@ -500,7 +531,13 @@ pub fn encode_gdn_verify_tree_batch(
     let proj = scratch.alloc(total_rows * d.total_proj * 2u64)?
     encode_qlinear_fused4(mut cmd, ctx, lw.in_proj_qkv, lw.in_proj_z, lw.in_proj_b, lw.in_proj_a, x, proj, m_u32)?
 
-    let pso = gdn_step_pso(max_steps, max_k_rep, ssm_mode)
+    let max_br = 0u32
+    for i in 0u64..b_u64 {
+        let br = gdn_tree_branch_count(tree_parents[i], lane_steps[i])
+        if br > max_br { max_br = br }
+    }
+    let is_s1 = max_br == 0u32 && max_steps == 1u32 && max_k_rep == 0u32
+    let pso = gdn_step_pso(max_steps, max_k_rep, max_br, ssm_mode)
     let ch = GdnStepChunk {}
     for ci in 0u64..b_u64 {
         let st = states[ci]
@@ -530,7 +567,7 @@ pub fn encode_gdn_verify_tree_batch(
         ch.lane_steps[ci] = ls
         ch.tree_parent[ci] = tree_parents[ci]
     }
-    gdn_dispatch_step(mut cmd, ctx, lw, pso, proj, y_norm, ch, b_u64.to_u32(), max_steps)?
+    gdn_dispatch_step(mut cmd, ctx, lw, pso, proj, y_norm, ch, b_u64.to_u32(), max_steps, max_k_rep, is_s1)?
     encode_qlinear(mut cmd, ctx, lw.out_proj, y_norm, out, m_u32)?
 }
 
@@ -558,7 +595,7 @@ pub fn encode_gdn_rollback_replay_view(
     ch.ssm_commit[0u64] = ch.ssm_in[0u64]
     ch.rproj[0u64] = cmd.ensure_resident_addr(lp)
     ch.lane_meta[0u64] = keep
-    gdn_dispatch_step(mut cmd, ctx, lw, gdn_step_pso(0u32, keep, state.ssm_mode), lw.conv1d_w, state.conv_state, ch, 1u32, 0u32)?
+    gdn_dispatch_step(mut cmd, ctx, lw, gdn_step_pso(0u32, keep, 0u32, state.ssm_mode), lw.conv1d_w, state.conv_state, ch, 1u32, 0u32, keep, false)?
     cmd.blit_copy(snap_conv, state.conv_state, d.conv_bytes)?
 }
 
@@ -604,10 +641,10 @@ priv fn gdn_prefill_short_into_y(
         ch.conv_out[0u64] = cmd.ensure_resident_addr(cout)
         ch.ssm_out[0u64] = ssm_addr
         gdn_dispatch_step(
-            mut cmd, ctx, lw, gdn_step_pso(chunk, 0u32, st.ssm_mode),
+            mut cmd, ctx, lw, gdn_step_pso(chunk, 0u32, 0u32, st.ssm_mode),
             proj_bi.try_slice(pos.to_u64() * d.total_proj * 2u64, chunk.to_u64() * d.total_proj * 2u64)?,
             y_bi.try_slice(pos.to_u64() * d.z_dim * 2u64, chunk.to_u64() * d.z_dim * 2u64)?,
-            ch, 1u32, chunk,
+            ch, 1u32, chunk, 0u32, chunk == 1u32,
         )?
         wrote_tmp = (cout == conv_tmp)
         let next_in = cout; cout = cin; cin = next_in
@@ -998,9 +1035,9 @@ test "live metal GPU: GDN unified step 0-ULP same-mode parity (S=1..8, FP32/FP16
                         ch1.ssm_in[0u64] = cb.ensure_resident_addr(st_r[b].ssm_state.as_ref())
                         ch1.conv_out[0u64] = cb.ensure_resident_addr(sc)
                         ch1.ssm_out[0u64] = ch1.ssm_in[0u64]
-                        gdn_dispatch_step(mut cb, ctx, lw, gdn_step_pso(1u32, 0u32, mode),
+                        gdn_dispatch_step(mut cb, ctx, lw, gdn_step_pso(1u32, 0u32, 0u32, mode),
                             proj.slice(row * GDN_TOTAL_PROJ * 2u64, GDN_TOTAL_PROJ * 2u64),
-                            y_ref.slice(row * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64), ch1, 1u32, 1u32)?
+                            y_ref.slice(row * GDN_Z_DIM * 2u64, GDN_Z_DIM * 2u64), ch1, 1u32, 1u32, 0u32, true)?
                         cb.blit_copy(sc, st_r[b].conv_state.as_ref(), GDN_CONV_STATE_BYTES)?
                     }
                 }
@@ -1011,9 +1048,9 @@ test "live metal GPU: GDN unified step 0-ULP same-mode parity (S=1..8, FP32/FP16
                     ch2.conv_out[b] = cb.ensure_resident_addr(gdn_req_buf(gdn_opt_ref(st_t[b].snap_conv), "snap_conv")?)
                     ch2.ssm_out[b] = ch2.ssm_in[b]
                 }
-                gdn_dispatch_step(mut cb, ctx, lw, gdn_step_pso(steps, 0u32, mode),
+                gdn_dispatch_step(mut cb, ctx, lw, gdn_step_pso(steps, 0u32, 0u32, mode),
                     proj.slice(0u64, 2u64 * s_u64 * GDN_TOTAL_PROJ * 2u64),
-                    y_tst.slice(0u64, 2u64 * s_u64 * GDN_Z_DIM * 2u64), ch2, 2u32, steps)?
+                    y_tst.slice(0u64, 2u64 * s_u64 * GDN_Z_DIM * 2u64), ch2, 2u32, steps, 0u32, steps == 1u32)?
                 let _ = cb.commit_and_wait()?
                 for b in 0u64..2u64 { st_t[b].exchange_conv() }
                 gdn_assert_u16_eq(y_ref, y_tst, 2u64 * s_u64 * GDN_Z_DIM)?
@@ -1188,4 +1225,26 @@ test "live metal GPU: GDN B=4 in-place fused vs eager vs sequential 0-ULP parity
         std.sys.Stdio.eprintln("[gdn-256step] FP16 vs FP32: out_cos=$f16_oc max=$f16_om ssm_cos=$f16_sc")
         assert f16_oc > 0.99999f64 && f16_sc > 0.99999f64
     }
+}
+
+test "gdn: dynamic SRAM tree branch count and split PSO routing" {
+    // Linear chains (tp=0 or packed parent[t]=t-1) route to zero-tree-spill linear PSOs.
+    assert gdn_tree_branch_count(0u32, 4u32) == 0u32
+    assert gdn_tree_branch_count(0x0000_210Fu32, 4u32) == 0u32
+    assert gdn_step_pso(1u32, 0u32, 0u32, GDN_SSM_MODE_FP32) == "qwen4_gdn_step_s1"
+    assert gdn_step_pso(3u32, 2u32, 0u32, GDN_SSM_MODE_FP32) == "qwen4_gdn_step_s4"
+    assert gdn_step_pso(4u32, 4u32, 0u32, GDN_SSM_MODE_FP16) == "qwen4_gdn_step_s4_f16"
+    assert gdn_step_pso(7u32, 2u32, 0u32, GDN_SSM_MODE_FP32) == "qwen4_gdn_step_s8"
+    // 1-branch trees (Tree4-d1b: [-1,0,1,0], Tree7-d1b: [-1,0,1,2,3,0,5]) route to low-reg s8_t1.
+    let tp_t4: u32 = 0x0000_010Fu32
+    let tp_t7: u32 = 0x0503_210Fu32
+    assert gdn_tree_branch_count(tp_t4, 4u32) == 1u32
+    assert gdn_tree_branch_count(tp_t7, 7u32) == 1u32
+    assert gdn_step_pso(4u32, 2u32, 1u32, GDN_SSM_MODE_FP32) == "qwen4_gdn_step_s8_t1"
+    assert gdn_step_pso(7u32, 2u32, 1u32, GDN_SSM_MODE_FP16) == "qwen4_gdn_step_s8_t1_f16"
+    // Multi-branch 8-node Sequoia tree (3 branch points) routes to s8_t3.
+    let dfs = spec_tree_pack_dfs([10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32, 17i32], [-1i8, 0i8, 0i8, 1i8, 2i8, 1i8, 2i8, 3i8], 2.5f32)?
+    assert gdn_tree_branch_count(dfs.parent_packed, 8u32) == 3u32
+    assert gdn_step_pso(8u32, 0u32, 3u32, GDN_SSM_MODE_FP32) == "qwen4_gdn_step_s8_t3"
+    assert gdn_kernel_names().len() == 14u64
 }

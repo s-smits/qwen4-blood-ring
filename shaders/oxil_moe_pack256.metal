@@ -618,7 +618,7 @@ kernel void qwen4_oxil_route_pack_256(
             // Tier 2 (c2, cnt==2): GU (1, 64, tot_a2) TG=(32,4,1), Down (64, tot_a2, 1) TG=(32,4,1)
             indirect_args[12] = 1u;   indirect_args[13] = 64u;    indirect_args[14] = tot_a2;
             indirect_args[15] = 64u;  indirect_args[16] = tot_a2; indirect_args[17] = 1u;
-            // Tier 3 (c1, cnt==1): GU (1, 64, tot_a3) TG=(32,2,1), Down (64, tot_a3, 1) TG=(32,4,1)
+            // Tier 3 (c1, cnt==1): GU (1, 64, tot_a3) TG=(32,2,1), Down (64, tot_a3, 1) TG=(32,8,1)
             indirect_args[18] = 1u;   indirect_args[19] = 64u;    indirect_args[20] = tot_a3;
             indirect_args[21] = 64u;  indirect_args[22] = tot_a3; indirect_args[23] = 1u;
         }
@@ -911,7 +911,7 @@ static inline void ox_down_entry(
     constexpr uint K = Q4_MOE_INTER;
     constexpr uint N = Q4_HIDDEN_SIZE;
     constexpr uint GROUPS = 8u;
-    constexpr uint RPS = (TIER == 1u || TIER == 2u) ? 8u : 4u;
+    constexpr uint RPS = (TIER == 2u) ? 8u : 4u;
 
     const uint ae_base = (TIER == 3u) ? num_active_experts[1]
                        : (TIER == 2u) ? num_active_experts[2]
@@ -988,7 +988,6 @@ static inline void ox_down_entry(
         sx1 += (t3.x + t3.y) + (t3.z + t3.w);
         device bfloat* dst0 = D_part + ulong(ts0) * N + row0;
         device bfloat* dst1 = D_part + ulong(ts1) * N + row0;
-        #pragma unroll
         for (uint r = 0u; r < RPS; r += 4u) {
             float oa[4], ob[4];
             #pragma unroll
@@ -997,17 +996,19 @@ static inline void ox_down_entry(
                 const ulong sb_r = s0_base + (r + ri) * GROUPS;
                 const float2 sb0 = ox_dn_load_sb(dn_pk, dn_blk, down_meta, sb_r);
                 const float2 sb1 = ox_dn_load_sb(dn_pk, dn_blk, down_meta, sb_r + GROUPS);
-                float4 w00, w01, w02, w03, w10, w11, w12, w13;
-                ox_q4_unpack8_f4(w0.x, w00, w01); ox_q4_unpack8_f4(w1.x, w10, w11);
-                ox_q4_unpack8_f4(w0.y, w02, w03); ox_q4_unpack8_f4(w1.y, w12, w13);
-                float q00 = ox_dot8_f4_1(w00, w01, q4_u16x4_to_f4(a00), q4_u16x4_to_f4(a01), 0.0f);
-                float q10 = ox_dot8_f4_1(w10, w11, q4_u16x4_to_f4(a00), q4_u16x4_to_f4(a01), 0.0f);
-                q00 = ox_dot8_f4_1(w02, w03, q4_u16x4_to_f4(a02), q4_u16x4_to_f4(a03), q00);
-                q10 = ox_dot8_f4_1(w12, w13, q4_u16x4_to_f4(a02), q4_u16x4_to_f4(a03), q10);
-                float q01 = ox_dot8_f4_1(w00, w01, q4_u16x4_to_f4(a10), q4_u16x4_to_f4(a11), 0.0f);
-                float q11 = ox_dot8_f4_1(w10, w11, q4_u16x4_to_f4(a10), q4_u16x4_to_f4(a11), 0.0f);
-                q01 = ox_dot8_f4_1(w02, w03, q4_u16x4_to_f4(a12), q4_u16x4_to_f4(a13), q01);
-                q11 = ox_dot8_f4_1(w12, w13, q4_u16x4_to_f4(a12), q4_u16x4_to_f4(a13), q11);
+                float4 f0, f1;
+                ox_q4_unpack8_f4(w0.x, f0, f1);
+                float q00 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a00), q4_u16x4_to_f4(a01), 0.0f);
+                float q01 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a10), q4_u16x4_to_f4(a11), 0.0f);
+                ox_q4_unpack8_f4(w0.y, f0, f1);
+                q00 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a02), q4_u16x4_to_f4(a03), q00);
+                q01 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a12), q4_u16x4_to_f4(a13), q01);
+                ox_q4_unpack8_f4(w1.x, f0, f1);
+                float q10 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a00), q4_u16x4_to_f4(a01), 0.0f);
+                float q11 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a10), q4_u16x4_to_f4(a11), 0.0f);
+                ox_q4_unpack8_f4(w1.y, f0, f1);
+                q10 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a02), q4_u16x4_to_f4(a03), q10);
+                q11 = ox_dot8_f4_1(f0, f1, q4_u16x4_to_f4(a12), q4_u16x4_to_f4(a13), q11);
                 oa[ri + 0u] = simd_sum(fma(sb0.x, q00, sb0.y * sx0));
                 oa[ri + 1u] = simd_sum(fma(sb1.x, q10, sb1.y * sx0));
                 ob[ri + 0u] = simd_sum(fma(sb0.x, q01, sb0.y * sx1));
@@ -1159,20 +1160,16 @@ static inline void ox_down_m5_grp_tm8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float* stage = reinterpret_cast<threadgroup float*>(smem_h);
+    threadgroup float* stage0 = reinterpret_cast<threadgroup float*>(smem_h);
+    threadgroup float* stage1 = stage0 + 256u;
     const uint r = tid >> 3u, c4 = (tid & 7u) * 4u, sg_out = c4 >> 3u, col_in8 = c4 & 7u;
-    simdgroup_store(acc0, stage + sg * 8u, 32u, ulong2(0, 0), true);
+    simdgroup_store(acc0, stage0 + sg * 8u, 32u, ulong2(0, 0), true);
+    simdgroup_store(acc1, stage1 + sg * 8u, 32u, ulong2(0, 0), true);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (r < chunk) {
-        q4_st_bf16x4(D_part + ulong(sorted_slots[pos_base + r]) * Q4_HIDDEN_SIZE + row0 + sg_out * 16u + col_in8,
-                     *reinterpret_cast<const threadgroup float4*>(stage + r * 32u + c4));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(acc1, stage + sg * 8u, 32u, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (r < chunk) {
-        q4_st_bf16x4(D_part + ulong(sorted_slots[pos_base + r]) * Q4_HIDDEN_SIZE + row0 + sg_out * 16u + 8u + col_in8,
-                     *reinterpret_cast<const threadgroup float4*>(stage + r * 32u + c4));
+        const ulong base_dst = ulong(sorted_slots[pos_base + r]) * Q4_HIDDEN_SIZE + row0 + sg_out * 16u + col_in8;
+        q4_st_bf16x4(D_part + base_dst,      *reinterpret_cast<const threadgroup float4*>(stage0 + r * 32u + c4));
+        q4_st_bf16x4(D_part + base_dst + 8u, *reinterpret_cast<const threadgroup float4*>(stage1 + r * 32u + c4));
     }
 }
 

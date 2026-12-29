@@ -72,7 +72,7 @@ struct alignas(16) GdnStepArgs {
     device float*        ssm_out[4];
     const device bfloat* rproj[4];
     device bfloat*       saved_proj[4];
-    uint32_t             lane_meta[4];   // bits 0..7 = k_rep, bits 8..15 = save_rows
+    uint32_t             lane_meta[4];   // bits 0..7 = k_rep, bits 8..15 = save_rows; [0] bits 16..23 = smem_s, 24..31 = smem_r
     uint32_t             row_off[4];     // per-lane flat row offset in proj/out (ragged)
     uint32_t             lane_steps[4];  // per-lane S_b (0 -> fallback to p.steps)
     uint32_t             tree_parent[4]; // 4-bit parent[t] per node (0xF=root); 0 => linear
@@ -313,7 +313,7 @@ static inline void gdn_step_hw8_pair(
     }
 }
 
-template <uint SSM_MODE, uint K_MODE>
+template <uint SSM_MODE, uint K_MODE, uint N_S>
 static inline void gdn_s4_inplace_loop(
     const device float* ssm_in, device float* ssm_commit, size_t head_off,
     uint sg, uint dv_stride, uint hw, uint l16, uint col8, uint k_rep,
@@ -322,8 +322,8 @@ static inline void gdn_s4_inplace_loop(
     const threadgroup bfloat* tk, const threadgroup bfloat* tq, threadgroup bfloat* tvy,
     const threadgroup float* tg_g, const threadgroup float* tg_beta
 ) {
-    const float g0 = tg_g[0], g1 = tg_g[1], g2 = tg_g[2], g3 = tg_g[3];
-    const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2], b3 = tg_beta[3];
+    const float g0 = tg_g[0], g1 = tg_g[1], g2 = tg_g[2], g3 = (N_S >= 4u) ? tg_g[3] : 0.0f;
+    const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2], b3 = (N_S >= 4u) ? tg_beta[3] : 0.0f;
     for (uint dv_blk = sg * 4u; dv_blk < kGdnDV; dv_blk += dv_stride) {
         const uint dv0 = dv_blk + hw, dv1 = dv0 + 2u;
         const size_t o0 = head_off + size_t(dv0) * size_t(kGdnDK);
@@ -352,8 +352,10 @@ static inline void gdn_s4_inplace_loop(
         gdn_step_hw8_pair<true>(s0, s1, g1, b1, col8, dv0, dv1, l16, tk + 1u * kGdnDK, tq + 1u * kGdnDK, tvy + 1u * kGdnDV);
         s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
         gdn_step_hw8_pair<true>(s0, s1, g2, b2, col8, dv0, dv1, l16, tk + 2u * kGdnDK, tq + 2u * kGdnDK, tvy + 2u * kGdnDV);
-        s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-        gdn_step_hw8_pair<true>(s0, s1, g3, b3, col8, dv0, dv1, l16, tk + 3u * kGdnDK, tq + 3u * kGdnDK, tvy + 3u * kGdnDV);
+        if (N_S >= 4u) {
+            s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
+            gdn_step_hw8_pair<true>(s0, s1, g3, b3, col8, dv0, dv1, l16, tk + 3u * kGdnDK, tq + 3u * kGdnDK, tvy + 3u * kGdnDV);
+        }
     }
 }
 
@@ -361,7 +363,7 @@ static inline void gdn_s4_inplace_loop(
 // 3. Unified Metal 4 GDN Step Core (Sliding-Window Stage 1 + Adaptive 2/4 SG)
 // ============================================================================
 
-template <uint MAX_S, uint MAX_REP, uint SSM_MODE>
+template <uint MAX_S, uint MAX_REP, uint SSM_MODE, uint MAX_BR>
 static inline void gdn_step_core(
     constant GdnStepArgs& a, uint batch_row, uint hv, uint sg, uint n_sg, uint lane,
     threadgroup bfloat* tq, threadgroup bfloat* tk, threadgroup bfloat* tvy,
@@ -369,12 +371,13 @@ static inline void gdn_step_core(
     threadgroup bfloat* tk_rep, threadgroup bfloat* tv_rep,
     threadgroup float* tg_g_rep, threadgroup float* tg_b_rep
 ) {
+    constexpr bool ALLOW_TREE = (MAX_BR > 0u);
     const uint lane_s = (MAX_S == 1u && MAX_REP == 0u) ? 1u : a.lane_steps[batch_row];
     const uint S = (MAX_S == 1u && MAX_REP == 0u) ? 1u : ((lane_s != 0u) ? lane_s : a.p.steps);
     const uint r_off = (MAX_S > 1u && lane_s != 0u) ? a.row_off[batch_row] : (batch_row * S);
-    const uint tp = (MAX_S > 1u) ? a.tree_parent[batch_row] : 0u;
+    const uint tp = (ALLOW_TREE && MAX_S > 1u) ? a.tree_parent[batch_row] : 0u;
     const uint rm = (MAX_REP > 0u) ? a.rep_map[batch_row] : 0u;
-    const bool has_tree = (tp != 0u);
+    const bool has_tree = ALLOW_TREE && (tp != 0u);
     const uint meta = a.lane_meta[batch_row];
     const uint k_rep = (MAX_REP > 0u) ? (meta & 0xFFu) : 0u;
     const uint save_rows = (MAX_S > 0u) ? ((meta >> 8u) & 0xFFu) : 0u;
@@ -413,7 +416,7 @@ static inline void gdn_step_core(
                 vec<bfloat, 4> x1 = gdn_seq_ld4(conv_in, rproj, proj_row, p_stride, k_rep, rm, ch4, k_rep + 1u);
                 vec<bfloat, 4> x2 = gdn_seq_ld4(conv_in, rproj, proj_row, p_stride, k_rep, rm, ch4, k_rep + 2u);
                 if (MAX_REP > 0u && k_rep > 0u && conv_commit != nullptr && owns_qk) gdn_store_conv3(conv_commit, ch4, x0, x1, x2);
-                if (has_tree) {
+                if (ALLOW_TREE && has_tree) {
                     const vec<bfloat, 4> c0 = x0, c1 = x1, c2 = x2;
                     vec<bfloat, 4> th[MAX_S];
                     for (uint t = 0u; t < S; ++t) {
@@ -457,7 +460,7 @@ static inline void gdn_step_core(
                     }
                     if (k_rep > 0u && conv_commit != nullptr && (!is_k || owns_qk)) gdn_store_conv3(conv_commit, ch4, x0, x1, x2);
                 }
-                if (has_tree) {
+                if (ALLOW_TREE && has_tree) {
                     const vec<bfloat, 4> c0 = x0, c1 = x1, c2 = x2;
                     vec<bfloat, 4> th[MAX_S];
                     for (uint t = 0u; t < S; ++t) {
@@ -532,22 +535,28 @@ static inline void gdn_step_core(
             if (l16 == 0u) { tvy[dv0] = bfloat(outs.x); tvy[dv1] = bfloat(outs.y); }
             if (do_out) { gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_out, o1, s1); }
         }
-    } else if (MAX_S == 4u && S == 4u && !has_tree && !do_out && (k_rep == 0u || do_commit)) {
-        // Production zero-state_out in-place speculative verify fast path (branch hoisted outside dv loop).
-        if (k_rep == 0u)      gdn_s4_inplace_loop<SSM_MODE, 0u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
-        else if (k_rep == 1u) gdn_s4_inplace_loop<SSM_MODE, 1u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
-        else if (k_rep == 2u) gdn_s4_inplace_loop<SSM_MODE, 2u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
-        else                  gdn_s4_inplace_loop<SSM_MODE, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
-    } else if (MAX_S > 1u && has_tree) {
+    } else if (MAX_S == 4u && (S == 4u || S == 3u) && !has_tree && !do_out && (k_rep == 0u || do_commit)) {
+        // Production zero-state_out in-place speculative verify fast path (S=3 & S=4, branch hoisted outside dv loop).
+        if (S == 4u) {
+            if (k_rep == 0u)      gdn_s4_inplace_loop<SSM_MODE, 0u, 4u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else if (k_rep == 1u) gdn_s4_inplace_loop<SSM_MODE, 1u, 4u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else if (k_rep == 2u) gdn_s4_inplace_loop<SSM_MODE, 2u, 4u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else                  gdn_s4_inplace_loop<SSM_MODE, 3u, 4u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+        } else {
+            if (k_rep == 0u)      gdn_s4_inplace_loop<SSM_MODE, 0u, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else if (k_rep == 1u) gdn_s4_inplace_loop<SSM_MODE, 1u, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else if (k_rep == 2u) gdn_s4_inplace_loop<SSM_MODE, 2u, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+            else                  gdn_s4_inplace_loop<SSM_MODE, 3u, 3u>(ssm_in, ssm_commit, head_off, sg, dv_stride, hw, l16, col8, k_rep, tk_rep, tv_rep, tg_g_rep, tg_b_rep, tk, tq, tvy, tg_g, tg_beta);
+        }
+    } else if (ALLOW_TREE && MAX_S > 1u && has_tree) {
         // 0-ULP register-saved speculative tree verify (zero DRAM checkpoints!).
-        // Any DFS-preordered tree of size S<=4 has <=1 branch point; S<=8 has <=3 branch points.
-        constexpr uint MAX_BR = (MAX_S <= 4u) ? 1u : 3u;
+        constexpr uint ARR_BR = (MAX_BR > 0u) ? MAX_BR : 1u;
         uint8_t br_slot[MAX_S];
         for (uint t = 0u; t < MAX_S; ++t) br_slot[t] = 0xFFu;
         uint n_br = 0u;
         for (uint t = 1u; t < S; ++t) {
             const uint par = (tp >> (t * 4u)) & 0xFu;
-            if (par < t && t > par + 1u && br_slot[par] == 0xFFu && n_br < MAX_BR) {
+            if (par < t && t > par + 1u && br_slot[par] == 0xFFu && n_br < ARR_BR) {
                 br_slot[par] = uint8_t(n_br++);
             }
         }
@@ -564,7 +573,7 @@ static inline void gdn_step_core(
                 }
                 if (do_commit) { gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o0, s0); gdn_ssm_st_hw8<SSM_MODE>(ssm_commit, o1, s1); }
             }
-            GdnHw8 br0[MAX_BR], br1[MAX_BR];
+            GdnHw8 br0[ARR_BR], br1[ARR_BR];
             int cur_node = -1;
             for (uint t = 0u; t < S; ++t) {
                 const uint par = (tp >> (t * 4u)) & 0xFu;
@@ -572,13 +581,13 @@ static inline void gdn_step_core(
                     if (MAX_REP > 0u && k_rep > 0u) { s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1); }
                 } else if (int(par) == cur_node) {
                     s0 = gdn_carry_hw8<SSM_MODE>(s0); s1 = gdn_carry_hw8<SSM_MODE>(s1);
-                } else if (par < S && br_slot[par] < MAX_BR) {
+                } else if (par < S && br_slot[par] < ARR_BR) {
                     const uint bs = uint(br_slot[par]);
                     s0 = br0[bs]; s1 = br1[bs];
                 }
                 gdn_step_hw8_pair<true>(s0, s1, tg_g[t], tg_beta[t], col8, dv0, dv1, l16, tk + t * kGdnDK, tq + t * kGdnDK, tvy + t * kGdnDV);
                 cur_node = int(t);
-                if (br_slot[t] < MAX_BR) {
+                if (br_slot[t] < ARR_BR) {
                     const uint bs = uint(br_slot[t]);
                     br0[bs] = gdn_carry_hw8<SSM_MODE>(s0);
                     br1[bs] = gdn_carry_hw8<SSM_MODE>(s1);
@@ -634,22 +643,31 @@ kernel void gdn_step_s1_t(
     if (batch_row >= B || batch_row >= 4u) return;
     alignas(16) threadgroup bfloat tq[kGdnDK], tk[kGdnDK], tvy[kGdnDV];
     threadgroup float tg_g[1], tg_beta[1];
-    gdn_step_core<1u, 0u, SSM_MODE>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr);
+    gdn_step_core<1u, 0u, SSM_MODE, 0u>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, nullptr, nullptr, nullptr, nullptr);
 }
 
-template <uint MAX_S, uint MAX_REP, uint SSM_MODE>
+template <uint MAX_S, uint MAX_REP, uint SSM_MODE, uint MAX_BR>
 kernel void gdn_step_multi_t(
     constant GdnStepArgs& a [[buffer(0)]],
+    threadgroup uchar* tg_raw [[threadgroup(0)]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint n_sg [[simdgroups_per_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     const uint B = (a.p.batch != 0u) ? a.p.batch : 1u, batch_row = tgid.z / kGdnHV, hv = tgid.z % kGdnHV;
     if (batch_row >= B || batch_row >= 4u) return;
-    alignas(16) threadgroup bfloat tk_rep[MAX_REP * kGdnDK], tv_rep[MAX_REP * kGdnDV];
-    threadgroup float tg_g_rep[MAX_REP], tg_b_rep[MAX_REP];
-    alignas(16) threadgroup bfloat tq[MAX_S * kGdnDK], tk[MAX_S * kGdnDK], tvy[MAX_S * kGdnDV];
-    threadgroup float tg_g[MAX_S], tg_beta[MAX_S];
-    gdn_step_core<MAX_S, MAX_REP, SSM_MODE>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
+    const uint m0 = a.lane_meta[0];
+    const uint smem_s = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 16u) & 0xFFu) : MAX_S;
+    const uint smem_r = ((m0 >> 16u) & 0xFFu) ? ((m0 >> 24u) & 0xFFu) : MAX_REP;
+    threadgroup bfloat* tq      = reinterpret_cast<threadgroup bfloat*>(tg_raw);
+    threadgroup bfloat* tk      = tq + smem_s * kGdnDK;
+    threadgroup bfloat* tvy     = tk + smem_s * kGdnDK;
+    threadgroup bfloat* tk_rep  = tvy + smem_s * kGdnDV;
+    threadgroup bfloat* tv_rep  = tk_rep + smem_r * kGdnDK;
+    threadgroup float*  tg_g    = reinterpret_cast<threadgroup float*>(tv_rep + smem_r * kGdnDV);
+    threadgroup float*  tg_beta = tg_g + smem_s;
+    threadgroup float*  tg_g_rep = tg_beta + smem_s;
+    threadgroup float*  tg_b_rep = tg_g_rep + smem_r;
+    gdn_step_core<MAX_S, MAX_REP, SSM_MODE, MAX_BR>(a, batch_row, hv, sg, n_sg, lane, tq, tk, tvy, tg_g, tg_beta, tk_rep, tv_rep, tg_g_rep, tg_b_rep);
 }
 
 #define GDN_INST2(MACRO, BASE) \
@@ -659,17 +677,25 @@ kernel void gdn_step_multi_t(
 #define GDN_S1(NAME, MODE) \
     template [[host_name(#NAME)]] kernel void gdn_step_s1_t<MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
 #define GDN_S4(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<4u, 4u, MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<4u, 4u, MODE, 0u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
 #define GDN_S8(NAME, MODE) \
-    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE>(constant GdnStepArgs&, uint, uint, uint, uint3);
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 0u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
+#define GDN_S8_T1(NAME, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 1u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
+#define GDN_S8_T3(NAME, MODE) \
+    template [[host_name(#NAME)]] kernel void gdn_step_multi_t<8u, 8u, MODE, 3u>(constant GdnStepArgs&, threadgroup uchar*, uint, uint, uint, uint3);
 
 GDN_INST2(GDN_S1, qwen4_gdn_step_s1)
 GDN_INST2(GDN_S4, qwen4_gdn_step_s4)
 GDN_INST2(GDN_S8, qwen4_gdn_step_s8)
+GDN_INST2(GDN_S8_T1, qwen4_gdn_step_s8_t1)
+GDN_INST2(GDN_S8_T3, qwen4_gdn_step_s8_t3)
 
 #undef GDN_S1
 #undef GDN_S4
 #undef GDN_S8
+#undef GDN_S8_T1
+#undef GDN_S8_T3
 #undef GDN_INST2
 
 // ============================================================================
