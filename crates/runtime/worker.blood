@@ -812,7 +812,14 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
 priv linear struct InFlightWorkerStep {
     inflight: qwen4_model.WorkerInFlight, caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, tomb_mask: u64, save_prefix: bool,
     header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>,
-    slot_a: Option<u64>, out_tap_cols: u32, ple_slot: Option<(u64, u64)>, q_wait_a: f64, ple_ms: f64, submit_ns: u64, tree_total_rows: u32 = 0u32, enc_ms: f64 = 0.0f64, overlap_sub: bool = false,
+    slot_a: Option<u64>, out_tap_cols: u32, ple_slot: Option<(u64, u64)>, q_wait_a: f64, ple_ms: f64, submit_ns: u64, after_sub_ns: u64 = 0u64, tree_total_rows: u32 = 0u32, enc_ms: f64 = 0.0f64, overlap_sub: bool = false,
+}
+pub fn wk_overlap_budget_ns(ema_ns: u64) -> (u64, u64) {
+    if ema_ns == 0u64 { return (0u64, 0u64) }
+    (300_000u64, 2_600_000u64)
+}
+pub fn wk_gpu_start_ns(overlap_sub: bool, last_wave_ns: u64, after_sub_ns: u64) -> u64 {
+    if overlap_sub && last_wave_ns > after_sub_ns { last_wave_ns } else { after_sub_ns }
 }
 pub fn wk_rids_disjoint_item(in_flight_rids: [u32], item: WorkItem) -> bool {
     if item.header.msg_type != qwen4_wire.MSG_STEP_BATCH || item.batch_items.is_empty() { return false }
@@ -946,10 +953,11 @@ priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, al
     } else {
         try w.model.forward_worker_submit(mut caches.view_of_mut(), t_opt, .None, p_opt, b_cnt.to_u32(), seq_len, is_verify, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)], buf, allow_async, tap_buf, in_taps, raw_taps_dim, ple_bind)
     }
-    let after_sub_ns = if w.cfg.wave_trace { std.perf.now_ns() } else { submit_ns }
+    let after_sub_ns = std.perf.now_ns()
+    let enc_ns = if after_sub_ns >= submit_ns { after_sub_ns - submit_ns } else { 0u64 }
     if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64); w.stats.raw_fast_rx_hits += 1u64 }
     match move sub_res {
-        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns, tree_total_rows: if is_tree { seq_len } else { 0u32 }, enc_ms: if after_sub_ns >= submit_ns { (after_sub_ns - submit_ns).to_f64() / 1_000_000.0f64 } else { 0.0f64 }, overlap_sub }),
+        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns, after_sub_ns, tree_total_rows: if is_tree { seq_len } else { 0u32 }, enc_ms: enc_ns.to_f64() / 1_000_000.0f64, overlap_sub }),
         .Err(me) => {
             if rt_is_gpu_wait_timeout(me) { wk_handle_drain_failure(mut w, rids.view_of(), move caches, slot_io, me, seq_len) }
             else { let _ = wk_release_ple_slot(w, ple_slot, true); if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_cnt): ${std.text.show(me)}") }
@@ -963,23 +971,28 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
     loop {
         if std.mem.replace(mut pending_gpu, .None) is .Some(pg) {
             if !pg.inflight.is_async() || w.gpu_faulted { wk_drain_step(mut w, move pg); if w.gpu_faulted { break }; continue }
+            let ridx = std.num.min(if pg.tree_total_rows > 0u32 { pg.tree_total_rows.to_u64() } else { pg.rids.len() * pg.inflight.seq_len.to_u64() }, 16u64)
+            let ema_ns = w.ema_gpu_ns[ridx]
+            let (cutoff_lead_ns, sleep_margin_ns) = wk_overlap_budget_ns(ema_ns)
+            let gpu_start_ns = wk_gpu_start_ns(pg.overlap_sub, w.last_wave_ns, pg.after_sub_ns)
             let next_opt: Option<WorkItem> = match std.mem.replace(mut pending_work, .None) { .Some(p) => .Some(move p), .None => std.Result.ok(w.work_rx.try_recv()) }
             if next_opt.is_none() && !w.caches_by_req.is_empty() && !rt_stop_requested(w.stop) {
-                let ridx = std.num.min(if pg.tree_total_rows > 0u32 { pg.tree_total_rows.to_u64() } else { pg.rids.len() * pg.inflight.seq_len.to_u64() }, 16u64)
-                let (ema_ns, poll_dl) = (w.ema_gpu_ns[ridx], pg.submit_ns + (if w.gpu_overlap_deadline_ns > 0u64 { w.gpu_overlap_deadline_ns } else { WORKER_GPU_OVERLAP_DEADLINE_NS }))
-                let gpu_start_ns = if pg.overlap_sub && w.last_wave_ns > pg.submit_ns { w.last_wave_ns } else { pg.submit_ns }
-                let (spin_used_ns, spin_cap_ns, hot_lead_ns) = (0u64, 2_000_000u64, 1_200_000u64)
+                let poll_dl = pg.submit_ns + (if w.gpu_overlap_deadline_ns > 0u64 { w.gpu_overlap_deadline_ns } else { WORKER_GPU_OVERLAP_DEADLINE_NS })
                 while !rt_stop_requested(w.stop) && !pg.inflight.is_finished() {
                     let now = std.perf.now_ns(); if now >= poll_dl { break }
                     let tr = w.work_rx.try_recv(); if tr is .Ok { next_opt = std.Result.ok(move tr); break }; if tr is .Err(.Closed) || pg.inflight.is_finished() { break }
                     let (elapsed, rem_dl) = (if now >= gpu_start_ns { now - gpu_start_ns } else { 0u64 }, poll_dl - now)
-                    if !(ema_ns > hot_lead_ns && elapsed + hot_lead_ns < ema_ns) && spin_used_ns < spin_cap_ns {
-                        let _ = qwen4_metal.MetalSys.sched_yield(); let after = std.perf.now_ns(); spin_used_ns += if after > now { after - now } else { 1_000u64 }
+                    if ema_ns > 0u64 {
+                        if elapsed + cutoff_lead_ns >= ema_ns { break }
+                        if elapsed + sleep_margin_ns < ema_ns {
+                            let wait_ns = std.num.min(std.num.min(ema_ns - sleep_margin_ns - elapsed, rem_dl), 4_000_000u64)
+                            let r = w.work_rx.recv_timeout(wait_ns)
+                            if r is .Err(.Timeout) { continue }; if r is .Err(.Closed) { break }; next_opt = std.Result.ok(move r); break
+                        }
+                        let _ = qwen4_metal.MetalSys.sched_yield()
                         continue
                     }
-                    let wait_ns = if ema_ns > hot_lead_ns && elapsed + hot_lead_ns < ema_ns { std.num.min(std.num.min(ema_ns - hot_lead_ns - elapsed, rem_dl), 250_000u64) }
-                        else { std.num.min(rem_dl, if elapsed > ema_ns + 10_000_000u64 { 1_000_000u64 } else { 250_000u64 }) }
-                    let r = w.work_rx.recv_timeout(wait_ns)
+                    let r = w.work_rx.recv_timeout(std.num.min(rem_dl, 1_000_000u64))
                     if r is .Err(.Timeout) { continue }; if r is .Err(.Closed) { break }; next_opt = std.Result.ok(move r); break
                 }
             }
@@ -1229,6 +1242,10 @@ test "wk_rids_disjoint_item enforces strict disjointness across B=1, B>1, and co
     let it_b = WorkItem { recv_ns: 0u64, header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 3u32, aux: 2u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new(), batch_items: [qwen4_wire.BatchItem { req_id: 30u32, step_id: 1u32, aux: 0u32 }, qwen4_wire.BatchItem { req_id: 40u32, step_id: 1u32, aux: 0u32 }], batch: 2u32, seq_len: 1u32 }
     assert !wk_rids_disjoint_item([10u32], it_s1) && wk_rids_disjoint_item([10u32], it_s2) && wk_rids_disjoint_item([10u32, 20u32], it_b)
     for ctrl in [qwen4_wire.MSG_PING, qwen4_wire.MSG_RESET, qwen4_wire.MSG_RESTORE_PREFIX] { assert !wk_rids_disjoint_item([10u32], wk_test_item_ctrl(ctrl, 0u8, 99u32, 0u32, 0u32)) }
+    assert wk_overlap_budget_ns(0u64) == (0u64, 0u64)
+    assert wk_overlap_budget_ns(28_000_000u64) == (300_000u64, 2_600_000u64)
+    assert wk_gpu_start_ns(false, 50_000u64, 40_000u64) == 40_000u64
+    assert wk_gpu_start_ns(true, 50_000u64, 40_000u64) == 50_000u64 && wk_gpu_start_ns(true, 30_000u64, 40_000u64) == 40_000u64
 }
 
 test "WorkerIoRing StorageModeShared + AsyncSender live loopback zero-copy Metal GPU writev" {
