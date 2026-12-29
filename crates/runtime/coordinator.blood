@@ -1957,7 +1957,15 @@ priv fn coord_accept_verify_tokens(mut eng: CoordEngine, ai: u64, step_tokens: [
     for i in 0u64..accepted { new_tokens.push(step_tokens[i + 1u64]) }; new_tokens.push(bonus_tok)
     eng.active[ai].total_drafted += k_cur; eng.active[ai].total_accepted += accepted; eng.verify_budget.observe_verify(eng.active[ai].req_id, k_cur.to_u32(), accepted.to_u32())
     let keep_now = (accepted + 1u64).to_u32()
-    if std.mem.replace(mut eng.dflash2, .None) is .Some(df2) { df2.observe_verified_tokens(new_tokens.view_of()); eng.dflash2 = .Some(move df2) }
+    if std.mem.replace(mut eng.dflash2, .None) is .Some(df2) {
+        df2.observe_verified_tokens(new_tokens.view_of())
+        let (ts, bp) = (df2.vocab_tail_start, df2.vocab_base_prefix)
+        if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
+            for tok in new_tokens.view_of() { kv.observe_token(tok, ts, bp) }
+            eng.active[ai].dflash2_kv = .Some(move kv)
+        }
+        eng.dflash2 = .Some(move df2)
+    }
     if !defer_commit && eng.active[ai].has_cache() {
         let rid = eng.active[ai].req_id
         let (live_c, mock_c) = (std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, [])); live_c.clear(); mock_c.clear()
@@ -2257,9 +2265,13 @@ priv fn coord_handle_prefill_or_inject(mut eng: CoordEngine, step: CoordInFlight
                 let (plen_u32, cs_u32) = (eng.active[ai].prompt_tokens.len().to_u32(), step.chunk_start.to_u32())
                 let win_start = coord_dflash2_window_start(plen_u32)
                 let skip = if win_start > cs_u32 { win_start - cs_u32 } else { 0u32 }
+                let (ts, bp) = match eng.dflash2 { .Some(df2) => (df2.vocab_tail_start, df2.vocab_base_prefix), .None => (qwen4_model.DFLASH2_DEFAULT_TAIL_START, qwen4_model.DFLASH2_DEFAULT_VOCAB_PREFIX) }
                 if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
                     let new_off = cs_u32 + (if seq_len > skip { skip } else { seq_len })
                     coord_dflash2_skip_advance(mut kv, mut eng.active[ai].dflash2_min_valid_pos, new_off)
+                    let plen = eng.active[ai].prompt_tokens.len()
+                    let p0 = if plen > 256u64 { plen - 256u64 } else { 0u64 }
+                    for pi in p0..plen { kv.observe_token(eng.active[ai].prompt_tokens[pi], ts, bp) }
                     eng.active[ai].dflash2_kv = .Some(move kv)
                 }
                 if seq_len > skip { df2_keep = seq_len - skip; df2_tap_off = skip }
@@ -2420,7 +2432,15 @@ priv fn coord_handle_completed_tree_wave(
             let bonus_tok = emitted[emitted.len() - 1u64]
             eng.active[ai].total_drafted += k_cur; eng.active[ai].total_accepted += accepted
             eng.verify_budget.observe_verify(rid, k_cur.to_u32(), accepted.to_u32())
-            if std.mem.replace(mut eng.dflash2, .None) is .Some(df2) { df2.observe_verified_tokens(emitted.view_of()); eng.dflash2 = .Some(move df2) }
+            if std.mem.replace(mut eng.dflash2, .None) is .Some(df2) {
+                df2.observe_verified_tokens(emitted.view_of())
+                let (ts, bp) = (df2.vocab_tail_start, df2.vocab_base_prefix)
+                if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
+                    for tok in emitted.view_of() { kv.observe_token(tok, ts, bp) }
+                    eng.active[ai].dflash2_kv = .Some(move kv)
+                }
+                eng.dflash2 = .Some(move df2)
+            }
             // Compact winning branch taps in-place inside coda_taps_buf before DFlash 2 reads [cur_row_off..cur_row_off+keep_now].
             coord_stage_compact_coda_taps(mut eng.stage, cur_row_off.to_u32(), win_nodes.view_of())
             eng.active[ai].prev_verify_len = nb.to_u32()
@@ -2622,17 +2642,49 @@ priv fn coord_handle_completed_decode_wave(
             let df_bs = if df2_lanes.len() >= 2u64 && eff_bk_u64 > 0u64 && eff_bk_u64 + 1u64 < raw_bs { eff_bk_u64 + 1u64 } else { raw_bs }
             let chunk = std.num.clamp(16u64 / df_bs, 1u64, 4u64); let off = 0u64
             while off < df2_lanes.len() { let end = std.num.min(off + chunk, df2_lanes.len()); coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes.view_of()[off..end], false); off = end }
-        } else { coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes.view_of(), !w0.is_batch && df2_lanes.len() == 1u64) }
+        } else {
+            // Only permit L=8 singleton adaptive drafting in a genuine closed-wave drain tail
+            // (live_active < 2 * max_inf && waiting empty), never on transient B=1 waves under conc=8 --replenish.
+            let ((live_df2, _), (_, max_inf_df2)) = (coord_live_active_counts(eng), coord_pipeline_limits(eng))
+            let allow_sing = !w0.is_batch && df2_lanes.len() == 1u64 && live_df2 < 2u64 * max_inf_df2 && eng.waiting.is_empty()
+            coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes.view_of(), allow_sing)
+        }
     }
     coord_run_batched_mtp(mut eng, mtp_lanes.view_of(), mtp_toks.view_of(), has_other_q)
-    // Put Wave N+1 on the TCP wire to R1 BEFORE deferred BPE/SSE emission and telemetry/sysmon bookkeeping!
-    coord_dispatch_ring_now(mut eng)
-    for (rid, gs, ge) in deferred_txt { coord_flush_deferred_text(mut eng, rid, gs, ge) }
-    if w1_opt is .Some(w1) && out1_opt is .Some(out1) {
-        coord_record_wave_telemetry(mut eng, rids0.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, true)
-        coord_record_wave_telemetry(mut eng, rids1.view_of(), meta1.view_of(), sl1, w1.t_send_ns, recv1, t0, t1, out1.gpu_ms, wall_ms, true)
+    // Check if any lane in this decode wave finished or cancelled: if so, flush deferred text,
+    // record telemetry, finalize (emitting .Done SSE immediately), and admit waiting replenish
+    // replacements BEFORE dispatching Wave N+1 so its partner is not stranded into a B=1 wave!
+    let any_done_in_wave = false
+    for rid in rids0.view_of() {
+        if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) && (eng.active[ai].finished || eng.active[ai].cancel.is_cancelled()) { any_done_in_wave = true; break }
+    }
+    if !any_done_in_wave {
+        for rid in rids1.view_of() {
+            if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) && (eng.active[ai].finished || eng.active[ai].cancel.is_cancelled()) { any_done_in_wave = true; break }
+        }
+    }
+    if any_done_in_wave {
+        for (rid, gs, ge) in deferred_txt { coord_flush_deferred_text(mut eng, rid, gs, ge) }
+        if w1_opt is .Some(w1) && out1_opt is .Some(out1) {
+            coord_record_wave_telemetry(mut eng, rids0.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, true)
+            coord_record_wave_telemetry(mut eng, rids1.view_of(), meta1.view_of(), sl1, w1.t_send_ns, recv1, t0, t1, out1.gpu_ms, wall_ms, true)
+        } else {
+            coord_record_wave_telemetry(mut eng, timed_rids.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, w0.is_batch)
+        }
+        for rid in rids0.view_of() { coord_finalize_if_done(mut eng, rid) }
+        for rid in rids1.view_of() { coord_finalize_if_done(mut eng, rid) }
+        coord_admit_and_cancel(mut eng)
+        coord_dispatch_ring_now(mut eng)
     } else {
-        coord_record_wave_telemetry(mut eng, timed_rids.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, w0.is_batch)
+        // Put Wave N+1 on the TCP wire to R1 BEFORE deferred BPE/SSE emission and telemetry/sysmon bookkeeping!
+        coord_dispatch_ring_now(mut eng)
+        for (rid, gs, ge) in deferred_txt { coord_flush_deferred_text(mut eng, rid, gs, ge) }
+        if w1_opt is .Some(w1) && out1_opt is .Some(out1) {
+            coord_record_wave_telemetry(mut eng, rids0.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, true)
+            coord_record_wave_telemetry(mut eng, rids1.view_of(), meta1.view_of(), sl1, w1.t_send_ns, recv1, t0, t1, out1.gpu_ms, wall_ms, true)
+        } else {
+            coord_record_wave_telemetry(mut eng, timed_rids.view_of(), meta0.view_of(), sl0, w0.t_send_ns, recv0, t0, t1, r0_ms0, wall_ms, w0.is_batch)
+        }
     }
 }
 
@@ -3058,10 +3110,9 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                 let need_batches = (unplaced_rem - cur_free0 + target_b - 2u64) / (target_b - 1u64)
                 let need_in_batches = need_batches * target_b
                 if ready_n > need_in_batches { ready_n - need_in_batches } else { 0u64 }
-            } else if (eng.cfg.drafter_mode is .DFlash2) && target_b == 2u64 && cur_free0 == 1u64 && ready_n == 2u64 && unplaced_rem == 2u64 {
-                // Rolling-ring straggler promotion (conc = 7, 6, 5): if a returning B=2 wave carries a strictly
-                // longer straggler than an in-flight B=1 decode wave, promote the straggler into B=1 immediately
-                // (zero pipeline bubble; its lower-remaining partner pairs with the short B=1 wave on return).
+            } else if (eng.cfg.drafter_mode is .DFlash2) && target_b == 2u64 && cur_free0 == 1u64 && ready_n == 2u64 && unplaced_rem == 2u64 && live_active < 2u64 * max_inf && eng.waiting.is_empty() {
+                // Rolling-ring straggler promotion (conc = 7, 6, 5 closed-wave drain tail only; never split healthy
+                // B=2 waves at full conc=8 or under --replenish with queued replacements!).
                 match (coord_min_inflight_b1_rem(eng), coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[0u64])) {
                     (.Some(min_b1_rem), .Some(top_ai)) => if eng.active[top_ai].remaining_tokens() >= min_b1_rem + COORD_STRAGGLER_PROMOTE_MARGIN { 2u64 } else { 0u64 },
                     _ => 0u64,
@@ -3348,10 +3399,15 @@ priv fn coord_handle_batch_prefill(mut eng: CoordEngine, w0: CoordInFlightWave, 
             let win_start = coord_dflash2_window_start(plen_u32)
             if is_final_p {
                 let skip = if win_start > cs_u32 { win_start - cs_u32 } else { 0u32 }
+                let (ts_b, bp_b) = match eng.dflash2 { .Some(df2) => (df2.vocab_tail_start, df2.vocab_base_prefix), .None => (qwen4_model.DFLASH2_DEFAULT_TAIL_START, qwen4_model.DFLASH2_DEFAULT_VOCAB_PREFIX) }
                 if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
                     let new_off = cs_u32 + (if sl0 > skip { skip } else { sl0 })
                     if kv.k_rings.is_empty() { eng.active[ai].dflash2_min_valid_pos = new_off; kv.valid_start = new_off }
-                    kv.offset = new_off; eng.active[ai].dflash2_kv = .Some(move kv)
+                    kv.offset = new_off
+                    let plen = eng.active[ai].prompt_tokens.len()
+                    let p0 = if plen > 256u64 { plen - 256u64 } else { 0u64 }
+                    for pi in p0..plen { kv.observe_token(eng.active[ai].prompt_tokens[pi], ts_b, bp_b) }
+                    eng.active[ai].dflash2_kv = .Some(move kv)
                 }
                 let raw_first = coord_sample_one(mut eng, ai, out, bi)
                 eng.active[ai].prefill_done = true; eng.active[ai].t_prefill_end_ns = std.sys.Clock.now()
@@ -4477,6 +4533,23 @@ test "Astra #150 P1/P2: singleton prefill/inject return correlation & shape vali
         coord_dflash2_skip_advance(mut kv_b2, mut min_vp, 512u32)
         assert kv_b2.offset == 512u32 && kv_b2.valid_start == 512u32 && min_vp == 512u32
         kv_b2.free()
+
+        // 6) Pillar 2 (--replenish conc=8 B=2 preservation): rolling-ring straggler promotion must NEVER split
+        //    a healthy B=2 wave when live_active == 2*max_inf (conc=8) or when replacements are waiting!
+        let wcfg_r = CoordinatorConfig.standalone_r0("", ""); wcfg_r.micro_batch_max = 2u32; wcfg_r.drafter_mode = .DFlash2; wcfg_r.dflash_dir = "/tmp/df2"; wcfg_r.wire_mode = "raw"; wcfg_r.dflash_block_size = 8u32; wcfg_r.default_draft_k = 7u32; wcfg_r.batch_draft_k = 3u32
+        let scr = coord_test_mock_coord(wcfg_r, MockR0Config { vocab_size: 160u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 })?; defer scr.shutdown()
+        scr.engine.cfg.pipeline_slots = 4u32; scr.engine.live_cfg.pipeline_slots = 4u32; scr.engine.live_cfg.max_ring_inflight = 4u32
+        // 8 active requests: 6 busy (3 waves in flight, including one transient B=1 with low rem=40!) + 2 ready (rem=500, rem=90).
+        for (rid, rem_t, busy) in [(20u64, 40u32, true), (21u64, 120u32, true), (22u64, 110u32, true), (23u64, 100u32, true), (24u64, 95u32, true), (25u64, 92u32, true), (26u64, 500u32, false), (27u64, 90u32, false)] {
+            let r = coord_test_make_affinity_req(rid, [65i32, 66i32], [], 67i32, [68i32, 69i32, 70i32]); r.prefill_done = true; r.use_dflash2 = true; r.draft_k = 7u32; r.max_tokens = rem_t; r.busy = busy; scr.engine.active.push_linear(move r)
+        }
+        scr.engine.in_flight.push(CoordInFlightWave { is_batch: false, batch_id: 1u32, t_send_ns: 0u64, is_verify: true, steps: [CoordInFlightStep { req_id: 20u64, step_id: 1u32, kind: .Decode, tokens: [67i32, 68i32], t_send_ns: 0u64 }] })
+        scr.engine.in_flight.push(CoordInFlightWave { is_batch: true, batch_id: 2u32, t_send_ns: 0u64, is_verify: true, steps: [CoordInFlightStep { req_id: 21u64, step_id: 1u32, kind: .Decode, tokens: [67i32, 68i32], t_send_ns: 0u64 }, CoordInFlightStep { req_id: 22u64, step_id: 1u32, kind: .Decode, tokens: [67i32, 68i32], t_send_ns: 0u64 }] })
+        scr.engine.in_flight.push(CoordInFlightWave { is_batch: true, batch_id: 3u32, t_send_ns: 0u64, is_verify: true, steps: [CoordInFlightStep { req_id: 23u64, step_id: 1u32, kind: .Decode, tokens: [67i32, 68i32], t_send_ns: 0u64 }, CoordInFlightStep { req_id: 24u64, step_id: 1u32, kind: .Decode, tokens: [67i32, 68i32], t_send_ns: 0u64 }] })
+        let (disp_r, _) = coord_dispatch_ready(mut scr.engine, 4u64, 4u64)
+        assert disp_r && scr.engine.in_flight.len() == 4u64
+        // The 4th dispatched wave MUST stay B=2 (26 + 27 paired, NOT split into B=1 straggler!)
+        assert scr.engine.in_flight[3u64].is_batch && scr.engine.in_flight[3u64].steps.len() == 2u64
     }
 }
 
