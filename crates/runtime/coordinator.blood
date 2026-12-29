@@ -1057,13 +1057,27 @@ priv fn coord_stage_mtp_chain(mut stage: CoordStage, mut live_c: [qwen4_model.Se
             let (b_u64, steps_u64) = (mock_c.len(), steps.to_u64())
             let emit_b = if head_lanes > 0u32 && head_lanes.to_u64() < b_u64 { head_lanes.to_u64() } else { b_u64 }
             ms.mtp_head_lanes_total += emit_b * steps_u64; ms.mtp_primed_lanes_total += b_u64
-            let (draft_toks, draft_probs) = (Vec.filled<i32>(emit_b * steps_u64, 0i32), Vec.filled<f32>(emit_b * steps_u64, 1.0f32))
-            for s in 0u64..steps_u64 { ms.mtp_calls += 1u64; for bi in 0u64..emit_b { draft_toks[bi * steps_u64 + s] = coord_mock_draft_token(ms, (if bi < gen_offsets.len() { gen_offsets[bi] } else { 0u64 }) + s) } }
+            let (draft_toks, draft_probs) = (Vec.filled<i32>(emit_b * steps_u64, 0i32), Vec.filled<f32>(emit_b * steps_u64, 0.72f32))
+            let (draft_alt_toks, draft_alt_probs) = (Vec.filled<i32>(emit_b * steps_u64, 0i32), Vec.filled<f32>(emit_b * steps_u64, 0.18f32))
+            for s in 0u64..steps_u64 {
+                ms.mtp_calls += 1u64
+                for bi in 0u64..emit_b {
+                    let g_off = (if bi < gen_offsets.len() { gen_offsets[bi] } else { 0u64 }) + s
+                    let t1 = coord_mock_draft_token(ms, g_off)
+                    let t2 = coord_mock_draft_token(ms, g_off + 1u64)
+                    draft_toks[bi * steps_u64 + s] = t1
+                    draft_alt_toks[bi * steps_u64 + s] = if t2 != t1 { t2 } else { (t1 + 1i32) % 32_768i32 }
+                }
+            }
             for bi in 0u64..b_u64 {
                 let add_len = (if ragged && bi < seq_lens.len() { seq_lens[bi] } else { seq_len }) + if bi < emit_b && steps > 1u32 { steps - 1u32 } else { 0u32 }
                 mock_c[bi].mtp_offset += add_len
             }
-            let out = qwen4_model.MtpChainOutput { draft_tokens: move draft_toks, draft_probs: move draft_probs, batch: emit_b.to_u32(), steps, gpu_ms: ms.cfg.simulate_gpu_ms * 0.2f64 * steps_u64.to_f64() }
+            let out = qwen4_model.MtpChainOutput {
+                draft_tokens: move draft_toks, draft_probs: move draft_probs,
+                draft_alt_tokens: move draft_alt_toks, draft_alt_probs: move draft_alt_probs,
+                batch: emit_b.to_u32(), steps, gpu_ms: ms.cfg.simulate_gpu_ms * 0.2f64 * steps_u64.to_f64(),
+            }
             stage = .Mock(move ms); .Ok(move out)
         },
     }
@@ -1501,6 +1515,7 @@ priv fn coord_finish_pending_ram_restores(mut eng: CoordEngine, move pending: Ve
 priv fn coord_base_batch_draft_k(eng: CoordEngine) -> u32 {
     if eng.live_cfg.batch_draft_k == 0u32 { return 0u32 }
     if eng.cfg.drafter_mode is .DFlash2 && eng.info.has_dflash2 { return std.num.min(eng.live_cfg.batch_draft_k, 7u32) }
+    if coord_tree_mode_active(eng) { return std.num.min(eng.live_cfg.batch_draft_k, 4u32) }
     if eng.cfg.topology_mode.is_wired() { std.num.min(std.num.max(eng.live_cfg.draft_k, eng.live_cfg.batch_draft_k), 5u32) } else { eng.live_cfg.batch_draft_k }
 }
 priv fn coord_effective_batch_draft_k(eng: CoordEngine) -> u32 { coord_eff_draft_k(eng, coord_base_batch_draft_k(eng)) }
@@ -1764,7 +1779,18 @@ priv fn coord_sync_mtp_shortlist(mut eng: CoordEngine, ais: [u64], accepted_toks
     coord_stage_sync_mtp_shortlist(mut eng.stage, accepted_toks, sl.view_of())
     eng.scratch_flat_toks = move sl
 }
-priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut live_c: Vec<qwen4_model.SequenceCache>, mut mock_c: Vec<CoordMockCache>, toks: [i32], hs: [u16], offs: [u32], lens: [u32], goffs: [u64], p_cnt: u64, target_k: u32, td0: u64, has_other_q: bool, coda_src_offs: Option<[u32]> = .None) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+/// Packs a linear CPU prompt-lookup draft sequence into a `SpecTreeLane` so it stays in the
+/// `FLAG_TREE_VERIFY` batch group alongside paired MTP JointTree lanes.
+priv fn coord_pack_linear_tree_lane(anchor: i32, drafts: [i32], max_nodes: u32) -> Option<qwen4_model.SpecTreeLane> {
+    let cap = if max_nodes < 1u32 { 1u64 } else if max_nodes > 8u32 { 8u64 } else { max_nodes.to_u64() }
+    let d_n = std.num.min(drafts.len(), cap - 1u64)
+    let toks = Vec.with_capacity<i32>(1u64 + d_n); let pars = Vec.with_capacity<i8>(1u64 + d_n)
+    toks.push(anchor); pars.push(-1i8)
+    for i in 0u64..d_n { toks.push(drafts[i]); pars.push(i.to_i8()) }
+    (try qwen4_model.spec_tree_lane_from_parents(toks.view_of(), pars.view_of())).ok()
+}
+
+priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut live_c: Vec<qwen4_model.SequenceCache>, mut mock_c: Vec<CoordMockCache>, toks: [i32], hs: [u16], offs: [u32], lens: [u32], goffs: [u64], p_cnt: u64, target_k: u32, td0: u64, has_other_q: bool, coda_src_offs: Option<[u32]> = .None, allow_singleton_k: bool = false) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let n_c = if eng.info.is_live { live_c.len() } else { mock_c.len() }
     if n_c == 0u64 { return }
     let (skip_all, b_n, ragged) = (p_cnt == 0u64, n_c.to_u32(), !offs.is_empty()); let uniform_len = if ragged { 0u32 } else { toks.len().to_u32() }
@@ -1772,17 +1798,64 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
     let eff_min_prob = 0.0f32
     for mi in 0u64..p_cnt { if eng.active[ais[mi]].min_cum_prob > eff_min_prob { eff_min_prob = eng.active[ais[mi]].min_cum_prob } }
     if target_k == 1u32 && coord_fixed_b4_mtp(eng, b_n) { eff_min_prob = 0.0f32 }
-    let use_ane = !skip_all && target_k == 1u32 && eff_min_prob <= 0.0f32 && coord_use_vocab(mut eng, has_other_q)
+    let use_ane = !skip_all && target_k == 1u32 && eff_min_prob <= 0.0f32 && !coord_tree_mode_active(eng) && coord_use_vocab(mut eng, has_other_q)
     if target_k >= 1u32 && !skip_all && !use_ane {
         let res = coord_stage_mtp_chain(mut eng.stage, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), toks, hs, offs, lens, b_n, uniform_len, target_k, p_cnt.to_u32(), goffs, coda_src_offs, eff_min_prob)
         let draft_ms = coord_elapsed_ms(td0, std.sys.Clock.now()); coord_return_caches(mut eng, rids, mut live_c, mut mock_c)
         let .Ok(ch) = move res else { return }; let k_u64 = ch.steps.to_u64()
+        let tree_active = coord_tree_mode_active(eng)
+        let can_tree = tree_active && p_cnt >= 1u64 && p_cnt <= 4u64 && k_u64 >= 1u64 && !ch.draft_alt_tokens.is_empty()
+        let anchors: [i32; 4] = [0i32; 4]
+        if can_tree {
+            for mi in 0u64..p_cnt {
+                let ai = ais[mi]
+                if !coord_req_tree_eligible(eng.active[ai]) { can_tree = false; break }
+                match eng.active[ai].pending_anchor { .Some(a) => { anchors[mi] = a }, .None => { can_tree = false; break } }
+            }
+        }
+        let tree_lanes: Vec<qwen4_model.SpecTreeLane> = []
+        let max_per_lane = 8u32
+        if can_tree {
+            let ((live_active, _), (_, max_inf), eff_mb) = (coord_live_active_counts(eng), coord_pipeline_limits(eng), coord_eff_micro_batch_max(eng))
+            let is_singleton = coord_dflash2_is_singleton_lane(rids.len(), eff_mb, live_active, max_inf, allow_singleton_k)
+            let p_u32 = p_cnt.to_u32()
+            let target_budget: u32 = if eng.cfg.tree_budget_auto {
+                if p_cnt == 1u64 { if is_singleton { 8u32 } else { 4u32 } } else { 8u32 }
+            } else {
+                let b_cfg = std.num.clamp(eng.cfg.tree_budget, p_u32, 8u32)
+                if p_cnt == 1u64 && !is_singleton { std.num.clamp((b_cfg + 1u32) / 2u32, 2u32, 4u32) } else { b_cfg }
+            }
+            max_per_lane = std.num.min(8u32, if target_budget >= p_u32 { target_budget - (p_u32 - 1u32) } else { 1u32 })
+            let l_weights = coord_compute_tree_lag_weights(eng.active.view_of(), ais[0u64..p_cnt], eng.cfg.tree_lag_bias)
+            if (try qwen4_model.build_mtp_joint_trees(anchors[0u64..p_cnt], ch, target_budget, max_per_lane, l_weights[0u64..p_cnt])) is .Ok(tv) && tv.len() == p_cnt {
+                tree_lanes = move tv
+            }
+        }
+        let ok_tree = !tree_lanes.is_empty() && tree_lanes.len() == p_cnt
         for mi in 0u64..rids.len() {
             let ai = ais[mi]; eng.active[ai].mtp_hist_offset += if ragged { lens[mi] } else { uniform_len }; eng.active[ai].mtp_draft_ms_total += draft_ms
             if mi < p_cnt {
-                eng.active[ai].pending_drafts.clear()
-                if k_u64 > 0u64 && (mi + 1u64) * k_u64 <= ch.draft_tokens.len() { for s in 0u64..k_u64 { eng.active[ai].pending_drafts.push(ch.draft_tokens[mi * k_u64 + s]) } }
-            } else { while eng.active[ai].pending_drafts.len() > k_u64 { let _ = try eng.active[ai].pending_drafts.pop() } }
+                eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
+                if ok_tree {
+                    let lane_i = tree_lanes[mi].clone()
+                    let rem_i = eng.active[ai].remaining_tokens()
+                    if lane_i.tokens.len() > rem_i.to_u64() && rem_i >= 1u32 {
+                        if (try qwen4_model.spec_tree_lane_truncate(lane_i, rem_i)) is .Ok(tl) { lane_i = move tl }
+                    }
+                    eng.active[ai].pending_tree_lane = .Some(move lane_i)
+                } else if k_u64 > 0u64 && (mi + 1u64) * k_u64 <= ch.draft_tokens.len() {
+                    for s in 0u64..k_u64 { eng.active[ai].pending_drafts.push(ch.draft_tokens[mi * k_u64 + s]) }
+                }
+            } else {
+                while eng.active[ai].pending_drafts.len() > k_u64 { let _ = try eng.active[ai].pending_drafts.pop() }
+                if tree_active && coord_req_tree_eligible(eng.active[ai]) {
+                    if eng.active[ai].pending_anchor is .Some(anc) {
+                        let rem_cap = std.num.min(max_per_lane, eng.active[ai].remaining_tokens())
+                        eng.active[ai].pending_tree_lane = coord_pack_linear_tree_lane(anc, eng.active[ai].pending_drafts.view_of(), rem_cap)
+                        if eng.active[ai].pending_tree_lane.is_some() { eng.active[ai].pending_drafts.clear() }
+                    }
+                }
+            }
         }
         return
     }
@@ -1797,14 +1870,14 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
         }
     }
 }
-priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks: [i32], has_other_q: bool, host_h: [u16] = []) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks: [i32], has_other_q: bool, host_h: [u16] = [], allow_singleton_k: bool = false) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     if lanes.is_empty() { return }
-    let (wired, eff_bk, td0) = (eng.cfg.topology_mode.is_wired(), coord_effective_batch_draft_k(eng), std.sys.Clock.now())
+    let (wired, eff_bk, td0, tree_active) = (eng.cfg.topology_mode.is_wired(), coord_effective_batch_draft_k(eng), std.sys.Clock.now(), coord_tree_mode_active(eng))
     if lanes.len() == 1u64 {
         let l = lanes[0u64]; let .Some(ai) = coord_find_active_idx(eng.active.view_of(), l.rid) else { return }
         let acc_toks = toks[l.off.to_u64()..(l.off.to_u64() + l.len.to_u64())]
         let coda_off: Option<u32> = if host_h.is_empty() { .Some(l.coda_off) } else { .None }
-        eng.active[ai].pending_drafts.clear(); if !eng.active[ai].use_mtp || acc_toks.is_empty() { return }
+        eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None; if !eng.active[ai].use_mtp || acc_toks.is_empty() { return }
         let (eff_req_dk, rem) = (coord_eff_draft_k(eng, eng.active[ai].draft_k), eng.active[ai].remaining_tokens())
         if eff_req_dk == 0u32 || rem <= 1u32 { coord_prime_mtp_single(mut eng, ai, host_h, acc_toks, false, true, coda_off); return }
         let cap_k = std.num.min(eff_req_dk, rem - 1u32)
@@ -1813,19 +1886,24 @@ priv fn coord_run_batched_mtp(mut eng: CoordEngine, lanes: [CoordMtpLane], toks:
             let est_b = coord_target_batch(eng.active.len(), eng.active.len(), p_slots, eff_mb.to_u64()).to_u32()
             if est_b >= 2u32 { cap_k = std.num.min(cap_k, coord_batch_k_cap(est_b)); if coord_fixed_b4_mtp(eng, est_b) { cap_k = std.num.min(cap_k, 1u32) } }
         }
+        if tree_active { cap_k = std.num.min(cap_k, if allow_singleton_k { 4u32 } else if eff_bk > 0u32 { std.num.min(eff_bk, 3u32) } else { 3u32 }) }
         if !eng.active[ai].has_cache() { return }
         let hist_off = eng.active[ai].mtp_hist_offset; coord_req_trim_mtp_to(mut eng.active[ai], hist_off)
         let la_got = coord_cpu_probe_extend(mut eng, ai, cap_k.to_u64())
         if !la_got.is_empty() && la_got.len() >= cap_k.to_u64() {
             coord_prime_mtp_single(mut eng, ai, host_h, acc_toks, false, true, coda_off)
             eng.active[ai].pl_hits += 1u64; eng.pl_hits_total += 1u64; eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(td0, std.sys.Clock.now())
+            if tree_active && coord_req_tree_eligible(eng.active[ai]) && eng.active[ai].pending_anchor is .Some(anc) {
+                eng.active[ai].pending_tree_lane = coord_pack_linear_tree_lane(anc, la_got.view_of(), std.num.min(1u32 + cap_k, rem))
+                if eng.active[ai].pending_tree_lane.is_some() { return }
+            }
             for tok in la_got { eng.active[ai].pending_drafts.push(tok) }; return
         }
         if cap_k == 0u32 { coord_prime_mtp_single(mut eng, ai, host_h, acc_toks, false, true, coda_off); return }
         let (gen_off, co_arr) = (eng.active[ai].generated.len(), [l.coda_off])
         let (live_c, mock_c) = (std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, [])); live_c.clear(); mock_c.clear()
         if coord_checkout_req_cache(mut eng, ai, mut live_c, mut mock_c) {
-            coord_exec_mtp_draft(mut eng, [l.rid], [ai], mut live_c, mut mock_c, acc_toks, host_h, [], [], [gen_off], 1u64, cap_k, td0, has_other_q, if host_h.is_empty() { .Some(co_arr) } else { .None })
+            coord_exec_mtp_draft(mut eng, [l.rid], [ai], mut live_c, mut mock_c, acc_toks, host_h, [], [], [gen_off], 1u64, cap_k, td0, has_other_q, if host_h.is_empty() { .Some(co_arr) } else { .None }, allow_singleton_k)
         }
         eng.scratch_caches = move live_c; eng.scratch_mock_caches = move mock_c; return
     }
@@ -2003,7 +2081,7 @@ priv fn coord_try_apply_thinking_intervention(mut eng: CoordEngine, ai: u64, bon
 priv fn coord_try_queue_batched_mtp(mut eng: CoordEngine, ai: u64, rid: u64, anchor: i32, acc_toks: [i32], coda_off: u32, keep_now: u32, is_batch: bool, mut lanes: Vec<CoordMtpLane>, mut toks: Vec<i32>, require_cache: bool) -> bool {
     let eff_k = if is_batch { coord_effective_batch_draft_k(eng) } else { coord_eff_draft_k(eng, eng.active[ai].draft_k) }
     if !(eng.active[ai].use_mtp && keep_now >= 1u32 && acc_toks.len() == keep_now.to_u64() && (!is_batch || eff_k >= 1u32) && eng.active[ai].draft_k >= 1u32 && eng.active[ai].remaining_tokens() > 1u32 && coord_plan_thinking_intervention(eng, eng.active[ai]).is_none() && (!require_cache || eng.active[ai].has_cache())) { return false }
-    eng.active[ai].pending_anchor = .Some(anchor); eng.active[ai].pending_drafts.clear()
+    eng.active[ai].pending_anchor = .Some(anchor); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
     lanes.push(CoordMtpLane { rid, off: toks.len().to_u32(), len: keep_now, coda_off }); for t in acc_toks { toks.push(t) }; true
 }
 priv fn coord_maybe_intervene_or_continue(mut eng: CoordEngine, ai: u64, bonus_tok: i32, acc_h: [u16], acc_toks: [i32], has_other_q: bool, coda_off: Option<u32> = .None) needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
@@ -2015,7 +2093,7 @@ priv fn coord_maybe_intervene_or_continue(mut eng: CoordEngine, ai: u64, bonus_t
     if eng.active[ai].use_mtp {
         let (rid, empty_h): (u64, [u16]) = (eng.active[ai].req_id, [])
         coord_run_batched_mtp(mut eng, [CoordMtpLane { rid, off: 0u32, len: acc_toks.len().to_u32(), coda_off: coda_off ?? 0u32 }], acc_toks, has_other_q, if coda_off.is_some() { empty_h } else { acc_h })
-    } else { eng.active[ai].pending_drafts.clear() }
+    } else { eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None }
 }
 priv struct CoordVerifyOutcome { priv stopped: bool, priv bonus_tok: i32, priv keep_now: u32, priv new_tokens: Vec<i32> }
 priv fn coord_accept_verify_tokens(mut eng: CoordEngine, ai: u64, step_tokens: [i32], preds: [i32], defer_commit: bool = false, defer_text: bool = false) -> CoordVerifyOutcome needs { std.Unsafe, std.sys.Clock, qwen4_metal.MetalSys } fails { RuntimeError } {
@@ -2179,10 +2257,12 @@ priv fn coord_dflash2_emit_k(vb: qwen4_sampler.VerifyBudget, k: u32, p: u64, is_
     } else { k_u64 }
 }
 @inline(always) priv fn coord_tree_mode_active(eng: CoordEngine) -> bool {
-    eng.pair_eng.is_none() && (eng.cfg.drafter_mode is .DFlash2) && eng.info.has_dflash2 && (eng.cfg.tree_budget > 0u32 || eng.cfg.tree_budget_auto)
+    let has_tree_drafter = ((eng.cfg.drafter_mode is .DFlash2) && eng.info.has_dflash2)
+        || ((eng.cfg.drafter_mode is .Mtp) && eng.info.has_mtp)
+    eng.pair_eng.is_none() && has_tree_drafter && (eng.cfg.tree_budget > 0u32 || eng.cfg.tree_budget_auto)
 }
 @inline(always) priv fn coord_req_tree_eligible(r: CoordActiveReq) -> bool {
-    r.use_dflash2 && coord_req_is_pure_greedy(r) && r.force_tokens.is_none() && r.fast_verify && r.remaining_tokens() > 1u32
+    (r.use_dflash2 || r.use_mtp) && coord_req_is_pure_greedy(r) && r.force_tokens.is_none() && r.fast_verify && r.remaining_tokens() > 1u32
 }
 /// Computes per-lane Sequoia straggler lag weights for a `B <= 4` wave:
 /// - Same-cohort waves (`max(t_start) - min(t_start) <= 5s`, e.g. closed `8x1024`): weights by
@@ -2563,7 +2643,7 @@ priv fn coord_handle_completed_tree_wave(
     }
     let (rids0, live_lanes, lane_offs, goffs0) = (Vec.with_capacity<u64>(b0), Vec.with_capacity<qwen4_model.SpecTreeLane>(b0), Vec.with_capacity<u64>(b0), Vec.with_capacity<u64>(b0))
     let (live0, mock0) = (std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, [])); live0.clear(); mock0.clear()
-    let (cur_off, live_rows, any_mtp_rescore) = (0u64, 0u64, false)
+    let (cur_off, live_rows, any_mtp_need_h) = (0u64, 0u64, false)
     for bi in 0u64..b0 {
         let (rid, nb) = (w0.steps[bi].req_id, w0.tree_lanes[bi].tokens.len())
         if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) {
@@ -2571,7 +2651,7 @@ priv fn coord_handle_completed_tree_wave(
             if !eng.active[ai].cancel.is_cancelled() && !eng.active[ai].finished && coord_checkout_req_cache(mut eng, ai, mut live0, mut mock0) {
                 rids0.push(rid); live_lanes.push(w0.tree_lanes[bi].clone()); lane_offs.push(cur_off); goffs0.push(eng.active[ai].generated.len())
                 eng.active[ai].r3_commit_aux = 0u32; live_rows += nb
-                any_mtp_rescore = any_mtp_rescore || eng.active[ai].use_mtp_rescore
+                any_mtp_need_h = any_mtp_need_h || eng.active[ai].use_mtp_rescore || eng.active[ai].use_mtp
             }
         }
         cur_off += nb
@@ -2579,7 +2659,7 @@ priv fn coord_handle_completed_tree_wave(
     if rids0.is_empty() {
         eng.scratch_caches = move live0; eng.scratch_mock_caches = move mock0; coord_recycle_return(eng, move ret0); return
     }
-    let ret_gpu_h = any_mtp_rescore && eng.pair_eng.is_none()
+    let ret_gpu_h = any_mtp_need_h && eng.pair_eng.is_none()
     let t0 = std.sys.Clock.now()
     let coda_res: Result<qwen4_model.CodaOutput, RuntimeError> = if rids0.len() == b0 {
         let in_taps_v: [u8] = if ret0.raw_taps_len > 0u64 { ret0.raw_payload.view_of()[ret0.raw_taps_off..(ret0.raw_taps_off + ret0.raw_taps_len)] } else { b"" }
@@ -2618,7 +2698,7 @@ priv fn coord_handle_completed_tree_wave(
     let out0 = coda_res?
     let (r0_ms, wall_ms, is_ring) = (if out0.gpu_ms > 0.0f64 { out0.gpu_ms } else { coord_elapsed_ms(t0, t1) }, coord_elapsed_ms(t0, t1), !eng.cfg.topology_mode.is_standalone())
     let (commit_rids, commit_live, commit_mock, commit_paths) = (Vec.new<u64>(), std.mem.replace(mut eng.scratch_caches, []), std.mem.replace(mut eng.scratch_mock_caches, []), Vec.new<Vec<u32>>()); commit_live.clear(); commit_mock.clear()
-    let (df2_lanes, df2_mtp_toks, deferred_txt, timed_rids): (Vec<CoordDf2Lane>, Vec<i32>, Vec<(u64, u64, u64)>, Vec<u64>) = ([], [], [], [])
+    let (df2_lanes, df2_mtp_toks, mtp_lanes, mtp_toks, fb_lanes, fb_toks, deferred_txt, timed_rids): (Vec<CoordDf2Lane>, Vec<i32>, Vec<CoordMtpLane>, Vec<i32>, Vec<CoordFallbackLane>, Vec<i32>, Vec<(u64, u64, u64)>, Vec<u64>) = ([], [], [], [], [], [], [], [])
     let finish_res: Result<(), RuntimeError> = try {
         let row_cursor = 0u64
         for bi in 0u64..rids0.len() {
@@ -2649,7 +2729,7 @@ priv fn coord_handle_completed_tree_wave(
             }
             // Compact winning branch taps & retained H_39 in-place before DFlash 2 / MTP_1207 reads [cur_row_off..cur_row_off+keep_now].
             coord_stage_compact_coda_taps(mut eng.stage, cur_row_off.to_u32(), win_nodes.view_of())
-            if ret_gpu_h && eng.active[ai].use_mtp_rescore { coord_stage_compact_coda_hidden(mut eng.stage, cur_row_off.to_u32(), win_nodes.view_of()) }
+            if ret_gpu_h && (eng.active[ai].use_mtp_rescore || eng.active[ai].use_mtp) { coord_stage_compact_coda_hidden(mut eng.stage, cur_row_off.to_u32(), win_nodes.view_of()) }
             eng.active[ai].prev_verify_len = nb.to_u32()
             eng.active[ai].prev_keep_len = keep_now
             eng.active[ai].prev_win_path = win_nodes.clone()
@@ -2670,6 +2750,11 @@ priv fn coord_handle_completed_tree_wave(
                         mtp_tok_off: m_off, mtp_tok_len: keep_now,
                     })
                 }
+            } else if eng.active[ai].use_mtp {
+                if !ret_gpu_h || !coord_try_queue_batched_mtp(mut eng, ai, rid, bonus_tok, emitted.view_of(), cur_row_off.to_u32(), keep_now, w0.is_batch, mut mtp_lanes, mut mtp_toks, false) {
+                    fb_lanes.push(CoordFallbackLane { rid, anchor: bonus_tok, off: fb_toks.len().to_u32(), len: emitted.len().to_u32(), coda_off: cur_row_off.to_u32() })
+                    for et in emitted { fb_toks.push(et) }
+                }
             } else {
                 eng.active[ai].pending_anchor = .Some(bonus_tok); eng.active[ai].pending_drafts.clear(); eng.active[ai].pending_tree_lane = .None
             }
@@ -2685,6 +2770,21 @@ priv fn coord_handle_completed_tree_wave(
         let ((live_df2, _), (_, max_inf_df2)) = (coord_live_active_counts(eng), coord_pipeline_limits(eng))
         let allow_sing = !w0.is_batch && df2_lanes.len() == 1u64 && live_df2 < 2u64 * max_inf_df2 && eng.waiting.is_empty()
         coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes.view_of(), allow_sing, df2_mtp_toks.view_of())
+    }
+    if !mtp_lanes.is_empty() {
+        let ((live_mtp, _), (_, max_inf_mtp)) = (coord_live_active_counts(eng), coord_pipeline_limits(eng))
+        let allow_sing_mtp = !w0.is_batch && mtp_lanes.len() == 1u64 && live_mtp < 2u64 * max_inf_mtp && eng.waiting.is_empty()
+        coord_run_batched_mtp(mut eng, mtp_lanes.view_of(), mtp_toks.view_of(), !eng.r3_inbox.is_empty(), [], allow_sing_mtp)
+    }
+    for fl in fb_lanes {
+        if coord_find_active_idx(eng.active.view_of(), fl.rid) is .Some(ai) {
+            let sl = fb_toks.view_of()[fl.off.to_u64()..(fl.off.to_u64() + fl.len.to_u64())]
+            let acc_h: [u16] = if ret_gpu_h { [] } else {
+                let (h0, h1) = (fl.coda_off.to_u64() * sw, (fl.coda_off + fl.len).to_u64() * sw)
+                if h1 <= out0.raw_hidden_bf16.len() { out0.raw_hidden_bf16.view_of()[h0..h1] } else { [] }
+            }
+            coord_maybe_intervene_or_continue(mut eng, ai, fl.anchor, acc_h, sl, !eng.r3_inbox.is_empty(), if ret_gpu_h { .Some(fl.coda_off) } else { .None })
+        }
     }
     let any_done_tree = false
     for rid in rids0.view_of() {
@@ -3344,7 +3444,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         for gi in 0u64..groups.len() {
             let (gkey, ready_n) = (coord_group_key(groups[gi].seq_len, groups[gi].is_verify, groups[gi].fast_verify), groups[gi].ready_rids.len())
             let grp_mb_max = if groups[gi].is_verify && groups[gi].seq_len > 4u32 { std.num.min(16u64 / groups[gi].seq_len.to_u64(), mb_max) } else { mb_max }
-            if eng.cfg.drafter_mode is .DFlash2 { grp_mb_max = std.num.min(grp_mb_max, 4u64) }
+            if (eng.cfg.drafter_mode is .DFlash2) || tree_mode { grp_mb_max = std.num.min(grp_mb_max, 4u64) }
             let cur_free0 = if max_inf > eng.in_flight.len() { max_inf - eng.in_flight.len() } else { 0u64 }
             let target_b = coord_target_batch(groups[gi].total_in_group, ready_n, max_inf, grp_mb_max)
             if (cur_free0 >= 2u64 && unplaced_rem <= cur_free0) || target_b < 2u64 { let _ = eng.group_hold_since_ns.remove(gkey); continue }
@@ -3353,7 +3453,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                 let need_batches = (unplaced_rem - cur_free0 + target_b - 2u64) / (target_b - 1u64)
                 let need_in_batches = need_batches * target_b
                 if ready_n > need_in_batches { ready_n - need_in_batches } else { 0u64 }
-            } else if (eng.cfg.drafter_mode is .DFlash2) && target_b == 2u64 && cur_free0 == 1u64 && ready_n == 2u64 && unplaced_rem == 2u64 && live_active < 2u64 * max_inf && eng.waiting.is_empty() {
+            } else if ((eng.cfg.drafter_mode is .DFlash2) || tree_mode) && target_b == 2u64 && cur_free0 == 1u64 && ready_n == 2u64 && unplaced_rem == 2u64 && live_active < 2u64 * max_inf && eng.waiting.is_empty() {
                 // Rolling-ring straggler promotion (conc = 7, 6, 5 closed-wave drain tail only; never split healthy
                 // B=2 waves at full conc=8 or under --replenish with queued replacements!).
                 match (coord_min_inflight_b1_rem(eng), coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[0u64])) {
@@ -4913,5 +5013,61 @@ test "End-to-end Coordinator FLAG_TREE_VERIFY ragged B=2 M=7 (4,3) branching alt
         let w_repl = coord_compute_tree_lag_weights(act_c.view_of(), [0u64, 1u64], 1.5f32)
         assert w_repl[0u64] == 1.0f32 && w_repl[1u64] > 1.2f32
         act_c.drain_with { move rq => coord_drop_active_req(move rq) }
+    }
+}
+
+test "coordinator standalone MTP FLAG_TREE_VERIFY JointTree + cohort LagBias + return-to-MTP loop" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let mcfg = MockR0Config { vocab_size: 160u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 }
+        let wcfg = CoordinatorConfig.standalone_r0("", "")
+        wcfg.micro_batch_max = 2u32; wcfg.drafter_mode = .Mtp; wcfg.load_mtp = true; wcfg.wire_mode = "raw"
+        wcfg.default_draft_k = 3u32; wcfg.batch_draft_k = 2u32; wcfg.tree_budget = 7u32; wcfg.tree_lag_bias = 1.5f32
+        wcfg.validate()?
+        let sc = coord_test_mock_coord(wcfg, mcfg)?; defer sc.shutdown()
+        sc.engine.info.has_mtp = true
+        sc.engine.cfg.pipeline_slots = 1u32; sc.engine.live_cfg.pipeline_slots = 1u32; sc.engine.live_cfg.max_ring_inflight = 1u32
+        assert coord_tree_mode_active(sc.engine)
+        assert coord_base_batch_draft_k(sc.engine) == 2u32
+
+        let ch0 = std.sync.Channel.new<TokenDelta>(64u64); defer ch0.release()
+        let ch1 = std.sync.Channel.new<TokenDelta>(64u64); defer ch1.release()
+        // Lane 0 ahead (rem=20), Lane 1 lagging straggler (rem=40) in same cohort -> LagBias gives Lane 1 extra tree node!
+        let r0 = coord_test_make_affinity_req(301u64, [1i32, 2i32, 3i32, 4i32], [40i32], 40i32, [])
+        std.mem.replace(mut r0.delta_sink, ch0.sink()).release()
+        r0.prefill_done = true; r0.use_mtp = true; r0.use_dflash2 = false; r0.fast_verify = true; r0.draft_k = 3u32; r0.max_tokens = 21u32; r0.t_start_ns = 10_000_000_000u64
+        r0.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r0.sample }
+        r0.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 }); r0.mtp_hist_offset = 4u32
+        let r1 = coord_test_make_affinity_req(302u64, [1i32, 2i32, 3i32, 4i32], [40i32], 40i32, [])
+        std.mem.replace(mut r1.delta_sink, ch1.sink()).release()
+        r1.prefill_done = true; r1.use_mtp = true; r1.use_dflash2 = false; r1.fast_verify = true; r1.draft_k = 3u32; r1.max_tokens = 41u32; r1.t_start_ns = 10_050_000_000u64
+        r1.sample = qwen4_sampler.SampleParams { temp: 0.0f32, top_k: 1i32, dry_mult: 0.0f32, ..r1.sample }
+        r1.mock_cache = .Some(CoordMockCache { offset: 4u32, mtp_offset: 4u32 }); r1.mtp_hist_offset = 4u32
+        sc.engine.active.push_linear(move r0); sc.engine.active.push_linear(move r1)
+
+        // 1) Batched MTP draft MUST build B=2 M=7 JointTrees with Free Top-2 sibling on the lagging lane!
+        let mtp_lanes = [CoordMtpLane { rid: 301u64, off: 0u32, len: 1u32, coda_off: 0u32 }, CoordMtpLane { rid: 302u64, off: 1u32, len: 1u32, coda_off: 1u32 }]
+        coord_run_batched_mtp(mut sc.engine, mtp_lanes, [40i32, 40i32], false)
+        let n0 = match sc.engine.active[0u64].pending_tree_lane { .Some(l) => l.tokens.len(), .None => 0u64 }
+        let n1 = match sc.engine.active[1u64].pending_tree_lane { .Some(l) => l.tokens.len(), .None => 0u64 }
+        assert n0 + n1 == 7u64 && n1 >= n0 && n0 >= 3u64 && sc.engine.active[0u64].pending_drafts.is_empty()
+
+        // 2) Dispatch via coord_dispatch_ready -> MUST emit B=2 M=7 FLAG_TREE_VERIFY wave!
+        let (disp, _) = coord_dispatch_ready(mut sc.engine, 1u64, 1u64)
+        assert disp && sc.engine.in_flight.len() == 1u64 && sc.engine.r3_inbox.len() == 1u64
+        let w = sc.engine.in_flight[0u64]
+        assert w.is_batch && w.is_tree && w.steps.len() == 2u64 && coord_wave_total_rows(w) == 7u64
+
+        // 3) Process return -> verifies tree, commits winning path, compacts H_39, and runs batched MTP
+        //    automatically to populate the NEXT M=7 JointTree pair!
+        assert coord_process_one_return(mut sc.engine)
+        let tot_next = 0u64
+        for rid in [301u64, 302u64] {
+            let .Some(ai) = coord_find_active_idx(sc.engine.active.view_of(), rid) else { assert false; return }
+            assert sc.engine.active[ai].prev_was_tree && sc.engine.active[ai].generated.len() >= 3u64 && sc.engine.active[ai].mtp_hist_offset > 4u32
+            tot_next += match sc.engine.active[ai].pending_tree_lane { .Some(l) => l.tokens.len(), .None => 0u64 }
+        }
+        assert tot_next == 7u64
+        let (disp2, _) = coord_dispatch_ready(mut sc.engine, 1u64, 1u64)
+        assert disp2 && sc.engine.in_flight.len() == 1u64 && sc.engine.in_flight[0u64].is_tree && coord_wave_total_rows(sc.engine.in_flight[0u64]) == 7u64
     }
 }
