@@ -630,7 +630,16 @@ priv fn coord_stage_mtp_chain(mut stage: CoordStage, mut live_c: [qwen4_model.Se
 }
 priv fn coord_stage_close(move stage: CoordStage, move vocab_job: Option<qwen4_ane.AneVocabWaitHandle>, move dflash2: Option<qwen4_model.DFlash2Model> = .None) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     if move vocab_job is .Some(h) { let _ = try h.wait() }
-    match move stage { .Live(m) => { if move dflash2 is .Some(df2) { df2.close(mut m.ctx) }; m.close() }, .Mock(_) => {} }
+    match move stage {
+        .Live(m) => {
+            if move dflash2 is .Some(df2) {
+                let gpu_idle = (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
+                if gpu_idle { df2.close(mut m.ctx) } else { let _ = move df2 }
+            }
+            m.close()
+        },
+        .Mock(_) => {},
+    }
 }
 
 // ============================================================================
@@ -2375,6 +2384,13 @@ priv fn coord_active_is_same_cohort(active: [CoordActiveReq]) -> bool {
     }
     cnt < 2u32 || (max_st >= min_st && (max_st - min_st) <= COORD_SAME_COHORT_SPREAD_NS)
 }
+priv fn coord_est_rem_rounds_x100(r: CoordActiveReq) -> u64 {
+    let rem = r.remaining_tokens().to_u64()
+    if rem == 0u64 { return 0u64 }
+    let num = r.total_accepted + r.rounds + 8u64
+    let den = r.rounds + 4u64
+    (rem * den * 100u64) / std.num.max(num, 1u64)
+}
 priv fn coord_sort_rids_for_dispatch(active: [CoordActiveReq], mut rids: Vec<u64>, same_cohort: bool) {
     if rids.len() <= 1u64 { return }
     rids.sort_by { ra, rb =>
@@ -2386,19 +2402,19 @@ priv fn coord_sort_rids_for_dispatch(active: [CoordActiveReq], mut rids: Vec<u64
                 } else {
                     let (pa, pb) = (active[ia].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS, active[ib].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS)
                     if pa != pb { (if pa { 0u8 } else { 1u8 }).cmp(if pb { 0u8 } else { 1u8 }) }
-                    else if pa { let (sa, sb) = (active[ia].ready_seq, active[ib].ready_seq); if sa != sb { sa.cmp(sb) } else { active[ib].remaining_tokens().cmp(active[ia].remaining_tokens()) } }
-                    else { let (ra_rem, rb_rem) = (active[ia].remaining_tokens(), active[ib].remaining_tokens()); if rb_rem != ra_rem { rb_rem.cmp(ra_rem) } else { active[ia].ready_seq.cmp(active[ib].ready_seq) } }
+                    else if pa { let (sa, sb) = (active[ia].ready_seq, active[ib].ready_seq); if sa != sb { sa.cmp(sb) } else { coord_est_rem_rounds_x100(active[ib]).cmp(coord_est_rem_rounds_x100(active[ia])) } }
+                    else { let (ra_est, rb_est) = (coord_est_rem_rounds_x100(active[ia]), coord_est_rem_rounds_x100(active[ib])); if rb_est != ra_est { rb_est.cmp(ra_est) } else { active[ia].ready_seq.cmp(active[ib].ready_seq) } }
                 }
             },
             (.Some(_), .None) => (0u8).cmp(1u8), (.None, .Some(_)) => (1u8).cmp(0u8), (.None, .None) => (0u8).cmp(0u8),
         }
     }
 }
-priv fn coord_min_inflight_b1_rem(eng: CoordEngine) -> Option<u32> {
-    let best: Option<u32> = .None
+priv fn coord_min_inflight_b1_rem_x100(eng: CoordEngine) -> Option<u64> {
+    let best: Option<u64> = .None
     for w in eng.in_flight {
         if !w.is_batch && w.steps.len() == 1u64 && (w.steps[0u64].kind is .Decode) && coord_find_active_idx(eng.active.view_of(), w.steps[0u64].req_id) is .Some(ai) {
-            let r = eng.active[ai]; if !r.finished && !r.cancel.is_cancelled() { let rem = r.remaining_tokens(); best = match best { .Some(cur) => .Some(std.num.min(cur, rem)), .None => .Some(rem) } }
+            let r = eng.active[ai]; if !r.finished && !r.cancel.is_cancelled() { let est = coord_est_rem_rounds_x100(r); best = match best { .Some(cur) => .Some(std.num.min(cur, est)), .None => .Some(est) } }
         }
     }
     best
@@ -2521,14 +2537,14 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         coord_finish_pending_ram_restores(mut eng, move late_restores)
     }
 
-    eng.scratch_rids.clear(); let ((reserve_decode, has_inflight_prefill, has_inflight_decode), (decode_active, prefill_not_done)) = ((false, false, false), (0u64, 0u64))
+    eng.scratch_rids.clear(); let ((reserve_decode, has_inflight_prefill, has_inflight_decode), (decode_active, prefill_not_done, mature_decode)) = ((false, false, false), (0u64, 0u64, false))
     for i in 0u64..eng.active.len() {
         let r = eng.active[i]; if r.finished || r.cancel.is_cancelled() { continue }
-        if r.prefill_done { decode_active += 1u64; if !r.busy && r.pending_anchor.is_some() { reserve_decode = true } }
+        if r.prefill_done { decode_active += 1u64; if r.rounds >= 2u64 { mature_decode = true }; if !r.busy && r.pending_anchor.is_some() { reserve_decode = true } }
         else { prefill_not_done += 1u64; if r.prefill_pos < r.prompt_tokens.len() && r.prefill_inflight.to_u64() < max_inf && !coord_req_has_batch_prefill_inflight(eng, r.req_id) { eng.scratch_rids.push(r.req_id) } }
     }
     for w in eng.in_flight { if w.steps.is_empty() || !(w.steps[0u64].kind is .Prefill) { has_inflight_decode = true } else { has_inflight_prefill = true } }
-    let interleave_decode = eng.cfg.topology_mode.is_wired() && decode_active >= max_inf && decode_active > prefill_not_done
+    let interleave_decode = eng.cfg.topology_mode.is_wired() && decode_active >= max_inf && (decode_active > prefill_not_done || (mature_decode && decode_active == prefill_not_done))
 
     let (eff_mb_pfx, batched_rids): (u32, Vec<u64>) = (coord_eff_micro_batch_max(eng), [])
     if !interleave_decode && eff_mb_pfx >= 2u32 && eng.scratch_rids.len() >= 2u64 {
@@ -2640,8 +2656,8 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                 let need_in_b = ((unplaced_rem - cur_free0 + target_b - 2u64) / (target_b - 1u64)) * target_b
                 if ready_n > need_in_b { ready_n - need_in_b } else { 0u64 }
             } else if ((eng.cfg.drafter_mode is .DFlash2) || tree_mode) && target_b == 2u64 && cur_free0 == 1u64 && ready_n == 2u64 && unplaced_rem == 2u64 && live_active < 2u64 * max_inf && eng.waiting.is_empty() {
-                match (coord_min_inflight_b1_rem(eng), coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[0u64])) {
-                    (.Some(min_b1_rem), .Some(top_ai)) => if eng.active[top_ai].remaining_tokens() >= min_b1_rem + COORD_STRAGGLER_PROMOTE_MARGIN { 2u64 } else { 0u64 },
+                match (coord_min_inflight_b1_rem_x100(eng), coord_find_active_idx(eng.active.view_of(), groups[gi].ready_rids[0u64])) {
+                    (.Some(min_b1_est), .Some(top_ai)) => if coord_est_rem_rounds_x100(eng.active[top_ai]) >= min_b1_est + COORD_STRAGGLER_PROMOTE_MARGIN.to_u64() * 50u64 { 2u64 } else { 0u64 },
                     _ => 0u64,
                 }
             } else { 0u64 }
@@ -2870,7 +2886,13 @@ priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordIn
             let tok = try { qwen4_tokenizer.Tokenizer.load_from_dir(if cfg.tokenizer_dir.is_empty() { cfg.stage_dir.clone() } else { cfg.tokenizer_dir.clone() })? } catch { te => fail RuntimeError.Tokenizer { err: te } }
             let model = try { qwen4_model.StageModel.load(cfg.stage_dir, cfg.shaders_dir, 0u32, cfg.kv_bits, cfg.ane_mode, cfg.scratch_mb, disable_head_msb, cfg.ane_decode_mode, cfg.profile.ane.prefill_min_tokens, cfg.profile.model.ple_cache_rows)? } catch { me => fail RuntimeError.Model { err: me } }
             let df2_opt: Option<qwen4_model.DFlash2Model> = .None
-            errdefer { if std.mem.replace(mut df2_opt, .None) is .Some(df2) { df2.close(mut model.ctx) }; model.close() }
+            errdefer {
+                if std.mem.replace(mut df2_opt, .None) is .Some(df2) {
+                    let gpu_idle = (try { let cb = model.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
+                    if gpu_idle { df2.close(mut model.ctx) } else { let _ = move df2 }
+                }
+                model.close()
+            }
             if model.weights.manifest.is_tp() { fail RuntimeError.InvalidConfig { msg: "legacy TP=2 stage weights retired; use PP=4 with SplitHead" } }
             model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.use_full_mtp_vocab = use_full_mtp_vocab; model.shortlist_rescore_q6 = shortlist_rescore_q6
             if shortlist_static_opt is .Some(pin_len) { model.set_mtp_shortlist_static(pin_len) }
