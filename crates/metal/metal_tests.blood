@@ -782,3 +782,67 @@ test "live metal 4 Tier 1C & Tier 2: pipeline descriptor occupancy helpers and d
         assert destroy_ms < 500.0f64
     }
 }
+
+test "live metal4 mtl4_ticket_wait preserves tail_cb gpu_ms under overlapping split CBs and late early_cb wait" {
+    provide { std.Unsafe, MetalSys, std.sys.Host } {
+        let ctx = MetalContext.init()?; defer ctx.destroy()
+        if !ctx.is_mtl4() { return }
+        let slow_msl = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void mtl4_test_fast(device float *dst [[buffer(0)]], uint gid [[thread_position_in_grid]]) { dst[gid] = float(gid) + 1.0f; }
+kernel void mtl4_test_heavy(device float *dst [[buffer(0)]], constant uint &iters [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    float v = float(gid & 255u) * 0.001f;
+    for (uint i = 0u; i < iters; ++i) { v = fma(v, 0.99991f, 0.00013f); }
+    dst[gid] = v;
+}
+"""
+        ctx.compile_msl(slow_msl, ["mtl4_test_fast", "mtl4_test_heavy"])?
+        let n = 131_072u64
+        let buf_e = ctx.alloc_shared(n * 4u64)?; defer buf_e.free()
+        let buf_t = ctx.alloc_shared(n * 4u64)?; defer buf_t.free()
+        // Warm up GPU P-state and calibrate heavy dispatch to >= 14 ms.
+        let iters = 2400u32
+        let p_it = pack_u32_le(iters)
+        let cw = ctx.begin_batch()?
+        cw.set_pso(ctx, "mtl4_test_heavy")?; cw.set_buf(0u64, buf_t.as_ref())?; cw.set_bytes(1u64, p_it.view_of())?
+        cw.dispatch_tg(n / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let warm_ms = cw.commit_and_wait()?
+        if warm_ms > 0.1f64 && warm_ms < 14.0f64 {
+            iters = ((iters.to_f64() * 18.0f64) / warm_ms).to_u32()
+            p_it = pack_u32_le(iters)
+        }
+
+        // Reproduce Bank-0/1 split CB overlap: submit fast early_cb + heavy tail_cb back-to-back,
+        // wait until early_cb finishes + delay 8 ms (while tail_cb is still executing on GPU!),
+        // then await early_cb followed immediately by tail_cb.
+        let c_early = ctx.begin_batch()?
+        c_early.set_pso(ctx, "mtl4_test_fast")?; c_early.set_buf(0u64, buf_e.as_ref())?
+        c_early.dispatch_tg(1u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let tk_early = c_early.commit_async()
+
+        let c_tail = ctx.begin_batch()?
+        c_tail.set_pso(ctx, "mtl4_test_heavy")?; c_tail.set_buf(0u64, buf_t.as_ref())?; c_tail.set_bytes(1u64, p_it.view_of())?
+        c_tail.dispatch_tg(n / 64u64, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        let tk_tail = c_tail.commit_async()
+
+        // Wait for early_cb completion, then pause 8 ms before calling wait_cmd(tk_early) (late T_arrive!).
+        let dl0 = std.perf.now_ns() + 100_000_000u64
+        while !mtl4_ticket_is_finished(tk_early) && std.perf.now_ns() < dl0 { let _ = MetalSys.sched_yield() }
+        let dl_arrive = std.perf.now_ns() + 8_000_000u64
+        while std.perf.now_ns() < dl_arrive { let _ = MetalSys.sched_yield() }
+        let t_before_early_wait = std.perf.now_ns()
+        let early_ms = wait_cmd(tk_early)?
+        let hdr_after_early = m4_read_hdr(ctx.mtl4_state)
+        // Waiting on an already-finished early_cb MUST NOT advance hdr.last_done_ns to late T_arrive!
+        assert hdr_after_early.last_done_ns + 4_000_000u64 < t_before_early_wait
+
+        let tail_ms = wait_cmd(tk_tail)?
+        let .Some((g0, g1, has_err)) = mtl4_ticket_feedback(tk_tail, 100u64) else { assert false; return }
+        assert !has_err && g1 > g0
+        let tail_hw_ms = (g1 - g0) * 1000.0f64
+        std.sys.Stdio.eprintln("[metal4-split-telemetry] early_ms=${early_ms} tail_ms=${tail_ms} tail_hw_ms=${tail_hw_ms}")
+        // tail_ms must track true tail_hw_ms (never losing the 8 ms T_arrive delay)!
+        assert tail_ms >= tail_hw_ms * 0.75f64 && tail_ms <= tail_hw_ms + 4.0f64
+    }
+}

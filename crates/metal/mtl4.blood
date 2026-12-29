@@ -359,8 +359,9 @@ priv fn commit_feedback_cb(block_addr: u64, fb_raw: u64) {
         p.write_at(6u64, std.f64.to_bits(g1))
         p.write_at(7u64, has_err)
         let gen = p.read_at(8u64)
-        MetalSys.os_memory_barrier()
-        p.write_at(9u64, gen)
+        let done_ptr = block_addr + 72u64
+        let old_done = MetalSys.os_atomic_add64_barrier(0i64, done_ptr)
+        let _ = MetalSys.os_atomic_add64_barrier(gen.to_i64().wrapping_sub(old_done), done_ptr)
         let _ = MetalSys.os_atomic_add64_barrier(-1i64, inflight_ptr)
     }
 }
@@ -545,12 +546,13 @@ pub fn mtl4_commit_slot(
     let used_fb = false
     if h.fb_pool != 0u64 {
         let entry = m4_fb_entry_addr(h.fb_pool, tk_idx)
-        let gens: [u64; 2] = [0u64; 2]
-        let _ = MetalSys.read_u64_addr(mut gens, entry + 64u64, 16u64)
+        let gen_w: [u64; 1] = [0u64; 1]
+        let _ = MetalSys.read_u64_addr(mut gen_w, entry + 64u64, 8u64)
+        let done_gen = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
         let fbh: [u64; 1] = [0u64; 1]
         let _ = MetalSys.read_u64_addr(mut fbh, h.fb_pool + 24u64, 8u64)
         let opts_cls_raw = fbh[0]
-        if gens[0] == gens[1] && opts_cls_raw != 0u64 {
+        if gen_w[0] == done_gen && opts_cls_raw != 0u64 {
             MetalSys.os_memory_barrier()
             let pool = MetalSys.pool_push(); defer MetalSys.pool_pop(pool)
             if MetalSys.new_objc(ObjcClass { raw: opts_cls_raw }) is .Some(opts) {
@@ -628,13 +630,24 @@ priv fn m4_try_read_ticket_feedback(tk_addr: u64, tk: Mtl4Ticket) -> Option<(f64
     let tk_idx = (tk_addr - hdr.tkt_ring) / (M4_TKT_WORDS * 8u64)
     if tk_idx >= M4_TICKETS { return .None }
     let entry = m4_fb_entry_addr(hdr.fb_pool, tk_idx)
-    let tail: [u64; 5] = [0u64; 5]
-    let _ = MetalSys.read_u64_addr(mut tail, entry + 40u64, 40u64)
-    if tail[4] != tk.ev_val { return .None }
-    MetalSys.os_memory_barrier()
-    let _ = MetalSys.read_u64_addr(mut tail, entry + 40u64, 40u64)
-    if tail[4] != tk.ev_val { return .None }
-    .Some((std.f64.from_bits(tail[0]), std.f64.from_bits(tail[1]), tail[2] != 0u64))
+    // Acquire-load done_gen BEFORE touching payload words [5..7], then verify gen/done_gen still match.
+    let done1 = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
+    if done1 != tk.ev_val { return .None }
+    let payload: [u64; 4] = [0u64; 4]
+    let _ = MetalSys.read_u64_addr(mut payload, entry + 40u64, 32u64)
+    let done2 = MetalSys.os_atomic_add64_barrier(0i64, entry + 72u64).to_u64()
+    if payload[3] != tk.ev_val || done2 != tk.ev_val { return .None }
+    .Some((std.f64.from_bits(payload[0]), std.f64.from_bits(payload[1]), payload[2] != 0u64))
+}
+
+priv fn m4_ticket_feedback_registered(tk_addr: u64, tk: Mtl4Ticket, hdr: Mtl4Hdr) -> bool needs { MetalSys } {
+    if hdr.fb_pool == 0u64 || tk.ev_val == 0u64 || tk_addr < hdr.tkt_ring { return false }
+    let tk_idx = (tk_addr - hdr.tkt_ring) / (M4_TKT_WORDS * 8u64)
+    if tk_idx >= M4_TICKETS { return false }
+    let entry = m4_fb_entry_addr(hdr.fb_pool, tk_idx)
+    let gen_w: [u64; 1] = [0u64; 1]
+    let _ = MetalSys.read_u64_addr(mut gen_w, entry + 64u64, 8u64)
+    gen_w[0] == tk.ev_val
 }
 
 /// Returns exact hardware `(gpu_start_s, gpu_end_s, has_error)` from `MTL4CommitFeedback`
@@ -651,27 +664,85 @@ pub fn mtl4_ticket_feedback(h: ObjcHandle, wait_ms: u64 = 50u64) -> Option<(f64,
     }
 }
 
+/// Computes the safe monotonic `hdr.last_done_ns` update for a completed ticket.
+/// When a ticket was already finished before `mtl4_ticket_wait` entered (e.g. an `early_cb`
+/// awaited at late Bank-0/1 arrival time `t1`), advance only by exact hardware duration `fb_ms`
+/// (clamped `<= t1`), or keep `eff_start` if a successor CB is already queued without feedback yet,
+/// so `hdr.last_done_ns` never clobbers the active `tail_cb` / successor window.
+priv fn mtl4_next_last_done_ns(eff_start: u64, t1: u64, already_done: bool, has_successor: bool, fb_ms: Option<f64>) -> u64 {
+    if !already_done { return t1 }
+    match fb_ms {
+        .Some(ms) => {
+            if ms > 0.0f64 && ms < 3_600_000.0f64 {
+                let dur_ns = (ms * 1_000_000.0f64).to_u64()
+                if t1 > eff_start && (t1 - eff_start) > dur_ns { eff_start + dur_ns } else { t1 }
+            } else if has_successor { eff_start } else { t1 }
+        },
+        .None => if has_successor { eff_start } else { t1 },
+    }
+}
+
 pub fn mtl4_ticket_wait(h: ObjcHandle) -> f64 needs { MetalSys } fails { MetalError } {
     let tk_addr = h.raw_bits() & 0xFFFF_FFFF_FFFF_FFFEu64
     let tk = m4_read_tkt(tk_addr)
+    let already_done = !tk.ev.is_null() && tk.ev_val > 0u64 && MetalSys.event_signaled_value(tk.ev) >= tk.ev_val
     let timeout_ms = if tk.state != 0u64 { m4_read_hdr(tk.state).wait_timeout_ms } else { M4_DEFAULT_WAIT_TIMEOUT_MS }
-    if !mtl4_wait_event_ms(tk.ev, tk.ev_val, timeout_ms) {
+    if !already_done && !mtl4_wait_event_ms(tk.ev, tk.ev_val, timeout_ms) {
         m4_quarantine_ticket_slot(tk)
         fail MetalError.CommandTimeout { detail: "Metal 4 shared event timed out (slot quarantined)" }
     }
     m4_release_completed_ticket_overflow(tk)
     let t1 = std.perf.now_ns()
+    let fb_opt = m4_try_read_ticket_feedback(tk_addr, tk)
+    if already_done && fb_opt.is_none() && tk.state != 0u64 {
+        let hdr_chk = m4_read_hdr(tk.state)
+        if tk.ev_val > 0u64 && tk.ev_val < hdr_chk.ev_val && m4_ticket_feedback_registered(tk_addr, tk, hdr_chk) {
+            let dl = t1 + 100_000u64
+            while std.perf.now_ns() < dl {
+                fb_opt = m4_try_read_ticket_feedback(tk_addr, tk)
+                if fb_opt.is_some() { break }
+                let _ = MetalSys.sched_yield()
+            }
+        }
+    }
+    if fb_opt is .Some((_, _, has_err)) && has_err {
+        fail MetalError.CommandExecutionFailed { status: MTL_CMD_STATUS_ERROR, detail: "Metal 4 commit feedback reported GPU error" }
+    }
+    let fb_ms: Option<f64> = match fb_opt {
+        .Some((g0, g1, _)) => if g1 > g0 { .Some((g1 - g0) * 1000.0f64) } else { .None },
+        .None => .None,
+    }
     let eff_start = tk.start_ns
     if tk.state != 0u64 {
         let hdr = m4_read_hdr(tk.state)
         if hdr.last_done_ns > eff_start { eff_start = hdr.last_done_ns }
-        if t1 > hdr.last_done_ns { hdr.last_done_ns = t1; m4_write_hdr(tk.state, hdr) }
+        let has_successor = tk.ev_val > 0u64 && tk.ev_val < hdr.ev_val
+        let next_done = mtl4_next_last_done_ns(eff_start, t1, already_done, has_successor, fb_ms)
+        if next_done > hdr.last_done_ns { hdr.last_done_ns = next_done; m4_write_hdr(tk.state, hdr) }
     }
-    if m4_try_read_ticket_feedback(tk_addr, tk) is .Some((g0, g1, has_err)) {
-        if has_err { fail MetalError.CommandExecutionFailed { status: MTL_CMD_STATUS_ERROR, detail: "Metal 4 commit feedback reported GPU error" } }
-        if g1 > g0 { return (g1 - g0) * 1000.0f64 }
+    match fb_ms {
+        .Some(ms) => ms,
+        .None => if t1 > eff_start { (t1 - eff_start).to_f64() / 1_000_000.0f64 } else { 0.0f64 },
     }
-    if t1 > eff_start { (t1 - eff_start).to_f64() / 1_000_000.0f64 } else { 0.0f64 }
+}
+
+test "mtl4_next_last_done_ns preserves tail_cb window under Bank-0/1 split CB overlap" {
+    // 1) Bank-0/1 overlap: early_cb (start=0, hw=2.4ms) already finished before wait at T_arrive=16.8ms,
+    //    while tail_cb (ev_val=11, start=0.2ms) runs until 29.6ms. Must advance last_done_ns to 2.4ms, NOT 16.8ms!
+    let t0 = 1_000_000_000u64
+    let early_done = mtl4_next_last_done_ns(t0, t0 + 16_800_000u64, true, true, .Some(2.4f64))
+    assert early_done == t0 + 2_400_000u64
+    // Subsequent tail_cb finishes at 29.6ms (genuinely waited, feedback not landed yet):
+    let tail_eff_start = if early_done > t0 + 200_000u64 { early_done } else { t0 + 200_000u64 }
+    let tail_t1 = t0 + 29_600_000u64
+    let tail_ms = (tail_t1 - tail_eff_start).to_f64() / 1_000_000.0f64
+    assert tail_ms > 27.19f64 && tail_ms < 27.21f64
+    assert mtl4_next_last_done_ns(tail_eff_start, tail_t1, false, true, .None) == tail_t1
+    // 2) Already-done early_cb with successor queued and no feedback available: never clobbers with late t1!
+    assert mtl4_next_last_done_ns(t0, t0 + 16_800_000u64, true, true, .None) == t0
+    // 3) Already-done final CB with no successor (idle queue): advances cleanly to t1 (or clamped est).
+    assert mtl4_next_last_done_ns(t0, t0 + 5_000_000u64, true, false, .None) == t0 + 5_000_000u64
+    assert mtl4_next_last_done_ns(t0, t0 + 5_000_000u64, true, false, .Some(8.0f64)) == t0 + 5_000_000u64
 }
 
 pub fn mtl4_ticket_abort(h: ObjcHandle) needs { MetalSys } {
