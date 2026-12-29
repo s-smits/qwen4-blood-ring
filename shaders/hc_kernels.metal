@@ -73,7 +73,7 @@ static inline void hc_mma_q8c_eo_c2(uint4 w, const threadgroup half* Xs, uint ld
 
 static inline void hc_add_scaled8(device bfloat* hp, float4 blo, float4 bhi, float gv, thread float4& y0, thread float4& y1) {
     float4 h0, h1; q4_ld_bf16x8(hp, h0, h1);
-    y0 = q4_round_bf16x4(h0 + q4_round_bf16x4(blo * gv)); y1 = q4_round_bf16x4(h1 + q4_round_bf16x4(bhi * gv));
+    y0 = q4_round_bf16x4(fma(blo, gv, h0)); y1 = q4_round_bf16x4(fma(bhi, gv, h1));
     q4_st_bf16x8(hp, y0, y1);
 }
 
