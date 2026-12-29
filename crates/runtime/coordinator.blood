@@ -1899,7 +1899,8 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
                 if p_cnt == 1u64 && !is_singleton { std.num.clamp((b_cfg + 1u32) / 2u32, 2u32, 4u32) } else { b_cfg }
             }
             max_per_lane = std.num.min(8u32, if target_budget >= p_u32 { target_budget - (p_u32 - 1u32) } else { 1u32 })
-            let l_weights = coord_compute_tree_lag_weights(eng.active.view_of(), ais[0u64..p_cnt], eng.cfg.tree_lag_bias)
+            let is_drain_mtp = eng.waiting.is_empty() && live_active < 2u64 * max_inf
+            let l_weights = coord_compute_tree_lag_weights(eng.active.view_of(), ais[0u64..p_cnt], eng.cfg.tree_lag_bias, is_drain_mtp)
             if (try qwen4_model.build_mtp_joint_trees(anchors[0u64..p_cnt], ch, target_budget, max_per_lane, l_weights[0u64..p_cnt])) is .Ok(tv) && tv.len() == p_cnt {
                 tree_lanes = move tv
             }
@@ -2338,13 +2339,14 @@ priv fn coord_dflash2_emit_k(vb: qwen4_sampler.VerifyBudget, k: u32, p: u64, is_
     (r.use_dflash2 || r.use_mtp) && coord_req_is_pure_greedy(r) && r.force_tokens.is_none() && r.fast_verify && r.remaining_tokens() > 1u32
 }
 /// Computes per-lane Sequoia straggler lag weights for a `B <= 4` wave:
-/// - Same-cohort waves (`max(t_start) - min(t_start) <= 5s`, e.g. closed `8x1024`): weights by
-///   excess `remaining_tokens` above the active cohort mean (proven to minimize closed-wave tail).
-/// - Staggered / `--replenish` waves (`spread > 5s`): weights ONLY mature slow stragglers
-///   (`rounds >= 4`, `est_tpr < avg_tpr`) via Bayesian-smoothed slowness so brand-new arrivals
+/// - Same-cohort waves (`max(t_start) - min(t_start) <= 5s`, e.g. closed `8x1024`) OR active drain
+///   (`force_rem_mode`: `waiting.is_empty() && live_active < 2 * max_inf`): weights by excess
+///   `remaining_tokens` above the active cohort mean so all remaining requests converge and finish together.
+/// - Steady staggered / `--replenish` waves (`spread > 5s`, `!force_rem_mode`): weights ONLY mature slow
+///   stragglers (`rounds >= 4`, `est_tpr < avg_tpr`) via Bayesian-smoothed slowness so brand-new arrivals
 ///   stay strictly at `1.0` and never steal tree slots from older stragglers!
 priv fn coord_compute_tree_lag_weights(
-    active: [CoordActiveReq], lane_ais: [u64], lag_bias: f32,
+    active: [CoordActiveReq], lane_ais: [u64], lag_bias: f32, force_rem_mode: bool = false,
 ) -> [f32; 4] {
     let w: [f32; 4] = [1.0f32; 4]
     if lag_bias <= 0.0f32 || lane_ais.is_empty() { return w }
@@ -2363,7 +2365,7 @@ priv fn coord_compute_tree_lag_weights(
         }
     }
     if cnt < 2u32 { return w }
-    let same_cohort = max_st >= min_st && (max_st - min_st) <= 5_000_000_000u64
+    let same_cohort = force_rem_mode || (max_st >= min_st && (max_st - min_st) <= 5_000_000_000u64)
     if same_cohort {
         let avg_rem = if sum_rem > 0.0f32 { sum_rem / cnt.to_f32() } else { 1.0f32 }
         for i in 0u64..lane_ais.len() {
@@ -2434,7 +2436,8 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
         for i in 0u64..p { if !coord_req_tree_eligible(eng.active[ais[i]]) { can_tree = false; break } }
     }
     if can_tree {
-        let l_weights = coord_compute_tree_lag_weights(eng.active.view_of(), ais[0u64..p], eng.cfg.tree_lag_bias)
+        let is_drain_df2 = eng.waiting.is_empty() && live_active < 2u64 * max_inf
+        let l_weights = coord_compute_tree_lag_weights(eng.active.view_of(), ais[0u64..p], eng.cfg.tree_lag_bias, is_drain_df2)
         let p_u32 = p.to_u32()
         let (target_budget, min_auto_budget): (u32, u32) = if eng.cfg.tree_budget_auto {
             if p == 1u64 {
@@ -2654,9 +2657,11 @@ priv fn coord_handle_prefill_or_inject(mut eng: CoordEngine, step: CoordInFlight
             }
         }
         if step.is_final_prefill { let _ = coord_finish_prefill_first_tok(mut eng, ai, raw_first, has_other_q, df2_keep, df2_tap_off) }
+        let t_disp0 = std.sys.Clock.now()
+        coord_dispatch_ring_now(mut eng)
         if eng.wave_trace {
-            let t_now = std.sys.Clock.now()
-            coord_emit_wave_trace(mut eng, if step.is_final_prefill { "pfx_fin" } else { "pfx" }, step.step_id, 1u64, seq_len.to_u64(), ret_meta.view_of(), step.t_send_ns, ret_recv_ns, t0, t1, r0_ms, coord_elapsed_ms(t0, t1), coord_elapsed_ms(t1, t_now), 0.0f64, 0.0f64, t_now)
+            let t_disp1 = std.sys.Clock.now()
+            coord_emit_wave_trace(mut eng, if step.is_final_prefill { "pfx_fin" } else { "pfx" }, step.step_id, 1u64, seq_len.to_u64(), ret_meta.view_of(), step.t_send_ns, ret_recv_ns, t0, t1, r0_ms, coord_elapsed_ms(t0, t1), coord_elapsed_ms(t1, t_disp0), 0.0f64, coord_elapsed_ms(t_disp0, t_disp1), t_disp1)
         }
         return
     }
@@ -3440,6 +3445,17 @@ priv fn coord_dispatch_prefill_batch(mut eng: CoordEngine, member_rids: [u64], s
     CoordInFlightWave { is_batch: b_cnt > 1u64, batch_id: bid, steps: move steps, t_send_ns, is_verify: false }
 }
 
+/// Dynamic chunk size for replacement prefills arriving while decode waves are active on a wired PP ring:
+/// - `rem <= 128`: `<= 8` tokens (stays inside Apple7 `M <= 8` fast OXIL/skinny regime AND `can_pipeline_worker == true`
+///   Bank-0/1 overlap, matching the `~28 ms` decode cadence so `R1/R2/R3` never suffer `380 ms` head-of-line freezes).
+/// - `128 < rem <= 512`: `<= 16` tokens (still Bank-0/1 async-overlappable, bounds medium-prompt TTFT).
+/// - `rem > 512`: `<= 32` tokens (bounds long-prompt TTFT while still interleaving decode waves smoothly).
+@inline(always)
+priv fn coord_interleave_prefill_chunk(rem: u64, base_chunk: u64) -> u64 {
+    let cap: u64 = if rem <= 128u64 { 8u64 } else if rem <= 512u64 { 16u64 } else { 32u64 }
+    std.num.min(base_chunk, cap)
+}
+
 priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -> (bool, u64)
     needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_metal.MetalSys, qwen4_ane.AneSys }
 {
@@ -3457,18 +3473,25 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
     }
 
     eng.scratch_rids.clear(); let (reserve_decode, has_inflight_prefill, has_inflight_decode) = (false, false, false)
+    let (decode_active, prefill_not_done) = (0u64, 0u64)
     for i in 0u64..eng.active.len() {
         let r = eng.active[i]; if r.finished || r.cancel.is_cancelled() { continue }
-        if r.prefill_done { if !r.busy && r.pending_anchor.is_some() { reserve_decode = true } }
-        else if r.prefill_pos < r.prompt_tokens.len() && r.prefill_inflight.to_u64() < max_inf && !coord_req_has_batch_prefill_inflight(eng, r.req_id) { eng.scratch_rids.push(r.req_id) }
+        if r.prefill_done { decode_active += 1u64; if !r.busy && r.pending_anchor.is_some() { reserve_decode = true } }
+        else {
+            prefill_not_done += 1u64
+            if r.prefill_pos < r.prompt_tokens.len() && r.prefill_inflight.to_u64() < max_inf && !coord_req_has_batch_prefill_inflight(eng, r.req_id) { eng.scratch_rids.push(r.req_id) }
+        }
     }
     for w in eng.in_flight { if w.steps.is_empty() || !(w.steps[0u64].kind is .Prefill) { has_inflight_decode = true } else { has_inflight_prefill = true } }
+    // Only interleave M=8 chunked replacement prefills once a full ring of decode requests is active
+    // and strictly outnumbers prefilling requests (so cold-start 8-request ramp-up stays 100% unchunked!).
+    let interleave_decode = eng.cfg.topology_mode.is_wired() && eng.pair_eng.is_none() && decode_active >= max_inf && decode_active > prefill_not_done
 
     // Batched short-prompt prefill (B=2..4, B*L <= 128 so 8 GB compact scratch is never exceeded;
-    // groups prompts by remaining length ascending and skips any request wanting shared-prefix save/LCP coalescing).
+    // skipped while decode is active so simultaneous replacement arrivals never merge into M > 8 freezes).
     let eff_mb_pfx = coord_eff_micro_batch_max(eng)
     let batched_rids: Vec<u64> = []
-    if eng.pair_eng.is_none() && eff_mb_pfx >= 2u32 && eng.scratch_rids.len() >= 2u64 {
+    if !interleave_decode && eng.pair_eng.is_none() && eff_mb_pfx >= 2u32 && eng.scratch_rids.len() >= 2u64 {
         let cands: Vec<(u64, u64, bool)> = []
         for pi in 0u64..eng.scratch_rids.len() {
             let rid = eng.scratch_rids[pi]; let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
@@ -3517,7 +3540,11 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         if used >= max_inf || (eng.cfg.topology_mode.is_wired() && has_inflight_decode && reserve_decode && has_inflight_prefill && used + 1u64 == max_inf) { break }
         let rid = eng.scratch_rids[pi]; if coord_contains_u64(batched_rids.view_of(), rid) { continue }
         let .Some(ai) = coord_find_active_idx(eng.active.view_of(), rid) else { continue }
-        let (cs, plen) = (eng.active[ai].prefill_pos, eng.active[ai].prompt_tokens.len()); if cs >= plen || eng.active[ai].prefill_inflight.to_u64() >= max_inf { continue }
+        let (cs, plen) = (eng.active[ai].prefill_pos, eng.active[ai].prompt_tokens.len())
+        if cs >= plen || eng.active[ai].prefill_inflight.to_u64() >= max_inf { continue }
+        // While decode waves are active, keep at most 1 prefill chunk in flight per request so sequential
+        // chunks never collide on req_id in Bank-0/1 overlap or steal a second decode ring slot.
+        if interleave_decode && eng.active[ai].prefill_inflight > 0u32 { continue }
         if cs == 0u64 && eng.active[ai].prefill_inflight == 0u32 && eng.active[ai].force_tokens.is_none() && eng.cfg.max_cached_prefixes > 0u64 && plen >= COALESCE_MIN_LCP {
             let deferred = false
             for j in 0u64..eng.active.len() {
@@ -3534,7 +3561,9 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
             }
             if deferred { continue }
         }
-        let eff_chunk = if eng.pair_eng.is_some() { std.num.min(eng.active[ai].prefill_chunk.to_u64(), PAIR_PREFILL_MAX_ROWS) } else { eng.active[ai].prefill_chunk.to_u64() }
+        let eff_chunk = if eng.pair_eng.is_some() { std.num.min(eng.active[ai].prefill_chunk.to_u64(), PAIR_PREFILL_MAX_ROWS) }
+            else if interleave_decode { coord_interleave_prefill_chunk(plen - cs, eng.active[ai].prefill_chunk.to_u64()) }
+            else { eng.active[ai].prefill_chunk.to_u64() }
         let (end, hit_checkpoint) = (std.num.min(cs + eff_chunk, plen), false)
         if !eng.active[ai].prefix_saved_in_ram && !eng.active[ai].lcp_checkpoints.is_empty() {
             let best_cp = 0u64; for cp in eng.active[ai].lcp_checkpoints { if cp > cs && cp <= end && (best_cp == 0u64 || cp < best_cp) { best_cp = cp } }
@@ -3561,6 +3590,9 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
     eng.scratch_held_rids.clear(); let (min_hold_rem_ns, now_sched_ns, eff_bk, eff_mb) = (0u64, 0u64, coord_effective_batch_draft_k(eng), coord_eff_micro_batch_max(eng))
     let same_cohort = coord_active_is_same_cohort(eng.active.view_of())
     let (live_active, busy_active) = coord_live_active_counts(eng)
+    // During active drain (empty waiting queue, concurrency < 2*max_inf), restore rem_desc ordering so
+    // rolling-ring B=1 straggler promotion targets the highest-rem critical-path request and closes the tail.
+    let use_rem_order = same_cohort || (eng.waiting.is_empty() && live_active < 2u64 * max_inf)
     let unplaced_reqs = if live_active > busy_active { live_active - busy_active } else { 0u64 }
     let free_slots0 = if max_inf > eng.in_flight.len() { max_inf - eng.in_flight.len() } else { 0u64 }
     if eff_mb > 1u32 && eng.active.len() >= 2u64 && !(free_slots0 >= 2u64 && unplaced_reqs <= free_slots0) {
@@ -3596,7 +3628,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
             let cur_free0 = if max_inf > eng.in_flight.len() { max_inf - eng.in_flight.len() } else { 0u64 }
             let target_b = coord_target_batch(groups[gi].total_in_group, ready_n, max_inf, grp_mb_max)
             if (cur_free0 >= 2u64 && unplaced_rem <= cur_free0) || target_b < 2u64 { let _ = eng.group_hold_since_ns.remove(gkey); continue }
-            coord_sort_rids_for_dispatch(eng.active.view_of(), mut groups[gi].ready_rids, same_cohort)
+            coord_sort_rids_for_dispatch(eng.active.view_of(), mut groups[gi].ready_rids, use_rem_order)
             let reserve_stragglers: u64 = if cur_free0 >= 2u64 && unplaced_rem > cur_free0 && unplaced_rem < cur_free0 * target_b {
                 let need_batches = (unplaced_rem - cur_free0 + target_b - 2u64) / (target_b - 1u64)
                 let need_in_batches = need_batches * target_b
@@ -3696,7 +3728,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         let r = eng.active[i]
         if r.prefill_done && !r.finished && !r.cancel.is_cancelled() && !r.busy && r.pending_anchor.is_some() && !coord_contains_u64(eng.scratch_held_rids.view_of(), r.req_id) { eng.scratch_rids.push(r.req_id) }
     }
-    if eng.scratch_rids.len() > 1u64 { let sr = std.mem.replace(mut eng.scratch_rids, []); coord_sort_rids_for_dispatch(eng.active.view_of(), mut sr, same_cohort); eng.scratch_rids = move sr }
+    if eng.scratch_rids.len() > 1u64 { let sr = std.mem.replace(mut eng.scratch_rids, []); coord_sort_rids_for_dispatch(eng.active.view_of(), mut sr, use_rem_order); eng.scratch_rids = move sr }
     let (sing_dispatched, sing_stop_di) = (false, eng.scratch_rids.len())
     for di in 0u64..eng.scratch_rids.len() {
         if eng.in_flight.len() >= max_inf { sing_stop_di = di; break }
@@ -5218,7 +5250,78 @@ test "End-to-end Coordinator FLAG_TREE_VERIFY ragged B=2 M=7 (4,3) branching alt
         let aff_end = std.num.min(3u64, 1u64 * 2u64)
         coord_reorder_batches_by_affinity(act_d.view_of(), mut fifo3, 2u64, 0u64, aff_end)
         assert fifo3[0u64] == 301u64 && fifo3[1u64] == 302u64
+
+        // 4) Drain-phase LagBias (`force_rem_mode=true`): staggered requests (spread > 5s) switch back to
+        //    remaining_tokens weighting during drain so a fresh high-rem tail req (`rounds < 4`) gets
+        //    extra tree budget during drain while staying at 1.0 during steady replenish serving!
+        act_d[1u64].t_start_ns = 20_000_000_000u64; act_d[2u64].t_start_ns = 21_000_000_000u64
+        act_d[0u64].rounds = 180u64; act_d[1u64].rounds = 10u64; act_d[2u64].rounds = 3u64
+        let w_steady = coord_compute_tree_lag_weights(act_d.view_of(), [0u64, 2u64], 1.5f32, false)
+        let w_drain = coord_compute_tree_lag_weights(act_d.view_of(), [0u64, 2u64], 1.5f32, true)
+        assert w_steady[1u64] == 1.0f32 && w_drain[1u64] > 1.3f32 && w_drain[0u64] == 1.0f32
         act_d.drain_with { move rq => coord_drop_active_req(move rq) }
+
+        // 5) Decode-interleaved dynamic prefill chunking helper bounds (`M <= 8` for <=128, `<=16` for <=512, `<=32` for >512).
+        assert coord_interleave_prefill_chunk(38u64, 256u64) == 8u64
+        assert coord_interleave_prefill_chunk(128u64, 256u64) == 8u64
+        assert coord_interleave_prefill_chunk(200u64, 256u64) == 16u64
+        assert coord_interleave_prefill_chunk(600u64, 256u64) == 32u64
+        assert coord_interleave_prefill_chunk(38u64, 4u64) == 4u64
+    }
+}
+
+test "coordinator decode-interleaved M=8 chunked prefill on wired ring vs unchunked cold-start" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let (lfd, port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 4i32)?; defer rt_close_fd_quiet(move lfd)
+        let wcfg = coord_test_wired_cfg(0u32, 0u32, 0u32, 0u64); wcfg.prefill_chunk = 256u32
+        wcfg.pipeline_slots = 4u32; wcfg.max_ring_inflight = 4u32; wcfg.micro_batch_max = 2u32
+        wcfg.downstream_host = "127.0.0.1"; wcfg.downstream_port = port; wcfg.return_listen_host = "127.0.0.1"; wcfg.return_listen_port = 0u16
+        let mcfg = MockR0Config { vocab_size: 160u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 }
+        let sc = coord_test_mock_coord(wcfg, mcfg)?; defer sc.shutdown()
+        // Case A: Cold-start pure prefill (no active decode) -> full 38-token prompt dispatches unchunked!
+        let r_cold = coord_test_make_affinity_req(501u64, Vec.filled<i32>(38u64, 7i32), [], 7i32, [])
+        r_cold.prefill_done = false; r_cold.prefill_chunk = 256u32; r_cold.pending_anchor = .None
+        sc.engine.active.push_linear(move r_cold)
+        let (d_cold, _) = coord_dispatch_ready(mut sc.engine, 4u64, 4u64)
+        assert d_cold && sc.engine.in_flight.len() == 1u64 && sc.engine.in_flight[0u64].steps[0u64].tokens.len() == 38u64 && sc.engine.in_flight[0u64].steps[0u64].is_final_prefill
+        sc.engine.in_flight.clear()
+        sc.engine.active[0u64].finished = true; sc.engine.active[0u64].prefill_done = true
+
+        // Case B: Cold-start ramp-up mid-batch (4 decode active, 4 prefill not done) -> MUST stay unchunked so cold-start TTFT never regresses!
+        for k in 0u64..4u64 {
+            let rd = coord_test_make_affinity_req(510u64 + k, [1i32, 2i32], [10i32], 10i32, [])
+            rd.prefill_done = true; rd.busy = true; rd.pending_anchor = .None
+            sc.engine.active.push_linear(move rd)
+        }
+        for k in 0u64..3u64 {
+            let rp_inf = coord_test_make_affinity_req(520u64 + k, Vec.filled<i32>(38u64, 8i32), [], 8i32, [])
+            rp_inf.prefill_done = false; rp_inf.prefill_pos = 38u64; rp_inf.prefill_inflight = 1u32; rp_inf.pending_anchor = .None
+            sc.engine.active.push_linear(move rp_inf)
+        }
+        let r_ramp = coord_test_make_affinity_req(523u64, Vec.filled<i32>(38u64, 8i32), [], 8i32, [])
+        r_ramp.prefill_done = false; r_ramp.prefill_chunk = 256u32; r_ramp.pending_anchor = .None
+        sc.engine.active.push_linear(move r_ramp)
+        let (d_ramp, _) = coord_dispatch_ready(mut sc.engine, 4u64, 4u64)
+        assert d_ramp && sc.engine.in_flight.len() == 1u64 && sc.engine.in_flight[0u64].steps[0u64].req_id == 523u64 && sc.engine.in_flight[0u64].steps[0u64].tokens.len() == 38u64 && sc.engine.in_flight[0u64].steps[0u64].is_final_prefill
+        sc.engine.in_flight.clear()
+        // Mark the 3 ramp-up prefills done so 7 decode requests are active!
+        for idx in 1u64..sc.engine.active.len() {
+            if sc.engine.active[idx].req_id >= 520u64 && sc.engine.active[idx].req_id <= 522u64 { sc.engine.active[idx].prefill_done = true; sc.engine.active[idx].prefill_inflight = 0u32; sc.engine.active[idx].busy = true }
+            if sc.engine.active[idx].req_id == 523u64 { sc.engine.active[idx].finished = true; sc.engine.active[idx].prefill_done = true }
+        }
+
+        // Case C: Steady decode ring (7 active decode, 1 replacement prefill) -> chunks into M=8 (!is_final) and caps prefill_inflight at 1!
+        let r_rep = coord_test_make_affinity_req(530u64, Vec.filled<i32>(38u64, 9i32), [], 9i32, [])
+        r_rep.prefill_done = false; r_rep.prefill_chunk = 256u32; r_rep.pending_anchor = .None
+        sc.engine.active.push_linear(move r_rep)
+        let (d_c1, _) = coord_dispatch_ready(mut sc.engine, 4u64, 4u64)
+        assert d_c1 && sc.engine.in_flight.len() == 1u64
+        let st1 = sc.engine.in_flight[0u64].steps[0u64]
+        assert st1.req_id == 530u64 && st1.tokens.len() == 8u64 && !st1.is_final_prefill && st1.chunk_start == 0u64
+        // Calling coord_dispatch_ready while Chunk 1 is still in flight MUST NOT dispatch Chunk 2!
+        let (d_c2, _) = coord_dispatch_ready(mut sc.engine, 4u64, 4u64)
+        assert !d_c2 && sc.engine.in_flight.len() == 1u64
+        let sink_fd = qwen4_wire.accept_tcp(lfd, 256u32, "be")?; rt_close_fd_quiet(move sink_fd)
     }
 }
 
