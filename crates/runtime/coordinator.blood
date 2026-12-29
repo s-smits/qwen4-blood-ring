@@ -990,6 +990,15 @@ priv fn coord_stage_dflash2_restore(mut stage: CoordStage, mut kv: qwen4_model.D
     match move stage { .Live(m) => { let ok = (try kv.restore_ram(m.ctx, sn)).is_ok(); stage = .Live(move m); ok }, .Mock(ms) => { stage = .Mock(move ms); false } }
 }
 
+priv fn coord_observe_prompt_tail(mut eng: CoordEngine, ai: u64) {
+    if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
+        let (ts, bp) = match eng.dflash2 { .Some(df2) => (df2.vocab_tail_start, df2.vocab_base_prefix), .None => (qwen4_model.DFLASH2_DEFAULT_TAIL_START, qwen4_model.DFLASH2_DEFAULT_VOCAB_PREFIX) }
+        let plen = eng.active[ai].prompt_tokens.len()
+        for pi in (if plen > 256u64 { plen - 256u64 } else { 0u64 })..plen { kv.observe_token(eng.active[ai].prompt_tokens[pi], ts, bp) }
+        eng.active[ai].dflash2_kv = .Some(move kv)
+    }
+}
+
 priv fn coord_finish_pending_ram_restores(mut eng: CoordEngine, move pending: Vec<CoordPendingRamRestore>) needs { std.Unsafe, std.os.Libc, std.sys.Clock, qwen4_wire.WireSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     if pending.is_empty() { return }
     let n = pending.len(); let ack_ok = Vec.filled<bool>(n, eng.cfg.topology_mode.is_standalone())
@@ -1024,6 +1033,7 @@ priv fn coord_finish_pending_ram_restores(mut eng: CoordEngine, move pending: Ve
             let plen = eng.active[ai].prompt_tokens.len()
             if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .PrefixHit { req_id: p.req_id, tier: "ram", cached_tokens: p.best_len, new_tokens: if plen > p.best_len { plen - p.best_len } else { 0u64 } }) }
             if p.exact_first_tok is .Some(ft) && !eng.active[ai].cancel.is_cancelled() {
+                if eng.active[ai].use_dflash2 { coord_observe_prompt_tail(mut eng, ai) }
                 let (_, done) = coord_finish_prefill_first_tok(mut eng, ai, ft, has_other_q)
                 if done { coord_finalize_if_done(mut eng, p.req_id) }
             }
@@ -2085,12 +2095,7 @@ priv fn coord_handle_prefill_wave(mut eng: CoordEngine, w0: CoordInFlightWave, m
                 if sl0 > skip { df2_keep = sl0 - skip; df2_tap_off = row_base + skip }
             } else { coord_dflash2_append_prefill(mut eng, ai, chunk_start.to_u32(), sl0, save_pfx, row_base) }
             // S12 fix: observe last 256 prompt tokens for all final prefills (including save_pfx=true) before prefix snapshot.
-            if is_final_p && std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
-                let (ts, bp) = match eng.dflash2 { .Some(df2) => (df2.vocab_tail_start, df2.vocab_base_prefix), .None => (qwen4_model.DFLASH2_DEFAULT_TAIL_START, qwen4_model.DFLASH2_DEFAULT_VOCAB_PREFIX) }
-                let plen = eng.active[ai].prompt_tokens.len()
-                for pi in (if plen > 256u64 { plen - 256u64 } else { 0u64 })..plen { kv.observe_token(eng.active[ai].prompt_tokens[pi], ts, bp) }
-                eng.active[ai].dflash2_kv = .Some(move kv)
-            }
+            if is_final_p { coord_observe_prompt_tail(mut eng, ai) }
         }
         if eng.active[ai].use_mtp || eng.active[ai].use_mtp_rescore {
             let (tail, plen) = (eng.live_cfg.mtp_prime_tail_tokens.to_u64(), eng.active[ai].prompt_tokens.len())
@@ -2453,8 +2458,9 @@ priv fn coord_find_lcp_peer(eng: CoordEngine, ai: u64, require_inflight: bool) -
 }
 priv fn coord_prefill_lcp_deferred(eng: CoordEngine, ai: u64) -> bool { coord_find_lcp_peer(eng, ai, false).is_some() }
 priv fn coord_prompt_reused_by_peer(eng: CoordEngine, ai: u64, end: u64) -> bool {
-    for j in 0u64..eng.active.len() { if j != ai && !eng.active[j].finished && !eng.active[j].cancel.is_cancelled() && coord_common_prefix_len_capped(eng.active[j].prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of(), end) >= COALESCE_MIN_LCP { return true } }
-    for j in 0u64..eng.waiting.len() { if !eng.waiting[j].cancel.is_cancelled() && coord_common_prefix_len_capped(eng.waiting[j].prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of(), end) >= COALESCE_MIN_LCP { return true } }
+    let min_lcp = std.num.max(COALESCE_MIN_LCP, eng.active[ai].cached_prefix_tokens + 1u64)
+    for j in 0u64..eng.active.len() { if j != ai && !eng.active[j].finished && !eng.active[j].cancel.is_cancelled() && coord_common_prefix_len_capped(eng.active[j].prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of(), end) >= min_lcp { return true } }
+    for j in 0u64..eng.waiting.len() { if !eng.waiting[j].cancel.is_cancelled() && coord_common_prefix_len_capped(eng.waiting[j].prompt_tokens.view_of(), eng.active[ai].prompt_tokens.view_of(), end) >= min_lcp { return true } }
     false
 }
 priv fn coord_prefill_wants_prefix_save(eng: CoordEngine, ai: u64, end: u64, is_final: bool = true, hit_checkpoint: bool = false, check_room: bool = false) -> bool {
@@ -2556,6 +2562,28 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         }
         let eff_chunk = if interleave_decode { coord_interleave_prefill_chunk(plen - cs, eng.active[ai].prefill_chunk.to_u64()) } else { eng.active[ai].prefill_chunk.to_u64() }
         let (end, hit_checkpoint) = (std.num.min(cs + eff_chunk, plen), false)
+        // An already-sent chunk cannot be snapshotted at an interior position.
+        // Look ahead only for cold PP4 requests with different, nonempty suffixes.
+        if cs == 0u64 && !interleave_decode && eng.cfg.topology_mode.is_wired()
+            && eng.cfg.max_cached_prefixes > 0u64 && eng.active[ai].force_tokens.is_none()
+            && !eng.active[ai].prefix_saved_in_ram && eng.active[ai].lcp_checkpoints.is_empty()
+            && end >= COORD_DEFAULT_PREFIX_MIN_TOKENS
+        {
+            let first_cp = 0u64
+            let cap = std.num.min(end + 1u64, eng.cfg.max_cached_prefix_tokens)
+            for j in 0u64..eng.active.len() {
+                if j == ai { continue }
+                let other = eng.active[j]
+                if other.finished || other.cancel.is_cancelled() || other.prefill_done || other.prefill_pos != 0u64
+                    || other.prefill_inflight != 0u32 || other.force_tokens.is_some() { continue }
+                if ((other.use_mtp || other.use_mtp_rescore) && !(eng.active[ai].use_mtp || eng.active[ai].use_mtp_rescore))
+                    || (other.use_dflash2 && !eng.active[ai].use_dflash2) { continue }
+                let common = coord_common_prefix_len_capped(eng.active[ai].prompt_tokens.view_of(), other.prompt_tokens.view_of(), cap)
+                if common >= COORD_DEFAULT_PREFIX_MIN_TOKENS && common <= end && common < plen
+                    && common < other.prompt_tokens.len() && common > first_cp { first_cp = common }
+            }
+            if first_cp > 0u64 { eng.active[ai].lcp_checkpoints.push(first_cp) }
+        }
         if !eng.active[ai].prefix_saved_in_ram && !eng.active[ai].lcp_checkpoints.is_empty() {
             let best_cp = 0u64; for cp in eng.active[ai].lcp_checkpoints { if cp > cs && cp <= end && (best_cp == 0u64 || cp < best_cp) { best_cp = cp } }
             if best_cp > 0u64 { end = best_cp; hit_checkpoint = true }
@@ -3324,6 +3352,202 @@ test "Standalone R0 streaming with <think>, <tool_call>, WakeHook, /config hot-u
         let (tap_c, tap_d) = (false, false); loop { match tap.events.try_recv() { .Ok(.Connected) => tap_c = true, .Ok(.Done) => tap_d = true, .Ok(_) => {}, .Err(_) => break } }
         assert tap_c && tap_d; coord.unsubscribe_tap(tap.sub_id)
         for dk in [0u32, 1u32] { let fixed = coord.generate(.Text { prompt: "hello world", allow_special: false }, GenerateParams { ignore_eos: true, draft_k: .Some(dk), ..GenerateParams.greedy(96u32) })?; assert fixed.tokens.len() == 96u64 && fixed.usage.completion_tokens == 96u64 && fixed.tokens[95u64] == 130i32 }
+    }
+}
+test "PP4 saves a shared prompt inside the very first 512-token chunk" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let script = Vec.with_capacity<i32>(32u64); for i in 0u64..20u64 { script.push((97u64 + (i % 20u64)).to_i32()) }; script.push(130i32)
+        let coord = coord_test_mock_coord(coord_test_wired_cfg(2u32, 1u32, 3u32, 2u64), MockR0Config { vocab_size: 160u32, stream_width: 64u32, script_tokens: move script, draft_mismatch_every: 2u32, eos_id: 130i32, simulate_gpu_ms: 0.1f64, enable_ane_vocab: true })?; defer coord.shutdown()
+        let worker = coord_test_start_ring_worker(mut coord, 2u32, 25i64)?; defer coord_test_stop_ring_worker(move worker)
+        assert coord.health_snapshot(false).ready
+        let p_shared = Vec.with_capacity<i32>(48u64); for i in 0u64..48u64 { p_shared.push((40u64 + (i % 20u64)).to_i32()) }
+        let p_s1 = p_shared.clone(); for k in 0i32..24i32 { p_s1.push(100i32 + k) }
+        let p_s2 = p_shared.clone(); for k in 0i32..24i32 { p_s2.push(130i32 + (k % 15i32)) }
+        let h_s1 = coord.submit(.Tokens { ids: move p_s1 }, GenerateParams { prefill_chunk: .Some(512u32), max_tokens: 4u32, temperature: .Some(0.7f32), dry_multiplier: .Some(0.0f32), loop_breaker: .Some(false), ..GenerateParams {} }, WakeHook.none())?; defer h_s1.release()
+        let h_s2 = coord.submit(.Tokens { ids: move p_s2 }, GenerateParams { prefill_chunk: .Some(512u32), max_tokens: 4u32, temperature: .Some(0.7f32), dry_multiplier: .Some(0.0f32), loop_breaker: .Some(false), ..GenerateParams {} }, WakeHook.none())?; defer h_s2.release()
+        let (done1, done2, hit2) = (false, false, 0u64)
+        while !(done1 && done2) {
+            assert coord.step_once(1_000_000u64)
+            if !done1 { match coord_drain_handle(h_s1) { .Pending => {}, .Terminal(.Ok(_)) => done1 = true, _ => { assert false; done1 = true } } }
+            if !done2 { match coord_drain_handle(h_s2) { .Pending => {}, .Terminal(.Ok(r)) => { hit2 = r.metrics.cached_prefix_tokens; done2 = true }, _ => { assert false; done2 = true } } }
+        }
+        assert hit2 == 48u64
+    }
+}
+priv linear struct CoordLiveRingWorkerStart {
+    priv down_port: u16, priv return_port: u16, priv stream_width: u32,
+    priv stop: Shared<Atomic<bool>>, priv audit: Shared<Mutex<CoordMockRingAudit>>, priv save_rids: Shared<Mutex<Vec<u32>>>,
+}
+priv linear struct CoordLiveRingWorker {
+    priv stop: Shared<Atomic<bool>>, priv audit: Shared<Mutex<CoordMockRingAudit>>,
+    priv save_rids: Shared<Mutex<Vec<u32>>>, priv thread: std.sys.Thread<()>,
+}
+priv fn coord_test_live_ring_loop(move st: CoordLiveRingWorkerStart) needs { std.os.Libc, qwen4_wire.WireSys } {
+    let CoordLiveRingWorkerStart { down_port, return_port, stream_width, stop, audit, save_rids } = move st
+    match (try qwen4_wire.connect_tcp("127.0.0.1", down_port, 256u32, "be", 5000u64), try qwen4_wire.connect_tcp("127.0.0.1", return_port, 256u32, "be", 5000u64)) {
+        (.Ok(in_fd), .Ok(out_fd)) => {
+            let saved: Vec<u32> = []
+            while rt_poll_until_stop(in_fd.borrow().raw_fd(), stop, 20i32) > 0i32 {
+                let .Ok(frame) = (try qwen4_wire.recv_frame(in_fd.borrow())) else { break }
+                let (hdr, mt) = (frame.header, frame.header.msg_type)
+                if mt == qwen4_wire.MSG_PING {
+                    Shared.with_mutex(audit) { mut a => a.pings += 1u64 }
+                    if (try qwen4_wire.send_frame(out_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PONG, payload_len: 0u32, ..hdr }, b"")) is .Err(_) { break }
+                } else if mt == qwen4_wire.MSG_RESET {
+                    if hdr.req_id == 0u32 { saved.clear() }
+                    else if hdr.aux == 0u32 {
+                        let keep: Vec<u32> = []; for p in saved { if p != hdr.req_id { keep.push(p) } }; saved = move keep
+                    }
+                } else if mt == qwen4_wire.MSG_RESTORE_PREFIX {
+                    Shared.with_mutex(audit) { mut a => a.restores.push((hdr.req_id, hdr.aux)) }
+                    let found = false; for p in saved { if p == hdr.req_id { found = true; break } }
+                    if (try qwen4_wire.send_frame(out_fd.borrow(), qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESTORE_PREFIX, flags: if found { qwen4_wire.FLAG_RESTORE_OK } else { 0u8 }, payload_len: 0u32, ..hdr }, b"")) is .Err(_) { break }
+                } else if mt == qwen4_wire.MSG_STEP_BATCH {
+                    let has_t = !frame.tensors.is_empty()
+                    let b_cnt = if !frame.batch_items.is_empty() { frame.batch_items.len().to_u32() } else { 1u32 }
+                    let seq_l = if has_t && frame.tensors[0u64].shape.len() >= 2u64 { frame.tensors[0u64].shape[1u64] } else { 1u32 }
+                    if b_cnt == 1u32 && (hdr.flags & qwen4_wire.FLAG_SAVE_PREFIX) != 0u8 && !frame.batch_items.is_empty() {
+                        let srid = frame.batch_items[0u64].req_id; saved.push(srid)
+                        Shared.with_mutex(save_rids) { mut sr => sr.push(srid) }
+                    }
+                    let (rows, sw) = (b_cnt.to_u64() * seq_l.to_u64(), stream_width.to_u64())
+                    let toks: Vec<i32> = if has_t { match frame.tensors[0u64].data { .Int32 { values } => values.clone(), _ => [] } } else { [] }
+                    let h_vals = Vec.with_capacity<u16>(rows * sw)
+                    for r in 0u64..rows {
+                        let tu = if r < toks.len() && toks[r] >= 0i32 { toks[r].to_u64() } else { 0u64 }
+                        for c in 0u64..sw {
+                            let hv = ((tu.wrapping_mul(2654435761u64)) ^ (c.wrapping_mul(11400714819323198485u64))) >> 48u64
+                            h_vals.push(qwen4_sampler.f32_to_bf16_rne(((hv & 255u64).to_f32() / 128.0f32 - 1.0f32) * 0.35f32))
+                        }
+                    }
+                    if (try qwen4_wire.pack_batch_payload(frame.batch_items.view_of(), h_vals.view_of(), [b_cnt, seq_l, stream_width], [])) is .Ok(pl) {
+                        if (try qwen4_wire.send_frame(out_fd.borrow(), qwen4_wire.FrameHeader { payload_len: pl.len().to_u32(), ..hdr }, pl.view_of())) is .Err(_) { break }
+                    }
+                }
+            }
+            rt_close_fd_quiet(move in_fd); rt_close_fd_quiet(move out_fd)
+        },
+        (.Ok(f1), .Err(_)) => rt_close_fd_quiet(move f1), (.Err(_), .Ok(f2)) => rt_close_fd_quiet(move f2), (.Err(_), .Err(_)) => {},
+    }
+    Shared.release_atomic<bool>(move stop); Shared.release_mutex(move audit); Shared.release_mutex(move save_rids)
+}
+priv fn coord_test_start_live_ring_worker(mut coord: Coordinator, stream_width: u32) -> CoordLiveRingWorker needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Threads, qwen4_wire.WireSys, qwen4_metal.MetalSys } fails { RuntimeError } {
+    let (stop, audit, save_rids) = (Shared.new_atomic<bool>(false), Shared.new_mutex(CoordMockRingAudit {}), Shared.new_mutex(Vec.new<u32>()))
+    let st = CoordLiveRingWorkerStart { down_port: coord.bound_downstream_port, return_port: coord.bound_return_port, stream_width, stop: stop.share(), audit: audit.share(), save_rids: save_rids.share() }
+    let thread = match std.sys.Thread.spawn(move st, std.sys.Thread.Options { name: .Some("qwen4.test.live_ring") }, { move s => coord_test_live_ring_loop(move s) }) {
+        .Ok(th) => th,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let CoordLiveRingWorkerStart { stop: s2, audit: a2, save_rids: sr2, .. } = move arg
+            Shared.release_atomic<bool>(move s2); Shared.release_mutex(move a2); Shared.release_mutex(move sr2)
+            Shared.release_atomic<bool>(move stop); Shared.release_mutex(move audit); Shared.release_mutex(move save_rids)
+            fail RuntimeError.Io { msg: "spawn failed: ${error.kind}" }
+        },
+    }
+    let ok = false; for _ in 0u64..20u64 { if (try coord.ping_ring(1u32)) is .Ok(r) && r.len() == 1u64 { ok = true; break }; std.sys.Clock.sleep(std.time.millis(20i64)) }
+    assert ok
+    CoordLiveRingWorker { stop: move stop, audit: move audit, save_rids: move save_rids, thread: move thread }
+}
+priv fn coord_test_stop_live_ring_worker(move w: CoordLiveRingWorker) {
+    let CoordLiveRingWorker { stop, audit, save_rids, thread } = move w
+    Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+    std.sys.Thread.join(move thread)
+    Shared.release_atomic<bool>(move stop); Shared.release_mutex(move audit); Shared.release_mutex(move save_rids)
+}
+test "live metal GPU: PP4 8x288 shared-256 prefix reuse, 1-save follower dedup, unrelated control, producer cancel, and zero Metal leak" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_pp4_pfx8")?; defer std.r#test.TempDir.close_quiet(move td)
+        rt_test_write_stage_fixture(td, 0u32, true, true)?
+        let shared256 = Vec.with_capacity<i32>(256u64)
+        for t in 0u64..256u64 { shared256.push((16u64 + ((t * 7u64 + 3u64) % 95u64)).to_i32()) }
+        let (shared_prompts, unrel_prompts): (Vec<Vec<i32>>, Vec<Vec<i32>>) = ([], [])
+        for i in 0u64..8u64 {
+            let p = shared256.clone(); for k in 0u64..32u64 { p.push((20u64 + ((i * 11u64 + k * 5u64 + 1u64) % 90u64)).to_i32()) }; shared_prompts.push(move p)
+            let u = Vec.with_capacity<i32>(288u64); for t in 0u64..288u64 { u.push((16u64 + ((i * 13u64 + t * (3u64 + i) + 5u64) % 95u64)).to_i32()) }; unrel_prompts.push(move u)
+        }
+        let prompt9 = shared256.clone(); for k in 0u64..32u64 { prompt9.push((33u64 + ((k * 13u64 + 7u64) % 85u64)).to_i32()) }
+        let cfg = CoordinatorConfig.four_air_ethernet(td.path(), wk_test_shader_dir(), true, false)
+        cfg.downstream_host = "listen"; cfg.downstream_port = 0u16; cfg.return_listen_host = "127.0.0.1"; cfg.return_listen_port = 0u16
+        cfg.kv_bits = qwen4_model.KV_MODE_Q8; cfg.ane_mode = "off"; cfg.scratch_mb = 64u64; cfg.prefill_chunk = 512u32
+        cfg.default_draft_k = 0u32; cfg.batch_draft_k = 0u32; cfg.micro_batch_max = 2u32; cfg.max_concurrency = 8u32; cfg.max_ring_inflight = 4u32; cfg.max_cached_prefixes = 4u64
+        let coord = Coordinator.start(cfg)?; defer coord.shutdown()
+        let worker = coord_test_start_live_ring_worker(mut coord, 8192u32)?; defer coord_test_stop_live_ring_worker(move worker)
+        let base_alloc = coord_test_live_alloc_bytes(mut coord.engine.stage)
+
+        // Independent uncached ground truth (max_cached_prefixes=0).
+        coord.engine.cfg.max_cached_prefixes = 0u64
+        let ref_toks: Vec<Vec<i32>> = []
+        for i in 0u64..8u64 {
+            let r = coord.generate(.Tokens { ids: shared_prompts[i].clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+            assert r.tokens.len() == 4u64 && r.metrics.cached_prefix_tokens == 0u64; ref_toks.push(move r.tokens)
+        }
+        let ref9 = coord.generate(.Tokens { ids: prompt9.clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+
+        // 1) Cold 8 x 288-tok shared-256 wave: 7/8 hits (1,792 cached tokens), 1 save (no redundant follower saves), exact parity.
+        coord.engine.cfg.max_cached_prefixes = 4u64
+        Shared.with_mutex(worker.audit) { mut a => a.restores.clear() }; Shared.with_mutex(worker.save_rids) { mut sr => sr.clear() }
+        let hs = Vec.new_linear<RequestHandle>(); defer hs.drain_with { move h => h.release() }
+        for i in 0u64..8u64 { hs.push_linear(coord.submit(.Tokens { ids: shared_prompts[i].clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(4u32) }, WakeHook.none())?) }
+        let (done, fin, hit_cnt, total_cached) = (Vec.filled<bool>(8u64, false), 0u64, 0u64, 0u64)
+        while fin < 8u64 {
+            assert coord.step_once(1_000_000u64)
+            for i in 0u64..8u64 {
+                if !done[i] {
+                    match coord_drain_handle(hs[i]) {
+                        .Pending => {},
+                        .Terminal(.Ok(r)) => {
+                            assert r.tokens.view_of() == ref_toks[i].view_of()
+                            if r.metrics.cached_prefix_tokens == 256u64 { hit_cnt += 1u64 }
+                            total_cached += r.metrics.cached_prefix_tokens; done[i] = true; fin += 1u64
+                        },
+                        .Closed | .Terminal(.Err(_)) => { assert false; done[i] = true; fin += 1u64 },
+                    }
+                }
+            }
+        }
+        assert hit_cnt == 7u64 && total_cached == 7u64 * 256u64 && coord.engine.ram_prefixes.len() == 1u64
+        assert Shared.with_mutex(worker.save_rids) { sr => sr.len() } == 1u64 && Shared.with_mutex(worker.audit) { a => a.restores.len() } == 7u64
+        let r9 = coord.generate(.Tokens { ids: prompt9.clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(4u32) })?
+        assert r9.metrics.cached_prefix_tokens == 256u64 && r9.tokens.view_of() == ref9.tokens.view_of()
+
+        // 2) Unrelated 8 x 288-tok control: 0 hits, 0 spurious saves.
+        coord_clear_all_prefixes(mut coord.engine); Shared.with_mutex(worker.save_rids) { mut sr => sr.clear() }
+        let uhs = Vec.new_linear<RequestHandle>(); defer uhs.drain_with { move h => h.release() }
+        for i in 0u64..8u64 { uhs.push_linear(coord.submit(.Tokens { ids: unrel_prompts[i].clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(2u32) }, WakeHook.none())?) }
+        let (udone, ufin, uhits) = (Vec.filled<bool>(8u64, false), 0u64, 0u64)
+        while ufin < 8u64 {
+            assert coord.step_once(1_000_000u64)
+            for i in 0u64..8u64 {
+                if !udone[i] {
+                    match coord_drain_handle(uhs[i]) {
+                        .Pending => {}, .Terminal(.Ok(r)) => { uhits += r.metrics.cached_prefix_tokens; udone[i] = true; ufin += 1u64 },
+                        .Closed | .Terminal(.Err(_)) => { assert false; udone[i] = true; ufin += 1u64 },
+                    }
+                }
+            }
+        }
+        assert uhits == 0u64 && Shared.with_mutex(worker.save_rids) { sr => sr.len() } == 0u64
+
+        // 3) Mid-prefill producer cancellation: followers recover cleanly with exact parity.
+        coord_clear_all_prefixes(mut coord.engine)
+        let chs = Vec.new_linear<RequestHandle>(); defer chs.drain_with { move h => h.release() }
+        for i in 0u64..4u64 { chs.push_linear(coord.submit(.Tokens { ids: shared_prompts[i].clone() }, GenerateParams { prefill_chunk: .Some(512u32), ignore_eos: true, ..GenerateParams.greedy(4u32) }, WakeHook.none())?) }
+        let (cdone, cfin, cancelled, chits) = (Vec.filled<bool>(4u64, false), 0u64, false, 0u64)
+        while cfin < 4u64 {
+            assert coord.step_once(1_000_000u64)
+            if !cancelled && !coord.engine.in_flight.is_empty() { chs[0u64].cancel_request(); cancelled = true }
+            for i in 0u64..4u64 {
+                if !cdone[i] {
+                    match coord_drain_handle(chs[i]) {
+                        .Pending => {}, .Terminal(.Ok(r)) => { assert r.tokens.view_of() == ref_toks[i].view_of(); chits += r.metrics.cached_prefix_tokens; cdone[i] = true; cfin += 1u64 },
+                        .Closed | .Terminal(.Err(_)) => { assert i == 0u64; cdone[i] = true; cfin += 1u64 },
+                    }
+                }
+            }
+        }
+        assert cancelled && chits >= 2u64 * 256u64
+        coord_clear_all_prefixes(mut coord.engine)
+        assert coord_test_live_alloc_bytes(mut coord.engine.stage) <= base_alloc + 262_144u64
     }
 }
 test "Live TCP loopback wired ring: MSG_PING, lazy rollback aux, SnapshotIndex RAM prefix hit, LCP coalescing, Cancel-Preserve, and bench_ring_throughput" {
