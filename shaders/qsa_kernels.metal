@@ -498,7 +498,8 @@ kernel void qwen4_qsa_score(
     if ((flags & QSA_FLAG_QUEST_SCORE_CAND) != 0u) {
         const uint row = tg_pos.y; if (row >= (m ? (a.bm.batch * a.bm.seq_len) : a.p.seq_len)) return;
         const uint b = m ? (row / a.bm.seq_len) : 0u, lr = m ? (row % a.bm.seq_len) : row;
-        const uint n_blk = ((m ? a.bm.past_lens[b] : a.p.past_len) + lr + 1u) / (a.p.compress_ratio ? a.p.compress_ratio : Q4_QSA_IDX_RATIO);
+        const uint n_blk_raw = ((m ? a.bm.past_lens[b] : a.p.past_len) + lr + 1u) / (a.p.compress_ratio ? a.p.compress_ratio : Q4_QSA_IDX_RATIO);
+        const uint n_blk = a.bm.kv_caps[b] ? min(n_blk_raw, a.bm.kv_caps[b]) : n_blk_raw;
         const uint k_pg = a.p.block_topk ? a.p.block_topk : 128u, n_cand = a.p.max_blocks;
         threadgroup float4* q_s = reinterpret_cast<threadgroup float4*>(tg_mem);
         q_s[tid] = q4_ld_bf16x4(a.iq + (size_t(row) * H + (tid >> 5u)) * D_IDX + (tid & 31u) * 4u);
@@ -656,8 +657,12 @@ kernel void qwen4_qsa_radix(
     const bool is_pg = (a.p.flags & QSA_FLAG_QUEST_PAGE_TOPK) != 0u, is_cand = (a.p.flags & QSA_FLAG_QUEST_CAND_TOPK) != 0u;
     if (row >= (multi ? (a.bm.batch * a.bm.seq_len) : a.p.seq_len)) return;
     const uint sb = multi ? (row / a.bm.seq_len) : 0u, lr = multi ? (row % a.bm.seq_len) : row;
-    const uint ktok = (multi ? a.bm.past_lens[sb] : a.p.past_len) + lr + 1u, n_blk = ktok / R, tail = is_pg ? 0u : (ktok - n_blk * R);
-    const uint n = is_pg ? ((n_blk + QSA_QUEST_PAGE_BLOCKS - 1u) / QSA_QUEST_PAGE_BLOCKS) : (is_cand ? max_b : n_blk);
+    const uint ktok = (multi ? a.bm.past_lens[sb] : a.p.past_len) + lr + 1u, n_blk_raw = ktok / R;
+    const uint blk_cap = a.bm.kv_caps[sb] ? a.bm.kv_caps[sb] : ((is_pg || is_cand) ? n_blk_raw : max_b);
+    const uint n_blk = min(n_blk_raw, (is_pg || is_cand) ? blk_cap : min(blk_cap, max_b));
+    const uint tail_cap = (max_sel > K * R) ? (max_sel - K * R) : 0u;
+    const uint tail = is_pg ? 0u : min(ktok - n_blk * R, tail_cap);
+    const uint n = is_pg ? min((n_blk + QSA_QUEST_PAGE_BLOCKS - 1u) / QSA_QUEST_PAGE_BLOCKS, max_b) : (is_cand ? max_b : n_blk);
     const uint k_pg = a.bm.aux0 ? a.bm.aux0 : 128u; device int* out_row = a.tokens + size_t(row) * max_sel;
     if (n <= K) {
         if (is_pg) { for (uint t = tid; t < K; t += TG) out_row[t] = (t < n) ? int(t) : -1; return; }

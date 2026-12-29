@@ -1783,6 +1783,9 @@ kernel void qwen4_msb4_shortlist_top2_h16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint blk = group.x * NSG + sg;
+    if (blk >= p.num_blocks) return;
+
     const uint tot_len = p.static_len + p.dyn_len;
     const bool grp_lead = (lane & 3u) == 0u;
     const uint lk = lane << 4u;
@@ -1793,7 +1796,7 @@ kernel void qwen4_msb4_shortlist_top2_h16(
     #pragma unroll
     for (uint r = 0u; r < M; ++r) { bv1[r] = 0.0f; bi1[r] = -1; bv2[r] = 0.0f; bi2[r] = -1; bsx[r] = 0.0f; }
 
-    for (uint base = group.x * 256u + sg * 32u; base < tot_len; base += n_tg * 256u) {
+    for (uint base = blk * 32u; base < tot_len; base += p.num_blocks * 32u) {
         const uint lim = min(base + 32u, tot_len);
         for (uint idx_a = base; idx_a < lim; idx_a += 2u) {
             const uint raw_a = (idx_a < p.static_len) ? idx_a : dyn_ids[idx_a - p.static_len];
@@ -1850,17 +1853,14 @@ kernel void qwen4_msb4_shortlist_top2_h16(
     }
 
     if (lane == 0u) {
-        const uint blk = group.x * NSG + sg;
-        if (blk < p.num_blocks) {
-            #pragma unroll
-            for (uint r = 0u; r < M; ++r) {
-                const uint idx = r * p.num_blocks + blk;
-                part_v1[idx]  = (bi1[r] >= 0) ? bv1[r] : epm_neg_inf();
-                part_i1[idx]  = bi1[r];
-                part_v2[idx]  = (bi2[r] >= 0) ? bv2[r] : epm_neg_inf();
-                part_i2[idx]  = bi2[r];
-                part_sum[idx] = bsx[r];
-            }
+        #pragma unroll
+        for (uint r = 0u; r < M; ++r) {
+            const uint idx = r * p.num_blocks + blk;
+            part_v1[idx]  = (bi1[r] >= 0) ? bv1[r] : epm_neg_inf();
+            part_i1[idx]  = bi1[r];
+            part_v2[idx]  = (bi2[r] >= 0) ? bv2[r] : epm_neg_inf();
+            part_i2[idx]  = bi2[r];
+            part_sum[idx] = bsx[r];
         }
     }
 }

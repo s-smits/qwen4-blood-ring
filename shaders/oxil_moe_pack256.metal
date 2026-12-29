@@ -787,10 +787,11 @@ static inline void ox_gu_m5_grp_tm8(
 
         float4 f0, f1;
         q4_uint4_to_f32x2(xp[ks * 16u] & xm32, f0, f1);
-        float s = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w));
+        const float4 cf0 = clamp(f0, -65504.0f, 65504.0f), cf1 = clamp(f1, -65504.0f, 65504.0f);
+        float s = ((cf0.x + cf0.y) + (cf0.z + cf0.w)) + ((cf1.x + cf1.y) + (cf1.z + cf1.w));
         s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
         if ((tid & 7u) == 0u) sx_smem[grp_hi * 8u + xr] = s;
-        const half4 h0 = q4_clamp_h4(f0), h1 = q4_clamp_h4(f1);
+        const half4 h0 = half4(cf0), h1 = half4(cf1);
         xd2[0] = half2(h0.x, h1.x); xd2[4] = half2(h0.y, h1.y);
         xd2[8] = half2(h0.z, h1.z); xd2[12] = half2(h0.w, h1.w);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1129,10 +1130,11 @@ static inline void ox_down_m5_grp_tm8(
 
         float4 f0, f1;
         q4_uint4_to_f32x2(hp[ks * 16u] & xm32, f0, f1);
-        float s = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w));
+        const float4 cf0 = clamp(f0, -65504.0f, 65504.0f), cf1 = clamp(f1, -65504.0f, 65504.0f);
+        float s = ((cf0.x + cf0.y) + (cf0.z + cf0.w)) + ((cf1.x + cf1.y) + (cf1.z + cf1.w));
         s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
         if ((tid & 7u) == 0u) sx_smem[grp_hi * 8u + xr] = s;
-        const half4 h0 = q4_clamp_h4(f0), h1 = q4_clamp_h4(f1);
+        const half4 h0 = half4(cf0), h1 = half4(cf1);
         hd2[0] = half2(h0.x, h1.x); hd2[4] = half2(h0.y, h1.y);
         hd2[8] = half2(h0.z, h1.z); hd2[12] = half2(h0.w, h1.w);
         threadgroup_barrier(mem_flags::mem_threadgroup);

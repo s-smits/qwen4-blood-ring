@@ -269,17 +269,29 @@ pub fn GdnState.commit_spec(mut gdn: GdnState, keep: u32, block_size: u32) needs
     gdn.pending_replay_map = 0u32
 }
 
+priv fn validate_win_nodes_strict(win_nodes: [u32], block_size: u32) fails { CacheError } {
+    let keep = win_nodes.len().to_u32()
+    if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
+    for i in 0u64..win_nodes.len() {
+        let idx = win_nodes[i]
+        if idx >= block_size || (i > 0u64 && idx <= win_nodes[i - 1u64]) {
+            fail .InvalidKeepCount { keep: idx, block_size }
+        }
+    }
+}
+
 /// Tree-aware deferred GDN commit: records the exact winning node indices (`win_nodes`, e.g. `[0, 3]`
 /// when alt branch `d1b` wins in `Tree4`) packed into 4-bit nibbles (`pending_replay_map`) for 0-ULP replay!
 pub fn GdnState.commit_spec_path(mut gdn: GdnState, win_nodes: [u32], block_size: u32) needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError } {
     let keep = win_nodes.len().to_u32()
-    if keep > block_size || keep > MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep, block_size } }
+    validate_win_nodes_strict(win_nodes, block_size)?
+    if keep > MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep, block_size } }
     if keep > 0u32 && gdn.last_proj.is_none() { fail .MissingRollbackBuffer { msg: "GdnState.last_proj not initialized" } }
     let rmap = 0u32
     let is_identity = true
     for i in 0u64..win_nodes.len() {
         let idx = win_nodes[i]
-        if idx >= block_size || idx >= MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep: idx + 1u32, block_size } }
+        if idx >= MAX_SPEC_VERIFY_STEPS { fail .InvalidKeepCount { keep: idx, block_size } }
         if idx != i.to_u32() { is_identity = false }
         rmap = rmap | ((idx & 0xFu32) << (i.to_u32() * 4u32))
     }
@@ -853,7 +865,14 @@ pub fn RingTailQsaCache.trim(mut cache: RingTailQsaCache, n: u32) -> u32 fails {
 pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off: u32, win_nodes: [u32])
     needs { qwen4_metal.MetalSys, std.Unsafe } fails { CacheError }
 {
+    for i in 1u64..win_nodes.len() {
+        if win_nodes[i] <= win_nodes[i - 1u64] {
+            fail .InvalidKeepCount { keep: win_nodes[i], block_size: win_nodes.len().to_u32() }
+        }
+    }
     if cache.offset <= start_off { return }
+    let appended = cache.offset - start_off
+    validate_win_nodes_strict(win_nodes, appended)?
     let k = win_nodes.len().to_u32()
     let target = start_off + k
     let is_contiguous = true
@@ -876,7 +895,6 @@ pub fn RingTailQsaCache.compact_spec_path(mut cache: RingTailQsaCache, start_off
     let sb_rb = cache.sb_row_bytes()
     let idx_rb = cache.idx_head_dim.to_u64() * 2u64
     let raw_cap = cache.raw_capacity.to_u64()
-    let appended = cache.offset - start_off
     let written = appended.to_u64()
     if raw_cap == 0u64 {
         fail .InvalidKeepCount { keep: k, block_size: appended }
@@ -1197,10 +1215,21 @@ pub fn PleConvCache.commit_spec_path(mut ple: PleConvCache, win_nodes: [u32], bl
 {
     let k_u64 = win_nodes.len()
     let keep = k_u64.to_u32()
-    if keep > block_size { fail .InvalidKeepCount { keep, block_size } }
+    validate_win_nodes_strict(win_nodes, block_size)?
     if keep == 0u32 {
         ple.commit_spec(0u32, block_size)?
         return
+    }
+    let .Some(sc) = ple.snap_conv else { fail .MissingRollbackBuffer { msg: "PleConvCache.snap_conv not initialized" } }
+    let .Some(sci) = ple.spec_conv_inputs else { fail .MissingRollbackBuffer { msg: "PleConvCache.spec_conv_inputs not initialized" } }
+    let s_u64 = ple.state_len.to_u64()
+    let row_bytes = ple.channels.to_u64() * 2u64
+    for r in 0u64..s_u64 {
+        let src_row = k_u64 + r
+        if src_row >= s_u64 {
+            let node_idx = win_nodes[src_row - s_u64].to_u64()
+            if (node_idx + 1u64) * row_bytes > sci.len { fail .InvalidKeepCount { keep: win_nodes[src_row - s_u64], block_size } }
+        }
     }
     if ple.spec_input_ids.len() >= block_size.to_u64() {
         let next_hist: [i64; 2] = [ple.eos_token_id, ple.eos_token_id]
@@ -1210,10 +1239,6 @@ pub fn PleConvCache.commit_spec_path(mut ple: PleConvCache, win_nodes: [u32], bl
         }
         ple.tok_hist = next_hist
     }
-    let .Some(sc) = ple.snap_conv else { fail .MissingRollbackBuffer { msg: "PleConvCache.snap_conv not initialized" } }
-    let .Some(sci) = ple.spec_conv_inputs else { fail .MissingRollbackBuffer { msg: "PleConvCache.spec_conv_inputs not initialized" } }
-    let s_u64 = ple.state_len.to_u64()
-    let row_bytes = ple.channels.to_u64() * 2u64
     for r in 0u64..s_u64 {
         let src_row = k_u64 + r
         let dst_off = r * row_bytes
@@ -1222,9 +1247,7 @@ pub fn PleConvCache.commit_spec_path(mut ple: PleConvCache, win_nodes: [u32], bl
             else { qwen4_metal.zero_shared_bytes(ple.conv_cache, dst_off, row_bytes) }
         } else {
             let node_idx = win_nodes[src_row - s_u64].to_u64()
-            let in_off = node_idx * row_bytes
-            if in_off + row_bytes > sci.len { fail .InvalidKeepCount { keep, block_size } }
-            qwen4_metal.copy_shared_bytes(sci, in_off, ple.conv_cache, dst_off, row_bytes)
+            qwen4_metal.copy_shared_bytes(sci, node_idx * row_bytes, ple.conv_cache, dst_off, row_bytes)
         }
     }
     ple.has_conv_state = true
@@ -1493,9 +1516,9 @@ pub fn SequenceCache.commit_spec_tx_path(mut seq: SequenceCache, win_nodes: [u32
     let .Some(tx) = std.mem.replace(mut seq.spec_tx, .None) else { fail .SpecTxNotActive }
     let block_size = tx.block_size
     let keep = win_nodes.len().to_u32()
-    if keep > block_size {
+    if (try validate_win_nodes_strict(win_nodes, block_size)) is .Err(err) {
         seq.spec_tx = .Some(move tx)
-        fail .InvalidKeepCount { keep, block_size }
+        fail err
     }
     for g in mut seq.gdn_states {
         if !g.awaiting_candidate { g.commit_spec_path(win_nodes, block_size)? }
@@ -2264,11 +2287,27 @@ test "SequenceCache.commit_spec_tx_path preserves unappended mtp_qsa_cache and v
             assert got_mtp == mtp_mark
         } else { assert false }
 
-        // Case 3: direct defense-in-depth on RingTailQsaCache.compact_spec_path: no-op when unappended, fail-closed CacheError on out-of-range node.
+        // Case 3: direct defense-in-depth on RingTailQsaCache.compact_spec_path, GdnState.commit_spec_path,
+        // PleConvCache.commit_spec_path, and SequenceCache.commit_spec_tx_path: reject non-monotonic,
+        // duplicate, and out-of-range node indices up front without mutating state.
         seq.qsa_caches[0].compact_spec_path(8u32, [0u32, 3u32])?
         assert seq.qsa_caches[0].offset == 8u32
+        seq.begin_spec_tx(ctx, 4u32)?
+        seq.gdn_states[0].exchange_candidate()
         seq.qsa_caches[0].prepare_append(ctx, 4u32)?
         seq.qsa_caches[0].advance(4u32, 2u32)
+        with_opt_ple(mut seq.ple, { mut p => { p.record_spec_tokens([1i64, 2i64, 3i64, 4i64]); .Ok(()) } })?
+        let bad_paths: Vec<Vec<u32>> = [[0u32, 3u32, 2u32], [0u32, 3u32, 3u32], [0u32, 4u32]]
+        for bad in bad_paths {
+            assert (try seq.qsa_caches[0].compact_spec_path(8u32, bad.view_of())) is .Err(CacheError.InvalidKeepCount { .. })
+            assert (try seq.gdn_states[0].commit_spec_path(bad.view_of(), 4u32)) is .Err(CacheError.InvalidKeepCount { .. })
+            assert (try with_opt_ple(mut seq.ple, { mut p => try p.commit_spec_path(bad.view_of(), 4u32) })) is .Err(CacheError.InvalidKeepCount { .. })
+            assert (try seq.commit_spec_tx_path(bad.view_of())) is .Err(CacheError.InvalidKeepCount { .. })
+        }
         assert (try seq.qsa_caches[0].compact_spec_path(8u32, [0u32, 5u32])) is .Err(CacheError.InvalidKeepCount { .. })
+        // Spec tx and offsets remain intact after rejected bad paths!
+        assert seq.spec_tx.is_some() && seq.offset == 8u32 && seq.qsa_caches[0].offset == 12u32
+        seq.commit_spec_tx_path([0u32, 2u32])?
+        assert seq.offset == 10u32 && seq.qsa_caches[0].offset == 10u32
     }
 }
