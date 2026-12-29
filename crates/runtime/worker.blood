@@ -132,6 +132,11 @@ pub fn WorkerIoRing.free(move ring: WorkerIoRing) needs { qwen4_metal.MetalSys }
     if move tap_prefill_egress is .Some(tb) { qwen4_metal.free_buffer(move tb) }; for tb in move tap_egress { qwen4_metal.free_buffer(move tb) }
     if move prefill_egress is .Some(pb) { qwen4_metal.free_buffer(move pb) }; for b in move egress { qwen4_metal.free_buffer(move b) }
 }
+pub fn WorkerIoRing.free_quarantined(move ring: WorkerIoRing) {
+    let WorkerIoRing { egress, prefill_egress, tap_egress, tap_prefill_egress, egress_free_rx, egress_free_tx, .. } = move ring
+    std.sync.Sink.release(move egress_free_tx); std.sync.Channel.release(move egress_free_rx)
+    let _ = move tap_prefill_egress; let _ = move tap_egress; let _ = move prefill_egress; let _ = move egress
+}
 
 // ============================================================================
 // Off-GPU Shadow PLE History Tracker & Wire Ping Telemetry
@@ -386,6 +391,12 @@ priv fn PleAsyncOwner.close(move pa: PleAsyncOwner) needs { qwen4_metal.MetalSys
     for b in move slots { qwen4_metal.free_buffer(move b) }
     qwen4_metal.MetalSys.release(ple_ev); Shared.release_mutex(move free_mask); Shared.release_atomic<u64>(move err_mask); Shared.release_atomic<u64>(move last_us)
 }
+priv fn PleAsyncOwner.close_quarantined(move pa: PleAsyncOwner) {
+    let PleAsyncOwner { slots, ple_ev, free_mask, err_mask, last_us, job_tx, thread } = move pa
+    let _ = job_tx.send(ple_stop_job()); std.sync.Sink.release(move job_tx); std.sys.Thread.join(move thread)
+    Shared.release_mutex(move free_mask); Shared.release_atomic<u64>(move err_mask); Shared.release_atomic<u64>(move last_us)
+    let _ = move slots; let _ = ple_ev
+}
 
 priv linear struct RxShared {
     work_tx: std.sync.Sink<WorkItem>, rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, stop: Shared<Atomic<bool>>, rx_spin_us: u64,
@@ -593,7 +604,9 @@ pub linear struct PipelineWorker {
 pub fn PipelineWorker.start(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> PipelineWorker needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Poll, std.tasks.Tasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } fails { RuntimeError } {
     let (transport, t0) = (effective_hop_transport(cfg), std.perf.now_ns())
     let model = try { qwen4_model.StageModel.load(cfg.weights_dir, cfg.shader_dir, cfg.rank, cfg.kv_bits, cfg.ane_mode, cfg.scratch_mb, false, cfg.ane_decode_mode, cfg.ane_min_tokens, cfg.ple_cache_rows)? } catch { err => fail RuntimeError.Model { err } }
-    errdefer model.close(); model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.tap_layer_ids = cfg.dflash_taps.clone()
+    let warmup_faulted = false
+    errdefer { if warmup_faulted { model.close_quarantined() } else { model.close() } }
+    model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.tap_layer_ids = cfg.dflash_taps.clone()
     if model.weights.manifest.is_tp() { fail RuntimeError.InvalidConfig { msg: "legacy TP=2 retired; use PP=4 with SplitHead" } }
     std.sys.Stdio.eprintln("[rank${cfg.rank}] Loaded ${model.weights.layer_count()}L (mtl4=${model.ctx.is_mtl4()}, taps=${model.local_tap_count()}) in ${(std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64} ms")
     if cfg.enable_warmup {
@@ -601,8 +614,9 @@ pub fn PipelineWorker.start(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> Pi
         for sl in [1u32, 4u32, 32u32] {
             if (try model.make_cache()) is .Ok(c) {
                 let cs: Vec<qwen4_model.SequenceCache> = [move c]
-                let _ = if has_emb { try model.forward_prelude_and_layers(mut cs.view_of_mut(), .Some(Vec.filled<i32>(sl.to_u64(), 1i32).view_of()), .None, .None, 1u32, sl, sl == 4u32) }
+                let wres = if has_emb { try model.forward_prelude_and_layers(mut cs.view_of_mut(), .Some(Vec.filled<i32>(sl.to_u64(), 1i32).view_of()), .None, .None, 1u32, sl, sl == 4u32) }
                     else { try model.forward_prelude_and_layers(mut cs.view_of_mut(), .None, .Some(Vec.filled<u16>(sl.to_u64() * sw, 0u16).view_of()), .None, 1u32, sl, sl == 4u32) }
+                if wres is .Err(me) && rt_is_gpu_wait_timeout(me) { let _ = move cs; warmup_faulted = true; fail RuntimeError.Model { err: me } }
                 for ci in move cs { ci.free_all() }
             }
         }
@@ -842,7 +856,10 @@ priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep) need
     if save_prefix && !rids.is_empty() && !caches.is_empty() && caches[0u64].spec_tx.is_none() {
         match (try rt_freeze_and_bind_shared_prefix(mut w.model, mut caches[0u64])) {
             .Ok(sp) => if rt_snap_table_put(mut w.prefix_snaps, rids[0u64], move sp) { w.stats.prefix_saves += 1u64 },
-            .Err(me) => std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${rids[0u64]}): ${std.text.show(me)}"),
+            .Err(me) => {
+                if rt_is_gpu_wait_timeout(me) { wk_handle_drain_failure(mut w, rids.view_of(), move caches, .None, me, seq_len); return }
+                std.sys.Stdio.eprintln("[rank${w.cfg.rank}] Prefix snapshot failed (req=${rids[0u64]}): ${std.text.show(me)}")
+            },
         }
     }
     let idx = 0u64
@@ -1010,8 +1027,14 @@ pub linear struct QuarantinedWorkerState {
 pub fn QuarantinedWorkerState.release_after_drain(move q: QuarantinedWorkerState) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let QuarantinedWorkerState { model, io_ring, ple_async, caches_by_req, prefix_snaps, quarantined_caches, quarantined_inflight } = move q
     quarantined_inflight.drain_with { move inf => model.forward_worker_abort(move inf) }
-    wk_free_cache_map(mut caches_by_req, mut prefix_snaps); for qc in move quarantined_caches { qc.free_all() }
-    if move ple_async is .Some(pa) { pa.close() }; io_ring.free(); model.close()
+    let gpu_idle = (try { let cb = model.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
+    if gpu_idle {
+        wk_free_cache_map(mut caches_by_req, mut prefix_snaps); for qc in move quarantined_caches { qc.free_all() }
+        if move ple_async is .Some(pa) { pa.close() }; io_ring.free(); model.close()
+    } else {
+        let _ = move caches_by_req; let _ = move prefix_snaps; let _ = move quarantined_caches
+        if move ple_async is .Some(pa) { pa.close_quarantined() }; io_ring.free_quarantined(); model.close_quarantined()
+    }
 }
 
 pub fn PipelineWorker.close_preserve_faulted(move w: PipelineWorker) -> (WorkerStats, Option<QuarantinedWorkerState>) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {

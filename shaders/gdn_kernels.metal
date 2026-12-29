@@ -715,7 +715,7 @@ kernel void qwen4_gdn_prefill_prework(
 // 5 & 6. OXIL WY Block-16 Solve & FP32 simdgroup_float8x8 Scan
 // ============================================================================
 
-#pragma clang fp contract(fast)
+#pragma clang fp contract(off)
 kernel void qwen4_gdn_wy_solve16(
     const device bfloat* q [[buffer(0)]], const device bfloat* k [[buffer(1)]],
     const device float* g [[buffer(2)]], const device bfloat* beta [[buffer(3)]],

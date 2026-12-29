@@ -461,7 +461,7 @@ static inline void hc_up_mma_impl(threadgroup half* Xs, constant HcUpArgs& a, ui
         const bfloat res_bf = bfloat(res);
         mix_tile[ulong(m) * HC_H + h] = res_bf;
         if (write_tap) a.tap_dst[ulong(row_base + m) * ulong(a.tap_stride) + ulong(a.tap_col_off + h)] = res_bf;
-        if (write_ane) a.ane_out[ulong(h) * 32ul + (row_base + m)] = half(q4_round_bf16(res));
+        if (write_ane) a.ane_out[ulong(h) * 32ul + (row_base + m)] = half(clamp(q4_round_bf16(res), -65504.0f, 65504.0f));
     }
     if (write_ane && row_base == 0u && a.rows < 32u) {
         const uint pad_rows = 32u - a.rows;

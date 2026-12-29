@@ -638,11 +638,9 @@ priv fn coord_stage_close(move stage: CoordStage, move vocab_job: Option<qwen4_a
     if move vocab_job is .Some(h) { let _ = try h.wait() }
     match move stage {
         .Live(m) => {
-            if move dflash2 is .Some(df2) {
-                let gpu_idle = match already_drained { .Some(v) => v, .None => (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok() }
-                if gpu_idle { df2.close(mut m.ctx) } else { let _ = move df2 }
-            }
-            m.close()
+            let gpu_idle = match already_drained { .Some(v) => v, .None => (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok() }
+            if move dflash2 is .Some(df2) { if gpu_idle { df2.close(mut m.ctx) } else { let _ = move df2 } }
+            if gpu_idle { m.close() } else { m.close_quarantined() }
         },
         .Mock(_) => {},
     }
@@ -682,11 +680,15 @@ priv linear struct CoordActiveReq {
 priv fn CoordActiveReq.uses_spec_verify(r: CoordActiveReq) -> bool { r.use_mtp || r.use_dflash2 }
 @inline(always) priv fn CoordActiveReq.has_cache(r: CoordActiveReq) -> bool { r.cache.is_some() || r.mock_cache.is_some() }
 @inline(always) priv fn CoordActiveReq.remaining_tokens(r: CoordActiveReq) -> u32 { let (g, m) = (r.generated.len(), r.max_tokens.to_u64()); if m > g { (m - g).to_u32() } else { 0u32 } }
-priv fn coord_drop_active_req(move r: CoordActiveReq) needs { qwen4_metal.MetalSys } {
+priv fn coord_drop_active_req_ex(move r: CoordActiveReq, free_gpu: bool) needs { qwen4_metal.MetalSys } {
     let CoordActiveReq { cache, snap, dflash2_kv, delta_sink, cancel, wake, .. } = move r
-    if move dflash2_kv is .Some(kv) { kv.free() }; if move cache is .Some(c) { c.free_all() }
-    coord_prefix_snap_free_opt(move snap); delta_sink.close(); delta_sink.release(); cancel.release(); wake.release()
+    if free_gpu {
+        if move dflash2_kv is .Some(kv) { kv.free() }; if move cache is .Some(c) { c.free_all() }
+        coord_prefix_snap_free_opt(move snap)
+    } else { let _ = move dflash2_kv; let _ = move cache; let _ = move snap }
+    delta_sink.close(); delta_sink.release(); cancel.release(); wake.release()
 }
+priv fn coord_drop_active_req(move r: CoordActiveReq) needs { qwen4_metal.MetalSys } { coord_drop_active_req_ex(move r, true) }
 @inline(always) priv fn coord_req_is_pure_greedy(r: CoordActiveReq) -> bool { (!(r.sample.temp > 0.0f32) || r.sample.top_k == 1i32) && r.sample.dry_mult <= 0.0f32 && r.sample.rep_pen == 1.0f32 && r.sample.pres_pen == 0.0f32 && r.sample.freq_pen == 0.0f32 }
 @inline(always) priv fn coord_req_emit_delta(r: CoordActiveReq, move delta: TokenDelta) {
     match r.delta_sink.try_send(move delta) {
@@ -718,7 +720,7 @@ priv linear struct CoordEngine {
     priv ring_stalled: bool = false, priv pl_hits_total: u64 = 0u64, priv net_ms_ema: f64 = 0.0f64, priv r0_q_ms_ema: f64 = 0.0f64, priv batch_cnt: u64 = 0u64,
     priv stage_ms_by_m: [f32; 9] = [11.5f32, 11.5f32, 14.5f32, 17.5f32, 19.5f32, 20.5f32, 21.2f32, 22.2f32, 23.2f32],
     priv rank_peak_rss_gb: Map<str, f64>, priv rank_swap_used_mb: Map<str, f64>, priv rank_swap_trackers: Map<str, SwapTracker> = Map.new(), priv pending_swap_warns: Vec<str> = [], priv rank_thermal_level: Map<str, f64>,
-    priv ple_hits: u64 = 0u64, priv ple_misses: u64 = 0u64, priv ple_hit_rate: f64 = 0.0f64, priv shutting_down: bool = false, priv pending_reset_skip_rid: Option<u64> = .None,
+    priv ple_hits: u64 = 0u64, priv ple_misses: u64 = 0u64, priv ple_hit_rate: f64 = 0.0f64, priv shutting_down: bool = false, priv gpu_faulted: bool = false, priv pending_reset_skip_rid: Option<u64> = .None,
     priv df2_d2_beam2: bool = true, priv df2_d2_prefix: u32 = qwen4_model.DF2_MTP_D2_UNION_PREFIX, priv df2_k4_ratio: f32 = 0.0f32,
     priv trace_k4_used: u64 = 0u64, priv trace_k4_win: u64 = 0u64,
     priv wave_trace: bool = false, priv trace_wave_seq: u64 = 0u64, priv trace_last_disp_ns: u64 = 0u64, priv trace_r0_done_ns: u64 = 0u64, priv trace_last_send_ms: f64 = 0.0f64,
@@ -745,8 +747,9 @@ priv fn coord_return_caches(mut eng: CoordEngine, rids: [u64], mut live_c: Vec<q
     while (try live_c.pop()) is .Ok(sc) {
         let idx = live_c.len()
         if idx < rids.len() && coord_find_active_idx(eng.active.view_of(), rids[idx]) is .Some(ai) {
-            if std.mem.replace(mut eng.active[ai].cache, .Some(move sc)) is .Some(old) { old.free_all() }
-        } else { sc.free_all() }
+            if std.mem.replace(mut eng.active[ai].cache, .Some(move sc)) is .Some(old) { if !eng.gpu_faulted { old.free_all() } else { let _ = move old } }
+        } else if !eng.gpu_faulted { sc.free_all() }
+        else { let _ = move sc }
     }
     while (try mock_c.pop()) is .Ok(mc) {
         let idx = mock_c.len()
@@ -756,6 +759,24 @@ priv fn coord_return_caches(mut eng: CoordEngine, rids: [u64], mut live_c: Vec<q
 priv fn coord_put_scratch_caches(mut eng: CoordEngine, rids: [u64], move live_c: Vec<qwen4_model.SequenceCache>, move mock_c: Vec<CoordMockCache>) needs { qwen4_metal.MetalSys } {
     coord_return_caches(mut eng, rids, mut live_c, mut mock_c)
     eng.scratch_caches = move live_c; eng.scratch_mock_caches = move mock_c
+}
+priv fn coord_quarantine_gpu_fault(mut eng: CoordEngine, msg: str) needs { qwen4_metal.MetalSys } {
+    if eng.gpu_faulted { return }
+    eng.gpu_faulted = true; eng.ring_stalled = true; eng.shutting_down = true
+    while eng.active.len() > 0u64 {
+        if (try eng.active.pop_linear()) is .Ok(r) {
+            let rid = r.req_id; coord_req_emit_delta(r, .Error { message: msg.clone() })
+            if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .Error { req_id: rid, message: msg.clone() }) }
+            coord_drop_active_req_ex(move r, false)
+        }
+    }
+    while eng.waiting.len() > 0u64 {
+        if (try eng.waiting.pop_linear()) is .Ok(r) {
+            let rid = r.req_id; coord_req_emit_delta(r, .Error { message: msg.clone() })
+            if !eng.tap_subs.is_empty() { coord_tap_emit(eng, .Error { req_id: rid, message: msg.clone() }) }
+            coord_drop_active_req_ex(move r, false)
+        }
+    }
 }
 priv fn coord_fail_req_by_id(mut eng: CoordEngine, rid: u64, msg: str) needs { std.Unsafe, std.os.Libc, qwen4_metal.MetalSys } {
     if coord_find_active_idx(eng.active.view_of(), rid) is .Some(ai) && rt_remove_linear_at(mut eng.active, ai) is .Some(freq) { coord_fail_request(mut eng, move freq, msg) }
@@ -914,17 +935,20 @@ priv fn coord_try_start_ram_restore(mut eng: CoordEngine, mut req: CoordActiveRe
     true
 }
 
-priv fn coord_stage_dflash2_append(mut stage: CoordStage, df2: qwen4_model.DFlash2Model, mut kv: qwen4_model.DFlash2KvCache, skip: u32, eff_cnt: u32, eff_start: u32) -> bool needs { std.Unsafe, qwen4_metal.MetalSys } {
+priv fn coord_stage_dflash2_append(mut stage: CoordStage, df2: qwen4_model.DFlash2Model, mut kv: qwen4_model.DFlash2KvCache, skip: u32, eff_cnt: u32, eff_start: u32) -> Result<bool, qwen4_model.ModelError> needs { std.Unsafe, qwen4_metal.MetalSys } {
     match move stage {
         .Live(m) => {
             let expect_cols = df2.weights.config.tap_layer_ids.len().to_u32() * df2.weights.config.hidden_size
-            let ok = if coord_live_taps_ref(m, expect_cols) is .Some(tref) {
+            let r: Result<bool, qwen4_model.ModelError> = if coord_live_taps_ref(m, expect_cols) is .Some(tref) {
                 let rb = expect_cols.to_u64() * 2u64
-                (try df2.append_context_kv(m.ctx, mut m.scratch, mut kv, tref.slice(skip.to_u64() * rb, eff_cnt.to_u64() * rb), eff_start, eff_cnt)).is_ok()
-            } else { false }
-            stage = .Live(move m); ok
+                match (try df2.append_context_kv(m.ctx, mut m.scratch, mut kv, tref.slice(skip.to_u64() * rb, eff_cnt.to_u64() * rb), eff_start, eff_cnt)) {
+                    .Ok(_) => .Ok(true),
+                    .Err(me) => .Err(me),
+                }
+            } else { .Ok(false) }
+            stage = .Live(move m); r
         },
-        .Mock(ms) => { stage = .Mock(move ms); false },
+        .Mock(ms) => { stage = .Mock(move ms); .Ok(false) },
     }
 }
 priv fn coord_df2_head_refs(m: qwen4_model.StageModel, df2: qwen4_model.DFlash2Model) -> (qwen4_model.QLinearWeights, qwen4_model.QLinearWeights, Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) fails { qwen4_model.ModelError } {
@@ -1005,8 +1029,14 @@ priv fn coord_stage_dflash2_propose_tree_mtp(
         .Mock(ms) => { stage = .Mock(move ms); .Err(qwen4_model.ModelError.InvalidInput { msg: "mock stage" }) },
     }
 }
-priv fn coord_stage_dflash2_restore(mut stage: CoordStage, mut kv: qwen4_model.DFlash2KvCache, sn: qwen4_model.DFlash2KvSnapshot) -> bool needs { std.Unsafe, qwen4_metal.MetalSys } {
-    match move stage { .Live(m) => { let ok = (try kv.restore_ram(m.ctx, sn)).is_ok(); stage = .Live(move m); ok }, .Mock(ms) => { stage = .Mock(move ms); false } }
+priv fn coord_stage_dflash2_restore(mut stage: CoordStage, mut kv: qwen4_model.DFlash2KvCache, sn: qwen4_model.DFlash2KvSnapshot) -> Result<bool, qwen4_model.ModelError> needs { std.Unsafe, qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => {
+            let r: Result<bool, qwen4_model.ModelError> = match (try kv.restore_ram(m.ctx, sn)) { .Ok(()) => .Ok(true), .Err(me) => .Err(me) }
+            stage = .Live(move m); r
+        },
+        .Mock(ms) => { stage = .Mock(move ms); .Ok(false) },
+    }
 }
 
 priv fn coord_observe_prompt_tail(mut eng: CoordEngine, ai: u64) {
@@ -1034,14 +1064,20 @@ priv fn coord_finish_pending_ram_restores(mut eng: CoordEngine, move pending: Ve
     let (has_other_q, idx) = (!eng.r3_inbox.is_empty(), 0u64)
     for p in move pending {
         let ok = ack_ok[idx]; idx += 1u64; let .Some(ai) = coord_find_active_idx(eng.active.view_of(), p.req_id) else { continue }
-        let df2_ok = if ok && eng.active[ai].use_dflash2 {
-            let r_ok = false
+        let (df2_ok, df2_tmo_msg): (bool, Option<str>) = if ok && eng.active[ai].use_dflash2 {
+            let (r_ok, tmo): (bool, Option<str>) = (false, .None)
             if std.mem.replace(mut eng.active[ai].dflash2_kv, .None) is .Some(kv) {
-                if move p.dflash2_snap is .Some(sn) { r_ok = coord_stage_dflash2_restore(mut eng.stage, mut kv, sn) }
+                if move p.dflash2_snap is .Some(sn) {
+                    match coord_stage_dflash2_restore(mut eng.stage, mut kv, sn) {
+                        .Ok(v) => { r_ok = v },
+                        .Err(me) => if rt_is_gpu_wait_timeout(me) { tmo = .Some("GPU wait timed out in DFlash2 prefix restore: ${std.text.show(me)}") },
+                    }
+                }
                 eng.active[ai].dflash2_kv = .Some(move kv)
             }
-            r_ok
-        } else { true }
+            (r_ok, move tmo)
+        } else { (true, .None) }
+        if df2_tmo_msg is .Some(msg) { coord_quarantine_gpu_fault(mut eng, msg); return }
         if ok && df2_ok {
             if eng.active[ai].use_mtp || eng.active[ai].use_mtp_rescore {
                 coord_req_trim_mtp_to(mut eng.active[ai], p.mtp_snap_offset)
@@ -1285,12 +1321,16 @@ priv fn coord_prime_mtp_single(mut eng: CoordEngine, ai: u64, h_in: [u16], tok_i
     let (rid, hoff) = (eng.active[ai].req_id, eng.active[ai].mtp_hist_offset)
     if trim_first { coord_req_trim_mtp_to(mut eng.active[ai], hoff) }
     let (live_c, mock_c) = coord_take_scratch_caches(mut eng)
-    let ok = if coord_checkout_req_cache(mut eng, ai, mut live_c, mut mock_c) {
+    let res: Option<Result<qwen4_model.MtpOutput, RuntimeError>> = if coord_checkout_req_cache(mut eng, ai, mut live_c, mut mock_c) {
         let co_arr: [u32; 1] = [coda_off ?? 0u32]
-        coord_stage_mtp(mut eng.stage, mut eng.vocab_job, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), tok_in, h_in, 1u32, tok_in.len().to_u32(), [], [], false, [eng.active[ai].generated.len()], 0u32, skip_head, false, if coda_off.is_some() { .Some(co_arr) } else { .None }).is_ok()
-    } else { false }
+        .Some(coord_stage_mtp(mut eng.stage, mut eng.vocab_job, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), tok_in, h_in, 1u32, tok_in.len().to_u32(), [], [], false, [eng.active[ai].generated.len()], 0u32, skip_head, false, if coda_off.is_some() { .Some(co_arr) } else { .None }))
+    } else { .None }
     coord_put_scratch_caches(mut eng, [rid], move live_c, move mock_c)
-    if ok { eng.active[ai].mtp_hist_offset += tok_in.len().to_u32() }
+    match move res {
+        .Some(.Ok(_)) => { eng.active[ai].mtp_hist_offset += tok_in.len().to_u32() },
+        .Some(.Err(err)) => if rt_is_runtime_gpu_timeout(err) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in MTP prime: ${err.message()}") },
+        .None => {},
+    }
 }
 priv fn coord_mtp_prime_chunk(mut eng: CoordEngine, ai: u64, raw_h: [u16], chunk_ids: [i32]) needs { std.Unsafe, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let (sw, clen) = (eng.info.stream_width, chunk_ids.len()); if !(eng.active[ai].use_mtp || eng.active[ai].use_mtp_rescore) || clen == 0u64 || raw_h.len() < clen * sw { return }
@@ -1367,7 +1407,11 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
     if target_k >= 1u32 && !skip_all && !use_ane {
         let res = coord_stage_mtp_chain(mut eng.stage, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), toks, hs, offs, lens, b_n, uniform_len, target_k, p_cnt.to_u32(), goffs, coda_src_offs, eff_min_prob)
         let draft_ms = coord_elapsed_ms(td0, std.sys.Clock.now()); coord_return_caches(mut eng, rids, mut live_c, mut mock_c)
-        let .Ok(ch) = move res else { return }; let k_u64 = ch.steps.to_u64()
+        let ch = match move res {
+            .Ok(v) => move v,
+            .Err(err) => { if rt_is_runtime_gpu_timeout(err) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in MTP chain draft: ${err.message()}") }; return },
+        }
+        let k_u64 = ch.steps.to_u64()
         let tree_active = coord_tree_mode_active(eng)
         let can_tree = tree_active && p_cnt >= 1u64 && p_cnt <= 4u64 && k_u64 >= 1u64 && !ch.draft_alt_tokens.is_empty()
         let anchors: [i32; 4] = [0i32; 4]
@@ -1411,7 +1455,11 @@ priv fn coord_exec_mtp_draft(mut eng: CoordEngine, rids: [u64], ais: [u64], mut 
     }
     let res = coord_stage_mtp(mut eng.stage, mut eng.vocab_job, mut live_c.view_of_mut(), mut mock_c.view_of_mut(), toks, hs, b_n, uniform_len, offs, lens, use_ane, goffs, if ragged { p_cnt.to_u32() } else { 0u32 }, skip_all, false, coda_src_offs)
     let draft_ms = coord_elapsed_ms(td0, std.sys.Clock.now()); coord_return_caches(mut eng, rids, mut live_c, mut mock_c)
-    let .Ok(mo) = move res else { return }; let s1 = move mo.draft_tokens
+    let mo = match move res {
+        .Ok(v) => move v,
+        .Err(err) => { if rt_is_runtime_gpu_timeout(err) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in MTP draft: ${err.message()}") }; return },
+    }
+    let s1 = move mo.draft_tokens
     for mi in 0u64..rids.len() {
         let ai = ais[mi]; eng.active[ai].mtp_hist_offset += if ragged { lens[mi] } else { uniform_len }; eng.active[ai].mtp_draft_ms_total += draft_ms
         if mi < p_cnt {
@@ -1741,8 +1789,13 @@ priv fn coord_dflash2_snap_complete(kv: qwen4_model.DFlash2KvCache, min_valid_po
 priv fn coord_dflash2_commit_only(mut eng: CoordEngine, ai: u64, tap_row_off: u32, count: u32) needs { std.Unsafe, qwen4_metal.MetalSys } {
     if !eng.active[ai].use_dflash2 || count == 0u32 { return }; let .Some(df2) = eng.dflash2 else { return }
     let .Some(kv) = std.mem.replace(mut eng.active[ai].dflash2_kv, .None) else { return }
-    let ok = coord_stage_dflash2_append(mut eng.stage, df2, mut kv, tap_row_off, count, kv.offset)
-    eng.active[ai].dflash2_kv = .Some(move kv); if !ok { eng.active[ai].use_dflash2 = false }
+    let res = coord_stage_dflash2_append(mut eng.stage, df2, mut kv, tap_row_off, count, kv.offset)
+    eng.active[ai].dflash2_kv = .Some(move kv)
+    match res {
+        .Ok(true) => {},
+        .Ok(false) => { eng.active[ai].use_dflash2 = false },
+        .Err(me) => if rt_is_gpu_wait_timeout(me) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in DFlash2 KV append: ${std.text.show(me)}") } else { eng.active[ai].use_dflash2 = false },
+    }
 }
 priv fn coord_dflash2_skip_advance(mut kv: qwen4_model.DFlash2KvCache, mut min_valid_pos: u32, new_off: u32) {
     if kv.k_rings.is_empty() { min_valid_pos = new_off; if new_off > kv.valid_start { kv.valid_start = new_off } }; kv.offset = new_off
@@ -1751,14 +1804,19 @@ priv fn coord_dflash2_append_prefill(mut eng: CoordEngine, ai: u64, chunk_start:
     if !eng.active[ai].use_dflash2 || count == 0u32 { return }; let .Some(df2) = eng.dflash2 else { return }
     let win_start = coord_dflash2_prefill_win_start(eng.active[ai].prompt_tokens.len().to_u32(), eng.active[ai].lcp_checkpoints.view_of(), save_prefix, chunk_start + count)
     let .Some(kv) = std.mem.replace(mut eng.active[ai].dflash2_kv, .None) else { return }
-    let ok = if chunk_start + count <= win_start {
-        coord_dflash2_skip_advance(mut kv, mut eng.active[ai].dflash2_min_valid_pos, chunk_start + count); true
+    let res: Result<bool, qwen4_model.ModelError> = if chunk_start + count <= win_start {
+        coord_dflash2_skip_advance(mut kv, mut eng.active[ai].dflash2_min_valid_pos, chunk_start + count); .Ok(true)
     } else {
         let skip = if win_start > chunk_start { win_start - chunk_start } else { 0u32 }
         if skip > 0u32 { coord_dflash2_skip_advance(mut kv, mut eng.active[ai].dflash2_min_valid_pos, chunk_start + skip) }
         coord_stage_dflash2_append(mut eng.stage, df2, mut kv, tap_row_base + skip, count - skip, chunk_start + skip)
     }
-    eng.active[ai].dflash2_kv = .Some(move kv); if !ok { eng.active[ai].use_dflash2 = false }
+    eng.active[ai].dflash2_kv = .Some(move kv)
+    match res {
+        .Ok(true) => {},
+        .Ok(false) => { eng.active[ai].use_dflash2 = false },
+        .Err(me) => if rt_is_gpu_wait_timeout(me) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in DFlash2 prefill KV append: ${std.text.show(me)}") } else { eng.active[ai].use_dflash2 = false },
+    }
 }
 priv fn coord_live_active_counts(eng: CoordEngine) -> (u64, u64) {
     let (live, busy) = (0u64, 0u64)
@@ -1835,7 +1893,9 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
                 if eng.active[ai].dflash2_kv.is_none() { eng.active[ai].use_dflash2 = false; eng.active[ai].use_mtp_rescore = false; continue }
                 if n_lanes > 4u64 {
                     coord_disable_mtp_rescore(mut eng, [ai])
-                    let t = std.sys.Clock.now(); coord_dflash2_commit_only(mut eng, ai, lane.tap_off, lane.keep); eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(t, std.sys.Clock.now()); continue
+                    let t = std.sys.Clock.now(); coord_dflash2_commit_only(mut eng, ai, lane.tap_off, lane.keep)
+                    if eng.gpu_faulted { return }
+                    eng.active[ai].mtp_draft_ms_total += coord_elapsed_ms(t, std.sys.Clock.now()); continue
                 }
                 if k == 0u32 || eng.active[ai].remaining_tokens() <= 1u32 { coord_disable_mtp_rescore(mut eng, [ai]); continue }
             }
@@ -1861,7 +1921,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
             }
             if !all_gpu_h && !all_cpu_h { can_mtp_rescore = false }
         }
-        let (td0, tree_vec, mtp_gpu_timeout): (u64, Vec<qwen4_model.SpecTreeLane>, bool) = (std.sys.Clock.now(), [], false)
+        let (td0, tree_vec, df2_tmo_msg): (u64, Vec<qwen4_model.SpecTreeLane>, Option<str>) = (std.sys.Clock.now(), [], .None)
         if can_mtp_rescore {
             let (m_rids, m_roffs, m_slens, m_coffs, m_toks, m_tok_n, m_cpu_h) = ([0u64; 4], [0u32; 4], [0u32; 4], [0u32; 4], [0i32; 32], 0u64, Vec.new<u16>())
             let (live_c, mock_c) = coord_take_scratch_caches(mut eng)
@@ -1881,15 +1941,18 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
                 coord_put_scratch_caches(mut eng, m_rids[0u64..m_n], move live_c, move mock_c)
                 match move mres {
                     .Ok((tv, _)) => if tv.len() == p { for i in 0u64..p { eng.active[ais[i]].mtp_hist_offset += m_slens[i] }; tree_vec = move tv } else { coord_disable_mtp_rescore(mut eng, ais[0u64..p]) },
-                    .Err(me) => { if rt_is_gpu_wait_timeout(me) { mtp_gpu_timeout = true }; coord_disable_mtp_rescore(mut eng, ais[0u64..p]) },
+                    .Err(me) => { if rt_is_gpu_wait_timeout(me) { df2_tmo_msg = .Some("GPU wait timed out in DFlash2 MTP-rescore tree draft: ${std.text.show(me)}") }; coord_disable_mtp_rescore(mut eng, ais[0u64..p]) },
                 }
             } else { coord_put_scratch_caches(mut eng, m_rids[0u64..m_n], move live_c, move mock_c); coord_disable_mtp_rescore(mut eng, ais[0u64..p]) }
         } else { coord_disable_mtp_rescore(mut eng, ais[0u64..p]) }
-        if tree_vec.is_empty() && !mtp_gpu_timeout {
+        if tree_vec.is_empty() && df2_tmo_msg.is_none() {
             // S7 guard: never double-commit lanes whose DFlash2 KV already advanced during failed MTP-rescore.
             for i in 0u64..n { if kvs[i].offset != starts[i] { keeps[i] = 0u32; starts[i] = kvs[i].offset } }
             let tres = coord_stage_dflash2_propose_tree(mut eng.stage, mut eng.split_head_cli, eng.cfg.split_head_dflash2, df2, mut kvs.view_of_mut(), offs[0u64..n], starts[0u64..n], keeps[0u64..n], anchors[0u64..p], eff_bs, target_budget, max_per_lane, l_weights[0u64..p], min_auto_budget, .Some(eng.stage_ms_by_m))
-            tree_vec = match move tres { .Ok((tv, _)) => move tv, .Err(_) => [] }
+            tree_vec = match move tres {
+                .Ok((tv, _)) => move tv,
+                .Err(me) => { if rt_is_gpu_wait_timeout(me) { df2_tmo_msg = .Some("GPU wait timed out in DFlash2 tree draft: ${std.text.show(me)}") }; [] },
+            }
         }
         let (wall_ms, ok_tree, i) = (coord_elapsed_ms(td0, std.sys.Clock.now()), tree_vec.len() == p, 0u64)
         for kv in move kvs {
@@ -1897,6 +1960,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
             if !ok_tree { eng.active[ai].use_dflash2 = false; eng.active[ai].use_mtp_rescore = false }
             i += 1u64
         }
+        if df2_tmo_msg is .Some(msg) { coord_quarantine_gpu_fault(mut eng, msg); return }
         if ok_tree {
             let ti = 0u64
             for lane in move tree_vec { coord_set_truncated_tree_lane(mut eng.active[ais[ti]], move lane); ti += 1u64 }
@@ -1914,6 +1978,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
         } else { eng.active[ai].use_dflash2 = false }
         i += 1u64
     }
+    if res is .Err(me) && rt_is_gpu_wait_timeout(me) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in DFlash2 draft: ${std.text.show(me)}") }
 }
 
 // ---- Wave Execution, Unified `coord_exec_coda`, Prefill & Decode/Tree Completion ----
@@ -2068,7 +2133,7 @@ priv fn coord_handle_inject_step(mut eng: CoordEngine, step: CoordInFlightStep, 
     let .Some(ai) = coord_find_active_idx(eng.active.view_of(), step.req_id) else { return }
     let _ = coord_ingest_step_meta(mut eng, ret_meta.view_of(), coord_elapsed_ms(step.t_send_ns, t1), r0_ms, coord_elapsed_ms(ret_recv_ns, t0))
     if eng.active[ai].use_mtp_rescore { eng.active[ai].use_mtp_rescore = false; eng.active[ai].mtp_pending_hidden.clear() }
-    if eng.active[ai].use_mtp && step.tokens.len() > 1u64 { coord_prime_mtp_single(mut eng, ai, out.raw_hidden_bf16.view_of()[0u64..((step.tokens.len() - 1u64) * sw)], step.tokens.view_of()[1u64..step.tokens.len()], true, true) }
+    if eng.active[ai].use_mtp && step.tokens.len() > 1u64 { coord_prime_mtp_single(mut eng, ai, out.raw_hidden_bf16.view_of()[0u64..((step.tokens.len() - 1u64) * sw)], step.tokens.view_of()[1u64..step.tokens.len()], true, true); if eng.gpu_faulted { return } }
     let (nxt, done) = coord_emit_tokens(mut eng, ai, [coord_sample_one(mut eng, ai, out, 0u64)])
     if !done {
         coord_set_req_ready_anchor(mut eng, ai, nxt)
@@ -2118,7 +2183,7 @@ priv fn coord_handle_prefill_wave(mut eng: CoordEngine, w0: CoordInFlightWave, m
                     eng.active[ai].dflash2_kv = .Some(move kv)
                 }
                 if sl0 > skip { df2_keep = sl0 - skip; df2_tap_off = row_base + skip }
-            } else { coord_dflash2_append_prefill(mut eng, ai, chunk_start.to_u32(), sl0, save_pfx, row_base) }
+            } else { coord_dflash2_append_prefill(mut eng, ai, chunk_start.to_u32(), sl0, save_pfx, row_base); if eng.gpu_faulted { return } }
             // S12 fix: observe last 256 prompt tokens for all final prefills (including save_pfx=true) before prefix snapshot.
             if is_final_p { coord_observe_prompt_tail(mut eng, ai) }
         }
@@ -2128,19 +2193,23 @@ priv fn coord_handle_prefill_wave(mut eng: CoordEngine, w0: CoordInFlightWave, m
             if prime_off is .Some(off) {
                 if off > 0u64 { eng.active[ai].mtp_pending_hidden.clear() }
                 let (h_start, h_end) = ((bi * sl0_u64 + off) * sw, (bi + 1u64) * sl0_u64 * sw)
-                if h_end <= out.raw_hidden_bf16.len() { coord_mtp_prime_chunk(mut eng, ai, out.raw_hidden_bf16.view_of()[h_start..h_end], w0.steps[orig_si].tokens.view_of()[off..sl0_u64]) }
+                if h_end <= out.raw_hidden_bf16.len() { coord_mtp_prime_chunk(mut eng, ai, out.raw_hidden_bf16.view_of()[h_start..h_end], w0.steps[orig_si].tokens.view_of()[off..sl0_u64]); if eng.gpu_faulted { return } }
             } else { eng.active[ai].mtp_pending_hidden.clear() }
         }
         let raw_first = if is_final_p { coord_sample_one(mut eng, ai, out, bi) } else { 0i32 }
         if save_pfx && eng.active[ai].has_cache() {
-            if (try coord_req_snapshot_prefix_ram(mut eng.stage, mut eng.active[ai])) is .Ok(sn) {
-                coord_prefix_snap_free_opt(std.mem.replace(mut eng.active[ai].snap, .Some(move sn)))
-                eng.active[ai].mtp_snap_offset = eng.active[ai].mtp_hist_offset; eng.active[ai].mtp_snap_pending_hidden = eng.active[ai].mtp_pending_hidden.clone()
-                coord_publish_ram_prefix(mut eng, ai, chunk_start + sl0_u64, if is_final_p && coord_req_is_pure_greedy(eng.active[ai]) { .Some(raw_first) } else { .None })
+            match (try coord_req_snapshot_prefix_ram(mut eng.stage, mut eng.active[ai])) {
+                .Ok(sn) => {
+                    coord_prefix_snap_free_opt(std.mem.replace(mut eng.active[ai].snap, .Some(move sn)))
+                    eng.active[ai].mtp_snap_offset = eng.active[ai].mtp_hist_offset; eng.active[ai].mtp_snap_pending_hidden = eng.active[ai].mtp_pending_hidden.clone()
+                    coord_publish_ram_prefix(mut eng, ai, chunk_start + sl0_u64, if is_final_p && coord_req_is_pure_greedy(eng.active[ai]) { .Some(raw_first) } else { .None })
+                },
+                .Err(err) => if rt_is_runtime_gpu_timeout(err) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out in prefix snapshot: ${err.message()}"); return },
             }
         }
         if is_final_p {
             let (ft_opt, _) = coord_finish_prefill_first_tok(mut eng, ai, raw_first, has_other_q, true)
+            if eng.gpu_faulted { return }
             if eng.active[ai].use_dflash2 && ft_opt is .Some(ft) {
                 df2_lanes[df2_n] = CoordDf2Lane { rid, anchor: ft, keep: df2_keep, tap_off: df2_tap_off, mtp_coda_off: .None, mtp_tok_off: df2_tok_n.to_u32(), mtp_tok_len: 1u32 }; df2_n += 1u64
                 df2_mtp_toks[df2_tok_n] = ft; df2_tok_n += 1u64
@@ -2148,7 +2217,7 @@ priv fn coord_handle_prefill_wave(mut eng: CoordEngine, w0: CoordInFlightWave, m
         }
     }
     let t_df0 = if eng.wave_trace { std.sys.Clock.now() } else { 0u64 }
-    if df2_n > 0u64 { coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes[0u64..df2_n], false, df2_mtp_toks[0u64..df2_tok_n]) }
+    if df2_n > 0u64 { coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes[0u64..df2_n], false, df2_mtp_toks[0u64..df2_tok_n]); if eng.gpu_faulted { return } }
     let t_disp0 = if eng.wave_trace { std.sys.Clock.now() } else { 0u64 }
     coord_dispatch_ring_now(mut eng)
     if eng.wave_trace {
@@ -2233,7 +2302,7 @@ priv fn coord_handle_completed_decode_wave(mut eng: CoordEngine, w0: CoordInFlig
             if defer_txt && eng.active[ai].generated.len() > g_start { def_txt[def_n] = (rid, g_start, eng.active[ai].generated.len()); def_n += 1u64 }
             if stopped { continue }
             if eng.active[ai].use_dflash2 {
-                if coord_try_apply_thinking_intervention(mut eng, ai, bonus_tok, [], []) { coord_dflash2_commit_only(mut eng, ai, cur_row_off.to_u32(), keep_now) }
+                if coord_try_apply_thinking_intervention(mut eng, ai, bonus_tok, [], []) { coord_dflash2_commit_only(mut eng, ai, cur_row_off.to_u32(), keep_now); if eng.gpu_faulted { break } }
                 else {
                     let (m_off, m_co): (u32, Option<u32>) = (df2_tn.to_u32(), if any_mtp && (!need_cache_mtp || sl0 == 1u32) { .Some(mtp_coda_off) } else { .None })
                     for ei in 0u64..em_n { df2_toks[df2_tn] = em_buf[ei]; df2_tn += 1u64 }
@@ -2253,12 +2322,14 @@ priv fn coord_handle_completed_decode_wave(mut eng: CoordEngine, w0: CoordInFlig
         }
     }
     coord_put_scratch_caches(mut eng, commit_rids[0u64..commit_n], move commit_live, move commit_mock); finish_res?
+    if eng.gpu_faulted { return }
     let t_df0 = if eng.wave_trace { std.sys.Clock.now() } else { 0u64 }
     let ((live_act, _), (_, max_inf_d)) = (coord_live_active_counts(eng), coord_pipeline_limits(eng))
     let allow_sing_base = !w0.is_batch && live_act < 2u64 * max_inf_d && eng.waiting.is_empty()
-    if df2_n > 0u64 { coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes[0u64..df2_n], allow_sing_base && df2_n == 1u64, df2_toks[0u64..df2_tn]) }
-    if mtp_n > 0u64 { coord_run_batched_mtp(mut eng, mtp_lanes[0u64..mtp_n], mtp_toks[0u64..mtp_tn], has_other_q, [], allow_sing_base && mtp_n == 1u64) }
+    if df2_n > 0u64 { coord_dflash2_commit_and_propose_batch(mut eng, df2_lanes[0u64..df2_n], allow_sing_base && df2_n == 1u64, df2_toks[0u64..df2_tn]); if eng.gpu_faulted { return } }
+    if mtp_n > 0u64 { coord_run_batched_mtp(mut eng, mtp_lanes[0u64..mtp_n], mtp_toks[0u64..mtp_tn], has_other_q, [], allow_sing_base && mtp_n == 1u64); if eng.gpu_faulted { return } }
     for fi in 0u64..fb_n {
+        if eng.gpu_faulted { return }
         let fl = fb_lanes[fi]
         if coord_find_active_idx(eng.active.view_of(), fl.rid) is .Some(ai) {
             let (fo, flen) = (fl.off.to_u64(), fl.len.to_u64())
@@ -2266,6 +2337,7 @@ priv fn coord_handle_completed_decode_wave(mut eng: CoordEngine, w0: CoordInFlig
             coord_maybe_intervene_or_continue(mut eng, ai, fl.anchor, acc_h, fb_toks[fo..(fo + flen)], has_other_q, if any_mtp { .Some(fl.coda_off) } else { .None })
         }
     }
+    if eng.gpu_faulted { return }
     let any_done = false
     for i in 0u64..live_n { if coord_find_active_idx(eng.active.view_of(), rids0[i]) is .Some(ai) && (eng.active[ai].finished || eng.active[ai].cancel.is_cancelled()) { any_done = true; break } }
     let avg_sl = if is_tree { ((live_rows + live_n - 1u64) / live_n).to_u32() } else { sl0 }
@@ -2778,7 +2850,11 @@ priv fn coord_finish_wave_return(mut eng: CoordEngine, move w0: CoordInFlightWav
             .Decode => try coord_handle_completed_decode_wave(mut eng, w0, move ret0),
         },
     }
-    match res { .Ok(()) => for i in 0u64..done_n { coord_finalize_if_done(mut eng, rids_done[i]) }, .Err(err) => coord_fail_rids(mut eng, rids_done[0u64..done_n], err.message()) }
+    match res {
+        .Ok(()) => if !eng.gpu_faulted { for i in 0u64..done_n { coord_finalize_if_done(mut eng, rids_done[i]) } },
+        .Err(err) => if rt_is_runtime_gpu_timeout(err) { coord_quarantine_gpu_fault(mut eng, "GPU wait timed out: ${err.message()}") }
+            else if !eng.gpu_faulted { coord_fail_rids(mut eng, rids_done[0u64..done_n], err.message()) },
+    }
 }
 
 priv fn coord_common_prefix_len_capped(a: [i32], b: [i32], cap: u64) -> u64 {
@@ -2896,12 +2972,13 @@ priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordIn
             let tok = try { qwen4_tokenizer.Tokenizer.load_from_dir(if cfg.tokenizer_dir.is_empty() { cfg.stage_dir.clone() } else { cfg.tokenizer_dir.clone() })? } catch { te => fail RuntimeError.Tokenizer { err: te } }
             let model = try { qwen4_model.StageModel.load(cfg.stage_dir, cfg.shaders_dir, 0u32, cfg.kv_bits, cfg.ane_mode, cfg.scratch_mb, disable_head_msb, cfg.ane_decode_mode, cfg.profile.ane.prefill_min_tokens, cfg.profile.model.ple_cache_rows)? } catch { me => fail RuntimeError.Model { err: me } }
             let df2_opt: Option<qwen4_model.DFlash2Model> = .None
+            let warmup_faulted = false
             errdefer {
                 if std.mem.replace(mut df2_opt, .None) is .Some(df2) {
-                    let gpu_idle = (try { let cb = model.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
+                    let gpu_idle = !warmup_faulted && (try { let cb = model.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
                     if gpu_idle { df2.close(mut model.ctx) } else { let _ = move df2 }
                 }
-                model.close()
+                if warmup_faulted { model.close_quarantined() } else { model.close() }
             }
             if model.weights.manifest.is_tp() { fail RuntimeError.InvalidConfig { msg: "legacy TP=2 stage weights retired; use PP=4 with SplitHead" } }
             model.gdn_ssm_mode = cfg.gdn_ssm_mode; model.use_full_mtp_vocab = use_full_mtp_vocab; model.shortlist_rescore_q6 = shortlist_rescore_q6
@@ -2922,8 +2999,10 @@ priv fn coord_load_stage_and_tok(cfg: CoordinatorConfig, move init_mode: CoordIn
             }
             if (try model.make_cache()) is .Ok(warm_c) {
                 let (sw_w, wc): (u64, Vec<qwen4_model.SequenceCache>) = (model.weights.config.hc_count.to_u64() * model.weights.config.hidden_size.to_u64(), [move warm_c])
-                let _ = try model.forward_coda_sampled(mut wc.view_of_mut(), Vec.filled<u16>(sw_w, 0u16).view_of(), 1u32, 1u32, true, false, false, true, false)
-                let _ = try model.forward_coda_sampled(mut wc.view_of_mut(), Vec.filled<u16>(32u64 * sw_w, 0u16).view_of(), 1u32, 32u32, true, false, false, true, false)
+                let w1 = try model.forward_coda_sampled(mut wc.view_of_mut(), Vec.filled<u16>(sw_w, 0u16).view_of(), 1u32, 1u32, true, false, false, true, false)
+                if w1 is .Err(me) && rt_is_gpu_wait_timeout(me) { let _ = move wc; warmup_faulted = true; fail RuntimeError.Model { err: me } }
+                let w2 = try model.forward_coda_sampled(mut wc.view_of_mut(), Vec.filled<u16>(32u64 * sw_w, 0u16).view_of(), 1u32, 32u32, true, false, false, true, false)
+                if w2 is .Err(me) && rt_is_gpu_wait_timeout(me) { let _ = move wc; warmup_faulted = true; fail RuntimeError.Model { err: me } }
                 for c_drop in move wc { c_drop.free_all() }
             }
             let eos: Vec<i32> = []; for id in [qwen4_tokenizer.ID_ENDOFTEXT, qwen4_tokenizer.ID_IM_END, tok.eos_id, tok.im_end_id] { coord_push_eos_unique(mut eos, id) }
@@ -3108,7 +3187,7 @@ priv fn coord_build_health(mut eng: CoordEngine, ping: bool) -> CoordinatorHealt
         let delta = rv - base; if delta > max_swap_delta_mb { max_swap_delta_mb = delta }
     }
     CoordinatorHealth {
-        status: if eng.ring_stalled { "degraded" } else { "ok" }, ready: !eng.ring_stalled && down_ready,
+        status: if eng.gpu_faulted { "faulted" } else if eng.ring_stalled { "degraded" } else { "ok" }, ready: !eng.gpu_faulted && !eng.ring_stalled && down_ready,
         world_size: eng.cfg.world_size(), topology: eng.info.topology.clone(), topology_mode: eng.cfg.topology_mode.label(),
         profile: eng.cfg.profile.profile.clone(), layer_split: eng.info.layer_split.clone(), wire_mode: eng.live_cfg.wire_mode.clone(),
         draft_k: eng.live_cfg.draft_k, pipeline_slots: eng.live_cfg.pipeline_slots, micro_batch_max: eng.live_cfg.micro_batch_max,
@@ -3140,14 +3219,14 @@ pub fn Coordinator.unsubscribe_tap(mut coord: Coordinator, sub_id: u64) {
 pub fn Coordinator.shutdown(move coord: Coordinator) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     let Coordinator { engine, event_tx, stop_flag, next_req_id, return_thread, downstream_accept_thread, .. } = move coord
     Shared.with(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }; let _ = coord_send_engine_event(event_tx, .Shutdown); event_tx.release()
-    let CoordEngine { stage, dflash2, split_head_cli, vocab_job, downstream, down_fd_rx, down_fd_ready, rx_pool, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, scratch_caches, .. } = move engine
+    let CoordEngine { stage, dflash2, split_head_cli, vocab_job, downstream, down_fd_rx, down_fd_ready, rx_pool, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, scratch_caches, gpu_faulted, .. } = move engine
     if move vocab_job is .Some(h) { let _ = try h.wait() }
-    let gpu_idle = coord_stage_drain_gpu(mut stage)
+    let gpu_idle = !gpu_faulted && coord_stage_drain_gpu(mut stage)
     if move split_head_cli is .Some(cli) { cli.close() }
     Shared.release_mutex(move rx_pool)
     for e in move ram_prefixes.drain_all() { if gpu_idle { coord_prefix_snap_free(move e.snap) } else { let _ = move e } }
     for sc in move scratch_caches { if gpu_idle { sc.free_all() } else { let _ = move sc } }
-    waiting.drain_with { move w => coord_drop_active_req(move w) }; active.drain_with { move a => coord_drop_active_req(move a) }; tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
+    waiting.drain_with { move w => coord_drop_active_req_ex(move w, gpu_idle) }; active.drain_with { move a => coord_drop_active_req_ex(move a, gpu_idle) }; tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
     event_rx.close_drain { move ev => coord_drop_engine_event(move ev) }; down_fd_rx.close_drain { move fd => rt_close_fd_quiet(move fd) }; Shared.release_atomic<bool>(move down_fd_ready)
     pong_rx.close(); pong_rx.release(); restore_rx.close(); restore_rx.release()
     let CoordDownstreamState { fd: dfd, .. } = move downstream; if move dfd is .Some(f) { rt_close_fd_quiet(move f) }
@@ -4100,5 +4179,39 @@ test "coordinator standalone MTP FLAG_TREE_VERIFY JointTree + cohort LagBias + r
         assert tot_next == 7u64
         let (disp2, _) = coord_dispatch_ready(mut sc.engine, 1u64, 1u64)
         assert disp2 && sc.engine.in_flight.len() == 1u64 && sc.engine.in_flight[0u64].is_tree && coord_wave_total_rows(sc.engine.in_flight[0u64]) == 7u64
+    }
+}
+test "coordinator GPU timeout quarantine fails active and waiting requests, marks health faulted, and shuts down cleanly" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        assert rt_is_gpu_wait_timeout(qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "tmo" } })
+        assert rt_is_gpu_wait_timeout(qwen4_model.ModelError.Cache { err: qwen4_model.CacheError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "tmo" } } })
+        assert rt_is_runtime_gpu_timeout(RuntimeError.Model { err: qwen4_model.ModelError.Cache { err: qwen4_model.CacheError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "tmo" } } } })
+        let wcfg = CoordinatorConfig.standalone_r0("", ""); wcfg.validate()?
+        let sc = coord_test_mock_coord(wcfg, MockR0Config { vocab_size: 160u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 })?
+        let tap = sc.subscribe_tap(WakeHook.none())
+        let ch_act = std.sync.Channel.new<TokenDelta>(16u64); defer ch_act.release()
+        let ch_wait = std.sync.Channel.new<TokenDelta>(16u64); defer ch_wait.release()
+        coord_test_push_tree_req(mut sc, 701u64, 40i32, 10u32, 10_000_000_000u64, false, ch_act)
+        let w_req = CoordActiveReq {
+            req_id: 702u64, prompt_tokens: [1i32, 2i32], max_tokens: 10u32, ignore_eos: false, sample: qwen4_sampler.SampleParams.greedy(),
+            dry_penalty_last_n: 0i32, loop_breaker: false, max_thinking_tokens: 0u32, draft_k: 0u32, min_cum_prob: 0.0f32,
+            prefill_chunk: 64u32, fast_verify: false, parse_channels: false, stop_seqs: [], force_tokens: .None,
+            stream_decoder: qwen4_tokenizer.StreamDecoder.with_skip_special(true), stream_parser: .None, plain_text: std.bytes.Bytes.new(),
+            delta_sink: ch_wait.sink(), cancel: CancelFlag.new(), wake: WakeHook.none(),
+        }
+        sc.engine.waiting.push_linear(move w_req)
+        coord_quarantine_gpu_fault(mut sc.engine, "GPU wait timed out (simulated)")
+        assert sc.engine.gpu_faulted && sc.engine.ring_stalled && sc.engine.shutting_down && sc.engine.active.is_empty() && sc.engine.waiting.is_empty()
+        let h = sc.health_snapshot(false)
+        assert h.status == "faulted" && !h.ready
+        let got_act_err = match ch_act.try_recv() { .Ok(.Error { message }) => message.contains("timed out"), _ => false }
+        let got_wait_err = match ch_wait.try_recv() { .Ok(.Error { message }) => message.contains("timed out"), _ => false }
+        assert got_act_err && got_wait_err
+        let (tap_701, tap_702) = (false, false)
+        while tap.events.try_recv() is .Ok(ev) {
+            if ev is .Error { req_id, .. } { if req_id == 701u64 { tap_701 = true }; if req_id == 702u64 { tap_702 = true } }
+        }
+        assert tap_701 && tap_702
+        tap.release(); sc.shutdown()
     }
 }

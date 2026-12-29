@@ -231,7 +231,9 @@ priv fn stage_complete_with_ane_chain(
     if ane_chain.steps == 0u64 || trace { stage_drain_ane_quiet(move ane_chain, ev); return stage_complete(move cmd, trace, mut timings)? }
     let cb = cmd.commit_async()
     let gpu_res = try qwen4_metal.wait_cmd(cb)
-    stage_finish_ane_chain(mut ane_opt, ev, move ane_chain, gpu_res.is_ok())?
+    let ane_res = try stage_finish_ane_chain(mut ane_opt, ev, move ane_chain, gpu_res.is_ok())
+    if gpu_res is .Err(qwen4_metal.MetalError.CommandTimeout { detail }) { fail ModelError.Metal { err: .CommandTimeout { detail: detail.clone() } } }
+    ane_res?
     match gpu_res { .Ok(ms) => ms, .Err(err) => fail ModelError.Metal { err } }
 }
 priv fn stage_wait_early_cbs(early_cbs: [qwen4_metal.ObjcHandle]) -> f64 needs { qwen4_metal.MetalSys } fails { ModelError } {
@@ -245,9 +247,14 @@ priv fn stage_wait_early_cbs(early_cbs: [qwen4_metal.ObjcHandle]) -> f64 needs {
     if first_err is .Some(err) { fail ModelError.Metal { err } }
     total
 }
-priv fn stage_drain_early_cbs_quiet(early_cbs: [qwen4_metal.ObjcHandle], ev: qwen4_metal.ObjcHandle, final_sig: u64) needs { qwen4_metal.MetalSys } {
+priv fn stage_drain_early_cbs_checked(early_cbs: [qwen4_metal.ObjcHandle], ev: qwen4_metal.ObjcHandle, final_sig: u64) -> bool needs { qwen4_metal.MetalSys } {
     if !early_cbs.is_empty() && !ev.is_null() && final_sig > 0u64 { qwen4_metal.MetalSys.event_set_signaled_value(ev, final_sig) }
-    for h in early_cbs { let _ = try qwen4_metal.wait_cmd(h) }
+    let ok = true
+    for h in early_cbs { if (try qwen4_metal.wait_cmd(h)) is .Err(qwen4_metal.MetalError.CommandTimeout { .. }) { ok = false } }
+    ok
+}
+priv fn stage_drain_early_cbs_quiet(early_cbs: [qwen4_metal.ObjcHandle], ev: qwen4_metal.ObjcHandle, final_sig: u64) needs { qwen4_metal.MetalSys } {
+    let _ = stage_drain_early_cbs_checked(early_cbs, ev, final_sig)
 }
 priv fn stage_finish_layer_batch(
     mut m: StageModel, mut caches: [SequenceCache], move cmd: qwen4_metal.CmdBatch,
@@ -938,7 +945,14 @@ pub fn StageModel.close(move m: StageModel) needs { std.Unsafe, std.sys.Fs, qwen
     }
     if move ane is .Some(a) { a.close() }
     if move ple_store is .Some(p) { qwen4_ple.PleStore.close(move p) }
-    if gpu_idle { weights.free(mut ctx); ctx.destroy() } else { ctx.destroy(); let _ = move weights }
+    if gpu_idle { weights.free(mut ctx); ctx.destroy() } else { ctx.destroy_quarantined(); let _ = move weights }
+}
+
+pub fn StageModel.close_quarantined(move m: StageModel) needs { std.sys.Fs, qwen4_ane.AneSys } {
+    let StageModel { ctx, weights, ple_store, ane, .. } = move m
+    if move ane is .Some(a) { a.close() }
+    if move ple_store is .Some(p) { qwen4_ple.PleStore.close(move p) }
+    ctx.destroy_quarantined(); let _ = move weights
 }
 
 // ============================================================================
@@ -1626,11 +1640,17 @@ pub fn StageModel.forward_worker_finish(mut m: StageModel, mut caches: [Sequence
         stage_drain_ane_quiet(move ane_chain, m.ctx.shared_event); stage_drain_early_cbs_quiet(early_cbs.view_of(), qwen4_metal.ObjcHandle.zero(), 0u64)
         return match move sync_out { .Some(out) => move out, .None => StageOutput { hidden_bf16: [], batch, seq_len, gpu_ms: prior_ms } }
     }
-    let (bank_idx, ecbs, final_sig) = (bank.to_u64(), move early_cbs, ane_chain.final_sig)
-    defer { stage_drain_early_cbs_quiet(ecbs.view_of(), m.ctx.shared_event, final_sig); if bank_idx < 2u64 { m.bank_busy[bank_idx] = false } }
+    let (bank_idx, ecbs, final_sig, timed_out) = (bank.to_u64(), move early_cbs, ane_chain.final_sig, false)
+    defer {
+        let early_ok = stage_drain_early_cbs_checked(ecbs.view_of(), m.ctx.shared_event, final_sig)
+        if !timed_out && early_ok && bank_idx < 2u64 { m.bank_busy[bank_idx] = false }
+    }
     let early_res = try stage_wait_early_cbs(std.mem.replace(mut ecbs, []).view_of())
     let wait_res = try h.wait()
+    if (early_res is .Err(ModelError.Metal { err: .CommandTimeout { .. } })) || (wait_res is .Err(qwen4_metal.MetalError.CommandTimeout { .. })) { timed_out = true }
     let ane_res = try stage_finish_ane_chain(mut m.ane, m.ctx.shared_event, move ane_chain, early_res.is_ok() && wait_res.is_ok())
+    if early_res is .Err(ModelError.Metal { err: .CommandTimeout { detail } }) { fail ModelError.Metal { err: .CommandTimeout { detail: detail.clone() } } }
+    if wait_res is .Err(qwen4_metal.MetalError.CommandTimeout { detail }) { fail ModelError.Metal { err: .CommandTimeout { detail: detail.clone() } } }
     let early_ms = early_res?; let tail_ms = match wait_res { .Ok(ms) => ms, .Err(err) => fail ModelError.Metal { err } }; ane_res?
     stage_finalize_layers(m.ctx, mut caches, layer_start, layer_end, seq_len, is_verify)?
     let hidden_bf16: Vec<u16> = if slot_used { [] }
@@ -1643,9 +1663,9 @@ pub fn StageModel.forward_worker_abort(mut m: StageModel, move inflight: WorkerI
     let WorkerInFlight { handle, early_cbs, ane_chain, bank, .. } = move inflight
     let (had_handle, final_sig) = (handle.is_some(), ane_chain.final_sig)
     stage_drain_ane_quiet(move ane_chain, m.ctx.shared_event)
-    if move handle is .Some(h) { h.abort() }
-    stage_drain_early_cbs_quiet(early_cbs.view_of(), m.ctx.shared_event, final_sig)
-    if had_handle && bank.to_u64() < 2u64 { m.bank_busy[bank.to_u64()] = false }
+    let drained = if move handle is .Some(h) { h.abort() } else { true }
+    let early_ok = stage_drain_early_cbs_checked(early_cbs.view_of(), m.ctx.shared_event, final_sig)
+    if had_handle && drained && early_ok && bank.to_u64() < 2u64 { m.bank_busy[bank.to_u64()] = false }
 }
 
 pub fn StageModel.forward_coda_and_head(mut m: StageModel, mut caches: [SequenceCache], h_in: [u16], batch: u32, seq_len: u32, last_only_logits: bool) -> CodaOutput
@@ -2345,12 +2365,15 @@ pub fn StageModel.commit_speculative_tree_batch(mut m: StageModel, mut caches: [
 // LM Head MSB-4 Packing, SplitHead & Greedy/Top-16 Evaluation
 // ============================================================================
 
-priv fn stage_run_private_buf(ctx: qwen4_metal.MetalContext, bytes: u64, encode: (mut qwen4_metal.CmdBatch, qwen4_metal.GpuBuffer) -> Result<(), qwen4_metal.MetalError>) -> Option<qwen4_metal.GpuBuffer> needs { qwen4_metal.MetalSys } {
-    let .Ok(buf) = try ctx.alloc_private(bytes) else { return .None }
-    let .Ok(cmd) = try ctx.begin_batch() else { buf.free(); return .None }
-    if encode(mut cmd, buf).is_err() { cmd.discard(); buf.free(); return .None }
-    if (try cmd.commit_and_wait()).is_err() { buf.free(); return .None }
-    .Some(move buf)
+priv fn stage_run_private_buf(ctx: qwen4_metal.MetalContext, bytes: u64, encode: (mut qwen4_metal.CmdBatch, qwen4_metal.GpuBuffer) -> Result<(), qwen4_metal.MetalError>) -> (Option<qwen4_metal.GpuBuffer>, bool) needs { qwen4_metal.MetalSys } {
+    let .Ok(buf) = try ctx.alloc_private(bytes) else { return (.None, false) }
+    let .Ok(cmd) = try ctx.begin_batch() else { buf.free(); return (.None, false) }
+    if encode(mut cmd, buf).is_err() { cmd.discard(); buf.free(); return (.None, false) }
+    match (try cmd.commit_and_wait()) {
+        .Ok(_) => (.Some(move buf), false),
+        .Err(qwen4_metal.MetalError.CommandTimeout { .. }) => (.None, true),
+        .Err(_) => { buf.free(); (.None, false) },
+    }
 }
 
 priv fn stage_head_msb(
@@ -2362,22 +2385,29 @@ priv fn stage_head_msb(
     let n_u64 = head.n.to_u64()
     if (try ctx.get_pso("qwen4_head_pack_msb4_v2")).is_ok() {
         let base_bytes = n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES
-        let .Ok(bad_buf) = try ctx.alloc_shared(16u64) else { return .None }; defer bad_buf.free(); bad_buf.zero_cpu()
-        let .Some(buf) = stage_run_private_buf(ctx, base_bytes + HEAD_MSB4_V2_SAFE_TAIL_BYTES, { mut cmd, b => try {
+        let .Ok(bad_buf) = try ctx.alloc_shared(16u64) else { return .None }
+        let bad_timed_out = false
+        defer { if !bad_timed_out { bad_buf.free() } }
+        bad_buf.zero_cpu()
+        let (buf_opt, tmo1) = stage_run_private_buf(ctx, base_bytes + HEAD_MSB4_V2_SAFE_TAIL_BYTES, { mut cmd, b => try {
             cmd.set_pso(ctx, "qwen4_head_pack_msb4_v2")?
             cmd.set_bufs(0u64, [head.w, head.s, head.b, b.slice(0u64, n_u64 * HEAD_MSB4_PACK_ROW_BYTES), b.slice(n_u64 * HEAD_MSB4_PACK_ROW_BYTES, n_u64 * HEAD_MSB4_STATS_ROW_BYTES), bad_buf.as_ref()])?
             cmd.set_bytes(6u64, params_16([head.n, head.k, head.w_stride(), head.g_stride()]))?; cmd.dispatch_tg(ceil_div_u64(n_u64, 4u64), 1u64, 1u64, 128u64, 1u64, 1u64)?
-        } }) else { return .None }
+        } })
+        if tmo1 { bad_timed_out = true; return .None }
+        let .Some(buf) = move buf_opt else { return .None }
         let bad_cnt = Vec.filled<i32>(1u64, 1i32)
         if (try bad_buf.read_i32_slice(0u64, mut bad_cnt)).is_ok() && bad_cnt[0u64] == 0i32 { return .Some(move buf) }
-        let trimmed = stage_run_private_buf(ctx, base_bytes, { mut c2, ub => try { c2.blit_copy(buf.slice(0u64, base_bytes), ub.slice(0u64, base_bytes), base_bytes)? } })
-        buf.free(); return move trimmed
+        let (trimmed, tmo2) = stage_run_private_buf(ctx, base_bytes, { mut c2, ub => try { c2.blit_copy(buf.slice(0u64, base_bytes), ub.slice(0u64, base_bytes), base_bytes)? } })
+        if !tmo2 { buf.free() }
+        return move trimmed
     }
-    stage_run_private_buf(ctx, n_u64 * 1024u64, { mut cmd, b => try {
+    let (legacy_buf, _) = stage_run_private_buf(ctx, n_u64 * 1024u64, { mut cmd, b => try {
         stage_set_pso(mut cmd, ctx, pack_pso, "qwen4_head_pack_msb4")?
         cmd.set_bufs(0u64, [head.w, b.as_ref()])?; cmd.set_bytes(2u64, params_16([head.n * 128u32, 0u32, 0u32, 0u32]))?
         cmd.dispatch_tg(n_u64 / 2u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
     } })
+    move legacy_buf
 }
 
 pub linear struct SplitHeadRunner {
@@ -2444,7 +2474,7 @@ pub fn SplitHeadRunner.close(move r: SplitHeadRunner) needs { std.Unsafe, qwen4_
     let gpu_idle = (try { let cb = ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
     if gpu_idle {
         if head_msb is .Some(b) { b.free() }; scratch.free(); ctx.destroy(); qwen4_safetensors.close_safetensors(move sf)
-    } else { ctx.destroy(); let _ = move sf }
+    } else { ctx.destroy_quarantined(); let _ = move sf }
 }
 pub fn SplitHeadRunner.close_quarantined(move r: SplitHeadRunner) {
     let SplitHeadRunner { ctx, sf, head_w, head_msb, scratch, vocab_offset } = move r
@@ -2545,7 +2575,8 @@ priv fn stage_head_with_ane(
     let external: Option<qwen4_metal.GpuBuffer> = if !direct_greedy && shared_scratch.remaining() < count * 2u64 + (if argmax { n * 1028u64 + 1024u64 } else { 256u64 }) {
         match (try ctx.alloc_shared(count * 2u64)) { .Ok(b) => .Some(move b), .Err(err) => { cmd.discard(); stage_drain_ane_quiet(move ane_chain, ctx.shared_event); fail ModelError.Metal { err } } }
     } else { .None }
-    defer { if external is .Some(b) { b.free() } }
+    let ext_timed_out = false
+    defer { if !ext_timed_out { if external is .Some(b) { b.free() } } }
     let (logits, ids) = match (try {
         if direct_greedy {
             let ids = shared_scratch.alloc(n * 4u64)?
@@ -2557,7 +2588,9 @@ priv fn stage_head_with_ane(
             (logits, ids)
         }
     }) { .Ok(pair) => pair, .Err(err) => { cmd.discard(); stage_drain_ane_quiet(move ane_chain, ctx.shared_event); fail ModelError.Metal { err } } }
-    let ms = stage_complete_with_ane_chain(move cmd, trace, mut timings, mut ane_opt, ctx.shared_event, move ane_chain)?
+    let ms_res = try stage_complete_with_ane_chain(move cmd, trace, mut timings, mut ane_opt, ctx.shared_event, move ane_chain)
+    if ms_res is .Err(ModelError.Metal { err: .CommandTimeout { .. } }) { ext_timed_out = true }
+    let ms = ms_res?
     let values = if read_logits { match external { .Some(b) => stage_read_u16(b, 0u64, count)?, .None => stage_read_u16(shared_scratch.buf, logits.offset, count)? } } else { [] }
     let tokens = if argmax { let t = Vec.filled<i32>(n, 0i32); try { shared_scratch.buf.read_i32_slice(ids.offset, mut t)? } catch { err => fail ModelError.Metal { err } }; move t } else { [] }
     (move values, move tokens, ms)
@@ -3491,6 +3524,26 @@ test "live metal GPU: StageModel depth-2 forward_worker_submit/finish 0-ULP pari
         let (aab_async, aab_bank) = (after_ab.is_async(), after_ab.bank)
         let aab_out = m.forward_worker_finish(mut pip_a.view_of_mut(), move after_ab)?
         assert aab_async && aab_bank == 0u8 && aab_out.hidden_bf16.len() == 8192u64
+
+        // Regression: CommandTimeout in forward_worker_finish / forward_worker_abort MUST keep m.bank_busy locked.
+        let .Some(gate_ev) = qwen4_metal.MetalSys.new_shared_event(m.ctx.device) else { assert false; return }
+        defer qwen4_metal.MetalSys.release(gate_ev)
+        let bg = m.ctx.begin_batch()?; bg.wait_event(gate_ev, 1u64); let tk_gate = bg.commit_async()
+        let tmo_fin = m.forward_worker_submit(mut pip_a.view_of_mut(), .None, .Some(hpa.view_of()), .None, 1u32, 1u32, false, [], .None, true)?
+        let fin_bank = tmo_fin.bank.to_u64()
+        qwen4_metal.mtl4_set_wait_timeout_ms(m.ctx.mtl4_state, 10u64)
+        let fin_res = try m.forward_worker_finish(mut pip_a.view_of_mut(), move tmo_fin)
+        qwen4_metal.mtl4_set_wait_timeout_ms(m.ctx.mtl4_state, 60_000u64)
+        assert fin_res is .Err(ModelError.Metal { err: .CommandTimeout { .. } }) && m.bank_busy[fin_bank]
+        let tmo_ab = m.forward_worker_submit(mut pip_b.view_of_mut(), .None, .Some(hpb.view_of()), .None, 1u32, 1u32, false, [], .None, true)?
+        let ab_bank = tmo_ab.bank.to_u64()
+        assert ab_bank != fin_bank
+        qwen4_metal.mtl4_set_wait_timeout_ms(m.ctx.mtl4_state, 10u64)
+        m.forward_worker_abort(move tmo_ab)
+        qwen4_metal.mtl4_set_wait_timeout_ms(m.ctx.mtl4_state, 60_000u64)
+        assert m.bank_busy[ab_bank]
+        qwen4_metal.MetalSys.event_set_signaled_value(gate_ev, 1u64)
+        let _ = qwen4_metal.wait_cmd(tk_gate)?
     }
 }
 
