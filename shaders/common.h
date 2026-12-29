@@ -17,6 +17,7 @@ constant constexpr uint Q4_OX_FLAG_ADD_SHARED      = 1u << 1u;   // 2u
 constant constexpr uint Q4_OX_FLAG_SHARED_PREGATED = 1u << 3u;   // 8u
 constant constexpr uint Q4_OX_FLAG_GU_PACKED       = 1u << 9u;   // 512u
 constant constexpr uint Q4_OX_FLAG_DN_PACKED       = 1u << 10u;  // 1024u
+constant constexpr uint Q4_OX_FLAG_XPANEL          = 1u << 11u;  // 2048u
 constant constexpr uint Q4_OX_FLAG_ANE_S32_OUT     = 1u << 13u;  // 8192u
 constant constexpr uint Q4_HIDDEN_SIZE      = 2048u;
 constant constexpr uint Q4_HC_COUNT         = 4u;
