@@ -33,18 +33,15 @@ kernel void qwen4_ane_layout(
 
 static inline float epm_sigmoid(float x) {
     const float e = precise::exp(-fabs(x));
-    return (x >= 0.0f) ? precise::divide(1.0f, 1.0f + e) : precise::divide(e, 1.0f + e);
+    return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
 }
 
 static inline float epm_silu(float x) { return x * epm_sigmoid(x); }
 
 static inline float epm_ple_gate_sig(float tot_dot, uint H) {
-    const float dot_bf = float(bfloat(tot_dot));
-    const float inv_sq = float(bfloat(precise::sqrt(float(H))));
-    const float raw_gate = float(bfloat(precise::divide(dot_bf, inv_sq)));
+    const float raw_gate = tot_dot / precise::sqrt(float(H));
     const float sgn = (raw_gate > 0.0f) ? 1.0f : ((raw_gate < 0.0f) ? -1.0f : 0.0f);
-    const bfloat g_bf = bfloat(sgn * float(bfloat(precise::sqrt(max(fabs(raw_gate), float(bfloat(1e-6f)))))));
-    return float(q4_sigmoid_bf16(g_bf));
+    return epm_sigmoid(sgn * precise::sqrt(max(fabs(raw_gate), 1e-6f)));
 }
 
 static inline float epm_rmsnorm_scale(bfloat w, uint ones_centered) {
@@ -388,7 +385,6 @@ static inline void epm_ple_gate_oct(
     uint H, uint n_octs, uint oc, float eps,
     uint idx, uint lane, uint sg, uint num_sg, uint tg_size
 ) {
-    #pragma clang fp contract(off)
     const float inv_h = 1.0f / float(H);
     const bool active = !SINGLE_SG || (idx < n_octs);
     float4 h0 = 0.0f, h1 = 0.0f, k0 = 0.0f, k1 = 0.0f;
@@ -412,11 +408,10 @@ static inline void epm_ple_gate_oct(
         float4 sq0, sq1, sk0, sk1;
         q4_uint4_to_f32x2(SINGLE_SG ? epm_ld_w8_safe(nqw4, idx) : nqw_raw, sq0, sq1);
         q4_uint4_to_f32x2(SINGLE_SG ? epm_ld_w8_safe(nkw4, idx) : nkw_raw, sk0, sk1);
-        const float4 p0 = q4_round_bf16x4(q4_round_bf16x4((k0 * inv_k) * epm_rmsnorm_scale_4(sk0, oc))
-                                        * q4_round_bf16x4((h0 * inv_q) * epm_rmsnorm_scale_4(sq0, oc)));
-        const float4 p1 = q4_round_bf16x4(q4_round_bf16x4((k1 * inv_k) * epm_rmsnorm_scale_4(sk1, oc))
-                                        * q4_round_bf16x4((h1 * inv_q) * epm_rmsnorm_scale_4(sq1, oc)));
-        dot_kq = ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+        dot_kq = epm_dot4(q4_round_bf16x4((k0 * inv_k) * epm_rmsnorm_scale_4(sk0, oc)),
+                          q4_round_bf16x4((h0 * inv_q) * epm_rmsnorm_scale_4(sq0, oc)))
+               + epm_dot4(q4_round_bf16x4((k1 * inv_k) * epm_rmsnorm_scale_4(sk1, oc)),
+                          q4_round_bf16x4((h1 * inv_q) * epm_rmsnorm_scale_4(sq1, oc)));
     }
     const uint4 v_raw = (!SINGLE_SG) ? v8[idx] : uint4(0u);
     const float tot_dot = SINGLE_SG ? simd_sum(dot_kq) : epm_tg_sum(dot_kq, part_dot, lane, sg, num_sg, tg_size);
@@ -507,7 +502,7 @@ kernel void qwen4_ple_gate_and_gv(
     for (uint k = tid; k < H; k += tg_size) {
         const float q_bf = q4_round_bf16((float(hp[k])  * inv_q) * epm_rmsnorm_scale(nqw[k], p.ones_centered));
         const float k_bf = q4_round_bf16((float(krp[k]) * inv_k) * epm_rmsnorm_scale(nkw[k], p.ones_centered));
-        dot_kq += q4_round_bf16(k_bf * q_bf);
+        dot_kq = fma(k_bf, q_bf, dot_kq);
     }
     const float sig = epm_ple_gate_sig(epm_tg_sum(dot_kq, part_dot, lane, sg, num_sg, tg_size), H);
 
@@ -541,11 +536,11 @@ static inline void epm_ple_conv_store(
 ) {
     const bfloat conv_bf = bfloat(acc);
     if (mode == 0u) {
-        const bfloat silu_bf = q4_silu_bf16(conv_bf);
-        const bfloat ple_bf = bfloat(float(gv[idx]) + float(silu_bf));
-        h[idx] = bfloat(float(h[idx]) + float(ple_bf));
+        const float cf = q4_bf16_to_f32(as_type<ushort>(conv_bf));
+        const float ple_f = q4_round_bf16(float(gv[idx]) + q4_round_bf16(epm_silu(cf)));
+        h[idx] = bfloat(float(h[idx]) + ple_f);
     } else if (mode == 1u) {
-        h[idx] = q4_silu_bf16(conv_bf);
+        h[idx] = bfloat(epm_silu(q4_bf16_to_f32(as_type<ushort>(conv_bf))));
     } else {
         h[idx] = conv_bf;
     }
@@ -568,8 +563,6 @@ kernel void qwen4_ple_depthwise_conv1d(
     device bfloat*           sci3           [[buffer(13)]],
     uint3 gid                               [[thread_position_in_grid]]
 ) {
-    #pragma clang fp contract(off)
-    #pragma clang fp reassociate(off)
     const uint c = gid.x, t = gid.y, b = gid.z;
     const uint C = p.channels, L = p.seq_len, K = p.kernel_size, DIL = p.dilation, S = (K - 1u) * DIL;
     if (c >= C || t >= L || b >= p.batch) return;

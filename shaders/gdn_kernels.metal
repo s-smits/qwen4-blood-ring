@@ -102,14 +102,14 @@ static inline float gdn_log1p(float x) {
     const float xp1 = 1.0f + x;
     if (xp1 == numeric_limits<float>::max()) return numeric_limits<float>::max();
     if (xp1 == 1.0f) return x;
-    return x * precise::divide(precise::log(xp1), xp1 - 1.0f);
+    return x * precise::divide(fast::log(xp1), xp1 - 1.0f);
 }
 
 static inline bfloat gdn_softplus_bf16(bfloat x, bool prefill) {
     const float xf = float(x);
     const bfloat neg_abs = bfloat(-abs(xf));
     const bfloat positive = bfloat(max(xf, 0.0f));
-    const bfloat exp_term = bfloat(precise::exp(float(neg_abs)));
+    const bfloat exp_term = bfloat(prefill ? fast::exp(float(neg_abs)) : precise::exp(float(neg_abs)));
     return bfloat(float(positive) + float(bfloat(gdn_log1p(float(exp_term)))));
 }
 
@@ -715,7 +715,7 @@ kernel void qwen4_gdn_prefill_prework(
 // 5 & 6. OXIL WY Block-16 Solve & FP32 simdgroup_float8x8 Scan
 // ============================================================================
 
-#pragma clang fp contract(off)
+#pragma clang fp contract(fast)
 kernel void qwen4_gdn_wy_solve16(
     const device bfloat* q [[buffer(0)]], const device bfloat* k [[buffer(1)]],
     const device float* g [[buffer(2)]], const device bfloat* beta [[buffer(3)]],

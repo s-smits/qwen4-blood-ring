@@ -48,10 +48,10 @@ constant float QSA_TQ4_CENT[16] = {
 };
 
 constant float QSA_INV_FREQ_64_1E7[32] = {
-    1.000000000e+00f, 6.042963862e-01f, 3.651741147e-01f, 2.206734121e-01f, 1.333521456e-01f, 8.058422059e-02f, 4.869675264e-02f, 2.942727134e-02f,
-    1.778279431e-02f, 1.074607857e-02f, 6.493816152e-03f, 3.924189601e-03f, 2.371373819e-03f, 1.433012541e-03f, 8.659643354e-04f, 5.232990952e-04f,
-    3.162277571e-04f, 1.910952997e-04f, 1.154782003e-04f, 6.978306192e-05f, 4.216964953e-05f, 2.548296834e-05f, 1.539926598e-05f, 9.305720596e-06f,
-    5.623413472e-06f, 3.398208264e-06f, 2.053525122e-06f, 1.240937763e-06f, 7.498941841e-07f, 4.531583500e-07f, 2.738419767e-07f, 1.654817083e-07f
+    1.000000000e+0f, 6.042964458e-1f, 3.651741445e-1f, 2.206733972e-1f, 1.333521456e-1f, 8.058422059e-2f, 4.869675264e-2f, 2.942727320e-2f,
+    1.778279431e-2f, 1.074607857e-2f, 6.493816152e-3f, 3.924189601e-3f, 2.371373819e-3f, 1.433012658e-3f, 8.659643354e-4f, 5.232990952e-4f,
+    3.162277862e-4f, 1.910952997e-4f, 1.154782076e-4f, 6.978305464e-5f, 4.216964953e-5f, 2.548296652e-5f, 1.539926416e-5f, 9.305720596e-6f,
+    5.623413472e-6f, 3.398208264e-6f, 2.053524895e-6f, 1.240937763e-6f, 7.498942409e-7f, 4.531583215e-7f, 2.738419767e-7f, 1.654817083e-7f
 };
 
 // --- 16-Byte-Aligned Metal 4 GPU-Address-in-Params Argument Structs ---
@@ -211,7 +211,7 @@ static inline bfloat4 qsa_reg_mrope64_x4(bfloat4 bn, float pos, uint rot_dim, fl
         const float4 mv = float4(bn), pv = float4(as_type<bfloat4>(pt_u2)); float4 out_f;
         #pragma unroll
         for (uint k = 0u; k < 4u; ++k) {
-            const float ang = pos * qsa_inv_freq(slot0 + k, rot_dim, theta), c = precise::cos(ang), s = precise::sin(ang);
+            const float ang = pos * qsa_inv_freq(slot0 + k, rot_dim, theta), c = metal::cos(ang), s = metal::sin(ang);
             out_f[k] = hi_h ? (USE_FMA ? fma(mv[k], c, pv[k] * s) : (mv[k] * c + pv[k] * s))
                             : (USE_FMA ? fma(mv[k], c, -pv[k] * s) : (mv[k] * c - pv[k] * s));
         }
@@ -281,7 +281,7 @@ kernel void qwen4_qsa_prep(
             const bool hi_h = (lane >= 16u); const uint slot0 = (lane & 15u) * 2u;
             const vec<bfloat, 2> pv = as_type<vec<bfloat, 2>>(pt_u); const float pos = float(a.pos_ids[t]);
             const float a0 = pos * qsa_inv_freq(slot0, rot_dim, theta), a1 = pos * qsa_inv_freq(slot0 + 1u, rot_dim, theta);
-            const float c0 = precise::cos(a0), s0 = precise::sin(a0), c1 = precise::cos(a1), s1 = precise::sin(a1);
+            const float c0 = metal::cos(a0), s0 = metal::sin(a0), c1 = metal::cos(a1), s1 = metal::sin(a1);
             const float m0 = float(bn.x), m1 = float(bn.y), p0 = float(pv.x), p1 = float(pv.y);
             bn = vec<bfloat, 2>(bfloat(hi_h ? (m0 * c0 + p0 * s0) : (m0 * c0 - p0 * s0)), bfloat(hi_h ? (m1 * c1 + p1 * s1) : (m1 * c1 - p1 * s1)));
         }
@@ -1138,7 +1138,7 @@ kernel void qwen4_qsa_sdpa_prefill(
 static inline void qsa_chain32_accum(float4 qa, float4 qb, float4 ka, float4 kb, float4 va, float4 vb, thread float& m, thread float& sum, thread float4& oa, thread float4& ob) {
     #pragma clang fp reassociate(off)
     float s = 0.0f; s += qa.x*ka.x; s += qa.y*ka.y; s += qa.z*ka.z; s += qa.w*ka.w; s += qb.x*kb.x; s += qb.y*kb.y; s += qb.z*kb.z; s += qb.w*kb.w;
-    s = simd_sum(s); const float top = max(m, s), fac = precise::exp(m - top), w = precise::exp(s - top);
+    s = simd_sum(s); const float top = max(m, s), fac = fast::exp(m - top), w = fast::exp(s - top);
     m = top; sum = sum * fac + w; oa = oa * fac + w * va; ob = ob * fac + w * vb;
 }
 
@@ -1291,7 +1291,7 @@ kernel void qwen4_qsa_sdpa_p2(
         const uint d = tid2.x, lhq = tg_pos.y; if (lhq >= total_heads || d >= D) return;
         const size_t orow = size_t(lhq) * D, grow = (a.p.flags & QSA_FLAG_Q_INTERLEAVED_GATE) ? (size_t(lhq) * (2ul * D) + D) : orow;
         threadgroup float ot[32][33]; const uint ml = lhq * 32u + lane;
-        const float m = a.M_part[ml], w = precise::exp(m - simd_max(m)), sum = simd_sum(a.L_part[ml] * w);
+        const float m = a.M_part[ml], w = fast::exp(m - simd_max(m)), sum = simd_sum(a.L_part[ml] * w);
         const size_t obase = size_t(lhq) * 32ul * D;
         for (uint blk = 0u; blk < 8u; ++blk) {
             const uint cb = blk * 32u;
@@ -1316,16 +1316,16 @@ kernel void qwen4_qsa_sdpa_p2(
     float ws = 0.0f, l_tot = 0.0f, m_max = -INFINITY;
     if (n_sp <= 32u) {
         const float ms = (lane < n_sp) ? a.M_part[mlb + lane] : -INFINITY, ls = (lane < n_sp) ? a.L_part[mlb + lane] : 0.0f;
-        m_max = simd_max(ms); ws = (lane < n_sp && ls > 0.0f) ? metal::precise::exp2(ms - m_max) : 0.0f; l_tot = simd_sum(ls * ws);
+        m_max = simd_max(ms); ws = (lane < n_sp && ls > 0.0f) ? metal::fast::exp2(ms - m_max) : 0.0f; l_tot = simd_sum(ls * ws);
     } else {
         for (uint s = 0u; s < n_sp; ++s) m_max = max(m_max, a.M_part[mlb + s]);
-        for (uint s = 0u; s < n_sp; ++s) if (a.L_part[mlb + s] > 0.0f) l_tot = fma(a.L_part[mlb + s], metal::precise::exp2(a.M_part[mlb + s] - m_max), l_tot);
+        for (uint s = 0u; s < n_sp; ++s) if (a.L_part[mlb + s] > 0.0f) l_tot = fma(a.L_part[mlb + s], metal::fast::exp2(a.M_part[mlb + s] - m_max), l_tot);
     }
     const float inv_l = (l_tot > 0.0f) ? precise::divide(1.0f, l_tot) : 0.0f;
     const bool fast_g = (a.p.seq_len > 2u) && !(a.p.flags & QSA_FLAG_DECODE_GATE);
     const uint d8 = lane * 8u; float4 o0(0.0f), o1(0.0f);
     for (uint s = 0u; s < n_sp; ++s) {
-        const float w = (n_sp <= 32u) ? simd_shuffle(ws, s) : ((a.L_part[mlb + s] > 0.0f) ? metal::precise::exp2(a.M_part[mlb + s] - m_max) : 0.0f);
+        const float w = (n_sp <= 32u) ? simd_shuffle(ws, s) : ((a.L_part[mlb + s] > 0.0f) ? metal::fast::exp2(a.M_part[mlb + s] - m_max) : 0.0f);
         if (w != 0.0f) { const device float4* op4 = reinterpret_cast<const device float4*>(a.O_part + (mlb + s) * D + d8); o0 = fma(op4[0], w, o0); o1 = fma(op4[1], w, o1); }
     }
     qsa_apply_gate8_st(o0 * inv_l, o1 * inv_l, a.Gate + grow + d8, a.Out + orow + d8, fast_g, a.p.kv_mode);
