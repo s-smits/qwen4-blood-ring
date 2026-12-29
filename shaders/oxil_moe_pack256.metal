@@ -810,27 +810,11 @@ static inline void ox_gu_m5_grp_tm16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float* stage_g = reinterpret_cast<threadgroup float*>(smem_h);
-    threadgroup float* stage_u = stage_g + 8u * 32u;
-    simdgroup_store(ag0, stage_g + sg * 8u, 32u, ulong2(0, 0), true);
-    simdgroup_store(au0, stage_u + sg * 8u, 32u, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint p = 0u; p < 2u; ++p) {
-        const uint idx = tid + p * 128u;
-        const uint r = idx >> 5u, c = idx & 31u;
-        if (r < chunk) H[ulong(pos_base + r) * Q4_MOE_INTER + row0 + c] = q4_bf16_swiglu(stage_g[idx], stage_u[idx]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(ag1, stage_g + sg * 8u, 32u, ulong2(0, 0), true);
-    simdgroup_store(au1, stage_u + sg * 8u, 32u, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint p = 0u; p < 2u; ++p) {
-        const uint idx = tid + p * 128u;
-        const uint r = 8u + (idx >> 5u), c = idx & 31u;
-        if (r < chunk) H[ulong(pos_base + r) * Q4_MOE_INTER + row0 + c] = q4_bf16_swiglu(stage_g[idx], stage_u[idx]);
-    }
+    const uint sm = (qid & 4u) + ((lane >> 1u) & 3u), out_row = row0 + sg * 8u + sm;
+    if (tok_c0 < chunk)      H[ulong(pos_base + tok_c0) * Q4_MOE_INTER + out_row]      = q4_bf16_swiglu(ag0.thread_elements()[0], au0.thread_elements()[0]);
+    if (tok_c1 < chunk)      H[ulong(pos_base + tok_c1) * Q4_MOE_INTER + out_row]      = q4_bf16_swiglu(ag0.thread_elements()[1], au0.thread_elements()[1]);
+    if (8u + tok_c0 < chunk) H[ulong(pos_base + 8u + tok_c0) * Q4_MOE_INTER + out_row] = q4_bf16_swiglu(ag1.thread_elements()[0], au1.thread_elements()[0]);
+    if (8u + tok_c1 < chunk) H[ulong(pos_base + 8u + tok_c1) * Q4_MOE_INTER + out_row] = q4_bf16_swiglu(ag1.thread_elements()[1], au1.thread_elements()[1]);
 }
 
 kernel void qwen4_oxil_gu_pack256_m5(
@@ -1244,26 +1228,11 @@ static inline void ox_down_m5_grp_tm16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float* stage0 = reinterpret_cast<threadgroup float*>(smem_h);
-    threadgroup float* stage1 = stage0 + 256u;
-    const uint r = tid >> 3u, c4 = (tid & 7u) * 4u, sg_out = c4 >> 3u, col_in8 = c4 & 7u;
-    simdgroup_store(acc0_lo, stage0 + sg * 8u, 32u, ulong2(0, 0), true);
-    simdgroup_store(acc1_lo, stage1 + sg * 8u, 32u, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (r < 8u && r < chunk) {
-        const ulong base_dst = ulong(sorted_slots[pos_base + r]) * Q4_HIDDEN_SIZE + row0 + sg_out * 16u + col_in8;
-        q4_st_bf16x4(D_part + base_dst,      *reinterpret_cast<const threadgroup float4*>(stage0 + r * 32u + c4));
-        q4_st_bf16x4(D_part + base_dst + 8u, *reinterpret_cast<const threadgroup float4*>(stage1 + r * 32u + c4));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(acc0_hi, stage0 + sg * 8u, 32u, ulong2(0, 0), true);
-    simdgroup_store(acc1_hi, stage1 + sg * 8u, 32u, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (r < 8u && (8u + r) < chunk) {
-        const ulong base_dst = ulong(sorted_slots[pos_base + 8u + r]) * Q4_HIDDEN_SIZE + row0 + sg_out * 16u + col_in8;
-        q4_st_bf16x4(D_part + base_dst,      *reinterpret_cast<const threadgroup float4*>(stage0 + r * 32u + c4));
-        q4_st_bf16x4(D_part + base_dst + 8u, *reinterpret_cast<const threadgroup float4*>(stage1 + r * 32u + c4));
-    }
+    const uint out_col = row0 + sg * 16u + sm;
+    if (tok_c0 < chunk) { const ulong b = ulong(sorted_slots[pos_base + tok_c0]) * Q4_HIDDEN_SIZE + out_col; D_part[b] = bfloat(acc0_lo.thread_elements()[0]); D_part[b + 8u] = bfloat(acc1_lo.thread_elements()[0]); }
+    if (tok_c1 < chunk) { const ulong b = ulong(sorted_slots[pos_base + tok_c1]) * Q4_HIDDEN_SIZE + out_col; D_part[b] = bfloat(acc0_lo.thread_elements()[1]); D_part[b + 8u] = bfloat(acc1_lo.thread_elements()[1]); }
+    if (8u + tok_c0 < chunk) { const ulong b = ulong(sorted_slots[pos_base + 8u + tok_c0]) * Q4_HIDDEN_SIZE + out_col; D_part[b] = bfloat(acc0_hi.thread_elements()[0]); D_part[b + 8u] = bfloat(acc1_hi.thread_elements()[0]); }
+    if (8u + tok_c1 < chunk) { const ulong b = ulong(sorted_slots[pos_base + 8u + tok_c1]) * Q4_HIDDEN_SIZE + out_col; D_part[b] = bfloat(acc0_hi.thread_elements()[1]); D_part[b + 8u] = bfloat(acc1_hi.thread_elements()[1]); }
 }
 
 kernel void qwen4_oxil_down_pack256_m5(

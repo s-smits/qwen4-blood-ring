@@ -37,9 +37,24 @@ static inline void zn_emit_local(device uint* ids, device float* scores, uint ts
     scores[ts] = own ? score : 0.0f;
 }
 
-#define zn_clamp_h4  q4_clamp_h4
-#define zn_mma_u4_c1 q4_mma_q8c_u4_c1
-#define zn_mma_u4_c2 q4_mma_q8c_u4_c2
+#define zn_clamp_h4 q4_clamp_h4
+
+static inline void zn_mma_q8c_eo_c1(uint4 w, const threadgroup half* Xs, uint ld, uint xoff, thread simdgroup_float8x8& acc) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint u = w[i];
+        q4_mma_h2(as_type<half2>((u & 0x00FF00FFu) | 0x64006400u) - 1152.0h,         Xs + xoff + i * 16u,      ld, acc);
+        q4_mma_h2(as_type<half2>(((u >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1152.0h, Xs + xoff + i * 16u + 8u, ld, acc);
+    }
+}
+static inline void zn_mma_q8c_eo_c2(uint4 w, const threadgroup half* Xs, uint ld, uint xoff, thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint u = w[i];
+        q4_mma_h2_tm2(as_type<half2>((u & 0x00FF00FFu) | 0x64006400u) - 1152.0h,         Xs + xoff + i * 16u,      ld, a0, a1);
+        q4_mma_h2_tm2(as_type<half2>(((u >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1152.0h, Xs + xoff + i * 16u + 8u, ld, a0, a1);
+    }
+}
 
 template <uint NM>
 static inline void zn_mma_h2_tm(half2 w, const threadgroup half* xp, uint ld, thread simdgroup_float8x8* acc) {
@@ -306,24 +321,20 @@ static inline void zn_route_gu_mma_impl(
     const device ushort* Bp = reinterpret_cast<const device ushort*>((is_up ? ub : gb) + ulong(w_row) * 16ul);
 
     for (uint t = 0u; t < 16u; ++t) {
-        const uint4 c0 = W4[t * 8u];
-        const uint4 c1_pre = (NM == 1u) ? W4[t * 8u + 1u] : uint4(0u);
+        const uint4 c0 = W4[t * 8u], c1 = W4[t * 8u + 1u];
         const ushort2 sb = ushort2(Sp[t], Bp[t]);
         const ulong kb = ulong(t) * BK;
         #pragma unroll
         for (uint m = 0u; m < NM; ++m) {
             const uint xr = m * 8u + xr0, xm32 = (xr < n) ? 0xFFFFFFFFu : 0u;
             const uint4 raw = (*reinterpret_cast<const device uint4*>(x_tile + ulong(min(xr, n - 1u)) * Q4_HIDDEN_SIZE + kb)) & xm32;
-            float4 f0, f1; q4_uint4_to_f32x2(raw, f0, f1);
-            const half4 h0 = q4_clamp_h4(f0), h1 = q4_clamp_h4(f1);
+            const half4 he = q4_clamp_h4(as_type<float4>(raw << 16u)), ho = q4_clamp_h4(as_type<float4>(raw & 0xFFFF0000u));
             threadgroup half2* xd2 = reinterpret_cast<threadgroup half2*>(Xs + xr * BK_PAD + x_perm);
-            xd2[0] = h0.xy; xd2[4] = h0.zw; xd2[8] = h1.xy; xd2[12] = h1.zw;
-            const float4 s4 = float4(h0) + float4(h1);
+            xd2[0] = he.xy; xd2[4] = ho.xy; xd2[8] = he.zw; xd2[12] = ho.zw;
+            const float4 s4 = float4(he) + float4(ho);
             float sv = (s4.x + s4.y) + (s4.z + s4.w);
-            sv += simd_shuffle_xor(sv, ushort(1u));
-            sv += simd_shuffle_xor(sv, ushort(2u));
-            sv += simd_shuffle_xor(sv, ushort(4u));
-            sv += simd_shuffle_xor(sv, ushort(8u));
+            sv += simd_shuffle_xor(sv, ushort(1u)); sv += simd_shuffle_xor(sv, ushort(2u));
+            sv += simd_shuffle_xor(sv, ushort(4u)); sv += simd_shuffle_xor(sv, ushort(8u));
             if ((lane & 15u) == 0u) xf_smem[xr * ROW_F + 64u] = sv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -331,16 +342,14 @@ static inline void zn_route_gu_mma_impl(
         const float bi = fma(128.0f, sbf.x, sbf.y);
         if (NM == 1u) {
             simdgroup_float8x8 tg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            zn_mma_u4_c1(c0, Xs, BK_PAD, 0u,  tg0);
-            zn_mma_u4_c1(c1_pre, Xs, BK_PAD, 64u, tg0);
+            zn_mma_q8c_eo_c1(c0, Xs, BK_PAD, 0u,  tg0);
+            zn_mma_q8c_eo_c1(c1, Xs, BK_PAD, 64u, tg0);
             acc[0].thread_elements()[0] += fma(sbf.x, tg0.thread_elements()[0], bi * xf_smem[tok0 * ROW_F + 64u]);
             acc[0].thread_elements()[1] += fma(sbf.x, tg0.thread_elements()[1], bi * xf_smem[tok1 * ROW_F + 64u]);
         } else {
-            simdgroup_float8x8 t0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 t1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            zn_mma_u4_c2(c0, Xs, BK_PAD, 0u,  t0, t1);
-            const uint4 c1 = W4[t * 8u + 1u];
-            zn_mma_u4_c2(c1, Xs, BK_PAD, 64u, t0, t1);
+            simdgroup_float8x8 t0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), t1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            zn_mma_q8c_eo_c2(c0, Xs, BK_PAD, 0u,  t0, t1);
+            zn_mma_q8c_eo_c2(c1, Xs, BK_PAD, 64u, t0, t1);
             acc[0].thread_elements()[0] += fma(sbf.x, t0.thread_elements()[0], bi * xf_smem[tok0 * ROW_F + 64u]);
             acc[0].thread_elements()[1] += fma(sbf.x, t0.thread_elements()[1], bi * xf_smem[tok1 * ROW_F + 64u]);
             acc[NM - 1u].thread_elements()[0] += fma(sbf.x, t1.thread_elements()[0], bi * xf_smem[(8u + tok0) * ROW_F + 64u]);
