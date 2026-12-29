@@ -46,6 +46,7 @@ pub fn dflash2_kernel_names() -> Vec<str> {
         "dflash_q8_swiglu_m16",
         "dflash_q4_down_m8",
         "dflash2_msb4_subset_proj_m8",
+        "dflash2_msb4_subset_proj_legacy_m8",
         "dflash2_msb4_subset_proj_m16",
         "dflash_attn_128_blk_split",
         "dflash_attn_128_blk_reduce",
@@ -420,10 +421,10 @@ pub fn DFlash2Weights.free(move w: DFlash2Weights, mut ctx: qwen4_metal.MetalCon
 }
 
 // ============================================================================
-// Per-Sequence SWA-2048 Context KV Ring Cache (GPU Blit + RAM Snapshots)
+// Per-Sequence SWA-2048 BF16 Context KV Ring Cache (1 MiB/ring, 10 MiB/seq)
 // ============================================================================
 
-priv const DFLASH2_RING_BUF_BYTES: u64 = 2u64 * 2048u64 * 128u64 * 2u64 // 1 MiB per K or V ring
+priv const DFLASH2_RING_BUF_BYTES: u64 = 2u64 * 2048u64 * 128u64 * 2u64 // 1,048,576 B (1 MiB)
 
 pub struct DFlash2KvCache {
     pub k_rings: Vec<qwen4_metal.GpuBuffer>,
@@ -513,10 +514,21 @@ pub fn DFlash2KvCache.free(move kv: DFlash2KvCache) needs { qwen4_metal.MetalSys
     for b in move kv.v_rings { b.free() }
 }
 
+priv fn df2_reset_vocab_stats(mut kv: DFlash2KvCache) {
+    kv.vocab_max = 0u32; kv.vocab_second = 0u32
+    kv.vocab_prev_max = 0u32; kv.vocab_prev_second = 0u32
+    kv.vocab_obs_cnt = 0u32
+}
+
 priv fn df2_blit_copy_rings(
     ctx: qwen4_metal.MetalContext, src: DFlash2KvCache, mut dst: DFlash2KvCache, valid_offset: u32,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
-    if valid_offset == 0u32 { dst.offset = 0u32; return }
+    if valid_offset == 0u32 {
+        dst.offset = 0u32
+        dst.valid_start = 0u32
+        df2_reset_vocab_stats(mut dst)
+        return
+    }
     if src.k_rings.len() != DFLASH2_NUM_LAYERS || src.v_rings.len() != DFLASH2_NUM_LAYERS {
         fail ModelError.InvalidInput { msg: "source DFlash2KvCache unallocated for blit_copy" }
     }
@@ -606,7 +618,12 @@ pub fn DFlash2KvCache.snapshot_ram(kv: DFlash2KvCache) -> DFlash2KvSnapshot
 pub fn DFlash2KvCache.restore_ram(mut kv: DFlash2KvCache, ctx: qwen4_metal.MetalContext, snap: DFlash2KvSnapshot)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
 {
-    if snap.offset == 0u32 { kv.offset = 0u32; kv.valid_start = 0u32; return }
+    if snap.offset == 0u32 {
+        kv.offset = 0u32
+        kv.valid_start = 0u32
+        df2_reset_vocab_stats(mut kv)
+        return
+    }
     if snap.k_bytes.len() != DFLASH2_NUM_LAYERS || snap.v_bytes.len() != DFLASH2_NUM_LAYERS {
         fail ModelError.InvalidInput { msg: "invalid DFlash2KvSnapshot layer count" }
     }
@@ -630,6 +647,7 @@ pub fn DFlash2KvCache.restore_ram(mut kv: DFlash2KvCache, ctx: qwen4_metal.Metal
     }
     kv.offset = snap.offset
     kv.valid_start = if snap.offset > (DFLASH2_RING_CAP - 1u32) { snap.offset - (DFLASH2_RING_CAP - 1u32) } else { 0u32 }
+    df2_reset_vocab_stats(mut kv)
 }
 
 // ============================================================================
@@ -986,6 +1004,7 @@ pub fn df2_encode_lm_head_top16(
     m_rows: u32, use_msb4: bool,
     hp_concurrent: Option<(QLinearWeights, qwen4_metal.BufferRef)> = .None,
     subset_prefix: u32 = 0u32, subset_tail_start: u32 = 0u32, rescore_q6: bool = false,
+    head_stats_opt: Option<qwen4_metal.BufferRef> = .None,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let eff_msb4 = use_msb4 && head_msb_opt.is_some()
     if m_rows == 0u32 || m_rows > 16u32 {
@@ -997,20 +1016,39 @@ pub fn df2_encode_lm_head_top16(
     if !eff_msb4 && lm_head.bits != 6u32 {
         fail ModelError.InvalidInput { msg: "DFlash2 Q6 LM head requires Q6 g64 target lm_head (got bits=${lm_head.bits})" }
     }
-    let w_ref = if eff_msb4 { head_msb_opt ?? lm_head.w } else { lm_head.w }
-    if eff_msb4 && w_ref.len < (lm_head.n.to_u64() * lm_head.k.to_u64()) / 2u64 {
-        fail ModelError.InvalidInput { msg: "DFlash2 MSB-4 weight buffer too small (${w_ref.len} < ${(lm_head.n.to_u64() * lm_head.k.to_u64()) / 2u64})" }
+    let raw_w_ref = if eff_msb4 { head_msb_opt ?? lm_head.w } else { lm_head.w }
+    let n_u64 = lm_head.n.to_u64()
+    if eff_msb4 && raw_w_ref.len < (n_u64 * lm_head.k.to_u64()) / 2u64 {
+        fail ModelError.InvalidInput { msg: "DFlash2 MSB-4 weight buffer too small (${raw_w_ref.len} < ${(n_u64 * lm_head.k.to_u64()) / 2u64})" }
     }
-    let w_stride = if eff_msb4 { lm_head.k / 8u32 } else { lm_head.w_stride() }
+    let has_explicit_stats = match head_stats_opt {
+        .Some(st) => eff_msb4 && lm_head.k == 2048u32 && raw_w_ref.len >= n_u64 * HEAD_MSB4_PACK_ROW_BYTES && st.len >= n_u64 * HEAD_MSB4_STATS_ROW_BYTES,
+        .None => false,
+    }
+    let is_packed_v2 = has_explicit_stats || (eff_msb4 && lm_head.k == 2048u32 && raw_w_ref.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES)
+    let is_v2_all_safe = is_packed_v2 && !has_explicit_stats && raw_w_ref.len >= n_u64 * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES
+    let w_ref = if is_packed_v2 { raw_w_ref.slice(0u64, n_u64 * HEAD_MSB4_PACK_ROW_BYTES) } else { raw_w_ref }
+    let stats_ref = if has_explicit_stats {
+        head_stats_opt ?? lm_head.s
+    } else if is_packed_v2 {
+        raw_w_ref.slice(n_u64 * HEAD_MSB4_PACK_ROW_BYTES, n_u64 * HEAD_MSB4_STATS_ROW_BYTES)
+    } else { lm_head.s }
+    let w_stride = if is_packed_v2 { 288u32 } else if eff_msb4 { lm_head.k / 8u32 } else { lm_head.w_stride() }
     let use_subset = subset_prefix > 0u32 && subset_tail_start > subset_prefix && subset_tail_start < lm_head.n
     let active_n = if use_subset { subset_prefix + (lm_head.n - subset_tail_start) } else { lm_head.n }
-    let q6_bytes = (lm_head.n.to_u64() * lm_head.k.to_u64() * 3u64) / 4u64
+    let q6_bytes = (n_u64 * lm_head.k.to_u64() * 3u64) / 4u64
     let rescore_k = if rescore_q6 && eff_msb4 && lm_head.bits == 6u32 && lm_head.w.len >= q6_bytes { lm_head.k } else { 0u32 }
 
-    // Prefer 1-dispatch Direct-Register BK=128 BN=64 MSB-4 proj (`m8` for M=1..8, `m16` for M=9..16)
+    // Prefer 1-dispatch Direct-Register BK=128 BN=64 MSB-4 proj (`m8` pure PACKED_V2 maxThr=1024 when
+    // load-time bad_count==0 certified, fail-closed `legacy_m8` otherwise; `m16` for M=9..16)
     // + 4-SG from_logits (nb=32) + fused zero-barrier 1-SG stage2 (+ optional exact FP32 Q6 rescore)!
     let logits_bytes = m_rows.to_u64() * active_n.to_u64() * 2u64
-    let proj_k = if m_rows <= 8u32 { "dflash2_msb4_subset_proj_m8" } else { "dflash2_msb4_subset_proj_m16" }
+    let use_pure_v2_m8 = m_rows <= 8u32 && is_v2_all_safe
+    let proj_k = if use_pure_v2_m8 {
+        "dflash2_msb4_subset_proj_m8"
+    } else if m_rows <= 8u32 {
+        "dflash2_msb4_subset_proj_legacy_m8"
+    } else { "dflash2_msb4_subset_proj_m16" }
     let can_decouple = eff_msb4
         && (scratch.offset + logits_bytes + 65_536u64 <= scratch.buf.len)
         && (try ctx.get_pso(proj_k)).is_ok()
@@ -1034,10 +1072,16 @@ pub fn df2_encode_lm_head_top16(
             if hp_concurrent is .Some((hp_w, hp_out)) {
                 cmd.begin_concurrent_group()?
                 encode_qlinear(mut cmd, ctx, hp_w, x, hp_out, m_rows)?
-                dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, lm_head.s, lm_head.b, logits_buf], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                if use_pure_v2_m8 {
+                    dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
+                } else {
+                    dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                }
                 cmd.end_concurrent_group()
+            } else if use_pure_v2_m8 {
+                dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, logits_buf], p_proj, gx_proj, 1u64, 1u64, 64u64, 1u64, 1u64)?
             } else {
-                dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, lm_head.s, lm_head.b, logits_buf], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                dispatch_k(mut cmd, ctx, proj_k, [x, w_ref, lm_head.s, lm_head.b, logits_buf, stats_ref], p_proj, gx_proj, 1u64, 1u64, 128u64, 1u64, 1u64)?
             }
             dispatch_k(
                 mut cmd, ctx, "dflash2_lm_head_top16_from_logits",
@@ -1054,10 +1098,10 @@ pub fn df2_encode_lm_head_top16(
             if hp_concurrent is .Some((hp_w, hp_out)) {
                 cmd.begin_concurrent_group()?
                 encode_qlinear(mut cmd, ctx, hp_w, x, hp_out, m_rows)?
-                dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
+                dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids, stats_ref], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
                 cmd.end_concurrent_group()
             } else {
-                dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
+                dispatch_k(mut cmd, ctx, kname, [x, w_ref, lm_head.s, lm_head.b, part_vals, part_ids, stats_ref], p1, nb.to_u64(), 1u64, 1u64, 128u64, 1u64, 1u64)?
             }
         }
         dispatch_k(
@@ -1186,6 +1230,7 @@ pub fn DFlash2Model.encode_append_context_kv(
     taps_buf: qwen4_metal.BufferRef, start_pos: u32, count: u32,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if count == 0u32 { return }
+    let was_empty = kv.k_rings.is_empty() || kv.offset == 0u32
     kv.ensure_allocated(ctx)?
     let cfg = m.weights.config
     let h = cfg.hidden_size
@@ -1237,8 +1282,13 @@ pub fn DFlash2Model.encode_append_context_kv(
             )?
         }
     }
-    if eff_start > kv.offset { kv.valid_start = eff_start }
+    if was_empty || eff_start > kv.offset { kv.valid_start = eff_start }
     kv.offset = start_pos + count
+}
+
+priv fn df2_rollback_kv_on_err(mut kv: DFlash2KvCache, saved_off: u32, saved_vs: u32, exec_failed: bool, wrote_ring: bool) {
+    kv.offset = saved_off
+    kv.valid_start = if exec_failed && wrote_ring && saved_off > 0u32 { saved_off } else { saved_vs }
 }
 
 /// Standalone commit of target taps into a single sequence's `DFlash2KvCache` (prefill / inject).
@@ -1248,14 +1298,15 @@ pub fn DFlash2Model.append_context_kv(
 ) -> f64 needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
     if count == 0u32 { return 0.0f64 }
     let saved_off = kv.offset
+    let saved_vs = kv.valid_start
     scratch.reset()
     let cmd = try { ctx.begin_batch_concurrent()? } catch { err => fail ModelError.Metal { err } }
     cmd.auto_barrier = true
     let res: Result<(), ModelError> = try { m.encode_append_context_kv(mut cmd, ctx, mut scratch, mut kv, taps_buf, start_pos, count)? }
-    if res is .Err(e) { kv.offset = saved_off; cmd.discard(); fail e }
+    if res is .Err(e) { df2_rollback_kv_on_err(mut kv, saved_off, saved_vs, false, true); cmd.discard(); fail e }
     match (try cmd.commit_and_wait()) {
         .Ok(ms) => ms,
-        .Err(err) => { kv.offset = saved_off; fail ModelError.Metal { err } },
+        .Err(err) => { df2_rollback_kv_on_err(mut kv, saved_off, saved_vs, true, true); fail ModelError.Metal { err } },
     }
 }
 
@@ -1381,7 +1432,9 @@ priv fn df2_encode_ctx_ring_writes(
 priv fn df2_apply_committed_offsets(mut kvs: [DFlash2KvCache], start_positions: [u32], keep_lens: [u32]) {
     for bi in 0u64..kvs.len() {
         if keep_lens[bi] > 0u32 {
-            if start_positions[bi] > kvs[bi].offset { kvs[bi].valid_start = start_positions[bi] }
+            if kvs[bi].offset == 0u32 || start_positions[bi] > kvs[bi].offset {
+                kvs[bi].valid_start = start_positions[bi]
+            }
             kvs[bi].offset = start_positions[bi] + keep_lens[bi]
         }
     }
@@ -1748,7 +1801,13 @@ pub fn DFlash2Model.commit_and_propose_batch_with_probs(
     }
     let gpu_ms = match (try cmd.commit_and_wait()) {
         .Ok(ms) => ms,
-        .Err(err) => { for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi]; kvs[bi].valid_start = saved_vs[bi] }; fail ModelError.Metal { err } },
+        .Err(err) => {
+            for bi in 0u64..b_u64 {
+                kvs[bi].offset = saved_offs[bi]
+                kvs[bi].valid_start = if keep_lens[bi] > 0u32 && saved_offs[bi] > 0u32 { saved_offs[bi] } else { saved_vs[bi] }
+            }
+            fail ModelError.Metal { err }
+        },
     }
     let .Some((cand_ids_ref, unary_ref, hp_ref)) = out_opt else { return ([], [], gpu_ms) }
 
@@ -1851,7 +1910,13 @@ pub fn DFlash2Model.commit_and_propose_body(
     }
     let gpu_ms = match (try cmd.commit_and_wait()) {
         .Ok(ms) => ms,
-        .Err(err) => { for bi in 0u64..b_u64 { kvs[bi].offset = saved_offs[bi]; kvs[bi].valid_start = saved_vs[bi] }; fail ModelError.Metal { err } },
+        .Err(err) => {
+            for bi in 0u64..b_u64 {
+                kvs[bi].offset = saved_offs[bi]
+                kvs[bi].valid_start = if keep_lens[bi] > 0u32 && saved_offs[bi] > 0u32 { saved_offs[bi] } else { saved_vs[bi] }
+            }
+            fail ModelError.Metal { err }
+        },
     }
     let vocab_seen = df2_observe_batch_vocab(m, mut kvs[0u64..np], anchors)
     let nb = m_prop.to_u64() * h.to_u64() * 2u64
@@ -1875,12 +1940,20 @@ pub fn DFlash2Model.run_local_half_top16(
         try { lm_head.slice_rows(0u32, half_n)? } catch { err => fail ModelError.Weights { err } }
     } else { lm_head }
     let msb_row_b = lm_head.k.to_u64() / 2u64
-    let msb_slice: Option<qwen4_metal.BufferRef> = match head_msb_opt {
+    let (msb_slice, stats_slice): (Option<qwen4_metal.BufferRef>, Option<qwen4_metal.BufferRef>) = match head_msb_opt {
         .Some(mb) => if half_n > 0u32 && half_n < lm_head.n {
-            let need_b = half_n.to_u64() * msb_row_b
-            if mb.len >= need_b { .Some(mb.slice(0u64, need_b)) } else { .None }
-        } else { .Some(mb) },
-        .None => .None,
+            let full_n = lm_head.n.to_u64()
+            if lm_head.k == 2048u32 && mb.len >= full_n * HEAD_MSB4_TOTAL_ROW_BYTES {
+                (
+                    .Some(mb.slice(0u64, half_n.to_u64() * HEAD_MSB4_PACK_ROW_BYTES)),
+                    .Some(mb.slice(full_n * HEAD_MSB4_PACK_ROW_BYTES, half_n.to_u64() * HEAD_MSB4_STATS_ROW_BYTES)),
+                )
+            } else {
+                let need_b = half_n.to_u64() * msb_row_b
+                if mb.len >= need_b { (.Some(mb.slice(0u64, need_b)), .None) } else { (.None, .None) }
+            }
+        } else { (.Some(mb), .None) },
+        .None => (.None, .None),
     }
     scratch.offset = st.scratch_after_body
     let cfg = m.weights.config
@@ -1894,6 +1967,7 @@ pub fn DFlash2Model.run_local_half_top16(
         df2_encode_lm_head_top16(
             mut cmd, ctx, mut scratch, h_prop_ref, hw, msb_slice, st.m_prop, use_msb4,
             .Some((m.weights.hidden_proj, hp_ref)), sub_pfx, sub_tail, use_msb4 && msb_slice.is_some(),
+            stats_slice,
         )?
     }
     let (out_ids, out_vals) = match enc { .Ok(p) => p, .Err(e) => { cmd.discard(); fail e } }
@@ -1933,9 +2007,13 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, q4
         defer ctx.destroy()
         ctx.load_shader_dir(
             "shaders",
-            ["hc_kernels.metal", "dflash2.metal"],
-            [hc_kernel_names(), dflash2_kernel_names()],
+            ["hc_kernels.metal", "embed_ple_mtp.metal", "dflash2.metal"],
+            [hc_kernel_names(), embed_ple_mtp_kernel_names(), dflash2_kernel_names()],
         )?
+        assert ctx.pso_max_threads("qwen4_head_msb4_block_prune_m8")? >= 704u64
+        assert ctx.pso_max_threads("dflash2_msb4_subset_proj_m8")? >= 768u64
+        assert ctx.pso_max_threads("dflash_q4_swiglu_m8")? >= 832u64
+        assert ctx.pso_max_threads("dflash_q4_down_m8")? >= 832u64
         let scratch = qwen4_metal.ScratchArena.new(ctx, 8_388_608u64)?
         defer scratch.free()
 
@@ -2078,18 +2156,18 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, q4
             }
         }
 
-        // 3) Single-CB Metal blit_copy snapshot_cache/restore_cache + valid_start snapshot_ram() guard (#78.3)
+        // 3) Single-CB Metal blit_copy snapshot_cache/restore_cache + valid_start snapshot_ram() guard + P1 B2 vocab reset
         kvs[0u64].offset = 4u32; kvs[0u64].valid_start = 0u32
-        kvs[0u64].k_rings[0u64].write_u16_slice(0u64, Vec.filled<u16>(128u64, 0x3F80u16).view_of())?
+        kvs[0u64].k_rings[0u64].write_u16_slice(0u64, Vec.filled<u16>(512u64, 0x3F80u16).view_of())?
         let snap_gpu = kvs[0u64].snapshot_cache(ctx)?
         defer snap_gpu.free()
         let kv_dst = DFlash2KvCache.new()
         defer kv_dst.free()
         kv_dst.restore_cache(ctx, snap_gpu)?
         assert kv_dst.offset == 4u32 && kv_dst.valid_start == 0u32
-        let got_k = Vec.filled<u16>(128u64, 0u16)
+        let got_k = Vec.filled<u16>(512u64, 0u16)
         kv_dst.k_rings[0u64].read_u16_slice(0u64, mut got_k)?
-        assert got_k[0u64] == 0x3F80u16 && got_k[127u64] == 0x3F80u16
+        assert got_k[0u64] == 0x3F80u16 && got_k[511u64] == 0x3F80u16
         // Verify snapshot_ram() fails closed on incomplete (valid_start > min_req) or unallocated caches!
         let kv_bad = DFlash2KvCache.new(); kv_bad.offset = 10u32
         assert (try kv_bad.snapshot_ram()).is_err()
@@ -2098,11 +2176,40 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, q4
         kv_dst.valid_start = 0u32
         let ram_snap = kv_dst.snapshot_ram()?
         assert ram_snap.offset == 4u32
-        // Verify per-request 2-epoch vocab isolation (1 stray high symbol ignored; 2 high tokens widen; isolated per kv!)
+        // Verify per-request 2-epoch vocab isolation AND P1 B2 reset on restore_ram + zero-offset restore_cache!
         kv_dst.observe_token(120_000i32, DFLASH2_DEFAULT_TAIL_START)
         assert kv_dst.effective_vocab_seen() == 0u32
         kv_dst.observe_token(115_000i32, DFLASH2_DEFAULT_TAIL_START)
         assert kv_dst.effective_vocab_seen() == 115_000u32 && kvs[1u64].effective_vocab_seen() == 0u32
+        kv_dst.restore_ram(ctx, ram_snap)?
+        assert kv_dst.offset == 4u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.vocab_obs_cnt == 0u32
+        let got_k2 = Vec.filled<u16>(512u64, 0u16)
+        kv_dst.k_rings[0u64].read_u16_slice(0u64, mut got_k2)?
+        assert got_k2[0u64] == 0x3F80u16 && got_k2[511u64] == 0x3F80u16
+        kv_dst.observe_token(120_000i32, DFLASH2_DEFAULT_TAIL_START)
+        kv_dst.observe_token(115_000i32, DFLASH2_DEFAULT_TAIL_START)
+        kv_dst.valid_start = 3u32
+        let empty_kv = DFlash2KvCache.new()
+        kv_dst.restore_cache(ctx, empty_kv)?
+        assert kv_dst.offset == 0u32 && kv_dst.valid_start == 0u32 && kv_dst.effective_vocab_seen() == 0u32 && kv_dst.vocab_obs_cnt == 0u32
+        // Verify df2_apply_committed_offsets resets valid_start when offset==0 and records gap on skipped prefix,
+        // and verify Astra P2 rollback restores both fields on encode failure and invalidates rings on exec failure!
+        let kv_gap = DFlash2KvCache.new()
+        kv_gap.ensure_allocated(ctx)?
+        kv_gap.valid_start = 99u32
+        let tmp_kvs = [move kv_gap]
+        defer { for k in move tmp_kvs { k.free() } }
+        df2_apply_committed_offsets(mut tmp_kvs, [0u32], [4u32])
+        assert tmp_kvs[0u64].offset == 4u32 && tmp_kvs[0u64].valid_start == 0u32
+        df2_apply_committed_offsets(mut tmp_kvs, [10u32], [2u32])
+        assert tmp_kvs[0u64].offset == 12u32 && tmp_kvs[0u64].valid_start == 10u32
+        df2_rollback_kv_on_err(mut tmp_kvs[0u64], 4u32, 0u32, false, true)
+        assert tmp_kvs[0u64].offset == 4u32 && tmp_kvs[0u64].valid_start == 0u32
+        assert (try tmp_kvs[0u64].snapshot_ram()).is_ok()
+        df2_apply_committed_offsets(mut tmp_kvs, [10u32], [2u32])
+        df2_rollback_kv_on_err(mut tmp_kvs[0u64], 4u32, 0u32, true, true)
+        assert tmp_kvs[0u64].offset == 4u32 && tmp_kvs[0u64].valid_start == 4u32
+        assert (try tmp_kvs[0u64].snapshot_ram()).is_err()
 
         // 4) CPU rank-256 selector walk + exact softmax probability check over 2 edges
         let pred_cb = ctx.alloc_shared(32u64 * 256u64 * 2u64)?
@@ -2194,13 +2301,97 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, q4
             let ov = df2_alloc(mut scratch_big, mr.to_u64() * 16u64 * 4u64)?
             let c_st1 = ctx.begin_batch()?
             let sk = if mr <= 8u32 { "dflash2_lm_head_top16_stage1_msb4_m8" } else { "dflash2_lm_head_top16_stage1_msb4_m16" }
-            dispatch_k(mut c_st1, ctx, sk, [x_m.as_ref(), w_m.as_ref(), s_m.as_ref(), b_m.as_ref(), pv, pi], params_32([mr, v_n, k_h, k_h / 8u32, k_h / 64u32, 112u32, sub_p, sub_t]), 112u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            dispatch_k(mut c_st1, ctx, sk, [x_m.as_ref(), w_m.as_ref(), s_m.as_ref(), b_m.as_ref(), pv, pi, s_m.as_ref()], params_32([mr, v_n, k_h, k_h / 8u32, k_h / 64u32, 112u32, sub_p, sub_t]), 112u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
             dispatch_k(mut c_st1, ctx, "dflash2_lm_head_top16_stage2", [pv, pi, oi, ov, x_m.as_ref(), w_m.as_ref(), s_m.as_ref(), b_m.as_ref()], params_32([mr, v_n, 0u32, 0u32, 0u32, 112u32, 0u32, 0u32]), 1u64, mr.to_u64(), 1u64, 128u64, 1u64, 1u64)?
             let _ = c_st1.commit_and_wait()?
             let ref_ids = Vec.filled<i32>(mr.to_u64() * 16u64, -2i32); let ref_vals = Vec.filled<f32>(mr.to_u64() * 16u64, 0.0f32)
             scratch_big.buf.read_i32_slice(oi.offset, mut ref_ids)?; scratch_big.buf.read_f32_slice(ov.offset, mut ref_vals)?
             assert dec_ids == ref_ids && dec_vals == ref_vals
         }
+
+        // 7b) PACKED_V2 (K=2048, 1,152 B/row + row_stats) parity with BOTH normal rows (half2 FMA fast path)
+        //     AND a subnormal-scale row (row_w_bad != 0 -> clamped FP32 fallback!) for M=6 and M=12!
+        let vp2 = 192u32; let kp2 = 2048u32
+        let kw2 = ((kp2 / 16u32) * 3u32).to_u64(); let kg2 = (kp2 / 64u32).to_u64()
+        let wq6_2 = ctx.alloc_shared(vp2.to_u64() * kw2 * 4u64)?
+        let s2_b = ctx.alloc_shared(vp2.to_u64() * kg2 * 2u64)?
+        let b2_b = ctx.alloc_shared(vp2.to_u64() * kg2 * 2u64)?
+        let pk2_b = ctx.alloc_shared(vp2.to_u64() * HEAD_MSB4_TOTAL_ROW_BYTES + HEAD_MSB4_V2_SAFE_TAIL_BYTES)?
+        let bad2_b = ctx.alloc_shared(16u64)?
+        let xp2_b = ctx.alloc_shared(12u64 * kp2.to_u64() * 2u64)?
+        defer { wq6_2.free(); s2_b.free(); b2_b.free(); pk2_b.free(); bad2_b.free(); xp2_b.free() }
+        let w2_h = Vec.with_capacity<i32>(vp2.to_u64() * kw2)
+        for _ in 0u64..(vp2.to_u64() * kw2) { w2_h.push((epm_test_lcg(mut st2) >> 32u64).to_u32().to_i32()) }
+        let s2_h = Vec.with_capacity<u16>(vp2.to_u64() * kg2); let b2_h = Vec.with_capacity<u16>(vp2.to_u64() * kg2)
+        for _ in 0u64..(vp2.to_u64() * kg2) {
+            s2_h.push(f32_to_bf16_rne(0.001f32 + ((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() * 0.0005f32))
+            b2_h.push(f32_to_bf16_rne(0.002f32 + ((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() * 0.001f32))
+        }
+        let x2_h = Vec.with_capacity<u16>(12u64 * kp2.to_u64())
+        for _ in 0u64..(12u64 * kp2.to_u64()) { x2_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() - 128.0f32) * 0.02f32)) }
+        wq6_2.write_i32_slice(0u64, w2_h.view_of())?; s2_b.write_u16_slice(0u64, s2_h.view_of())?; b2_b.write_u16_slice(0u64, b2_h.view_of())?
+        xp2_b.write_u16_slice(0u64, x2_h.view_of())?
+        let lm2 = QLinearWeights { w: wq6_2.as_ref(), s: s2_b.as_ref(), b: b2_b.as_ref(), n: vp2, k: kp2, bits: 6u32, gs: 64u32 }
+        bad2_b.zero_cpu()
+        let c_pk2 = ctx.begin_batch()?
+        dispatch_k(
+            mut c_pk2, ctx, "qwen4_head_pack_msb4_v2",
+            [lm2.w, lm2.s, lm2.b, pk2_b.slice(0u64, vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES), pk2_b.slice(vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES, vp2.to_u64() * HEAD_MSB4_STATS_ROW_BYTES), bad2_b.as_ref()],
+            params_16([vp2, kp2, lm2.w_stride(), lm2.g_stride()]), ceil_div_u64(vp2.to_u64(), 4u64), 1u64, 1u64, 128u64, 1u64, 1u64,
+        )?
+        let _ = c_pk2.commit_and_wait()?
+        let bc_good = Vec.filled<i32>(1u64, -1i32)
+        bad2_b.read_i32_slice(0u64, mut bc_good)?
+        assert bc_good[0u64] == 0i32
+        for mr in [6u32, 12u32] {
+            scratch_big.reset()
+            let c_p2 = ctx.begin_batch()?
+            let (di2, dv2) = df2_encode_lm_head_top16(mut c_p2, ctx, mut scratch_big, xp2_b.as_ref(), lm2, .Some(pk2_b.as_ref()), mr, true, .None, 0u32, 0u32, false)?
+            let _ = c_p2.commit_and_wait()?
+            let got_i2 = Vec.filled<i32>(mr.to_u64() * 16u64, -1i32); let got_v2 = Vec.filled<f32>(mr.to_u64() * 16u64, 0.0f32)
+            scratch_big.buf.read_i32_slice(di2.offset, mut got_i2)?; scratch_big.buf.read_f32_slice(dv2.offset, mut got_v2)?
+
+            scratch_big.reset()
+            let pv2 = df2_alloc(mut scratch_big, mr.to_u64() * 112u64 * 16u64 * 4u64)?
+            let pi2 = df2_alloc(mut scratch_big, mr.to_u64() * 112u64 * 16u64 * 4u64)?
+            let oi2 = df2_alloc(mut scratch_big, mr.to_u64() * 16u64 * 4u64)?
+            let ov2 = df2_alloc(mut scratch_big, mr.to_u64() * 16u64 * 4u64)?
+            let c_r2 = ctx.begin_batch()?
+            let sk2 = if mr <= 8u32 { "dflash2_lm_head_top16_stage1_msb4_m8" } else { "dflash2_lm_head_top16_stage1_msb4_m16" }
+            let pack_s = pk2_b.slice(0u64, vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES)
+            let stat_s = pk2_b.slice(vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES, vp2.to_u64() * HEAD_MSB4_STATS_ROW_BYTES)
+            dispatch_k(mut c_r2, ctx, sk2, [xp2_b.as_ref(), pack_s, lm2.s, lm2.b, pv2, pi2, stat_s], params_32([mr, vp2, kp2, 288u32, lm2.g_stride(), 112u32, 0u32, 0u32]), 112u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            dispatch_k(mut c_r2, ctx, "dflash2_lm_head_top16_stage2", [pv2, pi2, oi2, ov2, xp2_b.as_ref(), lm2.w, lm2.s, lm2.b], params_32([mr, vp2, 0u32, 0u32, 0u32, 112u32, 0u32, 0u32]), 1u64, mr.to_u64(), 1u64, 128u64, 1u64, 1u64)?
+            let _ = c_r2.commit_and_wait()?
+            let ref_i2 = Vec.filled<i32>(mr.to_u64() * 16u64, -2i32); let ref_v2 = Vec.filled<f32>(mr.to_u64() * 16u64, 0.0f32)
+            scratch_big.buf.read_i32_slice(oi2.offset, mut ref_i2)?; scratch_big.buf.read_f32_slice(ov2.offset, mut ref_v2)?
+            assert got_i2 == ref_i2 && got_v2 == ref_v2
+        }
+        // Also exercise subnormal-scale row_w_bad != 0 fail-closed routing on row 7 (bad_cnt==1 -> legacy_m8 exact FP32 fallback picks row 7!)
+        for g in 0u64..kg2 { s2_h[7u64 * kg2 + g] = 0u16; b2_h[7u64 * kg2 + g] = 0u16 }
+        s2_h[7u64 * kg2 + 0u64] = f32_to_bf16_rne(1.0e-6f32)
+        b2_h[7u64 * kg2 + 0u64] = f32_to_bf16_rne(8.0f32)
+        s2_b.write_u16_slice(0u64, s2_h.view_of())?; b2_b.write_u16_slice(0u64, b2_h.view_of())?
+        for c in 0u64..kp2.to_u64() { x2_h[c] = if c == 0u64 { f32_to_bf16_rne(1.0f32) } else { 0u16 } }
+        xp2_b.write_u16_slice(0u64, x2_h.view_of())?
+        bad2_b.zero_cpu()
+        let c_pk2b = ctx.begin_batch()?
+        dispatch_k(
+            mut c_pk2b, ctx, "qwen4_head_pack_msb4_v2",
+            [lm2.w, lm2.s, lm2.b, pk2_b.slice(0u64, vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES), pk2_b.slice(vp2.to_u64() * HEAD_MSB4_PACK_ROW_BYTES, vp2.to_u64() * HEAD_MSB4_STATS_ROW_BYTES), bad2_b.as_ref()],
+            params_16([vp2, kp2, lm2.w_stride(), lm2.g_stride()]), ceil_div_u64(vp2.to_u64(), 4u64), 1u64, 1u64, 128u64, 1u64, 1u64,
+        )?
+        let _ = c_pk2b.commit_and_wait()?
+        let bc_bad = Vec.filled<i32>(1u64, 0i32)
+        bad2_b.read_i32_slice(0u64, mut bc_bad)?
+        assert bc_bad[0u64] == 1i32
+        scratch_big.reset()
+        let c_fb = ctx.begin_batch()?
+        let (di_fb, dv_fb) = df2_encode_lm_head_top16(mut c_fb, ctx, mut scratch_big, xp2_b.as_ref(), lm2, .Some(pk2_b.slice(0u64, vp2.to_u64() * HEAD_MSB4_TOTAL_ROW_BYTES)), 6u32, true, .None, 0u32, 0u32, false)?
+        let _ = c_fb.commit_and_wait()?
+        let fb_ids = Vec.filled<i32>(16u64, -1i32); let fb_vals = Vec.filled<f32>(16u64, 0.0f32)
+        scratch_big.buf.read_i32_slice(di_fb.offset, mut fb_ids)?; scratch_big.buf.read_f32_slice(dv_fb.offset, mut fb_vals)?
+        assert fb_ids[0u64] == 7i32 && abs_f32(fb_vals[0u64] - 8.0f32) < 1e-3f32
 
         // 8) Direct-Reg BK=128 dflash_q4_swiglu_m8 (BN=32) & dflash_q4_down_m8 (BN=64) vs CPU FP32 reference!
         let n_sw = 132u32; let k_sw = 256u32
@@ -2228,6 +2419,9 @@ test "live metal GPU: DFlash2 fused shaders (conv_res_norm, blk_split+reduce, q4
             su_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() - 128.0f32) * 0.002f32))
             bu_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() - 128.0f32) * 0.005f32))
         }
+        // Inject FP16-subnormal scales (< 2^-14) in column 31 to exercise clamped FP32 fallback alongside normal half2 FMA!
+        sg_h[31u64 * 4u64 + 1u64] = f32_to_bf16_rne(1.0e-6f32)
+        su_h[31u64 * 4u64 + 2u64] = f32_to_bf16_rne(2.0e-6f32)
         let xsw_h = Vec.with_capacity<u16>(8u64 * k_sw.to_u64())
         for _ in 0u64..(8u64 * k_sw.to_u64()) { xsw_h.push(f32_to_bf16_rne((((epm_test_lcg(mut st2) >> 48u64) & 255u64).to_f32() - 128.0f32) * 0.02f32)) }
         wg_b.write_u8_slice(0u64, wg_h.view_of())?; sg_b.write_u16_slice(0u64, sg_h.view_of())?; bg_b.write_u16_slice(0u64, bg_h.view_of())?
