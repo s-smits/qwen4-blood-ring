@@ -628,12 +628,18 @@ priv fn coord_stage_mtp_chain(mut stage: CoordStage, mut live_c: [qwen4_model.Se
         },
     }
 }
-priv fn coord_stage_close(move stage: CoordStage, move vocab_job: Option<qwen4_ane.AneVocabWaitHandle>, move dflash2: Option<qwen4_model.DFlash2Model> = .None) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+priv fn coord_stage_drain_gpu(mut stage: CoordStage) -> bool needs { qwen4_metal.MetalSys } {
+    match move stage {
+        .Live(m) => { let ok = (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok(); stage = .Live(move m); ok },
+        .Mock(ms) => { stage = .Mock(move ms); true },
+    }
+}
+priv fn coord_stage_close(move stage: CoordStage, move vocab_job: Option<qwen4_ane.AneVocabWaitHandle>, move dflash2: Option<qwen4_model.DFlash2Model> = .None, already_drained: Option<bool> = .None) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     if move vocab_job is .Some(h) { let _ = try h.wait() }
     match move stage {
         .Live(m) => {
             if move dflash2 is .Some(df2) {
-                let gpu_idle = (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok()
+                let gpu_idle = match already_drained { .Some(v) => v, .None => (try { let cb = m.ctx.begin_batch()?; cb.commit_and_wait()? }).is_ok() }
                 if gpu_idle { df2.close(mut m.ctx) } else { let _ = move df2 }
             }
             m.close()
@@ -1853,7 +1859,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
             }
             if !all_gpu_h && !all_cpu_h { can_mtp_rescore = false }
         }
-        let (td0, tree_vec): (u64, Vec<qwen4_model.SpecTreeLane>) = (std.sys.Clock.now(), [])
+        let (td0, tree_vec, mtp_gpu_timeout): (u64, Vec<qwen4_model.SpecTreeLane>, bool) = (std.sys.Clock.now(), [], false)
         if can_mtp_rescore {
             let (m_rids, m_roffs, m_slens, m_coffs, m_toks, m_tok_n, m_cpu_h) = ([0u64; 4], [0u32; 4], [0u32; 4], [0u32; 4], [0i32; 32], 0u64, Vec.new<u16>())
             let (live_c, mock_c) = coord_take_scratch_caches(mut eng)
@@ -1871,11 +1877,13 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
                 let k4_rem_ok = p == 2u64 && eng.r3_inbox.is_empty() && eng.active[ais[0u64]].remaining_tokens() >= 5u32 && eng.active[ais[1u64]].remaining_tokens() >= 5u32
                 let mres = coord_stage_dflash2_propose_tree_mtp(mut eng.stage, df2, mut kvs.view_of_mut(), mut live_c.view_of_mut(), offs[0u64..n], starts[0u64..n], keeps[0u64..n], anchors[0u64..p], eff_bs, target_budget, max_per_lane, l_weights[0u64..p], min_auto_budget, m_toks[0u64..m_tok_n], m_roffs[0u64..p], m_slens[0u64..p], if all_gpu_h { .Some(m_coffs[0u64..p]) } else { .None }, m_cpu_h.view_of(), do_d2, a, a, use_d1_u, use_d2_u, do_d3, use_d3_u, a, .Some(eng.stage_ms_by_m), eng.df2_d2_prefix, eng.df2_d2_beam2, eng.df2_k4_ratio, k4_rem_ok)
                 coord_put_scratch_caches(mut eng, m_rids[0u64..m_n], move live_c, move mock_c)
-                if move mres is .Ok((tv, _)) && tv.len() == p { for i in 0u64..p { eng.active[ais[i]].mtp_hist_offset += m_slens[i] }; tree_vec = move tv }
-                else { coord_disable_mtp_rescore(mut eng, ais[0u64..p]) }
+                match move mres {
+                    .Ok((tv, _)) => if tv.len() == p { for i in 0u64..p { eng.active[ais[i]].mtp_hist_offset += m_slens[i] }; tree_vec = move tv } else { coord_disable_mtp_rescore(mut eng, ais[0u64..p]) },
+                    .Err(me) => { if rt_is_gpu_wait_timeout(me) { mtp_gpu_timeout = true }; coord_disable_mtp_rescore(mut eng, ais[0u64..p]) },
+                }
             } else { coord_put_scratch_caches(mut eng, m_rids[0u64..m_n], move live_c, move mock_c); coord_disable_mtp_rescore(mut eng, ais[0u64..p]) }
         } else { coord_disable_mtp_rescore(mut eng, ais[0u64..p]) }
-        if tree_vec.is_empty() {
+        if tree_vec.is_empty() && !mtp_gpu_timeout {
             // S7 guard: never double-commit lanes whose DFlash2 KV already advanced during failed MTP-rescore.
             for i in 0u64..n { if kvs[i].offset != starts[i] { keeps[i] = 0u32; starts[i] = kvs[i].offset } }
             let tres = coord_stage_dflash2_propose_tree(mut eng.stage, mut eng.split_head_cli, eng.cfg.split_head_dflash2, df2, mut kvs.view_of_mut(), offs[0u64..n], starts[0u64..n], keeps[0u64..n], anchors[0u64..p], eff_bs, target_budget, max_per_lane, l_weights[0u64..p], min_auto_budget, .Some(eng.stage_ms_by_m))
@@ -3131,14 +3139,17 @@ pub fn Coordinator.shutdown(move coord: Coordinator) needs { std.Unsafe, std.os.
     let Coordinator { engine, event_tx, stop_flag, next_req_id, return_thread, downstream_accept_thread, .. } = move coord
     Shared.with(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }; let _ = coord_send_engine_event(event_tx, .Shutdown); event_tx.release()
     let CoordEngine { stage, dflash2, split_head_cli, vocab_job, downstream, down_fd_rx, down_fd_ready, rx_pool, event_rx, pong_rx, restore_rx, waiting, active, ram_prefixes, tap_subs, scratch_caches, .. } = move engine
+    if move vocab_job is .Some(h) { let _ = try h.wait() }
+    let gpu_idle = coord_stage_drain_gpu(mut stage)
     if move split_head_cli is .Some(cli) { cli.close() }
-    Shared.release_mutex(move rx_pool); for e in move ram_prefixes.drain_all() { coord_prefix_snap_free(move e.snap) }
-    for sc in move scratch_caches { sc.free_all() }
+    Shared.release_mutex(move rx_pool)
+    for e in move ram_prefixes.drain_all() { if gpu_idle { coord_prefix_snap_free(move e.snap) } else { let _ = move e } }
+    for sc in move scratch_caches { if gpu_idle { sc.free_all() } else { let _ = move sc } }
     waiting.drain_with { move w => coord_drop_active_req(move w) }; active.drain_with { move a => coord_drop_active_req(move a) }; tap_subs.drain_with { move ts => coord_drop_tap_sub(move ts) }
     event_rx.close_drain { move ev => coord_drop_engine_event(move ev) }; down_fd_rx.close_drain { move fd => rt_close_fd_quiet(move fd) }; Shared.release_atomic<bool>(move down_fd_ready)
     pong_rx.close(); pong_rx.release(); restore_rx.close(); restore_rx.release()
     let CoordDownstreamState { fd: dfd, .. } = move downstream; if move dfd is .Some(f) { rt_close_fd_quiet(move f) }
-    coord_stage_close(move stage, move vocab_job, move dflash2)
+    coord_stage_close(move stage, .None, move dflash2, .Some(gpu_idle))
     if move downstream_accept_thread is .Some(th) { std.sys.Thread.join(move th) }; if move return_thread is .Some(th) { std.sys.Thread.join(move th) }
     Shared.release_atomic<bool>(move stop_flag); Shared.release_atomic<u64>(move next_req_id)
 }

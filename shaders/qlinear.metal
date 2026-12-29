@@ -1164,9 +1164,8 @@ static inline uint ql_qmm_skinny8_q6_core(
             float4 f0, f1;
             q4_uint4_to_f32x2(xk[j] & xm32, f0, f1);
             threadgroup half2* xd2 = xd2_0 + j * 16u;
-            xd2[0] = half2(f0.xy); xd2[4] = half2(f0.zw); xd2[8] = half2(f1.xy); xd2[12] = half2(f1.zw);
-            const float4 s4 = f0 + f1;
-            sv += (s4.x + s4.y) + (s4.z + s4.w);
+            { const half4 h0 = half4(f0); xd2[0] = h0.xy; xd2[4] = h0.zw; const float4 g0 = float4(h0); sv += (g0.x + g0.y) + (g0.z + g0.w); }
+            { const half4 h1 = half4(f1); xd2[8] = h1.xy; xd2[12] = h1.zw; const float4 g1 = float4(h1); sv += (g1.x + g1.y) + (g1.z + g1.w); }
         }
         sv += simd_shuffle_xor(sv, ushort(1u));
         sv += simd_shuffle_xor(sv, ushort(2u));

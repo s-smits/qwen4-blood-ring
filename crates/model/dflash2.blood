@@ -481,7 +481,10 @@ pub fn DFlash2KvCache.ensure_allocated(mut kv: DFlash2KvCache, ctx: qwen4_metal.
         if enc is .Err(e) { cmd.discard(); fail e }
         let _ = cmd.commit_and_wait()?
     }
-    if ok_res is .Err(err) { for b in move ks { b.free() }; for b in move vs { b.free() }; fail ModelError.Metal { err } }
+    if ok_res is .Err(err) {
+        if !(err is .CommandTimeout) { for b in move ks { b.free() }; for b in move vs { b.free() } }
+        fail ModelError.Metal { err }
+    }
     for b in std.mem.replace(mut kv.k_rings, move ks) { b.free() }
     for b in std.mem.replace(mut kv.v_rings, move vs) { b.free() }
 }
@@ -933,6 +936,17 @@ priv fn df2_stage_dyn_ids(
     (db, n_dyn)
 }
 
+priv fn df2_resolve_staged_dyn(
+    mut scratch: qwen4_metal.ScratchArena, dyn_ids_opt: Option<[i32]>, staged_dyn_opt: Option<(qwen4_metal.BufferRef, u32)>,
+    fallback_ref: qwen4_metal.BufferRef, allow: bool,
+) -> (qwen4_metal.BufferRef, u32) needs { qwen4_metal.MetalSys } fails { ModelError } {
+    if !allow { return (fallback_ref, 0u32) }
+    match staged_dyn_opt {
+        .Some((db, n)) => if n > 0u32 { (db, n) } else { (fallback_ref, 0u32) },
+        .None => df2_stage_dyn_ids(mut scratch, dyn_ids_opt, fallback_ref, true)?,
+    }
+}
+
 priv fn df2_resolve_msb4_head_ex(
     lm_head: QLinearWeights, head_msb: qwen4_metal.BufferRef, head_stats_opt: Option<qwen4_metal.BufferRef> = .None,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, u32, bool) fails { ModelError } {
@@ -1038,9 +1052,9 @@ pub fn df2_encode_lm_head_top16(
     let can_decouple = eff_msb4 && (scratch.offset + logits_bytes + 65_536u64 <= scratch.buf.len) && (try ctx.get_pso(df2_msb4_proj_name(m_rows, is_v2_safe))).is_ok() && (try ctx.get_pso("dflash2_lm_head_top16_from_logits")).is_ok()
     let nb = if can_decouple { 32u32 } else { DFLASH2_TOP16_BLOCKS }
     let (out_ids, out_vals) = (df2_alloc(mut scratch, m_rows.to_u64() * 64u64)?, df2_alloc(mut scratch, m_rows.to_u64() * 64u64)?)
+    let (dyn_ref, n_dyn) = df2_stage_dyn_ids(mut scratch, dyn_ids_opt, out_ids, can_q6)?
     let tmp_mark = scratch.offset
     let (part_vals, part_ids, _) = df2_alloc_top16_parts(mut scratch, m_rows, nb, false)?
-    let (dyn_ref, n_dyn) = df2_stage_dyn_ids(mut scratch, dyn_ids_opt, part_ids, can_q6)?
     let rescore_k = if can_q6 && ((rescore_q6 && eff_msb4) || n_dyn > 0u32) { lm_head.k } else { 0u32 }
 
     let enc_res: Result<(), qwen4_metal.MetalError> = try {
@@ -1070,17 +1084,18 @@ priv fn df2_encode_lm_head_shared_mtp(
     m_df2: u32, b_mtp: u32, edges: u32, hp_w: QLinearWeights, hp_out: qwen4_metal.BufferRef,
     subset_prefix: u32, subset_tail_start: u32, dyn_ids_opt: Option<[i32]>,
     mtp_out_ids: qwen4_metal.BufferRef, mtp_out_probs: qwen4_metal.BufferRef, mtp_out_top1: qwen4_metal.BufferRef,
+    staged_dyn_opt: Option<(qwen4_metal.BufferRef, u32)> = .None,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef) needs { qwen4_metal.MetalSys } fails { ModelError } {
     let m_tot = m_df2 + b_mtp
     if m_df2 == 0u32 || b_mtp == 0u32 || m_tot > 16u32 { fail ModelError.InvalidInput { msg: "df2_encode_lm_head_shared_mtp invalid rows m_df2=$m_df2 b_mtp=$b_mtp" } }
     let (w_ref, stats_ref, w_stride, is_v2_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
     let (active_n, nb) = (df2_active_vocab_n(lm_head.n, subset_prefix, subset_tail_start), 32u32)
     let (df2_out_ids, df2_out_vals) = (df2_alloc(mut scratch, m_df2.to_u64() * 64u64)?, df2_alloc(mut scratch, m_df2.to_u64() * 64u64)?)
+    let (dyn_ref, n_dyn) = df2_resolve_staged_dyn(mut scratch, dyn_ids_opt, staged_dyn_opt, df2_out_ids, true)?
     let tmp_mark = scratch.offset
     let logits_buf = df2_alloc(mut scratch, m_tot.to_u64() * active_n.to_u64() * 2u64)?
     let (p_df2_vals, p_df2_ids, _) = df2_alloc_top16_parts(mut scratch, m_df2, nb, false)?
     let (p_mtp_vals, p_mtp_ids, p_mtp_z) = df2_alloc_top16_parts(mut scratch, b_mtp, nb, true)?
-    let (dyn_ref, n_dyn) = df2_stage_dyn_ids(mut scratch, dyn_ids_opt, p_df2_ids, true)?
     let (x_df2, x_mtp) = (x_joint.slice(0u64, m_df2.to_u64() * lm_head.k.to_u64() * 2u64), x_joint.slice(m_df2.to_u64() * lm_head.k.to_u64() * 2u64, b_mtp.to_u64() * lm_head.k.to_u64() * 2u64))
 
     let enc_res: Result<(), qwen4_metal.MetalError> = try {
@@ -1107,14 +1122,16 @@ pub fn df2_encode_mtp_union_head(
     b_mtp: u32, subset_prefix: u32, subset_tail_start: u32,
     extra_ids_opt: Option<qwen4_metal.BufferRef>, extra_stride: u32, extra_off: u32, n_extra: u32,
     dyn_ids_opt: Option<[i32]>, out_ids: qwen4_metal.BufferRef, out_probs: qwen4_metal.BufferRef, out_top1: qwen4_metal.BufferRef,
+    staged_dyn_opt: Option<(qwen4_metal.BufferRef, u32)> = .None,
 ) needs { qwen4_metal.MetalSys } fails { ModelError } {
     if b_mtp == 0u32 || b_mtp > 8u32 { fail ModelError.InvalidInput { msg: "df2_encode_mtp_union_head invalid b_mtp=$b_mtp" } }
     let (w_ref, stats_ref, w_stride, is_v2_safe) = df2_resolve_msb4_head(lm_head, head_msb)?
     let (active_n, h16_k) = (df2_active_vocab_n(lm_head.n, subset_prefix, subset_tail_start), if b_mtp == 1u32 { "dflash2_mtp_union_stage1_msb4_h16_m1" } else { "dflash2_mtp_union_stage1_msb4_h16_m2" })
     let use_h16 = (b_mtp == 1u32 || b_mtp == 2u32) && is_v2_safe && (try ctx.get_pso(h16_k)).is_ok()
-    let (nb, tmp_mark) = (if use_h16 { 24u32 } else { 32u32 }, scratch.offset)
+    let nb = if use_h16 { 24u32 } else { 32u32 }
+    let (dyn_ref, n_dyn) = df2_resolve_staged_dyn(mut scratch, dyn_ids_opt, staged_dyn_opt, out_ids, true)?
+    let tmp_mark = scratch.offset
     let (p_vals, p_ids, p_z) = df2_alloc_top16_parts(mut scratch, b_mtp, nb, true)?
-    let (dyn_ref, n_dyn) = df2_stage_dyn_ids(mut scratch, dyn_ids_opt, p_ids, true)?
     let (ext_ref, eff_n_ext) = match extra_ids_opt { .Some(eb) => (eb, n_extra), .None => (p_ids, 0u32) }
     let enc_res: Result<(), qwen4_metal.MetalError> = try {
         if use_h16 {
@@ -1412,11 +1429,12 @@ priv fn df2_apply_committed_offsets(mut kvs: [DFlash2KvCache], start_positions: 
 priv fn df2_stage_ctx_bufs(
     mut scratch: qwen4_metal.ScratchArena, tbuf: qwen4_metal.BufferRef, plan: Df2CtxBatchPlan,
     total_keep: u32, h: u32, kv_dim: u32, tap_row_b: u64,
+    prealloc_ctx_pos: Option<qwen4_metal.BufferRef> = .None,
 ) -> (qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, qwen4_metal.BufferRef, u64)
     needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError }
 {
     let slice_b = total_keep.to_u64() * kv_dim.to_u64() * 2u64
-    let ctx_pos = df2_alloc(mut scratch, total_keep.to_u64() * 4u64)?
+    let ctx_pos = match prealloc_ctx_pos { .Some(b) => b, .None => df2_alloc(mut scratch, total_keep.to_u64() * 4u64)? }
     let ctx_taps = if plan.contiguous { tbuf.slice(plan.first_roff.to_u64() * tap_row_b, total_keep.to_u64() * tap_row_b) }
         else { df2_alloc(mut scratch, total_keep.to_u64() * tap_row_b)? }
     let h_ctx = df2_alloc(mut scratch, total_keep.to_u64() * h.to_u64() * 2u64)?
@@ -1499,6 +1517,7 @@ priv fn df2_encode_body_layers(
     }
 
     let tok_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?; let pos_buf = df2_alloc(mut scratch, total_rows.to_u64() * 4u64)?
+    let ctx_pos_pre: Option<qwen4_metal.BufferRef> = if ctx_plan_opt.is_some() { .Some(df2_alloc(mut scratch, total_keep.to_u64() * 4u64)?) } else { .None }
     let h_prop = df2_alloc(mut scratch, (m_prop + extra_tail_rows).to_u64() * h.to_u64() * 2u64)?
     let hp_buf = df2_alloc(mut scratch, m_prop.to_u64() * cfg.selector_rank.to_u64() * 2u64)?
     let layer_mark = scratch.offset
@@ -1516,7 +1535,7 @@ priv fn df2_encode_body_layers(
     if use_v2 && m.weights.packed_v2 is .Some(pv2) {
         let lp0 = pv2.layers[0u64]
         if ctx_plan_opt is .Some(plan) && taps_buf_opt is .Some(tbuf) {
-            let (ctx_pos_buf, ctx_taps, h_ctx, k_all, v_all, _) = df2_stage_ctx_bufs(mut scratch, tbuf, plan, total_keep, h, kv_dim, tap_row_b)?
+            let (ctx_pos_buf, ctx_taps, h_ctx, k_all, v_all, _) = df2_stage_ctx_bufs(mut scratch, tbuf, plan, total_keep, h, kv_dim, tap_row_b, ctx_pos_pre)?
             let fc_sk = if total_keep <= 8u32 { 4u32 } else { 2u32 }
             let fc_part = df2_alloc(mut scratch, fc_sk.to_u64() * total_keep.to_u64() * h.to_u64() * 4u64)?
             let cg_open = false; errdefer { if cg_open { cmd.end_concurrent_group() } }
@@ -1555,7 +1574,7 @@ priv fn df2_encode_body_layers(
         }
     } else {
         if ctx_plan_opt is .Some(plan) && taps_buf_opt is .Some(tbuf) {
-            let (ctx_pos_buf, ctx_taps, h_ctx, k_all, v_all, slice_b) = df2_stage_ctx_bufs(mut scratch, tbuf, plan, total_keep, h, kv_dim, tap_row_b)?
+            let (ctx_pos_buf, ctx_taps, h_ctx, k_all, v_all, slice_b) = df2_stage_ctx_bufs(mut scratch, tbuf, plan, total_keep, h, kv_dim, tap_row_b, ctx_pos_pre)?
             if !plan.contiguous { df2_dk(mut cmd, ctx, "dflash2_gather_taps_batch", [tbuf, ctx_taps], params_80(plan.g_words), 1u64, total_keep.to_u64(), 1u64, 256u64)? }
             df2_encode_ctx_fc_kv_16(m, mut cmd, ctx, mut scratch, ctx_taps, h_ctx, k_all, v_all, slice_b, total_keep)?
             df2_encode_ctx_ring_writes(m, mut cmd, ctx, k_all, v_all, ctx_pos_buf, kvs_all, plan.lane_offs, keep_lens, total_keep)?
@@ -1606,11 +1625,13 @@ priv fn df2_observe_batch_vocab(m: DFlash2Model, mut kvs: [DFlash2KvCache], anch
 priv fn df2_collect_batch_dyn_ids(kvs: [DFlash2KvCache], sub_pfx: u32, sub_tail: u32) -> Vec<i32> {
     if sub_pfx == 0u32 || sub_tail <= sub_pfx { return [] }
     let out = Vec.with_capacity<i32>(DFLASH2_DYN_CAP)
-    for kv in kvs {
-        let dl = kv.dyn_len.to_u64()
-        let wr = kv.dyn_write.to_u64()
-        for step in 0u64..dl {
-            let tok = kv.dyn_toks[(wr + 63u64 - step) & 63u64]
+    let max_dl = 0u64
+    for kv in kvs { if kv.dyn_len.to_u64() > max_dl { max_dl = kv.dyn_len.to_u64() } }
+    // Round-robin newest-first across participating lanes so lane 0 cannot starve lane 1's dynamic ring.
+    for step in 0u64..max_dl {
+        for kv in kvs {
+            if step >= kv.dyn_len.to_u64() { continue }
+            let tok = kv.dyn_toks[(kv.dyn_write.to_u64() + 63u64 - step) & 63u64]
             if tok < 0i32 || tok.to_u32() < sub_pfx || tok.to_u32() >= sub_tail { continue }
             let dup = false
             for e in out.view_of() { if e == tok { dup = true; break } }

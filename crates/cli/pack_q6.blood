@@ -58,27 +58,38 @@ priv fn unpack_q6_16(w0: u32, w1: u32, w2: u32) -> [u32; 16] {
     ]
 }
 
-@inline(always) @overflow(wrap) priv fn rne_u32_0_63(t: f32) -> u32 {
-    if t <= 0.0f32 { return 0u32 }; if t >= 63.0f32 { return 63u32 }
-    let fl = std.f32.floor(t); let (u, frac) = (fl.to_u32(), t - fl)
-    if frac > 0.5f32 { u + 1u32 } else if frac < 0.5f32 { u } else if (u & 1u32) != 0u32 { u + 1u32 } else { u }
+@inline(always) @overflow(wrap) priv fn round_ties_away_f32(t: f32) -> f32 {
+    if t >= 0.0f32 { std.f32.floor(t + 0.5f32) } else { -std.f32.floor(-t + 0.5f32) }
 }
 
+@inline(always) @overflow(wrap) priv fn round_u32_0_63_away(t: f32) -> u32 {
+    if t <= 0.0f32 { return 0u32 }; if t >= 63.0f32 { return 63u32 }
+    std.f32.floor(t + 0.5f32).to_u32()
+}
+
+// MLX 0.32.5 affine Q6_g64 convention (matches shaders/qsa_kernels.metal:175-185):
+// signed scale anchored at larger-magnitude endpoint, zero-point refinement, ties away from zero.
 @overflow(wrap)
 pub fn quantize_group64_q6(vals: [f32; 64], mut dst_w: [u8], dst_off: u64) -> (u16, u16) {
-    let (w_min, w_max) = (vals[0u64], vals[0u64])
-    for i in 1u64..64u64 { let v = vals[i]; if v < w_min { w_min = v }; if v > w_max { w_max = v } }
-    let s_bf16 = qwen4_wire.f32_to_bf16_rne(if w_max == w_min { 1.0f32 } else { (w_max - w_min) / 63.0f32 })
-    let b_bf16 = qwen4_wire.f32_to_bf16_rne(w_min)
-    let (s_ex, b_ex) = (qwen4_wire.bf16_to_f32(s_bf16), qwen4_wire.bf16_to_f32(b_bf16))
-    let inv_s = if s_ex == 0.0f32 { 0.0f32 } else { 1.0f32 / s_ex }
+    let (lo, hi) = (vals[0u64], vals[0u64])
+    for i in 1u64..64u64 { let v = vals[i]; if v < lo { lo = v }; if v > hi { hi = v } }
+    let raw_sc = (hi - lo) / 63.0f32
+    let sc = if raw_sc > 1.0e-7f32 { raw_sc } else { 1.0e-7f32 }
+    let side = std.f32.abs(lo) > std.f32.abs(hi)
+    sc = if side { sc } else { -sc }
+    let edge = if side { lo } else { hi }
+    let qz = round_ties_away_f32(edge / sc)
+    let az = qz == 0.0f32
+    sc = if az { sc } else { edge / qz }
+    let bi = if az { 0.0f32 } else { edge }
+    let inv_s = 1.0f32 / sc
     for blk in 0u64..4u64 {
         let (base, q) = (blk * 16u64, [0u32; 16])
-        if inv_s != 0.0f32 { for j in 0u64..16u64 { q[j] = rne_u32_0_63((vals[base + j] - b_ex) * inv_s) } }
+        for j in 0u64..16u64 { q[j] = round_u32_0_63_away((vals[base + j] - bi) * inv_s) }
         let ((w0, w1, w2), o) = (pack_q6_16(q), dst_off + blk * 12u64)
         std.bytes.store_u32_le_slice(mut dst_w, o, w0); std.bytes.store_u32_le_slice(mut dst_w, o + 4u64, w1); std.bytes.store_u32_le_slice(mut dst_w, o + 8u64, w2)
     }
-    (s_bf16, b_bf16)
+    (qwen4_wire.f32_to_bf16_rne(sc), qwen4_wire.f32_to_bf16_rne(bi))
 }
 
 priv struct Pq6Target { prefix: str, n: u64, k: u64, src_gs: u64, w_off: u64, s_off: u64, b_off: u64 }
@@ -104,8 +115,10 @@ priv fn pq6_stream_requant_matrix(
             let (src_sc, src_bi, w0_idx) = (qwen4_wire.bf16_to_f32(s_base.read_at(rg + sg)), qwen4_wire.bf16_to_f32(b_base.read_at(rg + sg)), rw + dg * 16u64)
             for wi in 0u64..16u64 {
                 let (word, base) = (w_base.read_at(w0_idx + wi), wi * 4u64)
-                vals[base] = (word & 0xFFu32).to_f32() * src_sc + src_bi; vals[base + 1u64] = ((word >> 8u32) & 0xFFu32).to_f32() * src_sc + src_bi
-                vals[base + 2u64] = ((word >> 16u32) & 0xFFu32).to_f32() * src_sc + src_bi; vals[base + 3u64] = ((word >> 24u32) & 0xFFu32).to_f32() * src_sc + src_bi
+                vals[base] = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne((word & 0xFFu32).to_f32() * src_sc + src_bi))
+                vals[base + 1u64] = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(((word >> 8u32) & 0xFFu32).to_f32() * src_sc + src_bi))
+                vals[base + 2u64] = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(((word >> 16u32) & 0xFFu32).to_f32() * src_sc + src_bi))
+                vals[base + 3u64] = qwen4_wire.bf16_to_f32(qwen4_wire.f32_to_bf16_rne(((word >> 24u32) & 0xFFu32).to_f32() * src_sc + src_bi))
             }
             let (s_u16, b_u16) = quantize_group64_q6(vals, mut row_buf, fill + dg * 48u64)
             scales_out.push((s_u16 & 0xFFu16).to_u8()); scales_out.push((s_u16 >> 8u16).to_u8())
@@ -211,6 +224,14 @@ test "pack_q6_16 / unpack_q6_16 bit-exact across all 64 codes and all 16 lanes" 
         let q: [u32; 16] = [0u32; 16]; for j in 0u64..16u64 { q[j] = (base + j.to_u32() * 7u32) & 63u32 }
         let (w0, w1, w2) = pack_q6_16(q); assert unpack_q6_16(w0, w1, w2) == q
     }
+    // MLX 0.32.5 signed-scale + zero-point convention on [-1, 3] containing 0:
+    let vals = [0.0f32; 64]; vals[0u64] = -1.0f32; vals[1u64] = 0.0f32; vals[2u64] = 3.0f32
+    let dst = [0u8; 48]
+    let (s_u16, b_u16) = quantize_group64_q6(vals, mut dst, 0u64)
+    assert qwen4_wire.bf16_to_f32(s_u16) == -0.06396484375f32 && qwen4_wire.bf16_to_f32(b_u16) == 3.0f32
+    let w0 = std.bytes.load_u32_le(dst, 0u64); let w1 = std.bytes.load_u32_le(dst, 4u64); let w2 = std.bytes.load_u32_le(dst, 8u64)
+    let uq = unpack_q6_16(w0, w1, w2)
+    assert uq[0u64] == 63u32 && uq[1u64] == 47u32 && uq[2u64] == 0u32
 }
 
 test "pq6_match_prefix selects exact dense projections and protects sensitive/SE tensors" {
