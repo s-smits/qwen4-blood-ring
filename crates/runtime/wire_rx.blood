@@ -6,6 +6,24 @@ namespace qwen4_runtime
 priv const RT_RX_POOL_BUF_BYTES: u64 = 540_672u64
 priv const RT_RX_POOL_PREFILL_MAX_BYTES: u64 = 25_169_920u64
 priv const RT_RX_POOL_MAX_SLOTS: u64 = 16u64
+priv const RT_HOT_RING_WINDOW_NS: u64 = 10_000_000u64
+
+/// Shared fail-closed Metal GPU timeout classifiers (matches both explicit `MetalError.CommandTimeout`
+/// and legacy/nested timeout details across `worker.blood` and `pair_engine.blood`).
+priv fn rt_is_gpu_wait_timeout(me: qwen4_model.ModelError) -> bool {
+    match me {
+        .Metal { err: .CommandTimeout } => true,
+        .Metal { err: .CommandExecutionFailed { detail, .. } } => detail.contains("timed out"),
+        _ => false,
+    }
+}
+priv fn rt_is_runtime_gpu_timeout(err: RuntimeError) -> bool {
+    match err {
+        .Timeout => true,
+        .Model { err: me } => rt_is_gpu_wait_timeout(me),
+        _ => false,
+    }
+}
 
 @inline(always) priv fn rt_stop_requested(stop: view Shared<Atomic<bool>>) -> bool { Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) } }
 @inline(always) priv fn rt_sleep_ns(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
@@ -75,19 +93,25 @@ priv struct ParsedRawBf16 {
 }
 
 /// Unified coalesced TCP frame receiver shared by `wk_rx_conn_loop` and `coord_return_reader_loop`:
-/// enforces `eff_rx_spin = 0` on 2.5 GbE (preserving USB4 spin), zero-copy raw BF16 activation/tap
-/// framing, wakeup-before-pool-refill, and `cur_buf` shrink-recovery after carry swaps.
+/// enforces `eff_rx_spin = 0` on 2.5 GbE (preserving USB4 adaptive hot-ring spin with ~0% idle CPU),
+/// zero-copy raw BF16 activation/tap framing, wakeup-before-pool-refill, and `cur_buf` shrink-recovery
+/// after carry swaps.
 priv linear struct WireFrameReceiver {
-    rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, eff_rx_spin: u64, active: bool, carry: std.bytes.Bytes, cur_buf: std.bytes.Bytes,
+    rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, eff_rx_spin: u64, active: bool, last_rx_ns: u64, carry: std.bytes.Bytes, cur_buf: std.bytes.Bytes,
 }
 
 priv fn rt_wire_rx_init(fd: std.os.BorrowedFd, move rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, rx_spin_us: u64) -> WireFrameReceiver needs { std.os.Libc } {
     let is_eth25g_in = qwen4_wire.socket_local_ipv4(fd) is .Some(ip) && qwen4_wire.is_eth25g_ipv4(ip)
     let cur_buf = rt_rx_pool_take(rx_pool, RT_RX_POOL_BUF_BYTES, false)
-    WireFrameReceiver { rx_pool: move rx_pool, eff_rx_spin: if is_eth25g_in { 0u64 } else { rx_spin_us }, active: false, carry: std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES), cur_buf: move cur_buf }
+    WireFrameReceiver { rx_pool: move rx_pool, eff_rx_spin: if is_eth25g_in { 0u64 } else { rx_spin_us }, active: false, last_rx_ns: 0u64, carry: std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES), cur_buf: move cur_buf }
 }
 priv fn rt_wire_rx_recv(mut r: WireFrameReceiver, fd: std.os.BorrowedFd, poll_timeout_ms: i32) -> Option<(qwen4_wire.FrameHeader, u64)> needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
-    qwen4_wire.recv_raw_frame_coalesced(fd, mut r.cur_buf, mut r.carry, r.eff_rx_spin, poll_timeout_ms, mut r.active)?
+    let head_spin = if r.eff_rx_spin > 0u64 && poll_timeout_ms > 0i32 && r.last_rx_ns > 0u64 && (std.perf.now_ns() - r.last_rx_ns) < RT_HOT_RING_WINDOW_NS {
+        r.eff_rx_spin
+    } else { 0u64 }
+    let res = qwen4_wire.recv_raw_frame_coalesced(fd, mut r.cur_buf, mut r.carry, r.eff_rx_spin, poll_timeout_ms, mut r.active, head_spin)?
+    if res.is_some() { r.last_rx_ns = std.perf.now_ns() }
+    res
 }
 priv fn rt_wire_rx_parse_bf16(r: WireFrameReceiver, hdr: qwen4_wire.FrameHeader, pl_off: u64) -> Option<ParsedRawBf16> {
     let plen = hdr.payload_len.to_u64(); if plen == 0u64 { return .None }
@@ -106,6 +130,7 @@ priv fn rt_wire_rx_after_send(mut r: WireFrameReceiver, need_refill: bool, refil
         // Restore full coalescing window after a carry-buffer swap on a non-refilled frame.
         if r.carry.is_empty() && r.carry.cap() >= RT_RX_POOL_BUF_BYTES {
             let old_cur = std.mem.replace(mut r.cur_buf, std.bytes.Bytes.new())
+            old_cur.clear()
             r.cur_buf = std.mem.replace(mut r.carry, move old_cur)
         }
         r.cur_buf.resize(RT_RX_POOL_BUF_BYTES, 0u8)
@@ -179,6 +204,35 @@ test "WireFrameReceiver loopback coalesced MSG_STEP_BATCH BF16 + taps, pool refi
         rx.cur_buf.resize(4096u64, 0u8); big.clear(); rx.carry = move big
         assert rx.cur_buf.len() == 4096u64 && rx.carry.is_empty() && rx.carry.cap() >= RT_RX_POOL_BUF_BYTES
         rt_wire_rx_after_send(mut rx, false, false, false)
-        assert rx.cur_buf.len() == RT_RX_POOL_BUF_BYTES
+        assert rx.cur_buf.len() == RT_RX_POOL_BUF_BYTES && rx.carry.is_empty()
+
+        // Regression (Astra P1 #150): coalesced [A, B, C] where B crosses the 4,096 B carry-swap threshold
+        // and uses the non-refilled path (`need_refill = false`) must clear `old_cur` before swapping into
+        // `rx.carry` so frame B is never replayed before frame C!
+        let pl_a = Vec.filled<u8>(64u64, 0x11u8)
+        let pl_b = Vec.filled<u8>(5000u64, 0x22u8)
+        let pl_c = Vec.filled<u8>(96u64, 0x33u8)
+        let hdr_a = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 101u32, step_id: 1u32, aux: 0u32, payload_len: 0u32 }
+        let hdr_b = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 202u32, step_id: 2u32, aux: 0u32, payload_len: 0u32 }
+        let hdr_c = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_PING, flags: 0u8, req_id: 303u32, step_id: 3u32, aux: 0u32, payload_len: 0u32 }
+        // Send A and B back-to-back first so A's read coalesces B (> 4,096 B) into `rx.carry`.
+        qwen4_wire.send_frame(cli.borrow(), hdr_a, pl_a.view_of())?
+        qwen4_wire.send_frame(cli.borrow(), hdr_b, pl_b.view_of())?
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        let .Some((ra, oa)) = rt_wire_rx_recv(mut rx, srv.borrow(), 500i32)? else { assert false; return }
+        assert ra.req_id == 101u32 && rx.cur_buf.view_of()[oa..(oa + ra.payload_len.to_u64())] == pl_a.view_of()
+        assert rx.carry.len() >= 4096u64
+        rt_wire_rx_after_send(mut rx, false, false, false)
+        // Receiving B triggers the >= 4,096 B carry swap (shrinking `cur_buf` to B's size, leaving `carry` empty).
+        let .Some((rb, ob)) = rt_wire_rx_recv(mut rx, srv.borrow(), 500i32)? else { assert false; return }
+        assert rb.req_id == 202u32 && rx.cur_buf.view_of()[ob..(ob + rb.payload_len.to_u64())] == pl_b.view_of()
+        assert rx.cur_buf.len() < RT_RX_POOL_BUF_BYTES && rx.carry.is_empty()
+        rt_wire_rx_after_send(mut rx, false, false, false)
+        assert rx.carry.is_empty() && rx.cur_buf.len() == RT_RX_POOL_BUF_BYTES
+        // Now send C and verify we receive C cleanly (never a replayed B!).
+        qwen4_wire.send_frame(cli.borrow(), hdr_c, pl_c.view_of())?
+        let .Some((rc, oc)) = rt_wire_rx_recv(mut rx, srv.borrow(), 500i32)? else { assert false; return }
+        assert rc.req_id == 303u32 && rx.cur_buf.view_of()[oc..(oc + rc.payload_len.to_u64())] == pl_c.view_of()
+        rt_wire_rx_after_send(mut rx, false, false, false)
     }
 }

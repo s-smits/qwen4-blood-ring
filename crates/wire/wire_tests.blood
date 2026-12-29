@@ -192,3 +192,63 @@ test "USB4 pair header and Split lm_head k=1 & Top-16 merge (ties/NaN/pack)" {
     pack_pair_header_into(hdr, mut hbuf)?
     assert unpack_pair_header(hbuf)? == hdr
 }
+
+test "O_NONBLOCK 1-syscall writev5 GPU TX + coalesced adaptive-spin RX microbench, timeout & EOF fail-closed" {
+    provide { std.os.Libc, WireSys, std.sys.SystemStdio, std.sys.Threads.Live } {
+        let (listener, port) = listen_tcp("127.0.0.1", 0u16, 16i32)?; defer close_fd_quiet(move listener)
+        let cli = connect_tcp("127.0.0.1", port, 4096u32, "vo", 5000u64)?; defer close_fd_quiet(move cli)
+        let srv = accept_tcp(listener, 4096u32, "vo")?; defer close_fd_quiet(move srv)
+        std.os.set_nonblocking(cli)?
+
+        let items: [BatchItem; 2] = [
+            BatchItem { req_id: 11u32, step_id: 1u32, aux: 0u32 },
+            BatchItem { req_id: 22u32, step_id: 1u32, aux: 0u32 },
+        ]
+        let meta: [WireMeta; 2] = [WireMeta { key: "r1_gpu_ms", value: 7.25 }, WireMeta { key: "r1_q_ms", value: 0.05 }]
+        let shape: [u32; 3] = [2u32, 4u32, 8192u32]
+        let raw_len: u64 = 2u64 * 4u64 * 8192u64 * 2u64 // 128 KiB H
+        let taps_dim: u32 = 4096u32
+        let taps_len: u64 = 2u64 * 4u64 * taps_dim.to_u64() * 2u64 // 64 KiB taps (192 KiB total)
+        let raw_buf = Vec.filled<u8>(raw_len, 0u8); for i in 0u64..raw_len { raw_buf[i] = ((i * 13u64 + 5u64) & 0xFFu64).to_u8() }
+        let taps_buf = Vec.filled<u8>(taps_len, 0u8); for i in 0u64..taps_len { taps_buf[i] = ((i * 19u64 + 11u64) & 0xFFu64).to_u8() }
+        let raw_ptr = WireSys.slice_addr(raw_buf, raw_buf, 0u64)
+        let taps_ptr = WireSys.slice_addr(taps_buf, taps_buf, 0u64)
+        defer keep_bytes(raw_buf); defer keep_bytes(taps_buf)
+
+        let hdr = FrameHeader { msg_type: MSG_STEP_BATCH, flags: FLAG_VERIFY, req_id: 0u32, step_id: 1u32, aux: 2u32, payload_len: 0u32 }
+        let rx_buf = std.bytes.Bytes.with_capacity(540_672u64); rx_buf.resize(540_672u64, 0u8)
+        let carry = std.bytes.Bytes.with_capacity(540_672u64); let active = false
+
+        // Warmup + 128-round loopback one-way writev5(O_NONBLOCK) -> coalesced adaptive-spin RX microbench.
+        let rounds = 128u64
+        let t0 = 0u64
+        for it in 0u64..(rounds + 8u64) {
+            if it == 8u64 { t0 = std.perf.now_ns() }
+            let cur_hdr = FrameHeader { step_id: (it + 1u64).to_u32(), ..hdr }
+            match try_send_raw_bf16_gpu_nonblock(cli.borrow(), cur_hdr, items, shape, raw_ptr, raw_len, meta, taps_dim, taps_ptr, taps_len, true)? {
+                .SentAll => {},
+                .WouldBlock => send_raw_bf16_with_taps_gpu(cli.borrow(), cur_hdr, items, shape, raw_ptr, raw_len, taps_dim, taps_ptr, taps_len, meta)?,
+                .Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
+                    send_gpu_raw_tail_all(cli.borrow(), hdr_tail.view_of(), raw_ptr + body_off, body_rem, suf_tail.view_of(), mid_tail.view_of(), if taps_rem > 0u64 { taps_ptr + taps_off } else { 0u64 }, taps_rem)?
+                },
+            }
+            let .Some((rh, off)) = recv_raw_frame_coalesced(srv.borrow(), mut rx_buf, mut carry, DEFAULT_WIRED_RX_SPIN_US, 100i32, mut active, DEFAULT_WIRED_RX_SPIN_US)? else { assert false; return }
+            let .Some(fv) = try_parse_raw_bf16_view(rh.msg_type, rx_buf.view_of()[off..(off + rh.payload_len.to_u64())]) else { assert false; return }
+            assert rh.step_id == cur_hdr.step_id && fv.data_len == raw_len && fv.taps_len == taps_len
+            if it == 0u64 || it == rounds + 7u64 {
+                assert rx_buf.view_of()[(off + fv.data_off)..(off + fv.data_off + fv.data_len)] == raw_buf.view_of()
+                assert rx_buf.view_of()[(off + fv.taps_off)..(off + fv.taps_off + fv.taps_len)] == taps_buf.view_of()
+            }
+        }
+        let avg_us = (std.perf.now_ns() - t0).to_f64() / (1000.0f64 * rounds.to_f64())
+        std.sys.Stdio.eprintln("[bench-wire] writev5_nb+coalesced_192k rounds=$rounds avg_us=$avg_us")
+
+        // Verify recv_exact_timeout fails closed on timeout (ETIMEDOUT=60) and EOF (PeerClosed).
+        let tmo_buf: [u8; 16] = [0u8; 16]
+        assert (try recv_exact_timeout(srv.borrow(), mut tmo_buf, 0u64, 0u64, 15u64)) is .Err(.Os { code: 60i32, .. })
+        let c2 = connect_tcp("127.0.0.1", port, 256u32, "vo", 5000u64)?; errdefer close_fd_quiet(move c2)
+        let s2 = accept_tcp(listener, 256u32, "vo")?; defer close_fd_quiet(move s2)
+        close_fd_quiet(move c2)
+        assert (try recv_exact_timeout(s2.borrow(), mut tmo_buf, 50u64, 100u64, 200u64)) is .Err(.PeerClosed)
+    }
+}

@@ -9,6 +9,7 @@ namespace qwen4_runtime
 
 pub const WORKER_POLL_TIMEOUT_MS: i32 = 50i32
 pub const WORKER_GPU_IDLE_TIMEOUT_NS: u64 = 50_000_000u64
+pub const WORKER_GPU_OVERLAP_DEADLINE_NS: u64 = 60_000_000_000u64
 pub const WORKER_RECONNECT_SLEEP_NS: u64 = 200_000_000u64
 pub const WORKER_PLE_DEFAULT_EOS: i64 = 248_044i64
 pub const TOMBSTONE_RING_CAP: u64 = 256u64
@@ -140,6 +141,11 @@ pub fn WorkerIoRing.free(move ring: WorkerIoRing) needs { qwen4_metal.MetalSys }
     if move tap_prefill_egress is .Some(tb) { qwen4_metal.free_buffer(move tb) }; for tb in move tap_egress { qwen4_metal.free_buffer(move tb) }
     if move prefill_egress is .Some(pb) { qwen4_metal.free_buffer(move pb) }; for b in move egress { qwen4_metal.free_buffer(move b) }
 }
+/// Releases host channels without freeing GPU buffers (used on fatal Metal timeout quarantine).
+pub fn WorkerIoRing.close_quarantined(move ring: WorkerIoRing) {
+    let WorkerIoRing { egress_free_rx, egress_free_tx, .. } = move ring
+    std.sync.Sink.release(move egress_free_tx); std.sync.Channel.release(move egress_free_rx)
+}
 
 // ============================================================================
 // Off-GPU Shadow PLE History Tracker & Wire Ping Telemetry
@@ -239,7 +245,12 @@ priv fn wk_tx_lane_loop(move start: TxLaneStart) needs { std.os.Libc, qwen4_wire
         loop {
             let fd: std.os.Fd = match (Shared.with_mutex(inline_sock) { mut s => std.mem.replace(mut s, .None) }) {
                 .Some(f) => move f,
-                .None => { if is_partial { break }; let .Some(f) = rt_connect_until_stop(label, host, port, buf_kb, qos, stop) else { break }; move f },
+                .None => {
+                    if is_partial { break }
+                    let .Some(f) = rt_connect_until_stop(label, host, port, buf_kb, qos, stop) else { break }
+                    let _ = try std.os.set_nonblocking(f)
+                    move f
+                },
             }
             match (try wk_send_job_on_fd(fd.borrow(), job)) {
                 .Ok(_) => { Shared.with_mutex(inline_sock) { mut s => if std.mem.replace(mut s, .Some(move fd)) is .Some(o) { rt_close_fd_quiet(move o) } }; break },
@@ -278,7 +289,7 @@ pub fn AsyncSender.try_send_inline_gpu_raw(sender: AsyncSender, hdr: qwen4_wire.
         match std.mem.replace(mut sock_opt, .None) {
             .None => InlineTxResult.FallbackFull,
             .Some(fd) => {
-                let res = try qwen4_wire.try_send_raw_bf16_gpu_nonblock(fd.borrow(), hdr, batch_items, shape, gpu_raw_ptr, byte_len, meta, taps_dim, taps_gpu_ptr, taps_byte_len)
+                let res = try qwen4_wire.try_send_raw_bf16_gpu_nonblock(fd.borrow(), hdr, batch_items, shape, gpu_raw_ptr, byte_len, meta, taps_dim, taps_gpu_ptr, taps_byte_len, true)
                 let (keep_fd, out): (bool, InlineTxResult) = match move res {
                     .Ok(.SentAll) => (true, .SentAll), .Ok(.WouldBlock) => (true, .FallbackFull),
                     .Ok(.Partial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail }) => (true, .FallbackPartial { hdr_tail: move hdr_tail, body_off, body_rem, mid_tail: move mid_tail, taps_off, taps_rem, suf_tail: move suf_tail }),
@@ -365,6 +376,9 @@ priv fn PleAsyncOwner.close(move pa: PleAsyncOwner) needs { qwen4_metal.MetalSys
     let _ = job_tx.send(PleFetchJob { rids: [0i64; 256], n_rids: 0u64, dst_ptr: std.ffi.MutPtr.null<u8>(), n_u16: 0u64, slot: 0u64, sig: 0u64 })
     std.sync.Sink.release(move job_tx); std.sys.Thread.join(move thread); for b in move slots { qwen4_metal.free_buffer(move b) }
     qwen4_metal.MetalSys.release(ple_ev); Shared.release_mutex(move free_mask); Shared.release_atomic<u64>(move err_mask); Shared.release_atomic<u64>(move last_us)
+}
+priv fn PleAsyncOwner.stop_thread_keep_gpu(mut pa: PleAsyncOwner) {
+    let _ = pa.job_tx.send(PleFetchJob { rids: [0i64; 256], n_rids: 0u64, dst_ptr: std.ffi.MutPtr.null<u8>(), n_u16: 0u64, slot: 0u64, sig: 0u64 })
 }
 priv fn wk_release_opt_ple_share(move opt: Option<Shared<qwen4_ple.PleStore>>) needs { std.sys.Fs } { if move opt is .Some(sh) { Shared.release_with(move sh) { move s => qwen4_ple.PleStore.close(move s) } } }
 
@@ -512,6 +526,7 @@ pub linear struct PipelineWorker {
     priv ple_shadow: Shared<Mutex<PleShadowState>>, priv ple_ctrl_pending: Shared<Atomic<u64>>,
     priv caches_by_req: Map<u32, qwen4_model.SequenceCache>, priv prefix_snaps: SnapshotTable<qwen4_model.SequenceSharedPrefix>,
     priv quarantined_caches: Vec<qwen4_model.SequenceCache> = [], priv gpu_faulted: bool = false,
+    priv last_wave_ns: u64 = 0u64, priv ema_gpu_ns: [u64; 17] = [0u64; 17], pub gpu_overlap_deadline_ns: u64 = WORKER_GPU_OVERLAP_DEADLINE_NS,
     priv evicted_tombstones: EvictedTombstoneRing,
     priv pair_eng: Option<PairEngine> = .None, priv tp_ple_buf: Option<qwen4_metal.GpuBuffer> = .None, priv tp_seq_tag: u32 = 1u32,
     priv work_rx: std.sync.Channel<WorkItem>, priv rx_thread: std.sys.Thread<()>, priv tx_sender: AsyncSender,
@@ -604,18 +619,15 @@ priv fn wk_fail_step(mut w: PipelineWorker, items: [qwen4_wire.BatchItem], move 
     let rids = Vec.with_capacity<u32>(items.len()); for bi in items { rids.push(bi.req_id) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, msg)
 }
 /// Detects unresolved Metal GPU wait timeouts where GPU commands may still access egress/cache/scratch buffers.
-priv fn wk_is_gpu_wait_timeout(me: qwen4_model.ModelError) -> bool {
-    match me { .Metal { err: .CommandExecutionFailed { detail, .. } } => detail.contains("timed out"), _ => false }
-}
+priv fn wk_is_gpu_wait_timeout(me: qwen4_model.ModelError) -> bool { rt_is_gpu_wait_timeout(me) }
 /// Fail-closed GPU drain error handler: on unresolved Metal wait timeout, quarantines egress slot &
 /// caches (no free/reuse while GPU work could still be in flight) and halts the worker cleanly.
 priv fn wk_handle_drain_failure(mut w: PipelineWorker, rids: [u32], move caches: Vec<qwen4_model.SequenceCache>, slot_a: Option<u64>, me: qwen4_model.ModelError, seq_len: u32) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
     if wk_is_gpu_wait_timeout(me) {
         for qc in move caches { w.quarantined_caches.push(move qc) }
-        for rid in rids { wk_evict_req(mut w, rid) }
         w.stats.errors += 1u64; w.gpu_faulted = true
         Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
-        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: GPU wait timed out (B=${rids.len()} L=$seq_len); quarantining egress slot & caches and halting worker: ${std.text.show(me)}")
+        std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: GPU wait timed out (B=${rids.len()} L=$seq_len); quarantining egress slot, PLE slot & caches and halting worker: ${std.text.show(me)}")
         return
     }
     if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }
@@ -787,10 +799,27 @@ priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep) need
     let InFlightWorkerStep { inflight, caches, rids, tomb_mask, save_prefix, header, batch_items, meta, slot_a, out_tap_cols, ple_slot, q_wait_a, ple_ms, submit_ns, .. } = move step
     let (b_tot, seq_len) = (rids.len(), inflight.seq_len)
     let fwd_res = try w.model.forward_worker_finish(mut caches.view_of_mut(), move inflight)
-    let (ple_ok, wall_gpu_ms) = (wk_release_ple_slot(w, ple_slot, fwd_res.is_err()), (std.perf.now_ns() - submit_ns).to_f64() / 1_000_000.0f64)
+    let now_done = std.perf.now_ns()
+    let wall_ns = if now_done >= submit_ns { now_done - submit_ns } else { 0u64 }
+    let wall_gpu_ms = wall_ns.to_f64() / 1_000_000.0f64
     let out = match move fwd_res {
-        .Ok(o) => if ple_ok { move o } else { if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Async PLE I/O error (B=$b_tot L=$seq_len)"); return },
-        .Err(me) => { wk_handle_drain_failure(mut w, rids.view_of(), move caches, slot_a, me, seq_len); return },
+        .Ok(o) => {
+            if !wk_release_ple_slot(w, ple_slot, false) {
+                if slot_a is .Some(sa) { w.io_ring.return_egress_slot(sa) }
+                wk_fail_step_rids(mut w, rids.view_of(), move caches, "Async PLE I/O error (B=$b_tot L=$seq_len)"); return
+            }
+            move o
+        },
+        .Err(me) => {
+            // Never release PLE slot when GPU wait timed out (hung GPU may still read the PLE slot buffer).
+            if !wk_is_gpu_wait_timeout(me) { let _ = wk_release_ple_slot(w, ple_slot, true) }
+            wk_handle_drain_failure(mut w, rids.view_of(), move caches, slot_a, me, seq_len); return
+        },
+    }
+    w.last_wave_ns = now_done
+    let ridx = std.num.min(b_tot * seq_len.to_u64(), 16u64)
+    if wall_ns >= 500_000u64 && wall_ns <= 100_000_000u64 {
+        w.ema_gpu_ns[ridx] = if w.ema_gpu_ns[ridx] == 0u64 { wall_ns } else { (w.ema_gpu_ns[ridx] * 3u64 + wall_ns) / 4u64 }
     }
     let rep_gpu_ms = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
     let stream_w = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
@@ -836,13 +865,42 @@ priv fn wk_handle_control_item(mut w: PipelineWorker, move item: WorkItem) needs
     if !raw_payload.is_empty() { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
     if ple_ctrl_ack { let _ = Shared.with(w.ple_ctrl_pending) { a => a.fetch_sub(1u64, std.sync.Ordering.Release) } }
 }
-priv fn wk_recv_next_item(w: PipelineWorker, mut pending: Option<WorkItem>) -> Option<WorkItem> {
+priv fn wk_recv_next_item(w: PipelineWorker, mut pending: Option<WorkItem>) -> Option<WorkItem> needs { qwen4_metal.MetalSys } {
     if w.gpu_faulted || rt_stop_requested(w.stop) { return .None }
     if std.mem.replace(mut pending, .None) is .Some(p) { return .Some(move p) }
-    loop { let r = w.work_rx.recv_timeout(WORKER_GPU_IDLE_TIMEOUT_NS); if r is .Err(.Timeout) { if rt_stop_requested(w.stop) { return .None }; continue }; return std.Result.ok(move r) }
+    let tr0 = w.work_rx.try_recv()
+    if tr0 is .Ok { return std.Result.ok(move tr0) }
+    if tr0 is .Err(.Closed) { return .None }
+    // Adaptive short spin right after recent wave activity (~80 us), backing off to 250 us -> 1 ms -> 50 ms when idle.
+    let now0 = std.perf.now_ns()
+    if w.last_wave_ns > 0u64 && now0 >= w.last_wave_ns && (now0 - w.last_wave_ns) < RT_HOT_RING_WINDOW_NS {
+        let spin_dl = now0 + 80_000u64
+        while !rt_stop_requested(w.stop) && std.perf.now_ns() < spin_dl {
+            let tr = w.work_rx.try_recv()
+            if tr is .Ok { return std.Result.ok(move tr) }
+            if tr is .Err(.Closed) { return .None }
+            let _ = qwen4_metal.MetalSys.sched_yield()
+        }
+    }
+    loop {
+        if w.gpu_faulted || rt_stop_requested(w.stop) { return .None }
+        let now = std.perf.now_ns()
+        let wait_ns = if w.last_wave_ns > 0u64 && now >= w.last_wave_ns && (now - w.last_wave_ns) < RT_HOT_RING_WINDOW_NS {
+            250_000u64
+        } else if w.last_wave_ns > 0u64 && now >= w.last_wave_ns && (now - w.last_wave_ns) < 50_000_000u64 {
+            1_000_000u64
+        } else { WORKER_GPU_IDLE_TIMEOUT_NS }
+        let r = w.work_rx.recv_timeout(wait_ns)
+        if r is .Err(.Timeout) { continue }
+        return std.Result.ok(move r)
+    }
 }
 
 priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, allow_async: bool) -> Option<InFlightWorkerStep> needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    if w.gpu_faulted {
+        if item.raw_h_len > 0u64 { rt_rx_pool_return(w.rx_pool, move item.raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
+        return .None
+    }
     if item.decode_error.is_none() && item.header.msg_type != qwen4_wire.MSG_STEP_BATCH { wk_handle_control_item(mut w, move item); return .None }
     let .Some(p) = wk_prepare_work_step(mut w, move item) else { return .None }
     let WkStepPrep { recv_ns, header: hdr, is_verify, save_prefix, seq_len, raw_payload, raw_h_off, raw_h_len, raw_taps_off, raw_taps_len, raw_taps_dim, batch_items, tokens, pre_ple, ple_slot, ple_ms, meta, caches, rids, tomb_mask, slot_io, out_tap_cols } = move p
@@ -857,7 +915,17 @@ priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, al
     if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64); w.stats.raw_fast_rx_hits += 1u64 }
     match move sub_res {
         .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns }),
-        .Err(me) => { let _ = wk_release_ple_slot(w, ple_slot, true); if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_cnt): ${std.text.show(me)}"); .None },
+        .Err(me) => {
+            if wk_is_gpu_wait_timeout(me) {
+                // Synchronous fallback timed out on GPU: quarantine slot, PLE slot & caches without freeing!
+                wk_handle_drain_failure(mut w, rids.view_of(), move caches, slot_io, me, seq_len)
+            } else {
+                let _ = wk_release_ple_slot(w, ple_slot, true)
+                if slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }
+                wk_fail_step_rids(mut w, rids.view_of(), move caches, "Forward error (B=$b_cnt): ${std.text.show(me)}")
+            }
+            .None
+        },
     }
 }
 
@@ -914,14 +982,14 @@ priv fn wk_tp_prepare_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move
     })
 }
 priv fn wk_tp_fail_wave(mut w: PipelineWorker, move pw: TpPreparedWave, move caches: Vec<qwen4_model.SequenceCache>, msg: str, quarantine: bool = false) needs { std.Unsafe, std.sys.Stdio, qwen4_metal.MetalSys } {
-    let _ = wk_release_ple_slot(w, pw.ple_slot, !quarantine)
     if quarantine {
+        // Never release PLE slot or free caches/egress slot while timed-out GPU work may still be in flight.
         for qc in move caches { w.quarantined_caches.push(move qc) }
-        for rid in pw.rids { wk_evict_req(mut w, rid) }
         w.stats.errors += 1u64; w.gpu_faulted = true; Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
         std.sys.Stdio.eprintln("[rank${w.cfg.rank}] FATAL: $msg (quarantined)")
         return
     }
+    let _ = wk_release_ple_slot(w, pw.ple_slot, true)
     if pw.slot_io is .Some(si) { w.io_ring.return_egress_slot_sync(si) }; wk_fail_step_rids(mut w, pw.rids.view_of(), move caches, msg)
 }
 priv fn wk_tp_finish_wave(mut w: PipelineWorker, pe: PairEngine, slot: u8, move pw: TpPreparedWave, move caches: Vec<qwen4_model.SequenceCache>, stats: PairWaveStats, extra_q_ms: f64 = 0.0f64) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
@@ -948,7 +1016,7 @@ priv fn wk_tp_run_dynamic_leader(mut w: PipelineWorker, mut pe: PairEngine, move
     let (pw0_opt, pw1_opt, tw1): (Option<TpPreparedWave>, Option<TpPreparedWave>, u64) = (.Some(move pw0_in), .None, 0u64)
     let run_res: Result<(), RuntimeError> = try {
         let lp = pe_slot_loop_start(mut pe, mut w.model, mut c0.view_of_mut(), d0, mut c1.view_of_mut(), .None, false, 2_000_000u64)?
-        errdefer pe_slot_loop_abort(move lp, mut pe)
+        errdefer { let _ = pe_slot_loop_abort(move lp, mut pe) }
         wk_tp_record_ple_tokens(mut c0.view_of_mut(), pt0.view_of(), sl0, ver0)
         while !pe_slot_loop_all_done(lp) {
             let admitted = false
@@ -984,18 +1052,30 @@ priv fn wk_tp_run_dynamic_leader(mut w: PipelineWorker, mut pe: PairEngine, move
                 wk_tp_finish_wave(mut w, pe, 1u8, move fin_pw1, std.mem.replace(mut c1, []), s1, if tw_ms > s1.gpu_ms { tw_ms - s1.gpu_ms } else { 0.0f64 })
             }
         }
-        pe_slot_loop_abort(move lp, mut pe)
+        let _ = pe_slot_loop_abort(move lp, mut pe)
     }
+    let tp_quarantined = pe.gpu_faulted
     if run_res is .Err(err) {
         pe.link.fail_timeout()
-        let is_tmo = err is .Timeout
+        let is_tmo = pe.gpu_faulted || rt_is_runtime_gpu_timeout(err)
+        if is_tmo { pe.gpu_faulted = true; tp_quarantined = true }
         if move pw0_opt is .Some(pw0) { wk_tp_fail_wave(mut w, move pw0, std.mem.replace(mut c0, []), "TP dynamic wave failed: ${err.message()}", is_tmo) }
         if move pw1_opt is .Some(pw1) { wk_tp_fail_wave(mut w, move pw1, std.mem.replace(mut c1, []), "TP dynamic pair failed: ${err.message()}", is_tmo) }
+    } else { w.last_wave_ns = std.perf.now_ns() }
+    if tp_quarantined {
+        w.gpu_faulted = true; Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
+        for c in move c0 { w.quarantined_caches.push(move c) }
+        for c in move c1 { w.quarantined_caches.push(move c) }
+    } else {
+        for c in move c0 { c.free_all() }; for c in move c1 { c.free_all() }
     }
-    for c in move c0 { c.free_all() }; for c in move c1 { c.free_all() }
 }
 priv fn wk_return_pair_eng(mut w: PipelineWorker, move pe: PairEngine) needs { std.os.Libc, qwen4_metal.MetalSys } {
-    if pe.link.failed { pe.close() } else if std.mem.replace(mut w.pair_eng, .Some(move pe)) is .Some(old) { old.close() }
+    if pe.gpu_faulted {
+        w.gpu_faulted = true; Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }
+        pe.close()
+    } else if pe.link.failed { pe.close() }
+    else if std.mem.replace(mut w.pair_eng, .Some(move pe)) is .Some(old) { old.close() }
 }
 
 pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
@@ -1011,16 +1091,50 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
                 let cs = std.mem.replace(mut pw0.caches, []); wk_tp_fail_wave(mut w, move pw0, move cs, "TP send_wave_start(0) failed: ${err.message()}"); wk_return_pair_eng(mut w, move pe); continue
             }
             wk_tp_run_dynamic_leader(mut w, mut pe, move pw0, dec0, tw0, mut pending_work); wk_return_pair_eng(mut w, move pe)
+            if w.gpu_faulted { break }
         }
     } else {
         loop {
             if std.mem.replace(mut pending_gpu, .None) is .Some(pg) {
                 if !pg.inflight.is_async() || w.gpu_faulted { wk_drain_step(mut w, move pg); if w.gpu_faulted { break }; continue }
                 let next_opt: Option<WorkItem> = match std.mem.replace(mut pending_work, .None) { .Some(p) => .Some(move p), .None => std.Result.ok(w.work_rx.try_recv()) }
-                // Bounded 250 us poll breaks immediately once `pg` completes on GPU (eliminates ema_gpu_ns runaway sleep).
+                // Adaptive hot-ring completion-window poll:
+                // 1) Enforces hard submission-relative deadline (`poll_dl`) so a hung GPU never polls forever (Astra P1).
+                // 2) Sleeps in bounded <= 250 us slices well before predicted GPU finish (instant wakeup on Wave N+1).
+                // 3) Enters a capped <= 2 ms yield-spin near predicted GPU finish so completion drains in < 2 us (eliminates 250 us jitter!).
+                // 4) Backs off cleanly to 250 us -> 1 ms sleep beyond spin budget (zero idle CPU burn).
                 if next_opt.is_none() && !w.caches_by_req.is_empty() && !rt_stop_requested(w.stop) {
+                    let ridx = std.num.min(pg.rids.len() * pg.inflight.seq_len.to_u64(), 16u64)
+                    let ema_ns = w.ema_gpu_ns[ridx]
+                    let dl_span = if w.gpu_overlap_deadline_ns > 0u64 { w.gpu_overlap_deadline_ns } else { WORKER_GPU_OVERLAP_DEADLINE_NS }
+                    let poll_dl = pg.submit_ns + dl_span
+                    let (spin_used_ns, spin_cap_ns, hot_lead_ns) = (0u64, 2_000_000u64, 1_200_000u64)
                     while !rt_stop_requested(w.stop) && !pg.inflight.is_finished() {
-                        let r = w.work_rx.recv_timeout(250_000u64); if r is .Err(.Timeout) { continue }; if r is .Err(.Closed) { break }; next_opt = std.Result.ok(move r); break
+                        let now = std.perf.now_ns()
+                        if now >= poll_dl { break }
+                        let tr = w.work_rx.try_recv()
+                        if tr is .Ok { next_opt = std.Result.ok(move tr); break }
+                        if tr is .Err(.Closed) { break }
+                        if pg.inflight.is_finished() { break }
+                        let elapsed = if now >= pg.submit_ns { now - pg.submit_ns } else { 0u64 }
+                        let rem_dl = poll_dl - now
+                        if ema_ns > hot_lead_ns && elapsed + hot_lead_ns < ema_ns {
+                            let sleep_ns = std.num.min(std.num.min(ema_ns - hot_lead_ns - elapsed, rem_dl), 250_000u64)
+                            let r = w.work_rx.recv_timeout(sleep_ns)
+                            if r is .Err(.Timeout) { continue }
+                            if r is .Err(.Closed) { break }
+                            next_opt = std.Result.ok(move r); break
+                        } else if spin_used_ns < spin_cap_ns {
+                            let _ = qwen4_metal.MetalSys.sched_yield()
+                            let after = std.perf.now_ns()
+                            spin_used_ns += if after > now { after - now } else { 1_000u64 }
+                        } else {
+                            let backoff_ns = if elapsed > ema_ns + 10_000_000u64 { 1_000_000u64 } else { 250_000u64 }
+                            let r = w.work_rx.recv_timeout(std.num.min(rem_dl, backoff_ns))
+                            if r is .Err(.Timeout) { continue }
+                            if r is .Err(.Closed) { break }
+                            next_opt = std.Result.ok(move r); break
+                        }
                     }
                 }
                 match move next_opt {
@@ -1047,16 +1161,73 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
     if move pending_work is .Some(left) && left.raw_h_len > 0u64 { rt_rx_pool_return(w.rx_pool, move left.raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
 }
 
-pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
-    Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }; let final_stats = w.stats(); wk_evict_all_reqs(mut w)
-    let PipelineWorker { model, io_ring, rx_pool, ple_store_shared, ple_async, ple_shadow, ple_ctrl_pending, pair_eng, tp_ple_buf, work_rx, rx_thread, tx_sender, split_head_srv, stop, quarantined_caches, gpu_faulted, .. } = move w
-    if move pair_eng is .Some(pe) { pe.send_shutdown(); pe.close() }; if move tp_ple_buf is .Some(tb) { qwen4_metal.free_buffer(move tb) }; if move split_head_srv is .Some(sh) { sh.shutdown() }
-    std.sync.Channel.close(work_rx); std.sys.Thread.join(move rx_thread); std.sync.Channel.release(move work_rx)
-    if move ple_async is .Some(pa) { pa.close() }; tx_sender.close(); Shared.release_mutex(move rx_pool); Shared.release_mutex(move ple_shadow); Shared.release_atomic<u64>(move ple_ctrl_pending)
-    wk_release_opt_ple_share(move ple_store_shared); Shared.release_atomic(move stop); io_ring.free()
-    // Free quarantined caches before Metal teardown only if GPU was not left faulted/hung.
-    if !gpu_faulted { for qc in move quarantined_caches { qc.free_all() } }
+/// GPU resources preserved across faulted worker teardown so unresolved Metal command buffers
+/// never observe freed buffers, caches, scratch arenas, or unmapped weights.
+pub linear struct QuarantinedWorkerState {
+    pub model: qwen4_model.StageModel,
+    priv io_ring: WorkerIoRing,
+    priv ple_async: Option<PleAsyncOwner>,
+    priv tp_ple_buf: Option<qwen4_metal.GpuBuffer>,
+    priv caches_by_req: Map<u32, qwen4_model.SequenceCache>,
+    priv prefix_snaps: SnapshotTable<qwen4_model.SequenceSharedPrefix>,
+    priv quarantined_caches: Vec<qwen4_model.SequenceCache>,
+}
+
+/// Releases quarantined GPU resources ONLY after the caller has externally guaranteed GPU completion
+/// (used by regression tests after signalling a synthetic gate event so the test binary leaks 0 VRAM).
+pub fn QuarantinedWorkerState.release_after_drain(move q: QuarantinedWorkerState) needs { std.Unsafe, std.sys.Fs, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    let QuarantinedWorkerState { model, io_ring, ple_async, tp_ple_buf, caches_by_req, prefix_snaps, quarantined_caches } = move q
+    for rid in caches_by_req.keys_view().to_vec() { if caches_by_req.remove(rid) is .Some(c) { if c.spec_tx.is_some() { let _ = try c.abort_spec_tx() }; c.free_all() } }
+    let drained = prefix_snaps.drain_all(); for sp in move drained { sp.free() }
+    for qc in move quarantined_caches { qc.free_all() }
+    if move tp_ple_buf is .Some(tb) { qwen4_metal.free_buffer(move tb) }
+    if move ple_async is .Some(pa) { pa.close() }
+    io_ring.free()
     model.close()
+}
+
+pub fn PipelineWorker.close_preserve_faulted(move w: PipelineWorker) -> (WorkerStats, Option<QuarantinedWorkerState>) needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    Shared.with(w.stop) { f => f.store(true, std.sync.Ordering.Release) }; let final_stats = w.stats()
+    if !w.gpu_faulted { wk_evict_all_reqs(mut w) }
+    let PipelineWorker { model, io_ring, rx_pool, ple_store_shared, ple_async, ple_shadow, ple_ctrl_pending, caches_by_req, prefix_snaps, pair_eng, tp_ple_buf, work_rx, rx_thread, tx_sender, split_head_srv, stop, quarantined_caches, gpu_faulted, .. } = move w
+    if move pair_eng is .Some(pe) {
+        if gpu_faulted { pe.gpu_faulted = true; pe.close() } else { pe.send_shutdown(); pe.close() }
+    }
+    if move split_head_srv is .Some(sh) { sh.shutdown() }
+    std.sync.Channel.close(work_rx); std.sys.Thread.join(move rx_thread); std.sync.Channel.release(move work_rx)
+    tx_sender.close(); Shared.release_mutex(move rx_pool); Shared.release_mutex(move ple_shadow); Shared.release_atomic<u64>(move ple_ctrl_pending)
+    wk_release_opt_ple_share(move ple_store_shared); Shared.release_atomic(move stop)
+    if gpu_faulted {
+        let pa_out: Option<PleAsyncOwner> = match move ple_async {
+            .Some(pa) => { pa.stop_thread_keep_gpu(); .Some(move pa) },
+            .None => .None,
+        }
+        return (final_stats, .Some(QuarantinedWorkerState {
+            model: move model, io_ring: move io_ring, ple_async: move pa_out, tp_ple_buf: move tp_ple_buf,
+            caches_by_req: move caches_by_req, prefix_snaps: move prefix_snaps, quarantined_caches: move quarantined_caches,
+        }))
+    }
+    if move tp_ple_buf is .Some(tb) { qwen4_metal.free_buffer(move tb) }
+    if move ple_async is .Some(pa) { pa.close() }
+    io_ring.free()
+    for qc in move quarantined_caches { qc.free_all() }
+    model.close()
+    (final_stats, .None)
+}
+
+pub fn PipelineWorker.close(move w: PipelineWorker) -> WorkerStats needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Threads, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+    let rank = w.cfg.rank
+    let (final_stats, faulted_opt) = w.close_preserve_faulted()
+    match move faulted_opt {
+        .Some(q) => {
+            std.sys.Stdio.eprintln("[rank$rank] FATAL: trapping process immediately with quarantined GPU resources after unresolved Metal timeout")
+            // Blood traps terminate immediately (non-zero exit) without executing subsequent release/munmap code or defers.
+            let halt_now = true
+            if halt_now { assert false }
+            q.release_after_drain()
+        },
+        .None => {},
+    }
     final_stats
 }
 
@@ -1064,21 +1235,42 @@ pub fn run_worker(cfg: WorkerConfig, stop: Shared<Atomic<bool>>) -> u8 needs { s
     let _ = pin_thread_for_role(.GpuCritical)
     if (try qwen4_safetensors.load_stage_manifest(std.path.join(cfg.weights_dir, "stage_manifest.json"))) is .Ok(man) && man.is_tp() && man.rank_part == 1u32 {
         let model = match (try qwen4_model.StageModel.load(cfg.weights_dir, cfg.shader_dir, cfg.rank, cfg.kv_bits, cfg.ane_mode, cfg.scratch_mb, false, cfg.ane_decode_mode, cfg.ane_min_tokens, cfg.ple_cache_rows)) { .Ok(m) => move m, .Err(err) => { std.sys.Stdio.eprintln("[rank${cfg.rank}] TP helper load failed: ${std.text.show(err)}"); return 1u8 } }
-        defer model.close(); model.gdn_ssm_mode = cfg.gdn_ssm_mode
+        model.gdn_ssm_mode = cfg.gdn_ssm_mode
         let split_head: Option<qwen4_model.SharedSplitHead> = match (try qwen4_model.SharedSplitHead.load(mut model.ctx, cfg.weights_dir, cfg.shader_dir, model.weights.config.hidden_size, cfg.split_head_offset, cfg.split_head_msb4)) { .Ok(opt) => move opt, .Err(err) => { std.sys.Stdio.eprintln("[rank${cfg.rank}] SharedSplitHead load warning: ${std.text.show(err)}"); .None } }
-        defer { if move split_head is .Some(sh) { sh.close(mut model.ctx) } }
         let (bind_h, port) = (if !cfg.pair_host.is_empty() { cfg.pair_host.clone() } else { "0.0.0.0" }, if cfg.pair_port > 0u16 { cfg.pair_port } else if model.weights.manifest.stage_index == 0u32 { qwen4_wire.DEFAULT_PAIR_PORT_B } else { qwen4_wire.DEFAULT_PAIR_PORT_A })
-        let (listener, bound_p) = match (try qwen4_wire.listen_tcp(bind_h, port, 4i32)) { .Ok((lfd, bp)) => (move lfd, bp), .Err(we) => { std.sys.Stdio.eprintln("[rank${cfg.rank}] TP helper listen($bind_h:$port) failed: ${std.text.show(we)}"); return 1u8 } }
-        defer rt_close_fd_quiet(move listener); std.sys.Stdio.eprintln("[rank${cfg.rank}] TP=2 Helper listening on USB4 $bind_h:$bound_p (stage=${model.weights.manifest.stage_index}, split_head=${split_head.is_some()}, mtl4=${model.ctx.is_mtl4()})")
-        let epoch = 1u32
+        let (listener, bound_p) = match (try qwen4_wire.listen_tcp(bind_h, port, 4i32)) {
+            .Ok((lfd, bp)) => (move lfd, bp),
+            .Err(we) => {
+                std.sys.Stdio.eprintln("[rank${cfg.rank}] TP helper listen($bind_h:$port) failed: ${std.text.show(we)}")
+                if move split_head is .Some(sh) { sh.close(mut model.ctx) }; model.close(); return 1u8
+            },
+        }
+        std.sys.Stdio.eprintln("[rank${cfg.rank}] TP=2 Helper listening on USB4 $bind_h:$bound_p (stage=${model.weights.manifest.stage_index}, split_head=${split_head.is_some()}, mtl4=${model.ctx.is_mtl4()})")
+        let (epoch, helper_faulted) = (1u32, false)
         while rt_poll_until_stop(listener.borrow().raw_fd(), stop, WORKER_POLL_TIMEOUT_MS) > 0i32 {
             let .Ok(cfd) = (try qwen4_wire.accept_tcp(listener, qwen4_wire.USB4_TCP_BUF_KB, "vo")) else { continue }
-            match (try PairEngine.init(model.ctx, move cfd, false, epoch, qwen4_wire.WL_DEFAULT_SPIN_US, true)) { .Ok(eng) => { run_tp_helper_server(mut eng, mut model, mut split_head, stop); eng.close(); epoch += 1u32 }, .Err(err) => std.sys.Stdio.eprintln("[rank${cfg.rank}] TP helper PairEngine.init failed: ${err.message()}") }
+            match (try PairEngine.init(model.ctx, move cfd, false, epoch, qwen4_wire.WL_DEFAULT_SPIN_US, true)) {
+                .Ok(eng) => {
+                    run_tp_helper_server(mut eng, mut model, mut split_head, stop)
+                    if eng.gpu_faulted { helper_faulted = true }
+                    eng.close(); epoch += 1u32
+                    if helper_faulted { break }
+                },
+                .Err(err) => std.sys.Stdio.eprintln("[rank${cfg.rank}] TP helper PairEngine.init failed: ${err.message()}"),
+            }
         }
+        rt_close_fd_quiet(move listener)
+        if helper_faulted {
+            std.sys.Stdio.eprintln("[rank${cfg.rank}] FATAL: TP helper trapping process immediately with quarantined GPU resources after unresolved Metal timeout")
+            let halt_now = true
+            if halt_now { assert false }
+            if move split_head is .Some(sh) { sh.close(mut model.ctx) }; model.close(); return 1u8
+        }
+        if move split_head is .Some(sh) { sh.close(mut model.ctx) }; model.close()
         return 0u8
     }
     match (try PipelineWorker.start(cfg, stop)) {
-        .Ok(worker) => { worker.run_loop(); let st = worker.close(); std.sys.Stdio.eprintln("[rank${cfg.rank}] Stopped (steps=${st.steps_single} batch=${st.steps_batch} pings=${st.pings} restores=${st.prefix_restores_ram} errors=${st.errors})"); 0u8 },
+        .Ok(worker) => { worker.run_loop(); let faulted = worker.gpu_faulted; let st = worker.close(); std.sys.Stdio.eprintln("[rank${cfg.rank}] Stopped (steps=${st.steps_single} batch=${st.steps_batch} pings=${st.pings} restores=${st.prefix_restores_ram} errors=${st.errors})"); if faulted { 1u8 } else { 0u8 } },
         .Err(err) => { std.sys.Stdio.eprintln("[rank${cfg.rank}] Worker startup failed: ${err.message()}"); 1u8 },
     }
 }
@@ -1334,16 +1526,76 @@ test "live metal GPU: PipelineWorker zero-copy shared-prefix save, Cascade B=2 r
         match qwen4_wire.recv_frame(down_fd.borrow())?.tensors[0u64].data { .Bf16 { values } => assert wk_test_bf16_max_diff(values.view_of()[0u64..8192u64], ref_o1.hidden_bf16.view_of()) < 1e-3f32 && wk_test_bf16_max_diff(values.view_of()[8192u64..16384u64], ref_o2.hidden_bf16.view_of()) < 1e-3f32, _ => assert false }
         wk_drain_inflight(mut w, w.submit_one(WorkItem { recv_ns: std.perf.now_ns(), header: qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_RESET, flags: 0u8, req_id: 0u32, step_id: 99u32, aux: 0u32, payload_len: 0u32 }, raw_payload: std.bytes.Bytes.new() }, false))
         let ok = w.caches_by_req.is_empty() && w.prefix_snaps.is_empty() && w.model.ctx.current_allocated_size() == base_alloc
-        // Astra #8: GPU wait timeout quarantines egress slot & cache and halts the worker without reusing the slot.
+        // Astra P0 (#150): MetalError.CommandTimeout (and nested RuntimeError.Model) quarantines egress slot & cache and halts worker.
+        assert wk_is_gpu_wait_timeout(qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "timeout" } })
+        assert rt_is_runtime_gpu_timeout(RuntimeError.Model { err: qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "timeout" } } })
         let .Some(q_slot) = wk_acquire_slot(mut w.io_ring, w.model.ctx, 16_384u64) else { assert false; return }
         let free_before = w.io_ring.free_slots.len()
         let qc = w.model.make_cache()?
-        wk_handle_drain_failure(mut w, [77u32], [move qc], .Some(q_slot), qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandExecutionFailed { status: qwen4_metal.MTL_CMD_STATUS_ERROR, detail: "Metal 4 shared event timed out" } }, 1u32)
+        wk_handle_drain_failure(mut w, [77u32], [move qc], .Some(q_slot), qwen4_model.ModelError.Metal { err: qwen4_metal.MetalError.CommandTimeout { detail: "Metal 4 shared event timed out (slot quarantined)" } }, 1u32)
         wk_drain_returned_slots(mut w.io_ring)
         let tmo_ok = w.gpu_faulted && rt_stop_requested(w.stop) && w.io_ring.free_slots.len() == free_before && w.quarantined_caches.len() == 1u64
         // Release test-synthesized cache cleanly before teardown (no real hung GPU CB).
         w.gpu_faulted = false
         let st = w.close()
         assert ok && tmo_ok && st.errors == 1u64
+    }
+}
+
+test "live metal GPU: Astra P0/P1 unsignalled-event CommandTimeout quarantine, run_loop overlap-poll deadline escape, and close_preserve_faulted" {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_wire.PairRead, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+        let td = std.r#test.TempDir.with_prefix("qwen4_wk_tmo_quar")?; defer std.r#test.TempDir.close_quiet(move td); rt_test_write_stage_fixture(td, 1u32, false, false)?
+        let (down_listener, down_port) = qwen4_wire.listen_tcp("127.0.0.1", 0u16, 16i32)?; defer rt_close_fd_quiet(move down_listener)
+        let stop = Shared.new_atomic(false); defer Shared.release_atomic(move stop)
+        let w = PipelineWorker.start(wk_test_cfg(td.path(), down_port), stop)?
+        errdefer { w.gpu_faulted = false; let _ = w.close() }
+        let .Some(gate_ev) = qwen4_metal.MetalSys.new_shared_event(w.model.ctx.device) else { let _ = w.close(); assert false; return }
+        // Seed an active cached request so the REAL `PipelineWorker.run_loop()` enters its overlap poll loop (`!w.caches_by_req.is_empty()`).
+        let live_c = w.model.make_cache()?; w.caches_by_req.insert(101u32, move live_c)
+        let free_before = w.io_ring.free_slots.len()
+        // Queue a real Metal 4 wait on an unsignalled MTLSharedEvent, then enqueue 1 async WorkItem into `w.work_rx` and invoke `w.run_loop()`!
+        qwen4_metal.mtl4_set_wait_timeout_ms(w.model.ctx.mtl4_state, 60u64)
+        w.gpu_overlap_deadline_ns = 120_000_000u64
+        let gate_cmd = w.model.ctx.begin_batch()?
+        gate_cmd.wait_event(gate_ev, 1u64)
+        let _gate_tk = gate_cmd.commit_async()
+        let h_raw = wk_test_raw_h_bytes(wk_test_make_h(1u64, 5u64).view_of())
+        let h_len = h_raw.len()
+        let hdr = qwen4_wire.FrameHeader { msg_type: qwen4_wire.MSG_STEP_BATCH, flags: 0u8, req_id: 0u32, step_id: 1u32, aux: 1u32, payload_len: 0u32 }
+        let sink = w.work_rx.sink()
+        let sent_ok = sink.send(WorkItem {
+            recv_ns: std.perf.now_ns(), header: hdr, raw_payload: move h_raw, raw_h_off: 0u64, raw_h_len: h_len,
+            batch_items: [qwen4_wire.BatchItem { req_id: 202u32, step_id: 1u32, aux: 0u32 }], batch: 1u32, seq_len: 1u32,
+        }).is_ok()
+        std.sync.Sink.release(move sink)
+        assert sent_ok
+        // `run_loop()` pops the item, submits async CB behind `gate_ev`, enters the overlap-poll loop with empty `work_rx`,
+        // breaks at `gpu_overlap_deadline_ns` (120 ms), enters `wk_drain_step`, hits real `MetalError.CommandTimeout` (60 ms),
+        // quarantines egress slot + cache (`202u32`), sets `gpu_faulted = true` + `stop = true`, and exits cleanly!
+        let t0 = std.perf.now_ns()
+        w.run_loop()
+        let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+        wk_drain_returned_slots(mut w.io_ring)
+        let alloc_before_close = w.model.ctx.current_allocated_size()
+        let quarantine_ok = elapsed_ms >= 100.0f64 && elapsed_ms < 2_500.0f64 && w.gpu_faulted && rt_stop_requested(w.stop)
+            && w.io_ring.free_slots.len() + 1u64 == free_before && w.quarantined_caches.len() == 1u64 && w.caches_by_req.len() == 1u64
+        let (st, q_opt) = w.close_preserve_faulted()
+        // Signal the test's synthetic gate event and drain cleanly before releasing quarantined resources (0 VRAM leak).
+        let (preserved_ok, drain_ok) = (false, false)
+        match move q_opt {
+            .Some(q) => {
+                preserved_ok = q.model.ctx.current_allocated_size() == alloc_before_close
+                qwen4_metal.mtl4_set_wait_timeout_ms(q.model.ctx.mtl4_state, 5_000u64)
+                qwen4_metal.MetalSys.event_set_signaled_value(gate_ev, 1u64)
+                drain_ok = match (try q.model.ctx.begin_batch()) { .Ok(dc) => (try dc.commit_and_wait()).is_ok(), .Err(_) => false }
+                qwen4_metal.MetalSys.release(gate_ev)
+                q.release_after_drain()
+            },
+            .None => {
+                qwen4_metal.MetalSys.event_set_signaled_value(gate_ev, 1u64)
+                qwen4_metal.MetalSys.release(gate_ev)
+            },
+        }
+        assert quarantine_ok && preserved_ok && drain_ok && st.errors == 1u64
     }
 }
