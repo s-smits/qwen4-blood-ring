@@ -217,6 +217,7 @@ case "$cmd" in
     [ -n "${QWEN4_GDN_SSM_INT8:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_INT8='$QWEN4_GDN_SSM_INT8';"
     [ -n "${QWEN4_GDN_SSM_FP16:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_FP16='$QWEN4_GDN_SSM_FP16';"
     [ -n "${QWEN4_GDN_SSM_FP32:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_GDN_SSM_FP32='$QWEN4_GDN_SSM_FP32';"
+    [ -n "${QWEN4_WAVE_TRACE:-}" ] && GDN_ENV_CMD="$GDN_ENV_CMD export QWEN4_WAVE_TRACE='$QWEN4_WAVE_TRACE';"
 
     for i in "${!HOSTS[@]}"; do
       host="${HOSTS[$i]}"

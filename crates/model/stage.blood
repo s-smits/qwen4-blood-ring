@@ -1480,6 +1480,7 @@ priv fn stage_build_pos_ids_buf(
 priv fn stage_prepare_caches(
     ctx: qwen4_metal.MetalContext, mut caches: [SequenceCache], seq_len: u32, is_verify: bool, is_8gb_host: bool,
 ) needs { std.Unsafe, qwen4_metal.MetalSys } fails { ModelError } {
+    ctx.begin_residency_batch(); defer ctx.end_residency_batch()
     for b in 0u64..caches.len() {
         try {
             if is_verify && caches[b].spec_tx.is_none() {
@@ -2000,6 +2001,7 @@ priv fn stage_run_layers(
     let pso_s32 = stage_pso_handle(m.pso_table, STAGE_PSO_ANE_LAYOUT_S32)
     let can_fuse_oxil = total_rows >= 1u32 && total_rows <= OXIL_MOE_MAX_TOKENS && !stage_pso_handle(m.pso_table, STAGE_PSO_OXIL_ROUTE).is_null()
 
+    let active_ple_wait = ple_wait_opt
     for li in layer_start..end_clamped {
         let (lw, is_last) = (m.weights.layers[li], (li + 1u64) == end_clamped)
         if flush_hc_per_layer { m.priv_scratch.offset = loop_mark }
@@ -2016,9 +2018,10 @@ priv fn stage_run_layers(
                 }
             }
             if pre_ple_res is .Err(e) { cmd.discard(); fail e }
-            if ple_wait_opt is .Some((pev, psig)) && !pev.is_null() && psig > 0u64 && qwen4_metal.MetalSys.event_signaled_value(pev) < psig {
+            if active_ple_wait is .Some((pev, psig)) && !pev.is_null() && psig > 0u64 && qwen4_metal.MetalSys.event_signaled_value(pev) < psig {
                 cmd = stage_split_cmd_batch(move cmd, m.ctx, mut early_cbs, stage_wants_concurrent(total_rows), indep_rows)?
                 cmd.wait_event(pev, psig)
+                active_ple_wait = .None
             }
             let ple_res = match tree_meta_opt {
                 .Some(tm) => {
@@ -2655,13 +2658,23 @@ priv fn stage_encode_worker_tree_prelude(
             .None => .None,
         }
     } else { .None }
-    for b in 0u64..b_u64 {
-        let nb = tm.lane_lens[b]
-        try {
-            if caches[b].spec_tx.is_none() { caches[b].begin_spec_tx(m.ctx, nb, true)? }
-            for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(m.ctx, nb)? }
-        } catch { err => fail ModelError.Cache { err } }
+    m.ctx.begin_residency_batch()
+    let prep_tree_res: Result<(), ModelError> = try {
+        for b in 0u64..b_u64 {
+            let nb = tm.lane_lens[b]
+            try {
+                if caches[b].spec_tx.is_none() {
+                    // Pre-size tree verify projection buffers once to MAX_SPEC_VERIFY_STEPS so dynamic
+                    // LagBias lane-length changes (3 -> 4 -> 5 -> 6) never trigger mid-run MTLBuffer reallocs.
+                    for g in mut caches[b].gdn_states { g.ensure_inplace_spec_buffers(m.ctx, MAX_SPEC_VERIFY_STEPS)? }
+                    caches[b].begin_spec_tx(m.ctx, nb, true)?
+                }
+                for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(m.ctx, nb)? }
+            } catch { err => fail ModelError.Cache { err } }
+        }
     }
+    m.ctx.end_residency_batch()
+    prep_tree_res?
     m.scratch.reset(); m.priv_scratch.reset()
     let h_buf = match slot { .Some(buf) => buf.slice(0u64, h_bytes), .None => stage_alloc_scratch(mut m.scratch, h_bytes)? }
     let pos_ids_buf = stage_build_tree_pos_ids(mut m.scratch, caches, lanes, rows_u64)?
@@ -2788,13 +2801,23 @@ pub fn StageModel.forward_coda_tree(
     } else if h_in.len() < h_elems {
         fail ModelError.InvalidInput { msg: "forward_coda_tree h_in length ${h_in.len()} < $h_elems" }
     }
-    for b in 0u64..b_u64 {
-        let nb = tm.lane_lens[b]
-        try {
-            if caches[b].spec_tx.is_none() { caches[b].begin_spec_tx(m.ctx, nb, true)? }
-            for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(m.ctx, nb)? }
-        } catch { err => fail ModelError.Cache { err } }
+    m.ctx.begin_residency_batch()
+    let prep_tree_res: Result<(), ModelError> = try {
+        for b in 0u64..b_u64 {
+            let nb = tm.lane_lens[b]
+            try {
+                if caches[b].spec_tx.is_none() {
+                    // Pre-size tree verify projection buffers once to MAX_SPEC_VERIFY_STEPS so dynamic
+                    // LagBias lane-length changes (3 -> 4 -> 5 -> 6) never trigger mid-run MTLBuffer reallocs.
+                    for g in mut caches[b].gdn_states { g.ensure_inplace_spec_buffers(m.ctx, MAX_SPEC_VERIFY_STEPS)? }
+                    caches[b].begin_spec_tx(m.ctx, nb, true)?
+                }
+                for qi in 0u64..caches[b].qsa_caches.len() { caches[b].qsa_caches[qi].prepare_append(m.ctx, nb)? }
+            } catch { err => fail ModelError.Cache { err } }
+        }
     }
+    m.ctx.end_residency_batch()
+    prep_tree_res?
     m.coda_hidden_rows = 0u64
     m.coda_taps_rows = 0u64
     m.coda_taps_cols = 0u32

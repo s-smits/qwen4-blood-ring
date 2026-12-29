@@ -93,23 +93,25 @@ priv struct ParsedRawBf16 {
 }
 
 /// Unified coalesced TCP frame receiver shared by `wk_rx_conn_loop` and `coord_return_reader_loop`:
-/// enforces `eff_rx_spin = 0` on 2.5 GbE (preserving USB4 adaptive hot-ring spin with ~0% idle CPU),
-/// zero-copy raw BF16 activation/tap framing, wakeup-before-pool-refill, and `cur_buf` shrink-recovery
-/// after carry swaps.
+/// enforces `head_spin = 0` on 2.5 GbE (0% idle CPU between waves) while keeping a bounded mid-frame
+/// `body_spin` (<= 250 us per gap, active only after frame header arrival) to eliminate mid-frame
+/// `poll()` sleep/wake syscalls on 2.5 GbE hops, zero-copy raw BF16 activation/tap framing,
+/// wakeup-before-pool-refill, and `cur_buf` shrink-recovery after carry swaps.
 priv linear struct WireFrameReceiver {
-    rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, eff_rx_spin: u64, active: bool, last_rx_ns: u64, carry: std.bytes.Bytes, cur_buf: std.bytes.Bytes,
+    rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, head_rx_spin: u64, body_rx_spin: u64, active: bool, last_rx_ns: u64, carry: std.bytes.Bytes, cur_buf: std.bytes.Bytes,
 }
 
 priv fn rt_wire_rx_init(fd: std.os.BorrowedFd, move rx_pool: Shared<Mutex<Vec<std.bytes.Bytes>>>, rx_spin_us: u64) -> WireFrameReceiver needs { std.os.Libc } {
     let is_eth25g_in = qwen4_wire.socket_local_ipv4(fd) is .Some(ip) && qwen4_wire.is_eth25g_ipv4(ip)
     let cur_buf = rt_rx_pool_take(rx_pool, RT_RX_POOL_BUF_BYTES, false)
-    WireFrameReceiver { rx_pool: move rx_pool, eff_rx_spin: if is_eth25g_in { 0u64 } else { rx_spin_us }, active: false, last_rx_ns: 0u64, carry: std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES), cur_buf: move cur_buf }
+    let body_spin = if is_eth25g_in { std.num.min(rx_spin_us, 250u64) } else { rx_spin_us }
+    WireFrameReceiver { rx_pool: move rx_pool, head_rx_spin: if is_eth25g_in { 0u64 } else { rx_spin_us }, body_rx_spin: body_spin, active: false, last_rx_ns: 0u64, carry: std.bytes.Bytes.with_capacity(RT_RX_POOL_BUF_BYTES), cur_buf: move cur_buf }
 }
 priv fn rt_wire_rx_recv(mut r: WireFrameReceiver, fd: std.os.BorrowedFd, poll_timeout_ms: i32) -> Option<(qwen4_wire.FrameHeader, u64)> needs { std.os.Libc, qwen4_wire.WireSys } fails { qwen4_wire.WireError } {
-    let head_spin = if r.eff_rx_spin > 0u64 && poll_timeout_ms > 0i32 && r.last_rx_ns > 0u64 && (std.perf.now_ns() - r.last_rx_ns) < RT_HOT_RING_WINDOW_NS {
-        r.eff_rx_spin
+    let head_spin = if r.head_rx_spin > 0u64 && poll_timeout_ms > 0i32 && r.last_rx_ns > 0u64 && (std.perf.now_ns() - r.last_rx_ns) < RT_HOT_RING_WINDOW_NS {
+        r.head_rx_spin
     } else { 0u64 }
-    let res = qwen4_wire.recv_raw_frame_coalesced(fd, mut r.cur_buf, mut r.carry, r.eff_rx_spin, poll_timeout_ms, mut r.active, head_spin)?
+    let res = qwen4_wire.recv_raw_frame_coalesced(fd, mut r.cur_buf, mut r.carry, r.body_rx_spin, poll_timeout_ms, mut r.active, head_spin)?
     if res.is_some() { r.last_rx_ns = std.perf.now_ns() }
     res
 }
@@ -182,7 +184,7 @@ test "WireFrameReceiver loopback coalesced MSG_STEP_BATCH BF16 + taps, pool refi
         let srv = qwen4_wire.accept_tcp(listener, 256u32, "be")?; defer rt_close_fd_quiet(move srv)
         let pool = rt_rx_pool_new(4u64); defer Shared.release_mutex(move pool)
         let rx = rt_wire_rx_init(srv.borrow(), pool.share(), qwen4_wire.DEFAULT_WIRED_RX_SPIN_US); defer rt_wire_rx_close(move rx)
-        assert rx.eff_rx_spin == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
+        assert rx.head_rx_spin == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US && rx.body_rx_spin == qwen4_wire.DEFAULT_WIRED_RX_SPIN_US
         let (h_raw, t_raw) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         qwen4_wire.push_bf16_u16_le_bytes(mut h_raw, Vec.filled<u16>(64u64, 0x3F80u16).view_of())
         let taps_u16 = Vec.with_capacity<u16>(128u64); for i in 0u64..128u64 { taps_u16.push(qwen4_wire.f32_to_bf16_rne((i.to_f32() - 64.0f32) * 0.04f32)) }

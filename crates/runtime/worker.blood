@@ -28,7 +28,7 @@ pub struct WorkerConfig {
     pub gdn_ssm_mode: u32 = qwen4_model.GDN_SSM_MODE_FP16, pub is_tail_rank: bool = false, pub tail_rank: u32 = 3u32,
     pub pipeline_slots: u32 = 4u32, pub enable_warmup: bool = true, pub ple_cache_rows: u64 = 0u64, pub dflash_taps: Vec<u32> = [],
     pub split_head_host: str = "", pub split_head_port: u16 = 0u16, pub split_head_offset: u32 = SPLIT_HEAD_DEFAULT_OFFSET, pub split_head_msb4: bool = false,
-    pub pair_host: str = "", pub pair_port: u16 = 0u16,
+    pub pair_host: str = "", pub pair_port: u16 = 0u16, pub wave_trace: bool = false,
 }
 
 pub fn WorkerConfig.effective_is_tail_rank(cfg: WorkerConfig) -> bool { cfg.is_tail_rank || (cfg.rank == cfg.tail_rank) }
@@ -640,6 +640,7 @@ pub linear struct PipelineWorker {
     priv cached_rss_gb: f64 = 0.0f64, priv cached_swap_mb: f64 = -1.0f64, priv cached_thermal: f64 = 0.0f64,
     priv swap_tracker: SwapTracker = SwapTracker {}, priv cached_ple_hits: u64 = 0u64, priv cached_ple_misses: u64 = 0u64,
     priv meta_gpu_key: str, priv meta_q_key: str, priv meta_rss_key: str, priv meta_swap_key: str, priv meta_thermal_key: str,
+    priv trace_prev_tx_ms: f64 = 0.0f64, priv trace_prev_tx_async: bool = false, priv trace_prev_done_ns: u64 = 0u64,
 }
 
 priv fn wk_warmup_model(mut model: qwen4_model.StageModel) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
@@ -848,6 +849,8 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
         .Some(i) => match w.io_ring.slot_ptr(i, false) { .Some(p) => .Some((i, p, out_shape[0u64].to_u64() * out_shape[1u64].to_u64() * out_shape[2u64].to_u64() * 2u64)), .None => .None },
         .None => w.io_ring.try_stage_egress_gpu(hidden_bf16.view_of()),
     }
+    let t_tx0 = if w.cfg.wave_trace { std.perf.now_ns() } else { 0u64 }
+    let tx_was_async = false
     if staged is .Some((slot_idx, gpu_raw_ptr, byte_len)) {
         let (taps_dim, taps_gpu_ptr, taps_byte_len): (u32, u64, u64) = if shared_slot.is_some() && out_tap_cols > 0u32 {
             match w.io_ring.slot_ptr(slot_idx, true) { .Some(tp) => (out_tap_cols, tp, out_shape[0u64].to_u64() * out_shape[1u64].to_u64() * out_tap_cols.to_u64() * 2u64), .None => (0u32, 0u64, 0u64) }
@@ -858,6 +861,7 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
             match w.tx_sender.try_send_inline_gpu_raw(hdr, batch_items.view_of(), out_shape, gpu_raw_ptr, byte_len, meta.view_of(), taps_dim, taps_gpu_ptr, taps_byte_len) {
                 .SentAll => { w.io_ring.return_egress_slot_sync(slot_idx); w.stats.raw_fast_tx_hits += 1u64; handled = true },
                 .FallbackPartial { hdr_tail, body_off, body_rem, mid_tail, taps_off, taps_rem, suf_tail } => {
+                    tx_was_async = true
                     if w.tx_sender.send(hdr, .GpuRawPartial { hdr_tail: move hdr_tail, slot_idx, gpu_raw_ptr: gpu_raw_ptr + body_off, byte_len: body_rem, mid_tail: move mid_tail, taps_gpu_ptr: if taps_rem > 0u64 { taps_gpu_ptr + taps_off } else { 0u64 }, taps_byte_len: taps_rem, suf_tail: move suf_tail }) { w.stats.raw_fast_tx_hits += 1u64 } else { w.io_ring.return_egress_slot_sync(slot_idx) }
                     handled = true
                 },
@@ -866,10 +870,16 @@ priv fn wk_emit_step_output(mut w: PipelineWorker, hdr: qwen4_wire.FrameHeader, 
             }
         }
         if !handled {
+            tx_was_async = true
             if w.tx_sender.send(hdr, .GpuRawEgress { header: hdr, batch_items: move batch_items, slot_idx, gpu_raw_ptr, byte_len, shape: out_shape, meta: move meta, taps_dim, taps_gpu_ptr, taps_byte_len }) { w.stats.raw_fast_tx_hits += 1u64 } else { w.io_ring.return_egress_slot_sync(slot_idx) }
         }
     } else if (try qwen4_wire.pack_batch_payload(batch_items.view_of(), hidden_bf16.view_of(), out_shape, meta.view_of())) is .Ok(pl) {
+        tx_was_async = true
         let _ = w.tx_sender.send_raw(qwen4_wire.FrameHeader { payload_len: pl.len().to_u32(), ..hdr }, move pl)
+    }
+    if w.cfg.wave_trace {
+        w.trace_prev_tx_ms = (std.perf.now_ns() - t_tx0).to_f64() / 1_000_000.0f64
+        w.trace_prev_tx_async = tx_was_async
     }
     if need_sysmon {
         w.cached_rss_gb = read_peak_rss_mb() / 1024.0f64; w.cached_swap_mb = read_swap_used_mb(); w.cached_thermal = read_thermal_level().to_f64()
@@ -895,6 +905,7 @@ priv linear struct InFlightWorkerStep {
     inflight: qwen4_model.WorkerInFlight, caches: Vec<qwen4_model.SequenceCache>, rids: Vec<u32>, tomb_mask: u64, save_prefix: bool,
     header: qwen4_wire.FrameHeader, batch_items: Vec<qwen4_wire.BatchItem>, meta: Vec<qwen4_wire.WireMeta>,
     slot_a: Option<u64>, out_tap_cols: u32, ple_slot: Option<(u64, u64)>, q_wait_a: f64, ple_ms: f64, submit_ns: u64, tree_total_rows: u32 = 0u32,
+    enc_ms: f64 = 0.0f64, overlap_sub: bool = false,
 }
 pub fn wk_rids_disjoint_item(in_flight_rids: [u32], item: WorkItem) -> bool {
     if item.header.msg_type != qwen4_wire.MSG_STEP_BATCH || item.batch_items.is_empty() { return false }
@@ -916,7 +927,7 @@ priv fn wk_can_overlap_with_pending(w: PipelineWorker, pending_rids: [u32], item
 }
 
 priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } {
-    let InFlightWorkerStep { inflight, caches, rids, tomb_mask, save_prefix, header, batch_items, meta, slot_a, out_tap_cols, ple_slot, q_wait_a, ple_ms, submit_ns, tree_total_rows, .. } = move step
+    let InFlightWorkerStep { inflight, caches, rids, tomb_mask, save_prefix, header, batch_items, meta, slot_a, out_tap_cols, ple_slot, q_wait_a, ple_ms, submit_ns, tree_total_rows, enc_ms, overlap_sub, .. } = move step
     let (b_tot, seq_len) = (rids.len(), inflight.seq_len)
     let fwd_res = try w.model.forward_worker_finish(mut caches.view_of_mut(), move inflight)
     let now_done = std.perf.now_ns()
@@ -937,14 +948,29 @@ priv fn wk_drain_step(mut w: PipelineWorker, move step: InFlightWorkerStep) need
         },
     }
     w.last_wave_ns = now_done
-    let ridx = std.num.min(if tree_total_rows > 0u32 { tree_total_rows.to_u64() } else { b_tot * seq_len.to_u64() }, 16u64)
-    if wall_ns >= 500_000u64 && wall_ns <= 100_000_000u64 {
-        w.ema_gpu_ns[ridx] = if w.ema_gpu_ns[ridx] == 0u64 { wall_ns } else { (w.ema_gpu_ns[ridx] * 3u64 + wall_ns) / 4u64 }
-    }
     let rep_gpu_ms = if out.gpu_ms > 0.0f64 { out.gpu_ms } else { wall_gpu_ms }
+    let ridx = std.num.min(if tree_total_rows > 0u32 { tree_total_rows.to_u64() } else { b_tot * seq_len.to_u64() }, 16u64)
+    // Track true Metal GPU execution time (never poisoned by Bank-0/1 overlap queue wait!).
+    let ema_sample_ns: u64 = if out.gpu_ms > 0.0f64 { (out.gpu_ms * 1_000_000.0f64).to_u64() } else if !overlap_sub { wall_ns } else { 0u64 }
+    if ema_sample_ns >= 500_000u64 && ema_sample_ns <= 100_000_000u64 {
+        w.ema_gpu_ns[ridx] = if w.ema_gpu_ns[ridx] == 0u64 { ema_sample_ns } else { (w.ema_gpu_ns[ridx] * 3u64 + ema_sample_ns) / 4u64 }
+    }
+    let extra_wall = if wall_gpu_ms > rep_gpu_ms { wall_gpu_ms - rep_gpu_ms } else { 0.0f64 }
+    if w.cfg.wave_trace {
+        let pfx = "r${w.cfg.rank}"
+        let ov_ms = if extra_wall > enc_ms { extra_wall - enc_ms } else { 0.0f64 }
+        let idle_ms = if w.trace_prev_done_ns > 0u64 && submit_ns > w.trace_prev_done_ns { (submit_ns - w.trace_prev_done_ns).to_f64() / 1_000_000.0f64 } else { 0.0f64 }
+        w.trace_prev_done_ns = now_done
+        wk_upsert_meta(mut meta, "${pfx}_q0_ms", q_wait_a)
+        wk_upsert_meta(mut meta, "${pfx}_enc_ms", enc_ms)
+        wk_upsert_meta(mut meta, "${pfx}_ov_ms", ov_ms)
+        wk_upsert_meta(mut meta, "${pfx}_idle_ms", idle_ms)
+        wk_upsert_meta(mut meta, "${pfx}_ovl", if overlap_sub { 1.0f64 } else { 0.0f64 })
+        wk_upsert_meta(mut meta, "${pfx}_ptx_ms", w.trace_prev_tx_ms)
+    }
     let stream_w = w.model.weights.config.hc_count * w.model.weights.config.hidden_size
     let out_shape: [u32; 3] = if tree_total_rows > 0u32 { [1u32, tree_total_rows, stream_w] } else { [b_tot.to_u32(), seq_len, stream_w] }
-    wk_finalize_wave_output(mut w, header, save_prefix, move batch_items, move caches, rids.view_of(), tomb_mask, move out.hidden_bf16, out_shape, move meta, rep_gpu_ms, q_wait_a + (if wall_gpu_ms > rep_gpu_ms { wall_gpu_ms - rep_gpu_ms } else { 0.0f64 }), ple_ms, ple_slot, slot_a, out_tap_cols)
+    wk_finalize_wave_output(mut w, header, save_prefix, move batch_items, move caches, rids.view_of(), tomb_mask, move out.hidden_bf16, out_shape, move meta, rep_gpu_ms, q_wait_a + extra_wall, ple_ms, ple_slot, slot_a, out_tap_cols)
 }
 priv fn wk_drain_inflight(mut w: PipelineWorker, move pending_gpu: Option<InFlightWorkerStep>) needs { std.Unsafe, std.os.Libc, std.sys.Stdio, qwen4_wire.WireSys, SysmonSys, qwen4_metal.MetalSys } { if move pending_gpu is .Some(step) { wk_drain_step(mut w, move step) } }
 
@@ -1017,7 +1043,7 @@ priv fn wk_recv_next_item(w: PipelineWorker, mut pending: Option<WorkItem>) -> O
     }
 }
 
-priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, allow_async: bool) -> Option<InFlightWorkerStep> needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
+priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, allow_async: bool, overlap_sub: bool = false) -> Option<InFlightWorkerStep> needs { std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, qwen4_wire.WireSys, qwen4_wire.PairRead, SysmonSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
     if w.gpu_faulted {
         if item.raw_h_len > 0u64 { rt_rx_pool_return(w.rx_pool, move item.raw_payload, IO_RING_INGRESS_SLOTS * 2u64) }
         return .None
@@ -1047,9 +1073,10 @@ priv fn PipelineWorker.submit_one(mut w: PipelineWorker, move item: WorkItem, al
     } else {
         try w.model.forward_worker_submit(mut caches.view_of_mut(), t_opt, .None, p_opt, b_cnt.to_u32(), seq_len, is_verify, raw_payload.view_of()[raw_h_off..(raw_h_off + raw_h_len)], buf, allow_async, tap_buf, in_taps, raw_taps_dim, wk_ple_async_binding(w, ple_slot, b_cnt * seq_len.to_u64()))
     }
+    let after_sub_ns = if w.cfg.wave_trace { std.perf.now_ns() } else { submit_ns }
     if has_raw_h { rt_rx_pool_return(w.rx_pool, move raw_payload, IO_RING_INGRESS_SLOTS * 2u64); w.stats.raw_fast_rx_hits += 1u64 }
     match move sub_res {
-        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns, tree_total_rows: if is_tree { seq_len } else { 0u32 } }),
+        .Ok(inflight) => .Some(InFlightWorkerStep { inflight: move inflight, caches: move caches, rids: move rids, tomb_mask, save_prefix, header: hdr, batch_items: move batch_items, meta: move meta, slot_a: slot_io, out_tap_cols, ple_slot, q_wait_a: (submit_ns - recv_ns).to_f64() / 1_000_000.0f64, ple_ms, submit_ns, tree_total_rows: if is_tree { seq_len } else { 0u32 }, enc_ms: if after_sub_ns >= submit_ns { (after_sub_ns - submit_ns).to_f64() / 1_000_000.0f64 } else { 0.0f64 }, overlap_sub }),
         .Err(me) => {
             if wk_is_gpu_wait_timeout(me) {
                 // Synchronous fallback timed out on GPU: quarantine slot, PLE slot & caches without freeing!
@@ -1259,6 +1286,8 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
                     let ema_ns = w.ema_gpu_ns[ridx]
                     let dl_span = if w.gpu_overlap_deadline_ns > 0u64 { w.gpu_overlap_deadline_ns } else { WORKER_GPU_OVERLAP_DEADLINE_NS }
                     let poll_dl = pg.submit_ns + dl_span
+                    // When pg was overlap-submitted behind the prior wave, its GPU execution begins when that prior wave finished.
+                    let gpu_start_ns = if pg.overlap_sub && w.last_wave_ns > pg.submit_ns { w.last_wave_ns } else { pg.submit_ns }
                     let (spin_used_ns, spin_cap_ns, hot_lead_ns) = (0u64, 2_000_000u64, 1_200_000u64)
                     while !rt_stop_requested(w.stop) && !pg.inflight.is_finished() {
                         let now = std.perf.now_ns()
@@ -1267,7 +1296,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
                         if tr is .Ok { next_opt = std.Result.ok(move tr); break }
                         if tr is .Err(.Closed) { break }
                         if pg.inflight.is_finished() { break }
-                        let elapsed = if now >= pg.submit_ns { now - pg.submit_ns } else { 0u64 }
+                        let elapsed = if now >= gpu_start_ns { now - gpu_start_ns } else { 0u64 }
                         let rem_dl = poll_dl - now
                         if ema_ns > hot_lead_ns && elapsed + hot_lead_ns < ema_ns {
                             let sleep_ns = std.num.min(std.num.min(ema_ns - hot_lead_ns - elapsed, rem_dl), 250_000u64)
@@ -1292,7 +1321,7 @@ pub fn PipelineWorker.run_loop(mut w: PipelineWorker) needs { std.Unsafe, std.os
                     .None => { wk_drain_step(mut w, move pg); if w.gpu_faulted { break }; continue },
                     .Some(next_item) => {
                         if !pg.inflight.is_finished() && wk_can_overlap_with_pending(w, pg.rids.view_of(), next_item) && (pg.inflight.bank != 0u8 || w.model.try_ensure_scratch_bank1()) {
-                            let submitted_next = w.submit_one(move next_item, true); wk_drain_step(mut w, move pg)
+                            let submitted_next = w.submit_one(move next_item, true, true); wk_drain_step(mut w, move pg)
                             if w.gpu_faulted {
                                 if move submitted_next is .Some(sn) { wk_drain_step(mut w, move sn) }
                                 break
