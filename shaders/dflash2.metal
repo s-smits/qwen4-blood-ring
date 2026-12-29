@@ -13,8 +13,8 @@ struct alignas(16) Df2QkRopeParams     { uint32_t n_rows, n_heads, head_dim, rin
 struct alignas(16) Df2GatherTapsParams { uint32_t total_rows, tap_cols, _p0, _p1, src_rows[16]; };
 struct alignas(16) Df2CtxBatch5lParams { uint32_t total_keep, n_heads, head_dim, ring_cap, lane_mask, active_mask, _p1, _p2; float rms_eps, rope_theta; uint32_t _p3, _p4; };
 struct alignas(16) Df2BlkSdpaParams    { uint32_t batch, block_size, hq, hkv, head_dim, ring_cap, window_size, n_splits; float scale; uint32_t past_lens[4], valid_starts[4], _p0, _p1, _p2; };
-struct alignas(16) Df2Top16Params      { uint32_t M, N, K, w_stride, g_stride, num_blocks, subset_prefix, subset_tail_start; };
-struct alignas(16) Df2MtpUnionParams   { uint32_t M, N, K, w_stride, g_stride, num_blocks, n_dyn, extra_stride, extra_off, n_extra, subset_prefix, subset_tail_start; };
+struct alignas(16) Df2Top16Params      { uint32_t M, N, K, w_stride, g_stride, num_blocks, subset_prefix, subset_tail_start, band_start, band_end, _p0, _p1; };
+struct alignas(16) Df2MtpUnionParams   { uint32_t M, N, K, w_stride, g_stride, num_blocks, n_dyn, extra_stride, extra_off, n_extra, subset_prefix, subset_tail_start, band_start, band_end, _p0, _p1; };
 struct alignas(16) Df2PackV2Params     { uint32_t N, K, src_w_stride, src_g_stride, dst_stride, dst_row_off, mode, perm_kproj; };
 struct alignas(16) Df2V2GemmParams     { uint32_t M, N, K, stride_u32, split_k, g_shift, out_mode, _pad; };
 struct alignas(16) Df2KprojConvParams  { uint32_t M, batch, block_size, hidden_size, stride_u32, g_shift, _p0, _p1; };
@@ -22,8 +22,8 @@ struct alignas(16) Df2QkvRopeParams    { uint32_t M, K, stride_u32, g_shift, hq,
 struct alignas(16) Df2SplitkNormParams { uint32_t M, hidden_size, split_k; float rms_eps; };
 
 static_assert(sizeof(Df2ConvParams) == 32u && sizeof(Df2QkRopeParams) == 48u && sizeof(Df2GatherTapsParams) == 80u, "DF2 param sizes A");
-static_assert(sizeof(Df2CtxBatch5lParams) == 48u && sizeof(Df2BlkSdpaParams) == 80u && sizeof(Df2Top16Params) == 32u, "DF2 param sizes B");
-static_assert(sizeof(Df2MtpUnionParams) == 48u && sizeof(Df2PackV2Params) == 32u && sizeof(Df2V2GemmParams) == 32u, "DF2 param sizes C");
+static_assert(sizeof(Df2CtxBatch5lParams) == 48u && sizeof(Df2BlkSdpaParams) == 80u && sizeof(Df2Top16Params) == 48u, "DF2 param sizes B");
+static_assert(sizeof(Df2MtpUnionParams) == 64u && sizeof(Df2PackV2Params) == 32u && sizeof(Df2V2GemmParams) == 32u, "DF2 param sizes C");
 static_assert(sizeof(Df2KprojConvParams) == 32u && sizeof(Df2QkvRopeParams) == 32u && sizeof(Df2SplitkNormParams) == 16u, "DF2 param sizes D");
 
 static inline bool df2_not_nan(float v) { return (as_type<uint>(v) & 0x7FFFFFFFu) <= 0x7F800000u; }
@@ -31,12 +31,21 @@ static inline bool df2_is_finite(float v) { return (as_type<uint>(v) & 0x7FFFFFF
 static inline uint df2_lane_sm(uint lane) { return ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u); }
 static inline uint df2_lane_sib(uint lane) { return ((lane & 8u) >> 2u) | (lane & 1u); }
 static inline uint df2_xco(uint xc) { return (((xc & 31u) >> 1u) << 3u) + ((xc >> 5u) << 1u); }
-static inline uint df2_active_vocab_n(uint N, uint prefix, uint tail_start, thread bool& use_subset) {
+static inline uint df2_active_vocab_n(
+    uint N, uint prefix, uint tail_start, uint band_start, uint band_end,
+    thread bool& use_subset, thread uint& band_len
+) {
     use_subset = (prefix > 0u) && (tail_start > prefix) && (tail_start < N);
-    return use_subset ? (prefix + (N - tail_start)) : N;
+    band_len = (use_subset && band_end > band_start && band_start >= prefix && band_end <= tail_start)
+        ? (band_end - band_start) : 0u;
+    return use_subset ? (prefix + band_len + (N - tail_start)) : N;
 }
-static inline uint df2_subset_gid(uint vcol, bool use_subset, uint prefix, uint tail_start) {
-    return (use_subset && vcol >= prefix) ? (tail_start + (vcol - prefix)) : vcol;
+static inline uint df2_subset_gid(
+    uint vcol, bool use_subset, uint prefix, uint tail_start, uint band_start, uint band_len
+) {
+    if (!use_subset || vcol < prefix) return vcol;
+    const uint rel = vcol - prefix;
+    return (rel < band_len) ? (band_start + rel) : (tail_start + (rel - band_len));
 }
 
 // Zero-shuffle half2 SWAR unpack of Q4 nibbles: lo = (0,4), hi = (1,5) (call on w >> 8u for (2,6),(3,7)).
@@ -710,7 +719,7 @@ template <uint BITS, uint BM>
 static inline void df2_reg_bk128_bn64_tile(
     const device bfloat* x, const device uint32_t* w, const device bfloat* scales, const device bfloat* biases,
     const device float2* row_stats, uint M, uint N, uint K, ulong Kw, ulong Kg,
-    uint v_col, uint active_n, bool use_subset, uint subset_prefix, uint subset_tail_start,
+    uint v_col, uint active_n, bool use_subset, uint subset_prefix, uint subset_tail_start, uint band_start, uint band_len,
     threadgroup half* xs, uint sg, uint lane, thread simdgroup_float8x8 acc[BM / 8u][2]
 ) {
     constexpr uint BK = 128u, BK_PAD = 136u, NT = 2u, NR_SG = 16u, TM = BM / 8u;
@@ -719,8 +728,8 @@ static inline void df2_reg_bk128_bn64_tile(
     const uint xr = tid >> 4u, xc = (tid & 15u) << 3u, x_col_off = df2_xco(xc);
 
     const uint vr0 = v_col + sg * NR_SG + sm, vr1 = vr0 + 8u;
-    const uint gn0 = df2_subset_gid(vr0, use_subset, subset_prefix, subset_tail_start);
-    const uint gn1 = df2_subset_gid(vr1, use_subset, subset_prefix, subset_tail_start);
+    const uint gn0 = df2_subset_gid(vr0, use_subset, subset_prefix, subset_tail_start, band_start, band_len);
+    const uint gn1 = df2_subset_gid(vr1, use_subset, subset_prefix, subset_tail_start, band_start, band_len);
     const bool ok0 = (vr0 < active_n) && (gn0 < N), ok1 = (vr1 < active_n) && (gn1 < N);
     const uint gn0_s = ok0 ? gn0 : (N - 1u), gn1_s = ok1 ? gn1 : (N - 1u);
     const ushort wm0 = ok0 ? ushort(0xFFFFu) : ushort(0u), wm1 = ok1 ? ushort(0xFFFFu) : ushort(0u);
@@ -830,14 +839,14 @@ static inline void df2_msb4_subset_proj_reg_impl(
     threadgroup half* xs, uint3 gid, uint sg, uint lane
 ) {
     constexpr uint TM = BM / 8u;
-    bool use_subset;
-    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, use_subset);
+    bool use_subset; uint band_len;
+    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, p.band_start, p.band_end, use_subset, band_len);
     const uint v_col = gid.x * 64u, M = min(p.M, BM);
     if (v_col >= active_n || M == 0u || p.K == 0u || (p.K & 127u) != 0u) return;
     const ulong Kw = (p.w_stride != 0u) ? ulong(p.w_stride) : ulong(p.K >> 3u);
     const ulong Kg = (p.g_stride != 0u) ? ulong(p.g_stride) : ulong(p.K >> 6u);
     simdgroup_float8x8 acc[TM][2];
-    df2_reg_bk128_bn64_tile<4u, BM>(x, w, scales, biases, row_stats, M, p.N, p.K, Kw, Kg, v_col, active_n, use_subset, p.subset_prefix, p.subset_tail_start, xs, sg, lane, acc);
+    df2_reg_bk128_bn64_tile<4u, BM>(x, w, scales, biases, row_stats, M, p.N, p.K, Kw, Kg, v_col, active_n, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len, xs, sg, lane, acc);
 
     threadgroup float* st = reinterpret_cast<threadgroup float*>(xs);
     const uint m_idx = lane & 7u, c_idx = lane >> 3u, r0 = v_col + sg * 16u;
@@ -867,15 +876,15 @@ kernel void dflash2_msb4_subset_proj_m8(
     uint3 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     alignas(16) threadgroup half xs[8u * 136u];
-    bool use_subset;
-    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, use_subset), M = min(p.M, 8u);
+    bool use_subset; uint band_len;
+    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, p.band_start, p.band_end, use_subset, band_len), M = min(p.M, 8u);
     if (gid.x * 64u >= active_n || M == 0u || p.K != 2048u) return;
 
     const uint vr0 = gid.x * 64u + sg * 32u + df2_lane_sm(lane);
     uint gs[4];
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < 4u; ++t) {
-        const uint vr = vr0 + t * 8u, gn = df2_subset_gid(vr, use_subset, p.subset_prefix, p.subset_tail_start);
+        const uint vr = vr0 + t * 8u, gn = df2_subset_gid(vr, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len);
         gs[t] = (vr < active_n && gn < p.N) ? gn : (p.N - 1u);
     }
     const device uint2* w_row0 = reinterpret_cast<const device uint2*>(w + ulong(gs[0]) * 288ul);
@@ -1010,8 +1019,8 @@ static inline void df2_lm_head_top16_stage1_reg_impl(
     const uint M = min(p.M, BM);
     const ulong Kw = (p.w_stride != 0u) ? ulong(p.w_stride) : (ulong(p.K >> 4u) * WORDS);
     const ulong Kg = (p.g_stride != 0u) ? ulong(p.g_stride) : ulong(p.K >> 6u);
-    bool use_subset;
-    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, use_subset);
+    bool use_subset; uint band_len;
+    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, p.band_start, p.band_end, use_subset, band_len);
 
     float tv[ROWS_PER_SG]; int ti[ROWS_PER_SG];
     #pragma clang loop unroll(full)
@@ -1021,7 +1030,7 @@ static inline void df2_lm_head_top16_stage1_reg_impl(
     for (uint v_col = gid.x * BN; v_col < active_n; v_col += p.num_blocks * BN) {
         simdgroup_float8x8 acc[TM][2];
         df2_reg_bk128_bn64_tile<BITS, BM>(x, w, scales, biases, row_stats, M, p.N, p.K, Kw, Kg,
-            v_col, active_n, use_subset, p.subset_prefix, p.subset_tail_start, xs, sg, lane, acc);
+            v_col, active_n, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len, xs, sg, lane, acc);
 
         #pragma clang loop unroll(full)
         for (uint tm = 0u; tm < TM; ++tm) {
@@ -1035,8 +1044,8 @@ static inline void df2_lm_head_top16_stage1_reg_impl(
                 if (r >= M) continue;
                 const float fv0 = simd_broadcast(tv[dr], 15u);
                 const uint vc0 = v_col + lane, vc1 = v_col + 32u + lane;
-                const uint gn0 = df2_subset_gid(vc0, use_subset, p.subset_prefix, p.subset_tail_start);
-                const uint gn1 = df2_subset_gid(vc1, use_subset, p.subset_prefix, p.subset_tail_start);
+                const uint gn0 = df2_subset_gid(vc0, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len);
+                const uint gn1 = df2_subset_gid(vc1, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len);
                 const bool in0 = (vc0 < active_n) && (gn0 < p.N), in1 = (vc1 < active_n) && (gn1 < p.N);
                 const float v0 = in0 ? float(bfloat(smem[lane * 9u + r_loc])) : -INFINITY;
                 const float v1 = in1 ? float(bfloat(smem[(32u + lane) * 9u + r_loc])) : -INFINITY;
@@ -1077,7 +1086,7 @@ DF2_TOP16_STAGE1_KERNEL(dflash2_lm_head_top16_stage1_msb4_m16, 4u, 16u, 1088u)
 
 // Decoupled Pass B: exact Top-16 (+ optional full-subset online softmax Z) from contiguous BF16 logits.
 static inline void df2_top16_scan_f4(
-    float4 v4, uint col0, bool use_subset, uint subset_prefix, uint subset_tail_start,
+    float4 v4, uint col0, bool use_subset, uint subset_prefix, uint subset_tail_start, uint band_start, uint band_len,
     thread float& tv, thread int& ti, uint lane
 ) {
     const float fv_blk = simd_broadcast(tv, 15u);
@@ -1086,7 +1095,7 @@ static inline void df2_top16_scan_f4(
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 4u; ++j) {
         const float v = v4[j];
-        df2_top16_ballot_insert(df2_not_nan(v), v, int(df2_subset_gid(col0 + j, use_subset, subset_prefix, subset_tail_start)), tv, ti, lane);
+        df2_top16_ballot_insert(df2_not_nan(v), v, int(df2_subset_gid(col0 + j, use_subset, subset_prefix, subset_tail_start, band_start, band_len)), tv, ti, lane);
     }
 }
 
@@ -1098,8 +1107,8 @@ static inline void df2_top16_from_logits_impl(
     const uint row = gid.y, blk = gid.x * 4u + sg;
     if (row >= p.M || blk >= p.num_blocks) return;
 
-    bool use_subset;
-    (void)df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, use_subset);
+    bool use_subset; uint band_len;
+    (void)df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, p.band_start, p.band_end, use_subset, band_len);
     const uint active_n = p.K;
     const uint chunk = ((active_n + p.num_blocks - 1u) / p.num_blocks + 31u) & ~31u;
     const uint c_beg = blk * chunk, c_end = min(active_n, c_beg + chunk);
@@ -1119,8 +1128,8 @@ static inline void df2_top16_from_logits_impl(
             float4 lo, hi;
             q4_ld_bf16x8(row_p + col0, lo, hi);
             if (COMPUTE_Z) { df2_z_accum_f4(lo, bm, bl); df2_z_accum_f4(hi, bm, bl); }
-            df2_top16_scan_f4(lo, col0,      use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
-            df2_top16_scan_f4(hi, col0 + 4u, use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
+            df2_top16_scan_f4(lo, col0,      use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len, tv, ti, lane);
+            df2_top16_scan_f4(hi, col0 + 4u, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len, tv, ti, lane);
         }
     }
     if ((ulong(row_p + base) & 7ul) == 0ul) {
@@ -1128,7 +1137,7 @@ static inline void df2_top16_from_logits_impl(
             const uint col0 = base + lane * 4u;
             const float4 v4 = q4_u16x4_to_f4(*reinterpret_cast<const device ushort4*>(row_p + col0));
             if (COMPUTE_Z) df2_z_accum_f4(v4, bm, bl);
-            df2_top16_scan_f4(v4, col0, use_subset, p.subset_prefix, p.subset_tail_start, tv, ti, lane);
+            df2_top16_scan_f4(v4, col0, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len, tv, ti, lane);
         }
     }
     for (; base < c_end; base += 32u) {
@@ -1136,7 +1145,7 @@ static inline void df2_top16_from_logits_impl(
         const bool in_b = (col < c_end);
         const float v = in_b ? float(row_p[col]) : -INFINITY;
         if (COMPUTE_Z && in_b) df2_z_accum_val(v, bm, bl);
-        df2_top16_ballot_insert(in_b && df2_not_nan(v), v, int(df2_subset_gid(col, use_subset, p.subset_prefix, p.subset_tail_start)), tv, ti, lane);
+        df2_top16_ballot_insert(in_b && df2_not_nan(v), v, int(df2_subset_gid(col, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len)), tv, ti, lane);
     }
     if (lane < 16u) { const ulong dst = (ulong(row) * ulong(p.num_blocks) + ulong(blk)) * 16ul; part_vals[dst + lane] = tv; part_ids[dst + lane] = ti; }
     if (COMPUTE_Z) { float gm, gl; df2_simd_merge_z(bm, bl, gm, gl); if (lane == 0u) { part_z[zb] = gm; part_z[zb + 1u] = gl; } }
@@ -1342,6 +1351,7 @@ kernel void dflash2_mtp_union_q6_stage2(
         }
         const bool fin_m = df2_is_finite(m_final);
         const bool use_sub = (p.subset_prefix > 0u) && (p.subset_tail_start > p.subset_prefix) && (p.subset_tail_start < p.N);
+        const bool has_band = use_sub && (p.band_end > p.band_start) && (p.band_start >= p.subset_prefix) && (p.band_end <= p.subset_tail_start);
         const float z_sub = (fin_m && df2_is_finite(z_max)) ? (z_l * metal::fast::exp(z_max - m_final)) : 0.0f;
         const float z_mtp_old = simd_sum((fin_m && lane < n_mtp && df2_is_finite(tg_approx[lane]))
             ? metal::fast::exp(tg_approx[lane] - m_final) : 0.0f);
@@ -1351,7 +1361,8 @@ kernel void dflash2_mtp_union_q6_stage2(
             const float ew = fin_m ? (df2_is_finite(qv) ? metal::fast::exp(qv - m_final) : 0.0f) : ((qv == m_final) ? 1.0f : 0.0f);
             z_c_all += ew;
             const uint cid = uint(tg_cand[c]);
-            const bool out_of_sub = use_sub && (cid >= p.subset_prefix && cid < p.subset_tail_start);
+            const bool in_band = has_band && (cid >= p.band_start && cid < p.band_end);
+            const bool out_of_sub = use_sub && (cid >= p.subset_prefix && cid < p.subset_tail_start) && !in_band;
             if (c < n_mtp || out_of_sub || !df2_is_finite(z_max)) z_c_add += ew;
         }
         const float z_tot = max(max(0.0f, z_sub - z_mtp_old) + simd_sum(z_c_add), simd_sum(z_c_all));
@@ -1381,8 +1392,8 @@ kernel void dflash2_mtp_union_stage1_msb4_h16(
     constexpr uint NSG = 8u;
     const uint blk = gid.x, tid = sg * 32u + lane;
     if (blk >= p.num_blocks) return;
-    bool use_subset;
-    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, use_subset);
+    bool use_subset; uint band_len;
+    const uint active_n = df2_active_vocab_n(p.N, p.subset_prefix, p.subset_tail_start, p.band_start, p.band_end, use_subset, band_len);
     const uint chunk = ((active_n + p.num_blocks - 1u) / p.num_blocks + 31u) & ~31u;
     const uint c_beg = blk * chunk, c_end = min(active_n, c_beg + chunk);
     if (c_beg >= c_end) {
@@ -1429,10 +1440,10 @@ kernel void dflash2_mtp_union_stage1_msb4_h16(
     for (uint base = c_beg + sg * 32u; base < c_end; base += NSG * 32u) {
         const uint lim = min(base + 32u, c_end);
         for (uint idx_a = base; idx_a < lim; idx_a += 2u) {
-            const uint tok_a = df2_subset_gid(idx_a, use_subset, p.subset_prefix, p.subset_tail_start);
+            const uint tok_a = df2_subset_gid(idx_a, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len);
             const bool ok_a = (tok_a < p.N), has_c = (idx_a + 1u < lim);
             const uint row_a = ok_a ? tok_a : 0u;
-            const uint tok_c = has_c ? df2_subset_gid(idx_a + 1u, use_subset, p.subset_prefix, p.subset_tail_start) : row_a;
+            const uint tok_c = has_c ? df2_subset_gid(idx_a + 1u, use_subset, p.subset_prefix, p.subset_tail_start, p.band_start, band_len) : row_a;
             const bool ok_c = has_c && (tok_c < p.N); const uint row_c = ok_c ? tok_c : row_a;
             const device uint2* wr0 = w_u2 + ulong(row_a) * 144ul, *wr1 = w_u2 + ulong(row_c) * 144ul;
             float a0[M] = {}, a1[M] = {};
