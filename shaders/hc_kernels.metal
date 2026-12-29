@@ -59,40 +59,60 @@ static inline void hc_add_scaled8(device bfloat* hp, float4 blo, float4 bhi, flo
 
 kernel void qwen4_hc_norm(constant HcNormArgs& a [[buffer(0)]], uint3 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint row = g.z, s = g.y; if (row >= a.rows || s >= HC_S) return;
-    threadgroup float part[8];
+    alignas(16) threadgroup bfloat y_bf[HC_H]; threadgroup float part[8];
     const size_t base = size_t(row) * HC_K + size_t(s) * HC_H;
-    device bfloat *hp = a.h + base, *op = a.xn + base; const device bfloat* wp = a.w + size_t(s) * HC_H;
-    const bool do_w = (a.mode > 0u), is_pair = (a.mode == 2u), zc = (a.flags & HC_FLAG_ZERO_CENTERED) != 0u;
-    const device bfloat *bp = do_w ? (a.branch + size_t(row) * HC_H) : nullptr, *pp = is_pair ? (a.peer + size_t(row) * HC_H) : nullptr;
-    const float gv = do_w ? float(a.prev_inj[size_t(row) * HC_S + s]) : 0.0f;
-    float v[HC_NORM_PER], ss = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < HC_NORM_PER; ++i) {
-        const uint k = t + i * 256u; float y = float(hp[k]);
-        if (do_w) { float br = float(bp[k]); if (is_pair) br = q4_round_bf16(br + float(pp[k])); y = q4_round_bf16(y + q4_round_bf16(br * gv)); hp[k] = bfloat(y); }
-        v[i] = y; ss += y * y;
+    const uint k8 = t << 3u;
+    device bfloat* hp = a.h + base + k8;
+    const device bfloat* wp = a.w + size_t(s) * HC_H + k8;
+    const bool do_w = (a.mode > 0u), is_pair = (a.mode == 2u);
+    const uint4 raw_h = *reinterpret_cast<const device uint4*>(hp);
+    float4 y0, y1; q4_uint4_to_f32x2(raw_h, y0, y1);
+    uint4 y_pk = raw_h;
+    if (do_w) {
+        const float gv = float(a.prev_inj[size_t(row) * HC_S + s]);
+        float4 b0, b1; q4_ld_bf16x8(a.branch + size_t(row) * HC_H + k8, b0, b1);
+        if (is_pair) {
+            float4 p0, p1; q4_ld_bf16x8(a.peer + size_t(row) * HC_H + k8, p0, p1);
+            b0 = q4_round_bf16x4(b0 + p0); b1 = q4_round_bf16x4(b1 + p1);
+        }
+        y0 = q4_round_bf16x4(y0 + q4_round_bf16x4(b0 * gv));
+        y1 = q4_round_bf16x4(y1 + q4_round_bf16x4(b1 * gv));
+        y_pk = q4_pack_bf16x8(y0, y1);
+        *reinterpret_cast<device uint4*>(hp) = y_pk;
     }
+    *reinterpret_cast<threadgroup uint4*>(y_bf + k8) = y_pk;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < HC_NORM_PER; ++i) { const float yv = float(y_bf[t + i * 256u]); ss += yv * yv; }
     ss = simd_sum(ss); if (lane == 0u) part[sg] = ss; threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = hc_inv_rms(((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7])), a.rows, a.flags);
-    #pragma unroll
-    for (uint i = 0u; i < HC_NORM_PER; ++i) { const uint k = t + i * 256u; op[k] = bfloat(v[i] * inv * (zc ? (1.0f + float(wp[k])) : float(wp[k]))); }
+    float4 w0, w1; q4_ld_bf16x8(wp, w0, w1);
+    if ((a.flags & HC_FLAG_ZERO_CENTERED) != 0u) { w0 += 1.0f; w1 += 1.0f; }
+    q4_st_bf16x8(a.xn + base + k8, y0 * inv * w0, y1 * inv * w1);
 }
 
 kernel void qwen4_hc_oxil_norm(constant HcOxilArgs& a [[buffer(0)]], uint3 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint row = g.z, spt = max(1u, a.mode_spt >> 8u), s_base = g.y * spt, s_end = min(HC_S, s_base + spt);
     if (row >= a.rows || s_base >= HC_S) return;
-    alignas(16) threadgroup float y2[HC_H]; threadgroup float part[8];
+    alignas(16) threadgroup bfloat y_bf[HC_H]; threadgroup float part[8];
     const ulong k8 = ulong(t) << 3ul; float4 blo, bhi;
     q4_oxil_br8(a.d_part + ulong(row) * 8ul * HC_H, a.scores + ulong(row) * 8ul, a.shared_y, a.shgate, row, k8, a.ox_flags, blo, bhi);
     const bool zc = (a.flags & HC_FLAG_ZERO_CENTERED) != 0u;
     for (uint s = s_base; s < s_end; ++s) {
         const size_t base = size_t(row) * HC_K + size_t(s) * HC_H;
-        float4 y0, y1; hc_add_scaled8(a.h + base + size_t(k8), blo, bhi, float(a.prev_inj[size_t(row) * HC_S + s]), y0, y1);
-        *reinterpret_cast<threadgroup float4*>(y2 + k8) = y0 * y0; *reinterpret_cast<threadgroup float4*>(y2 + k8 + 4u) = y1 * y1;
+        device bfloat* hp = a.h + base + size_t(k8);
+        float4 h0, h1; q4_ld_bf16x8(hp, h0, h1);
+        const float gv = float(a.prev_inj[size_t(row) * HC_S + s]);
+        const float4 y0 = q4_round_bf16x4(h0 + q4_round_bf16x4(blo * gv));
+        const float4 y1 = q4_round_bf16x4(h1 + q4_round_bf16x4(bhi * gv));
+        const uint4 y_pk = q4_pack_bf16x8(y0, y1);
+        *reinterpret_cast<device uint4*>(hp) = y_pk;
+        *reinterpret_cast<threadgroup uint4*>(y_bf + k8) = y_pk;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ss = 0.0f;
         #pragma unroll
-        for (uint i = 0u; i < HC_NORM_PER; ++i) ss += y2[t + i * 256u];
+        for (uint i = 0u; i < HC_NORM_PER; ++i) { const float yv = float(y_bf[t + i * 256u]); ss += yv * yv; }
         ss = simd_sum(ss); if (lane == 0u) part[sg] = ss; threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv = hc_inv_rms(((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7])), a.rows, a.flags);
         float4 w0, w1; q4_ld_bf16x8(a.w + size_t(s) * HC_H + size_t(k8), w0, w1); if (zc) { w0 += 1.0f; w1 += 1.0f; }
