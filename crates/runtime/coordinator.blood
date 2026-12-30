@@ -1835,6 +1835,10 @@ priv fn coord_live_active_counts(eng: CoordEngine) -> (u64, u64) {
 @inline(always) priv fn coord_dflash2_is_singleton_lane(b: u64, micro_batch_max: u32, live_active: u64, max_inf: u64, allow_singleton_k: bool) -> bool {
     b == 1u64 && (micro_batch_max <= 1u32 || live_active <= max_inf || allow_singleton_k)
 }
+@inline(always) priv fn coord_dflash2_eff_block_size(p: u64, target_budget: u32, block_size: u32) -> u32 {
+    let raw = if p == 1u64 { target_budget } else if p == 2u64 { 4u32 } else { std.num.min(16u32 / p.to_u32(), (target_budget + p.to_u32() - 1u32) / p.to_u32()) }
+    std.num.clamp(raw, 2u32, block_size)
+}
 priv fn coord_dflash2_choose_k(df2_block_size: u32, b: u64, batch_draft_k: u32, micro_batch_max: u32, live_active: u64, max_inf: u64, allow_singleton_k: bool) -> u32 {
     if b == 0u64 || b > 4u64 || df2_block_size <= 1u32 { return 0u32 }
     let k = std.num.min(df2_block_size, (16u64 / b).to_u32()) - 1u32
@@ -1942,7 +1946,7 @@ priv fn coord_dflash2_commit_and_propose_batch(mut eng: CoordEngine, lanes: [Coo
         let (target_budget, min_auto_budget, max_per_lane) = coord_tree_budget_and_cap(eng, p, is_singleton_lane)
         let lane_caps = [max_per_lane; 4]
         for i in 0u64..p { lane_caps[i] = std.num.clamp(eng.active[ais[i]].remaining_tokens(), 1u32, max_per_lane) }
-        let eff_bs = if p == 1u64 { std.num.clamp(target_budget, 2u32, df2.block_size) } else if p == 2u64 { std.num.clamp(4u32, 2u32, df2.block_size) } else { std.num.clamp(16u32 / p.to_u32(), 2u32, df2.block_size) }
+        let eff_bs = coord_dflash2_eff_block_size(p, target_budget, df2.block_size)
         let (can_mtp_rescore, all_gpu_h, all_cpu_h, sw) = (!(eng.cfg.mtp_rescore_mode is .Off) && eng.info.has_mtp && eng.info.is_live && !eng.cfg.split_head_dflash2, true, true, eng.info.stream_width)
         if can_mtp_rescore {
             for i in 0u64..p {
@@ -2718,14 +2722,24 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
         if cands.len() >= 2u64 {
             cands.sort_by { a, b => let (fa, fb) = (if a.2 { 1u8 } else { 0u8 }, if b.2 { 1u8 } else { 0u8 }); if fa != fb { fa.cmp(fb) } else { a.1.cmp(b.1) } }
             let free_s = if max_inf > eng.in_flight.len() { max_inf - eng.in_flight.len() } else { 0u64 }
-            let (target_b, cursor) = (coord_target_batch(cands.len(), cands.len(), free_s, std.num.min(eff_mb_pfx.to_u64(), 4u64)), 0u64)
+            let (target_b, cursor, picked) = (coord_target_batch(cands.len(), cands.len(), free_s, std.num.min(eff_mb_pfx.to_u64(), 4u64)), 0u64, Vec.filled<bool>(cands.len(), false))
             while cursor + 1u64 < cands.len() {
+                if picked[cursor] { cursor += 1u64; continue }
                 let used = eng.in_flight.len()
                 if used >= max_inf || (eng.cfg.topology_mode.is_wired() && has_inflight_decode && reserve_decode && has_inflight_prefill && used + 1u64 == max_inf) { break }
                 let (l_min, fv0) = (cands[cursor].1, cands[cursor].2); let cap_b = std.num.min(target_b, std.num.max(1u64, COORD_BATCH_PREFILL_MAX_ROWS / l_min))
-                let (grp, j): (Vec<u64>, u64) = ([cands[cursor].0], cursor + 1u64)
-                while j < cands.len() && grp.len() < cap_b && cands[j].2 == fv0 && cands[j].1 <= l_min + 16u64 { grp.push(cands[j].0); j += 1u64 }
-                if grp.len() < 2u64 { cursor += 1u64; continue }; cursor = j
+                let (grp, grp_idx, a0_opt): (Vec<u64>, Vec<u64>, Option<u64>) = ([cands[cursor].0], [cursor], coord_find_active_idx(eng.active.view_of(), cands[cursor].0))
+                while grp.len() < cap_b {
+                    let (best_j, best_sc, found) = (0u64, 0u64, false)
+                    for j in (cursor + 1u64)..cands.len() {
+                        if picked[j] || cands[j].2 != fv0 || cands[j].1 > l_min + 16u64 { continue }
+                        let sc = match (a0_opt, coord_find_active_idx(eng.active.view_of(), cands[j].0)) { (.Some(a0), .Some(aj)) => coord_pair_affinity_score(eng.active[a0], eng.active[aj]), _ => 0u64 }
+                        if !found || sc > best_sc { best_j = j; best_sc = sc; found = true }
+                    }
+                    if !found { break }; picked[best_j] = true; grp.push(cands[best_j].0); grp_idx.push(best_j)
+                }
+                if grp.len() < 2u64 { for idx in grp_idx { picked[idx] = false }; cursor += 1u64; continue }
+                picked[cursor] = true; cursor += 1u64
                 match (try coord_dispatch_prefill_batch(mut eng, grp.view_of(), l_min.to_u32())) {
                     .Ok(bw) => { eng.in_flight.push(move bw); has_inflight_prefill = true; dispatched = true; for grid in grp { batched_rids.push(grid) } },
                     .Err(err) => { coord_fail_rids(mut eng, grp.view_of(), err.message()); break },
@@ -2949,12 +2963,27 @@ priv fn coord_finish_wave_return(mut eng: CoordEngine, move w0: CoordInFlightWav
 priv fn coord_common_prefix_len_capped(a: [i32], b: [i32], cap: u64) -> u64 {
     let (lim, n) = (std.num.min(std.num.min(a.len(), b.len()), cap), 0u64); while n < lim && a[n] == b[n] { n += 1u64 }; n
 }
+priv fn coord_req_domain_band(r: CoordActiveReq) -> u8 {
+    if r.dflash2_kv is .Some(kv) && kv.is_cjk_active() { return 1u8 }
+    let toks = if !r.generated.is_empty() { r.generated.view_of() } else { r.prompt_tokens.view_of() }
+    let (st, n, cjk, sym) = (if toks.len() > 32u64 { toks.len() - 32u64 } else { 0u64 }, 0u64, 0u64, 0u64)
+    for i in st..toks.len() {
+        let t = toks[i]; if t < 0i32 { continue }; let u = t.to_u32(); if u >= qwen4_model.DFLASH2_DEFAULT_TAIL_START { continue }
+        n += 1u64; if u >= qwen4_model.DFLASH2_CJK_BAND_START && u < qwen4_model.DFLASH2_CJK_DETECT_END { cjk += 1u64 } else if u < 256u32 { sym += 1u64 }
+    }
+    if n > 0u64 && cjk * 4u64 >= n { 1u8 } else if n > 0u64 && sym * 4u64 >= n { 2u8 } else { 0u8 }
+}
 priv fn coord_pair_affinity_score(ra: CoordActiveReq, rb: CoordActiveReq) -> u64 {
     let score = if ra.shared_prefix_id != 0u64 && ra.shared_prefix_id == rb.shared_prefix_id { 256u64 } else { 0u64 }
+    if coord_req_domain_band(ra) == coord_req_domain_band(rb) { score += 48u64 }
     let lcp = coord_common_prefix_len_capped(ra.prompt_tokens.view_of(), rb.prompt_tokens.view_of(), 256u64)
     score += if lcp >= 64u64 { 64u64 } else if lcp >= 16u64 { 32u64 } else if lcp >= 4u64 { 12u64 } else { 0u64 }
     if ra.pending_anchor is .Some(aa) && rb.pending_anchor is .Some(ab) && aa == ab { score += 16u64 }
-    for k in 0u64..std.num.min(ra.pending_drafts.len(), rb.pending_drafts.len()) { if ra.pending_drafts[k] == rb.pending_drafts[k] { score += 8u64 } }
+    let (da, db): ([i32], [i32]) = (
+        match ra.pending_tree_lane { .Some(l) => if l.tokens.len() > 1u64 { l.tokens.view_of()[1u64..l.tokens.len()] } else { [] }, .None => ra.pending_drafts.view_of() },
+        match rb.pending_tree_lane { .Some(l) => if l.tokens.len() > 1u64 { l.tokens.view_of()[1u64..l.tokens.len()] } else { [] }, .None => rb.pending_drafts.view_of() },
+    )
+    for k in 0u64..std.num.min(da.len(), db.len()) { if da[k] == db[k] { score += 8u64 } }
     let (ta, tb) = (if !ra.generated.is_empty() { ra.generated.view_of() } else { ra.prompt_tokens.view_of() }, if !rb.generated.is_empty() { rb.generated.view_of() } else { rb.prompt_tokens.view_of() })
     let (sa, sb) = (if ta.len() > 16u64 { ta.len() - 16u64 } else { 0u64 }, if tb.len() > 16u64 { tb.len() - 16u64 } else { 0u64 })
     for ia in sa..ta.len() {
@@ -3867,11 +3896,27 @@ test "microbench coordinator event-driven ReturnFrame wakeup-to-dispatch latency
     }
 }
 test "recent-token and prefix-affinity B=2 micro-batch pairing groups matching requests at 0% quality loss" {
-    provide { qwen4_metal.MetalSys } {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, SysmonSys, qwen4_wire.WireSys, qwen4_safetensors.SafetensorsSys, qwen4_metal.MetalSys, qwen4_ane.AneSys } {
         let active = Vec.new_linear<CoordActiveReq>(); defer active.drain_with { move r => coord_drop_active_req(move r) }
         for (rid, p, g, a, d) in [(10u64, [1i32, 2i32, 3i32], [11i32, 12i32], 42i32, [70i32, 71i32]), (20u64, [9i32, 8i32, 7i32], [91i32, 92i32], 99i32, [80i32, 81i32]), (30u64, [1i32, 2i32, 3i32], [11i32, 12i32], 42i32, [70i32, 71i32]), (40u64, [9i32, 8i32, 7i32], [91i32, 92i32], 99i32, [80i32, 81i32])] { active.push_linear(coord_test_make_affinity_req(rid, p, g, a, d)) }
         let rids: [u64; 4] = [10u64, 20u64, 30u64, 40u64]; coord_reorder_batches_by_affinity(active.view_of(), mut rids, 2u64)
         assert rids[0u64] == 10u64 && rids[1u64] == 30u64 && rids[2u64] == 20u64 && rids[3u64] == 40u64
+        // Domain-band pairing (CJK vs Prose vs Code) with disjoint topics + B=4 M=8 eff_bs check
+        let dom_act = Vec.new_linear<CoordActiveReq>(); defer dom_act.drain_with { move r => coord_drop_active_req(move r) }
+        for (rid, p, d) in [(1u64, [100_100i32, 100_200i32, 100_300i32, 100_400i32], 1u8), (2u64, [500i32, 600i32, 700i32, 800i32], 0u8), (3u64, [10i32, 40i32, 41i32, 198i32], 2u8), (4u64, [110_500i32, 110_600i32, 110_700i32, 110_800i32], 1u8), (5u64, [1500i32, 1600i32, 1700i32, 1800i32], 0u8), (6u64, [25i32, 28i32, 58i32, 90i32], 2u8)] {
+            let rq = coord_test_make_affinity_req(rid, p, [], p[0u64], []); assert coord_req_domain_band(rq) == d; dom_act.push_linear(move rq)
+        }
+        let dr6: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]; coord_reorder_batches_by_affinity(dom_act.view_of(), mut dr6, 2u64)
+        assert dr6 == [1u64, 4u64, 3u64, 6u64, 5u64, 2u64]
+        let pf = coord_test_mock_coord(CoordinatorConfig.standalone_r0("", ""), MockR0Config { vocab_size: 160u32, stream_width: 64u32, eos_id: 130i32, simulate_gpu_ms: 0.0f64 })?; defer pf.shutdown()
+        pf.engine.live_cfg.micro_batch_max = 2u32; pf.engine.live_cfg.pipeline_slots = 4u32; pf.engine.live_cfg.max_ring_inflight = 4u32
+        for (rid, len, base) in [(11u64, 20u64, 100_100i32), (12u64, 21u64, 500i32), (13u64, 22u64, 110_500i32), (14u64, 23u64, 1500i32)] {
+            let p = Vec.with_capacity<i32>(len); for k in 0u64..len { p.push(base + k.to_i32()) }
+            let rq = coord_test_make_affinity_req(rid, p.view_of(), [], 0i32, []); rq.prefill_done = false; rq.pending_anchor = .None; rq.prefill_chunk = 128u32; rq.fast_verify = true; pf.engine.active.push_linear(move rq)
+        }
+        let (disp_pf, _) = coord_dispatch_ready(mut pf.engine, 4u64, 4u64)
+        assert disp_pf && pf.engine.in_flight.len() == 2u64 && pf.engine.in_flight[0u64].steps[0u64].req_id == 11u64 && pf.engine.in_flight[0u64].steps[1u64].req_id == 13u64 && pf.engine.in_flight[1u64].steps[0u64].req_id == 12u64 && pf.engine.in_flight[1u64].steps[1u64].req_id == 14u64
+        assert coord_dflash2_eff_block_size(1u64, 8u32, 8u32) == 8u32 && coord_dflash2_eff_block_size(2u64, 8u32, 8u32) == 4u32 && coord_dflash2_eff_block_size(3u64, 8u32, 8u32) == 3u32 && coord_dflash2_eff_block_size(4u64, 8u32, 8u32) == 2u32 && coord_dflash2_eff_block_size(4u64, 12u32, 8u32) == 3u32 && coord_dflash2_eff_block_size(4u64, 16u32, 8u32) == 4u32
     }
 }
 test "coordinator verify sampling reuses SamplerScratch + scratch_sample_hist + scratch_verify_preds with 0 heap allocations" {
