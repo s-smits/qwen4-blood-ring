@@ -479,16 +479,32 @@ static inline void q4_mma_q8c_u4_c1(
     q4_mma_h2(h1.xy, Xs + xoff + 48u, ld, acc); q4_mma_h2(h1.zw, Xs + xoff + 56u, ld, acc);
 }
 
-static inline void q4_mma_q8c_u4_c2(
-    uint4 pw, const threadgroup half* Xs, uint ld, uint xoff,
+static inline void q4_u4_to_eo_h4(uint4 raw, thread half4& he, thread half4& ho) {
+    he = q4_clamp_h4(as_type<float4>(raw << 16u));
+    ho = q4_clamp_h4(as_type<float4>(raw & 0xFFFF0000u));
+}
+
+static inline void q4_mma_q8c_eo_c1(
+    uint4 w, const threadgroup half* Xs, uint ld, uint xoff, thread simdgroup_float8x8& acc
+) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint u = w[i];
+        q4_mma_h2(as_type<half2>((u & 0x00FF00FFu) | 0x64006400u) - 1152.0h,         Xs + xoff + i * 16u,      ld, acc);
+        q4_mma_h2(as_type<half2>(((u >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1152.0h, Xs + xoff + i * 16u + 8u, ld, acc);
+    }
+}
+
+static inline void q4_mma_q8c_eo_c2(
+    uint4 w, const threadgroup half* Xs, uint ld, uint xoff,
     thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1
 ) {
-    half4 h0 = q4_q8_unpack4_centered_h4(pw.x), h1 = q4_q8_unpack4_centered_h4(pw.y);
-    q4_mma_h2_tm2(h0.xy, Xs + xoff + 0u,  ld, a0, a1); q4_mma_h2_tm2(h0.zw, Xs + xoff + 8u,  ld, a0, a1);
-    q4_mma_h2_tm2(h1.xy, Xs + xoff + 16u, ld, a0, a1); q4_mma_h2_tm2(h1.zw, Xs + xoff + 24u, ld, a0, a1);
-    h0 = q4_q8_unpack4_centered_h4(pw.z); h1 = q4_q8_unpack4_centered_h4(pw.w);
-    q4_mma_h2_tm2(h0.xy, Xs + xoff + 32u, ld, a0, a1); q4_mma_h2_tm2(h0.zw, Xs + xoff + 40u, ld, a0, a1);
-    q4_mma_h2_tm2(h1.xy, Xs + xoff + 48u, ld, a0, a1); q4_mma_h2_tm2(h1.zw, Xs + xoff + 56u, ld, a0, a1);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint u = w[i];
+        q4_mma_h2_tm2(as_type<half2>((u & 0x00FF00FFu) | 0x64006400u) - 1152.0h,         Xs + xoff + i * 16u,      ld, a0, a1);
+        q4_mma_h2_tm2(as_type<half2>(((u >> 8u) & 0x00FF00FFu) | 0x64006400u) - 1152.0h, Xs + xoff + i * 16u + 8u, ld, a0, a1);
+    }
 }
 
 // 0-ULP 8-expert pair-streaming weighted reduction + optional ANE S32 / shared-expert add.

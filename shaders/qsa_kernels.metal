@@ -1121,12 +1121,12 @@ static inline void qsa_sdpa_r2_core(
     if (l_base >= seq_l || h_kv >= hkv) return;
     const bool has_r1 = (l_base + 1u < seq_l);
     const float sc_q = ((a.p.attn_scale > 0.0f) ? a.p.attn_scale : 0.0625f) * Q4_LOG2E;
-    threadgroup half  (*q_sh)[8][Q_STR]  = reinterpret_cast<threadgroup half  (*)[8][Q_STR]>(&tg_mem[0]);
-    threadgroup float (*sg_s)[8][8][16]  = reinterpret_cast<threadgroup float (*)[8][8][16]>(&tg_mem[2112]);
-    threadgroup float (*sg_f)[8][SG_STR] = reinterpret_cast<threadgroup float (*)[8][SG_STR]>(&tg_mem[2112]);
-    threadgroup float (*p_f)[8][P_COLS]  = reinterpret_cast<threadgroup float (*)[8][P_COLS]>(&tg_mem[4416]);
-    threadgroup float (*a_diag)[8][8]    = reinterpret_cast<threadgroup float (*)[8][8]>(&tg_mem[5504]);
-    threadgroup uint  (*rescale_sh)[8]   = reinterpret_cast<threadgroup uint  (*)[8]>(&tg_mem[5632]);
+    threadgroup half  (*q_sh)[8][Q_STR]     = reinterpret_cast<threadgroup half  (*)[8][Q_STR]>(&tg_mem[0]);
+    threadgroup float (*sg_s)[8][8][16]     = reinterpret_cast<threadgroup float (*)[8][8][16]>(&tg_mem[2112]);
+    threadgroup float (*sg_f)[8][8][SG_STR] = reinterpret_cast<threadgroup float (*)[8][8][SG_STR]>(&tg_mem[2112]);
+    threadgroup float (*p_f)[8][P_COLS]     = reinterpret_cast<threadgroup float (*)[8][P_COLS]>(&tg_mem[6720]);
+    threadgroup float (*a_diag)[8][8]       = reinterpret_cast<threadgroup float (*)[8][8]>(&tg_mem[7808]);
+    threadgroup uint  (*rescale_sh)[8]      = reinterpret_cast<threadgroup uint  (*)[8]>(&tg_mem[7936]);
 
     const device bfloat *qp0 = a.Q + (size_t(q_row_off + l_base) * hq + h_kv * GQA + sg) * D;
     const device bfloat *qp1 = a.Q + (size_t(q_row_off + l_base + (has_r1 ? 1u : 0u)) * hq + h_kv * GQA + sg) * D;
@@ -1139,8 +1139,13 @@ static inline void qsa_sdpa_r2_core(
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
     uint rl0 = past_len + l_base + 1u, rl1 = has_r1 ? (past_len + l_base + 2u) : 0u;
     if (kv_cap > 0u) { rl0 = min(rl0, kv_cap); rl1 = min(rl1, kv_cap); }
-    const uint rl_max = max(rl0, rl1), chunk = (n_sp > 1u) ? ((rl_max + n_sp - 1u) / n_sp) : rl_max;
-    const uint t_beg = sp * chunk, lim_max = min(t_beg + chunk, rl_max);
+    const uint rl_max = max(rl0, rl1);
+    uint t_beg = 0u, lim_max = rl_max;
+    if (n_sp > 1u) {
+        const uint n_tiles = (rl_max + TILE_T - 1u) / TILE_T;
+        t_beg = ((sp * n_tiles) / n_sp) * TILE_T;
+        lim_max = min((((sp + 1u) * n_tiles) / n_sp) * TILE_T, rl_max);
+    }
     const size_t h_off_tok = size_t(h_kv) * kv_cap, sb_base = h_off_tok * 4ul;
     const uint kb0 = lane >> 3u, kb1 = kb0 + 4u, ko = lane & 7u, u_sb = lane >> 2u, c4 = lane & 3u, c8 = c4 << 3u;
     const device uint2* kw2 = reinterpret_cast<const device uint2*>(kv.kw);
@@ -1157,20 +1162,20 @@ static inline void qsa_sdpa_r2_core(
             #pragma unroll
             for (uint sub = 0u; sub < 2u; ++sub) {
                 const uint dk = g * 64u + sub * 32u;
-                qsa_load_k_sub_f32<K_BITS, TQ4_C, SG_STR>(kv, h_off_tok, pos + k_off, k_cnt, dk, sub, u_sb, c4, c8, lane, ks[g], kb[g], k_g, sg_f[sg]);
+                qsa_load_k_sub_f32<K_BITS, TQ4_C, SG_STR>(kv, h_off_tok, pos + k_off, k_cnt, dk, sub, u_sb, c4, c8, lane, ks[g], kb[g], k_g, sg_f[sub][sg]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg_active) {
                     #pragma unroll
                     for (uint j = 0u; j < 4u; ++j) {
-                        simdgroup_float8x8 kf; simdgroup_load(kf, &sg_f[sg][0][j * 8u], SG_STR, ulong2(0ul, 0ul), true);
+                        simdgroup_float8x8 kf; simdgroup_load(kf, &sg_f[sub][sg][0][j * 8u], SG_STR, ulong2(0ul, 0ul), true);
                         simdgroup_half8x8 qh;
                         simdgroup_load(qh, &q_sh[0][0][dk + j * 8u], Q_STR); simdgroup_multiply_accumulate(s0, qsa_hfrag_to_f32<false>(qh), kf, s0);
                         simdgroup_load(qh, &q_sh[1][0][dk + j * 8u], Q_STR); simdgroup_multiply_accumulate(s1, qsa_hfrag_to_f32<false>(qh), kf, s1);
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_active) { simdgroup_store(s0, &sg_s[0][sg][0][0] + (sg & 3u) * 8u, 8ul); simdgroup_store(s1, &sg_s[1][sg][0][0] + (sg & 3u) * 8u, 8ul); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         qsa_r2_softmax_row(sg_s[0], pos, cnt_max, rl0, past_len, lane_tmask, l_base,      sc_q, kb0, kb1, ko, sg, lane, m0, l0, p_f[0], a_diag[0], rescale_sh[0]);
@@ -1180,15 +1185,15 @@ static inline void qsa_sdpa_r2_core(
         if (simd_or((lane < 8u) ? rescale_sh[1][lane] : 0u) != 0u) qsa_rescale_o(o1, a_diag[1]);
         const uint d0 = sg * 32u, g_v = sg >> 1u;
         for (uint t = 0u; t < cnt_max; t += 8u) {
-            qsa_load_v_sub_f32<V_BITS, TQ4_C, SG_STR>(kv, h_off_tok, sb_base, pos + t, min(8u, cnt_max - t), d0, g_v, u_sb, lane, sg_f[sg]);
+            const uint sl = (t >> 3u) & 1u;
+            qsa_load_v_sub_f32<V_BITS, TQ4_C, SG_STR>(kv, h_off_tok, sb_base, pos + t, min(8u, cnt_max - t), d0, g_v, u_sb, lane, sg_f[sl][sg]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_float8x8 pf0, pf1; simdgroup_load(pf0, &p_f[0][0][t], P_COLS); simdgroup_load(pf1, &p_f[1][0][t], P_COLS);
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
-                simdgroup_float8x8 vf; simdgroup_load(vf, &sg_f[sg][0][j * 8u], SG_STR);
+                simdgroup_float8x8 vf; simdgroup_load(vf, &sg_f[sl][sg][0][j * 8u], SG_STR);
                 simdgroup_multiply_accumulate(o0[j], pf0, vf, o0[j]); simdgroup_multiply_accumulate(o1[j], pf1, vf, o1[j]);
             }
-            if (t + 8u < cnt_max) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

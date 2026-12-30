@@ -126,22 +126,23 @@ static inline void ox_mma_h2_2x_reg(
 }
 
 static inline void ox_q4_mma_grp64_panel(
-    uint2 ca, uint2 cb, const device half2* xp_g, uint lane,
+    uint2 ca, uint2 cb, const device uint4* xp4_g,
     thread simdgroup_float8x8& g0, thread simdgroup_float8x8& g1
 ) {
     const uint32_t wa[2] = { ca.x, ca.y };
     const uint32_t wb[2] = { cb.x, cb.y };
     #pragma unroll
     for (uint wi = 0u; wi < 2u; ++wi) {
-        const uint a = wa[wi], a8 = a >> 8u, b = wb[wi], b8 = b >> 8u, xb = wi * 128u + lane;
+        const uint4 xv = xp4_g[wi * 32u];
+        const uint a = wa[wi], a8 = a >> 8u, b = wb[wi], b8 = b >> 8u;
         ox_mma_h2_2x_reg(as_type<half2>((a  & 0x000F000Fu) | 0x64006400u) - 1024.0h,
-                         as_type<half2>((b  & 0x000F000Fu) | 0x64006400u) - 1024.0h, xp_g[xb +  0u], g0, g1);
+                         as_type<half2>((b  & 0x000F000Fu) | 0x64006400u) - 1024.0h, as_type<half2>(xv.x), g0, g1);
         ox_mma_h2_2x_reg(fma(as_type<half2>((a  & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h),
-                         fma(as_type<half2>((b  & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h), xp_g[xb + 32u], g0, g1);
+                         fma(as_type<half2>((b  & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h), as_type<half2>(xv.y), g0, g1);
         ox_mma_h2_2x_reg(as_type<half2>((a8 & 0x000F000Fu) | 0x64006400u) - 1024.0h,
-                         as_type<half2>((b8 & 0x000F000Fu) | 0x64006400u) - 1024.0h, xp_g[xb + 64u], g0, g1);
+                         as_type<half2>((b8 & 0x000F000Fu) | 0x64006400u) - 1024.0h, as_type<half2>(xv.z), g0, g1);
         ox_mma_h2_2x_reg(fma(as_type<half2>((a8 & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h),
-                         fma(as_type<half2>((b8 & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h), xp_g[xb + 96u], g0, g1);
+                         fma(as_type<half2>((b8 & 0x00F000F0u) | 0x64006400u), 0.0625h, -64.0h), as_type<half2>(xv.w), g0, g1);
     }
 }
 
@@ -513,7 +514,7 @@ kernel void qwen4_oxil_route_pack_256(
         const bool v0 = tok0 < T, v1 = tok1 < T;
         const device bfloat* x0 = X_in + ulong(v0 ? tok0 : 0u) * Q4_HIDDEN_SIZE + base0;
         const device bfloat* x1 = X_in + ulong(v1 ? tok1 : 0u) * Q4_HIDDEN_SIZE + base0;
-        device half2* xp_base = reinterpret_cast<device half2*>(x_panel_out);
+        device uint4* xp4_base = reinterpret_cast<device uint4*>(x_panel_out) + lane;
         device float* sx_base = reinterpret_cast<device float*>(x_panel_out + 32768u);
         for (uint gi = sg; gi < 32u; gi += 8u) {
             const uint goff = gi * 64u;
@@ -521,11 +522,9 @@ kernel void qwen4_oxil_route_pack_256(
             const half4 a1 = v0 ? q4_clamp_h4(q4_ld_bf16x4(x0 + goff + 8u)) : half4(0.0h);
             const half4 b0 = v1 ? q4_clamp_h4(q4_ld_bf16x4(x1 + goff))      : half4(0.0h);
             const half4 b1 = v1 ? q4_clamp_h4(q4_ld_bf16x4(x1 + goff + 8u)) : half4(0.0h);
-            device half2* dst = xp_base + gi * 256u + lane;
-            dst[  0] = half2(a0.x, b0.x); dst[ 32] = half2(a0.y, b0.y);
-            dst[ 64] = half2(a0.z, b0.z); dst[ 96] = half2(a0.w, b0.w);
-            dst[128] = half2(a1.x, b1.x); dst[160] = half2(a1.y, b1.y);
-            dst[192] = half2(a1.z, b1.z); dst[224] = half2(a1.w, b1.w);
+            device uint4* dst4 = xp4_base + gi * 64u;
+            dst4[ 0] = uint4(as_type<uint2>(half4(a0.x, b0.x, a0.y, b0.y)), as_type<uint2>(half4(a0.z, b0.z, a0.w, b0.w)));
+            dst4[32] = uint4(as_type<uint2>(half4(a1.x, b1.x, a1.y, b1.y)), as_type<uint2>(half4(a1.z, b1.z, a1.w, b1.w)));
             const float4 sa4 = float4(a0) + float4(a1);
             const float4 sb4 = float4(b0) + float4(b1);
             float sa = (sa4.x + sa4.y) + (sa4.z + sa4.w);
@@ -681,42 +680,34 @@ static inline void ox_gu_m5_grp_panel(
     const device uint2* wu2 = GU_PK ? (reinterpret_cast<const device uint2*>(blk + 2048u + sub * 1024u) + col)
                                     : (reinterpret_cast<const device uint2*>(wu_base) + col);
 
+    const device uint4* xp4 = reinterpret_cast<const device uint4*>(x_panel_in) + lane;
     simdgroup_float8x8 ag = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 au = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint ks = 0u; ks < 16u; ++ks) {
-        const uint gi0 = ks * 2u, gi1 = gi0 + 1u;
-        const uint2 cg0 = wg2[gi0 * 4u], cu0 = wu2[gi0 * 4u];
-        const uint2 cg1 = wg2[gi1 * 4u], cu1 = wu2[gi1 * 4u];
-        float2 sg0, sg1, su0, su1;
+        const uint gi0 = ks * 2u;
+        const uint2 cg[2] = { wg2[gi0 * 4u], wg2[(gi0 + 1u) * 4u] };
+        const uint2 cu[2] = { wu2[gi0 * 4u], wu2[(gi0 + 1u) * 4u] };
+        float2 sgv[2], suv[2];
         if (GU_PK) {
-            ox_packed_sb2(blk, 4096u + sub * 64u, 4352u + sub * 32u, ks, sg0, sg1);
-            ox_packed_sb2(blk, 4224u + sub * 64u, 4416u + sub * 32u, ks, su0, su1);
+            ox_packed_sb2(blk, 4096u + sub * 64u, 4352u + sub * 32u, ks, sgv[0], sgv[1]);
+            ox_packed_sb2(blk, 4224u + sub * 64u, 4416u + sub * 32u, ks, suv[0], suv[1]);
         } else {
-            sg0 = gate_meta.load(w_sbase + ulong(gi0)); su0 = up_meta.load(w_sbase + ulong(gi0));
-            sg1 = gate_meta.load(w_sbase + ulong(gi1)); su1 = up_meta.load(w_sbase + ulong(gi1));
+            sgv[0] = gate_meta.load(w_sbase + ulong(gi0));      suv[0] = up_meta.load(w_sbase + ulong(gi0));
+            sgv[1] = gate_meta.load(w_sbase + ulong(gi0 + 1u)); suv[1] = up_meta.load(w_sbase + ulong(gi0 + 1u));
         }
-        {
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint gi = gi0 + p;
             simdgroup_float8x8 tg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 tu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            ox_q4_mma_grp64_panel(cg0, cu0, reinterpret_cast<const device half2*>(x_panel_in + gi0 * 1024u), lane, tg, tu);
-            const device float* sx_g = reinterpret_cast<const device float*>(x_panel_in + 32768u + gi0 * 32u);
+            ox_q4_mma_grp64_panel(cg[p], cu[p], xp4 + gi * 64u, tg, tu);
+            const device float* sx_g = reinterpret_cast<const device float*>(x_panel_in + 32768u + gi * 32u);
             const float sx0 = sx_g[tok_c0], sx1 = sx_g[tok_c1];
-            ag.thread_elements()[0] += fma(sg0.x, tg.thread_elements()[0], sg0.y * sx0);
-            ag.thread_elements()[1] += fma(sg0.x, tg.thread_elements()[1], sg0.y * sx1);
-            au.thread_elements()[0] += fma(su0.x, tu.thread_elements()[0], su0.y * sx0);
-            au.thread_elements()[1] += fma(su0.x, tu.thread_elements()[1], su0.y * sx1);
-        }
-        {
-            simdgroup_float8x8 tg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 tu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            ox_q4_mma_grp64_panel(cg1, cu1, reinterpret_cast<const device half2*>(x_panel_in + gi1 * 1024u), lane, tg, tu);
-            const device float* sx_g = reinterpret_cast<const device float*>(x_panel_in + 32768u + gi1 * 32u);
-            const float sx0 = sx_g[tok_c0], sx1 = sx_g[tok_c1];
-            ag.thread_elements()[0] += fma(sg1.x, tg.thread_elements()[0], sg1.y * sx0);
-            ag.thread_elements()[1] += fma(sg1.x, tg.thread_elements()[1], sg1.y * sx1);
-            au.thread_elements()[0] += fma(su1.x, tu.thread_elements()[0], su1.y * sx0);
-            au.thread_elements()[1] += fma(su1.x, tu.thread_elements()[1], su1.y * sx1);
+            ag.thread_elements()[0] += fma(sgv[p].x, tg.thread_elements()[0], sgv[p].y * sx0);
+            ag.thread_elements()[1] += fma(sgv[p].x, tg.thread_elements()[1], sgv[p].y * sx1);
+            au.thread_elements()[0] += fma(suv[p].x, tu.thread_elements()[0], suv[p].y * sx0);
+            au.thread_elements()[1] += fma(suv[p].x, tu.thread_elements()[1], suv[p].y * sx1);
         }
     }
 
