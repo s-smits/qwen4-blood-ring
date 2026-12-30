@@ -1046,8 +1046,8 @@ static inline uint ql_qmm_skinny16_q8_core(
         const uint4 w0 = wp0[kw], w1 = wp0[dw1 + kw];
         const ushort2 sb0 = ushort2(sp0[g0], bp0[g0]) & wm0;
         const ushort2 sb1 = ushort2(sp0[dg1 + g0], bp0[dg1 + g0]) & wm1;
-        const ushort s0x = (((sb0.x & 0x7FFFu) < 0x3500u) & ((sb0.y & 0x7FFFu) < 0x3880u) & (((sb0.x | sb0.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb0.x;
-        const ushort s1x = (((sb1.x & 0x7FFFu) < 0x3500u) & ((sb1.y & 0x7FFFu) < 0x3880u) & (((sb1.x | sb1.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb1.x;
+        const ushort s0x = (((sb0.x & 0x7FFFu) <= 0x3580u) & ((sb0.y & 0x7FFFu) <= 0x3900u) & (((sb0.x | sb0.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb0.x;
+        const ushort s1x = (((sb1.x & 0x7FFFu) <= 0x3580u) & ((sb1.y & 0x7FFFu) <= 0x3900u) & (((sb1.x | sb1.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb1.x;
         const uint4 raw = xp[ki >> 3u] & xm32;
         const half4 he = half4(as_type<float4>(raw << 16u)), ho = half4(as_type<float4>(raw & 0xFFFF0000u));
         xd[0] = he.xy; xd[4] = ho.xy; xd[8] = he.zw; xd[12] = ho.zw;

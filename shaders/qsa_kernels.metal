@@ -176,8 +176,8 @@ static inline void qsa_kv_quant_g64(float x0, float x1, device uint* dst_w, devi
     const float lo = simd_min(min(x0, x1)), hi = simd_max(max(x0, x1));
     const bfloat sc_bf = bfloat(max(precise::divide(0.5f * hi - 0.5f * lo, 0.5f * float(N_BINS)), 1e-7f)), bi_bf = bfloat(lo);
     const float sc = q4_bf16_to_f32(as_type<ushort>(sc_bf)), bi = q4_bf16_to_f32(as_type<ushort>(bi_bf));
-    const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bi, sc)), 0.0f, float(N_BINS))) & N_BINS;
-    const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bi, sc)), 0.0f, float(N_BINS))) & N_BINS;
+    const uint q0 = uint(clamp(metal::round(metal::precise::divide(0.5f * x0 - 0.5f * bi, 0.5f * sc)), 0.0f, float(N_BINS))) & N_BINS;
+    const uint q1 = uint(clamp(metal::round(metal::precise::divide(0.5f * x1 - 0.5f * bi, 0.5f * sc)), 0.0f, float(N_BINS))) & N_BINS;
     if (BITS == 8u) {
         const uint pair = q0 | (q1 << 8u), hi_p = simd_shuffle_down(pair, 1u);
         if ((lane & 1u) == 0u) dst_w[tok_slot * 64ul + size_t(g) * 16ul + (lane >> 1u)] = pair | (hi_p << 16u);
@@ -1087,7 +1087,7 @@ static inline void qsa_sdpa_core(
         size_t(q_row_off + l_base) * hq + h_q, out_n_sp, out_sp, m_i, l_i, flags, sg, lane);
 }
 
-// Apple7 2-Q-Row SSA Direct SDPA core (22,592 B SRAM, 2x fewer K/V loads, dequants & barriers, 0-ULP).
+// Apple7 2-Q-Row SSA Direct SDPA core (31,808 B SRAM, 2x fewer K/V loads, dequants & barriers, 0-ULP).
 static inline void qsa_r2_softmax_row(
     const threadgroup float (*sg_s_r)[8][16], uint pos, uint cnt_max, uint rl_r, uint past_len, uint64_t lane_tmask, uint l_idx,
     float sc_q, uint kb0, uint kb1, uint ko, uint sg, uint lane,
