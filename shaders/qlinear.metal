@@ -1046,12 +1046,14 @@ static inline uint ql_qmm_skinny16_q8_core(
         const uint4 w0 = wp0[kw], w1 = wp0[dw1 + kw];
         const ushort2 sb0 = ushort2(sp0[g0], bp0[g0]) & wm0;
         const ushort2 sb1 = ushort2(sp0[dg1 + g0], bp0[dg1 + g0]) & wm1;
+        const ushort s0x = (((sb0.x & 0x7FFFu) < 0x3500u) & ((sb0.y & 0x7FFFu) < 0x3880u) & (((sb0.x | sb0.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb0.x;
+        const ushort s1x = (((sb1.x & 0x7FFFu) < 0x3500u) & ((sb1.y & 0x7FFFu) < 0x3880u) & (((sb1.x | sb1.y) & 0x7FFFu) != 0u)) ? ushort(0x7FC0u) : sb1.x;
         const uint4 raw = xp[ki >> 3u] & xm32;
         const half4 he = half4(as_type<float4>(raw << 16u)), ho = half4(as_type<float4>(raw & 0xFFFF0000u));
         xd[0] = he.xy; xd[4] = ho.xy; xd[8] = he.zw; xd[12] = ho.zw;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float2 sf0 = as_type<float2>(uint2(sb0) << 16u), sf1 = as_type<float2>(uint2(sb1) << 16u);
+        const float2 sf0 = as_type<float2>(uint2(s0x, sb0.y) << 16u), sf1 = as_type<float2>(uint2(s1x, sb1.y) << 16u);
         ql_mma_deq_eo_tm2_tn2(w0, w1, sf0.x, fma(128.0f, sf0.x, sf0.y), sf1.x, fma(128.0f, sf1.x, sf1.y), Xs, BK_PAD, a00, a10, a01, a11);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1329,7 +1331,7 @@ static inline void ql_qmm_tile(
 ) {
     if (BITS == 8u && BM == 16u && BN == 64u) {
         simdgroup_float8x8 a00, a10, a01, a11;
-        const uint ovf = (K == 0u || (K & 63u) != 0u) ? 3u
+        const uint ovf = (K == 0u || (K & (GS - 1u)) != 0u) ? 3u
             : ql_qmm_skinny16_q8_core<GS>(x, w, scales, biases, M, K, N, w_stride_in, g_stride_in, y_row, y_col, simd_gid, simd_lid, smem, a00, a10, a01, a11);
         ql_qmm_skinny16_q8_store<GS>(x, w, scales, biases, y_base, M, K, N, w_stride_in, g_stride_in, out_stride, out_col_off, y_row, y_col, epilogue_flags, ovf, simd_gid, simd_lid, smem, a00, a10, a01, a11);
         return;

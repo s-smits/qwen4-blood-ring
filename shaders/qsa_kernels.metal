@@ -145,9 +145,9 @@ static inline void qsa_store_q4_packed(device uint* dst_w, size_t tok_slot, uint
 
 template <uint BITS, bool IS_TQ4 = false>
 static inline void qsa_kv_quant_g64(float x0, float x1, device uint* dst_w, device bfloat* dst_s, device bfloat* dst_b, size_t tok_slot, uint g, uint lane) {
+    x0 = ((as_type<uint>(x0) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x0;
+    x1 = ((as_type<uint>(x1) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x1;
     if (IS_TQ4) {
-        x0 = ((as_type<uint>(x0) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x0;
-        x1 = ((as_type<uint>(x1) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x1;
         qsa_tq4_fwd64(x0, x1, lane);
         const float max_a = simd_max(max(metal::abs(x0), metal::abs(x1)));
         if (max_a <= 1e-30f) { qsa_store_q4_packed(dst_w, tok_slot, g, lane, 8u, 8u); if (lane == 0u) dst_s[tok_slot * 4ul + g] = bfloat(0.0f); return; }
@@ -174,10 +174,10 @@ static inline void qsa_kv_quant_g64(float x0, float x1, device uint* dst_w, devi
     }
     constexpr uint N_BINS = (1u << BITS) - 1u;
     const float lo = simd_min(min(x0, x1)), hi = simd_max(max(x0, x1));
-    const bfloat sc_bf = bfloat(max(precise::divide(hi - lo, float(N_BINS)), 1e-7f)), bi_bf = bfloat(lo);
+    const bfloat sc_bf = bfloat(max(precise::divide(0.5f * hi - 0.5f * lo, 0.5f * float(N_BINS)), 1e-7f)), bi_bf = bfloat(lo);
     const float sc = q4_bf16_to_f32(as_type<ushort>(sc_bf)), bi = q4_bf16_to_f32(as_type<ushort>(bi_bf));
-    const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bi, sc)), 0.0f, float(N_BINS)));
-    const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bi, sc)), 0.0f, float(N_BINS)));
+    const uint q0 = uint(clamp(metal::round(metal::precise::divide(x0 - bi, sc)), 0.0f, float(N_BINS))) & N_BINS;
+    const uint q1 = uint(clamp(metal::round(metal::precise::divide(x1 - bi, sc)), 0.0f, float(N_BINS))) & N_BINS;
     if (BITS == 8u) {
         const uint pair = q0 | (q1 << 8u), hi_p = simd_shuffle_down(pair, 1u);
         if ((lane & 1u) == 0u) dst_w[tok_slot * 64ul + size_t(g) * 16ul + (lane >> 1u)] = pair | (hi_p << 16u);
