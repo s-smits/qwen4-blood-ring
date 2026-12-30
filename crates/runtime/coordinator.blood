@@ -2546,15 +2546,13 @@ priv fn coord_sort_rids_for_dispatch(active: [CoordActiveReq], mut rids: Vec<u64
     rids.sort_by { ra, rb =>
         match (coord_find_active_idx(active, ra), coord_find_active_idx(active, rb)) {
             (.Some(ia), .Some(ib)) => {
-                if !same_cohort {
+                let (pa, pb) = (active[ia].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS, active[ib].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS)
+                if pa != pb { (if pa { 0u8 } else { 1u8 }).cmp(if pb { 0u8 } else { 1u8 }) }
+                else if !same_cohort {
                     let (sa, sb) = (active[ia].ready_seq, active[ib].ready_seq)
                     if sa != sb { sa.cmp(sb) } else { active[ia].t_start_ns.cmp(active[ib].t_start_ns) }
-                } else {
-                    let (pa, pb) = (active[ia].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS, active[ib].dispatch_skips >= COORD_MAX_DISPATCH_SKIPS)
-                    if pa != pb { (if pa { 0u8 } else { 1u8 }).cmp(if pb { 0u8 } else { 1u8 }) }
-                    else if pa { let (sa, sb) = (active[ia].ready_seq, active[ib].ready_seq); if sa != sb { sa.cmp(sb) } else { coord_est_rem_rounds_x100(active[ib]).cmp(coord_est_rem_rounds_x100(active[ia])) } }
-                    else { let (ra_est, rb_est) = (coord_est_rem_rounds_x100(active[ia]), coord_est_rem_rounds_x100(active[ib])); if rb_est != ra_est { rb_est.cmp(ra_est) } else { active[ia].ready_seq.cmp(active[ib].ready_seq) } }
-                }
+                } else if pa { let (sa, sb) = (active[ia].ready_seq, active[ib].ready_seq); if sa != sb { sa.cmp(sb) } else { coord_est_rem_rounds_x100(active[ib]).cmp(coord_est_rem_rounds_x100(active[ia])) } }
+                else { let (ra_est, rb_est) = (coord_est_rem_rounds_x100(active[ia]), coord_est_rem_rounds_x100(active[ib])); if rb_est != ra_est { rb_est.cmp(ra_est) } else { active[ia].ready_seq.cmp(active[ib].ready_seq) } }
             },
             (.Some(_), .None) => (0u8).cmp(1u8), (.None, .Some(_)) => (1u8).cmp(0u8), (.None, .None) => (0u8).cmp(0u8),
         }
@@ -2806,12 +2804,20 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
             let gi = coord_find_or_add_group(mut groups, elen, g_ver, r.fast_verify)
             groups[gi].total_in_group += 1u64; if r.prefill_done && !r.busy && r.pending_anchor.is_some() { groups[gi].ready_rids.push(r.req_id) }
         }
-        let (mb_max, unplaced_rem) = (eff_mb.to_u64(), unplaced_reqs)
+        let (mb_max, unplaced_rem, has_starved_solo, dispatched_any_grp) = (eff_mb.to_u64(), unplaced_reqs, false, false)
+        for i in 0u64..eng.active.len() {
+            let r = eng.active[i]
+            if !(r.prefill_done && !r.finished && !r.cancel.is_cancelled() && !r.busy && r.pending_anchor.is_some() && r.dispatch_skips >= COORD_MAX_DISPATCH_SKIPS) { continue }
+            let in_multi = false
+            for gi in 0u64..groups.len() { if groups[gi].total_in_group >= 2u64 && coord_contains_u64(groups[gi].ready_rids.view_of(), r.req_id) { in_multi = true; break } }
+            if !in_multi { has_starved_solo = true; break }
+        }
+        let batch_max_inf = if has_starved_solo && max_inf > 1u64 { max_inf - 1u64 } else { max_inf }
         for gi in 0u64..groups.len() {
             let (gkey, ready_n) = (coord_group_key(groups[gi].seq_len, groups[gi].is_verify, groups[gi].fast_verify), groups[gi].ready_rids.len())
             let grp_mb_max = if groups[gi].is_verify && groups[gi].seq_len > 4u32 { std.num.min(16u64 / groups[gi].seq_len.to_u64(), mb_max) } else { mb_max }
             if (eng.cfg.drafter_mode is .DFlash2) || tree_mode { grp_mb_max = std.num.min(grp_mb_max, 4u64) }
-            let cur_free0 = if max_inf > eng.in_flight.len() { max_inf - eng.in_flight.len() } else { 0u64 }
+            let cur_free0 = if batch_max_inf > eng.in_flight.len() { batch_max_inf - eng.in_flight.len() } else { 0u64 }
             let target_b = coord_target_batch(groups[gi].total_in_group, ready_n, max_inf, grp_mb_max)
             if (cur_free0 >= 2u64 && unplaced_rem <= cur_free0) || target_b < 2u64 { let _ = eng.group_hold_since_ns.remove(gkey); continue }
             coord_sort_rids_for_dispatch(eng.active.view_of(), mut groups[gi].ready_rids, use_rem_order)
@@ -2826,9 +2832,9 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
             } else { 0u64 }
             let aff_end = std.num.min(ready_n, reserve_stragglers + cur_free0 * target_b)
             if target_b >= 2u64 && target_b <= 4u64 && aff_end > reserve_stragglers + target_b { coord_reorder_batches_by_affinity(eng.active.view_of(), mut groups[gi].ready_rids.view_of_mut(), target_b, reserve_stragglers, aff_end) }
-            let (cursor, dispatched_grp) = (reserve_stragglers, false)
-            while cursor < ready_n && eng.in_flight.len() < max_inf {
-                let (cur_inf, rem) = (eng.in_flight.len(), ready_n - cursor); let cur_free = max_inf - cur_inf
+            let cursor = reserve_stragglers
+            while cursor < ready_n && eng.in_flight.len() < batch_max_inf {
+                let (cur_inf, rem) = (eng.in_flight.len(), ready_n - cursor); let cur_free = batch_max_inf - cur_inf
                 if cur_free >= 2u64 && unplaced_rem <= cur_free { let _ = eng.group_hold_since_ns.remove(gkey); break }
                 let take: u64 = if rem >= target_b { let _ = eng.group_hold_since_ns.remove(gkey); target_b }
                     else if !has_inflight_prefill && rem >= 2u64 && cur_inf + 1u64 >= max_inf { let _ = eng.group_hold_since_ns.remove(gkey); rem }
@@ -2862,7 +2868,7 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                     }
                     let taken_cnt = chunk_rids.len()
                     match (try coord_dispatch_tree_batch_step(mut eng, chunk_rids.view_of(), move chunk_lanes)) {
-                        .Ok(bstep) => { eng.in_flight.push(move bstep); dispatched = true; dispatched_grp = true; unplaced_rem = if unplaced_rem >= taken_cnt { unplaced_rem - taken_cnt } else { 0u64 } },
+                        .Ok(bstep) => { eng.in_flight.push(move bstep); dispatched = true; dispatched_any_grp = true; unplaced_rem = if unplaced_rem >= taken_cnt { unplaced_rem - taken_cnt } else { 0u64 } },
                         .Err(err) => { coord_fail_rids(mut eng, chunk_rids.view_of(), err.message()); break },
                     }
                     continue
@@ -2880,11 +2886,13 @@ priv fn coord_dispatch_ready(mut eng: CoordEngine, max_inf: u64, p_slots: u64) -
                 cursor += take; if chunk_rids.is_empty() { continue }
                 let (taken_cnt, chunk_seq_len) = (chunk_rids.len(), (1u64 + chunk_dcap).to_u32())
                 match (try coord_dispatch_batch_step(mut eng, chunk_rids.view_of(), move chunk_toks, chunk_seq_len, groups[gi].is_verify && chunk_seq_len > 1u32, groups[gi].fast_verify)) {
-                    .Ok(bstep) => { eng.in_flight.push(move bstep); dispatched = true; dispatched_grp = true; unplaced_rem = if unplaced_rem >= taken_cnt { unplaced_rem - taken_cnt } else { 0u64 } },
+                    .Ok(bstep) => { eng.in_flight.push(move bstep); dispatched = true; dispatched_any_grp = true; unplaced_rem = if unplaced_rem >= taken_cnt { unplaced_rem - taken_cnt } else { 0u64 } },
                     .Err(err) => { coord_fail_rids(mut eng, chunk_rids.view_of(), err.message()); break },
                 }
             }
-            if dispatched_grp && eng.in_flight.len() >= max_inf { coord_bump_skips(mut eng, groups[gi].ready_rids.view_of(), cursor) }
+        }
+        if dispatched_any_grp && eng.in_flight.len() >= batch_max_inf {
+            for i in 0u64..eng.active.len() { let r = eng.active[i]; if r.prefill_done && !r.finished && !r.cancel.is_cancelled() && !r.busy && r.pending_anchor.is_some() { eng.active[i].dispatch_skips += 1u32 } }
         }
     }
 
@@ -4218,6 +4226,7 @@ test "End-to-end Coordinator FLAG_TREE_VERIFY ragged B=2 M=7 (4,3) branching alt
         act_d[1u64].t_start_ns = 1_050_000_000u64; act_d[2u64].t_start_ns = 1_100_000_000u64; assert coord_active_is_same_cohort(act_d.view_of())
         coord_sort_rids_for_dispatch(act_d.view_of(), mut rids_same, true); assert rids_same == [303u64, 302u64, 301u64]
         act_d[0u64].dispatch_skips = COORD_MAX_DISPATCH_SKIPS; coord_sort_rids_for_dispatch(act_d.view_of(), mut rids_prom, true); assert rids_prom == [301u64, 303u64, 302u64]
+        let rids_mix: Vec<u64> = [302u64, 303u64, 301u64]; act_d[0u64].ready_seq = 99u64; coord_sort_rids_for_dispatch(act_d.view_of(), mut rids_mix, false); assert rids_mix[0u64] == 301u64
         let fifo3: [u64; 3] = [301u64, 302u64, 303u64]; coord_reorder_batches_by_affinity(act_d.view_of(), mut fifo3, 2u64, 0u64, 2u64); assert fifo3[0u64] == 301u64 && fifo3[1u64] == 302u64
         act_d[1u64].t_start_ns = 20_000_000_000u64; act_d[2u64].t_start_ns = 21_000_000_000u64; act_d[0u64].rounds = 180u64; act_d[1u64].rounds = 10u64; act_d[2u64].rounds = 3u64
         let (w_steady, w_drain) = (coord_compute_tree_lag_weights(act_d.view_of(), [0u64, 2u64], 1.5f32, false), coord_compute_tree_lag_weights(act_d.view_of(), [0u64, 2u64], 1.5f32, true))
